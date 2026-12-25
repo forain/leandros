@@ -540,6 +540,66 @@ pub mod wdt {
     }
 }
 
+// ── What the firmware says about this boot (`/chosen/bootloader`) ────────────
+pub mod fwboot {
+    /// 32-bit properties the bootloader adds to the DTB; `None` = not there.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct Boot {
+        /// The partition it booted from, after autoboot.txt.
+        pub partition: Option<u32>,
+        /// PM_RSTS as it found the register, before any kernel changed it.
+        pub pm_rsts: Option<u32>,
+        /// 1 = the one-shot tryboot flag was set.
+        pub tryboot: Option<u32>,
+    }
+
+    /// `None`: no such node. The FDT made for a kexec has none, so a hit always
+    /// is about a start through the firmware.
+    pub fn parse(dtb: &[u8]) -> Option<Boot> {
+        let be = |o: usize| Some(u32::from_be_bytes(dtb.get(o..o.checked_add(4)?)?.try_into().ok()?));
+        let name = |o: usize| { let s = dtb.get(o..)?; Some(&s[..s.iter().position(|&c| c == 0)?]) };
+        if be(0)? != 0xd00d_feed { return None; }
+        let (mut o, strs) = (be(8)? as usize, be(12)? as usize);
+        // Root = depth 1. `chosen`, `hit`: inside /chosen, directly in its bootloader node.
+        let (mut depth, mut chosen, mut hit) = (0u32, false, false);
+        let mut b = Boot::default();
+        loop {
+            let tok = be(o)?;
+            o += 4;
+            match tok {
+                // The properties of a node come before its child nodes.
+                1 if hit => return Some(b),
+                1 => {
+                    let n = name(o)?;
+                    o = (o + n.len() + 1 + 3) & !3;
+                    depth += 1;
+                    if depth == 2 { chosen = n == b"chosen"; }
+                    hit = depth == 3 && chosen && n == b"bootloader";
+                }
+                2 => {
+                    if hit { return Some(b); }
+                    depth = depth.checked_sub(1)?;
+                }
+                3 => {
+                    let (len, noff) = (be(o)? as usize, be(o + 4)? as usize);
+                    if hit && len == 4 {
+                        let v = be(o + 8);
+                        match name(strs.checked_add(noff)?)? {
+                            b"partition" => b.partition = v,
+                            b"pm_rsts" => b.pm_rsts = v,
+                            b"tryboot" => b.tryboot = v,
+                            _ => {}
+                        }
+                    }
+                    o = (o + 8).checked_add(len)?.checked_add(3)? & !3;
+                }
+                4 => {}
+                _ => return None,
+            }
+        }
+    }
+}
+
 // ── reboot(RESTART2, arg) on the Pi: "[N] [tryboot]" ─────────────────────────
 pub mod restart2 {
     /// Parse the RESTART2 argument the way raspberrypi/linux does: a leading
@@ -1244,6 +1304,50 @@ mod tests {
         pm::set_partition(&mut f, 0);
         assert_eq!(f.rsts, 0x1a0a);
         assert_eq!(f.writes, 2);
+    }
+
+    /// The steps `fdt` makes a flattened tree of.
+    enum N<'a> { Open(&'a str), Prop(&'a str, &'a [u8]), Close }
+    fn fdt(steps: &[N]) -> Vec<u8> {
+        let (mut st, mut names) = (Vec::new(), Vec::new());
+        let w = |v: &mut Vec<u8>, x: u32| v.extend(x.to_be_bytes());
+        for n in steps {
+            match n {
+                N::Open(n) => { w(&mut st, 1); st.extend(n.as_bytes()); st.push(0); }
+                N::Prop(n, d) => {
+                    w(&mut st, 3); w(&mut st, d.len() as u32); w(&mut st, names.len() as u32);
+                    names.extend(n.as_bytes()); names.push(0);
+                    st.extend(*d);
+                }
+                N::Close => w(&mut st, 2),
+            }
+            while st.len() % 4 != 0 { st.push(0); }
+        }
+        w(&mut st, 9);
+        let mut t = Vec::new();
+        for x in [0xd00d_feed, 40 + st.len() as u32 + names.len() as u32, 40, 40 + st.len() as u32, 0, 17, 16, 0, names.len() as u32, st.len() as u32] { w(&mut t, x); }
+        t.extend(st); t.extend(names);
+        t
+    }
+
+    #[test]
+    fn firmware_boot_facts() {
+        use N::*;
+        let (one, three, rsts) = ([0, 0, 0, 1], [0, 0, 0, 3], [0, 0, 0x10, 0x01]);
+        // The same names elsewhere in the tree do not count.
+        let t = fdt(&[Open(""), Prop("partition", &three), Open("bootloader"), Prop("tryboot", &one), Close,
+            Open("chosen"), Prop("bootargs", b"x tryboot\0"), Prop("tryboot", &one),
+            Open("bootloader"), Prop("boot-mode", &one), Prop("partition", &three), Prop("pm_rsts", &rsts), Prop("tryboot", &[0; 4]),
+            Open("deeper"), Prop("partition", &one), Close, Close, Close, Close]);
+        let b = fwboot::Boot { partition: Some(3), pm_rsts: Some(0x1001), tryboot: Some(0) };
+        assert_eq!(fwboot::parse(&t), Some(b));
+        // Without the node (kexec), with a property missing or of a wrong size.
+        assert_eq!(fwboot::parse(&fdt(&[Open(""), Open("chosen"), Prop("tryboot", &one), Close, Close])), None);
+        let t2 = fdt(&[Open(""), Open("chosen"), Open("bootloader"), Prop("tryboot", &one), Prop("partition", &[1]), Close, Close, Close]);
+        assert_eq!(fwboot::parse(&t2), Some(fwboot::Boot { tryboot: Some(1), ..Default::default() }));
+        // Cut short anywhere: no panic.
+        for n in 0..t.len() { let _ = fwboot::parse(&t[..n]); }
+        assert_eq!(fwboot::parse(&[]), None);
     }
 
     #[test]
