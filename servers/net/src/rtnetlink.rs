@@ -11,6 +11,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::addrcheck;
+use crate::rules::{self, Action, Rule, Sel};
 
 #[cfg(test)]
 extern crate alloc;
@@ -78,6 +79,21 @@ const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
+const FRA_DST: u16 = 1;
+const FRA_SRC: u16 = 2;
+const FRA_IIFNAME: u16 = 3;
+const FRA_PRIORITY: u16 = 6;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+const FRA_TABLE: u16 = 15;
+const FRA_OIFNAME: u16 = 17;
+const FRA_PAD: u16 = 18;
+const FRA_PROTOCOL: u16 = 21;
+const FIB_RULE_INVERT: u32 = 2;
+/// Linux takes and drops it.
+const FIB_RULE_FOUND: u32 = 0x10000;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_EXCL: u16 = 0x200;
 const RT_SCOPE_LINK: u8 = 253;
@@ -459,7 +475,7 @@ pub struct A6 { pub index: u32, pub addr: [u8; 16], pub prefix: u8, pub scope: u
 #[derive(Clone, Debug, PartialEq)]
 pub struct R6 { pub dst: [u8; 16], pub plen: u8, pub gw: Option<[u8; 16]>, pub oif: u32, pub metric: u32, pub proto: u8 }
 
-/// One entry of the main routing table, as the GETROUTE dump exports it.
+/// One entry of a routing table, as the GETROUTE dump exports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteEnt {
     pub dst: [u8; 4],
@@ -467,6 +483,7 @@ pub struct RouteEnt {
     pub gw: Option<[u8; 4]>,
     pub oif: u32,
     pub prefsrc: Option<[u8; 4]>,
+    pub table: u32,
 }
 
 /// Everything a request is answered from. `lo_set(up)` applies an admin
@@ -480,6 +497,8 @@ pub struct Env<'a> {
     pub links: &'a [Link],
     pub routes: &'a [RouteEnt],
     pub route: &'a dyn Fn([u8; 4]) -> Option<RouteHit>,
+    /// The policy rules beside the fixed ones.
+    pub rules: &'a dyn Fn() -> Vec<Rule>,
     pub lo_set: &'a dyn Fn(bool) -> bool,
     /// The neighbours, None without memory for them.
     pub neighs: &'a dyn Fn() -> Option<Vec<Neigh>>,
@@ -554,8 +573,11 @@ pub enum RtOp {
     NewPlain { name: Option<String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool, what: Plain, ns: PeerNs },
     /// RTM_DELLINK: a veth goes with its other end.
     DelLink { index: u32 },
-    AddRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: u32, excl: bool, replace: bool },
-    DelRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: Option<u32> },
+    AddRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: u32, table: u32, excl: bool, replace: bool },
+    DelRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: Option<u32>, table: u32 },
+    /// RTM_NEWRULE, without `prio` before the first one.
+    NewRule { rule: Rule, prio: Option<u32>, excl: bool },
+    DelRule(Sel),
     AddAddr6 { index: u32, addr: [u8; 16], prefix: u8, flags: u32, excl: bool, replace: bool },
     DelAddr6 { index: u32, addr: [u8; 16], prefix: u8 },
     AddRoute6 { dst: [u8; 16], plen: u8, gw: Option<[u8; 16]>, oif: u32, metric: u32, excl: bool, replace: bool },
@@ -647,7 +669,8 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let prefix = msg[17];
             if prefix > 32 { return Err(22); }
             let table = find_attr(msg, 12, RTA_TABLE).filter(|t| t.len() == 4).map_or(msg[20] as u32, |t| rd32(t, 0));
-            if table != RT_TABLE_MAIN as u32 && table != 0 { return Err(95); }
+            let table = if table == 0 { rules::TABLE_MAIN } else { table };
+            if table == rules::TABLE_LOCAL { return Err(95); }
             if msg[23] != RTN_UNICAST && ty == RTM_NEWROUTE { return Err(95); }
             let dst = if prefix == 0 { [0; 4] } else { a4(find_attr(msg, 12, RTA_DST)).ok_or(22)? };
             let m = mask(prefix);
@@ -657,21 +680,111 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let oif = find_attr(msg, 12, RTA_OIF).filter(|o| o.len() == 4).map_or(0, |o| rd32(o, 0));
             let prio = find_attr(msg, 12, RTA_PRIORITY).filter(|o| o.len() == 4).map(|o| rd32(o, 0));
             Ok(if ty == RTM_NEWROUTE {
-                RtOp::AddRoute { dst, prefix, gw, oif, metric: prio.unwrap_or(0),
+                RtOp::AddRoute { dst, prefix, gw, oif, metric: prio.unwrap_or(0), table,
                                  excl: flags & NLM_F_EXCL != 0, replace: flags & NLM_F_REPLACE != 0 }
-            } else { RtOp::DelRoute { dst, prefix, gw, oif, metric: prio } })
+            } else { RtOp::DelRoute { dst, prefix, gw, oif, metric: prio, table } })
         }
     }
+}
+
+/// A table number in a byte: RT_TABLE_COMPAT for one that does not fit.
+fn table8(t: u32) -> u8 { u8::try_from(t).unwrap_or(252) }
+
+/// The selectors and the action of a RTM_NEWRULE or RTM_DELRULE. What rules here don't have is refused (95).
+fn parse_rule(msg: &[u8]) -> Result<Sel, i32> {
+    if msg.len() < 28 { return Err(22); }
+    if msg[16] != AF_INET { return Err(if msg[16] == AF_INET6 { 95 } else { 97 }); }
+    let flags = rd32(msg, 24);
+    if msg[19] != 0 || flags & !(FIB_RULE_INVERT | FIB_RULE_FOUND) != 0 { return Err(95); }
+    let action = match msg[23] {
+        0 => None,
+        1 => Some(Action::Table),
+        6 => Some(Action::Blackhole),
+        7 => Some(Action::Unreachable),
+        8 => Some(Action::Prohibit),
+        _ => return Err(95),
+    };
+    let mut s = Sel { action, invert: flags & FIB_RULE_INVERT != 0, table: Some(msg[20] as u32).filter(|&t| t != 0), ..Sel::default() };
+    let (mut from, mut to) = (None, None);
+    let (mut o, end) = (28, msg.len());
+    while o + 4 <= end {
+        let l = rd16(msg, o) as usize;
+        if l < 4 || o + l > end { return Err(22); }
+        let b = &msg[o + 4..o + l];
+        let word = || if b.len() == 4 { Ok(rd32(b, 0)) } else { Err(22) };
+        match rd16(msg, o + 2) & 0x3fff {
+            FRA_DST => to = Some(a4(Some(b)).ok_or(22)?),
+            FRA_SRC => from = Some(a4(Some(b)).ok_or(22)?),
+            FRA_IIFNAME => s.iif = Some(rules::name(b)),
+            FRA_OIFNAME => s.oif = Some(rules::name(b)),
+            FRA_PRIORITY => s.prio = Some(word()?),
+            FRA_TABLE => s.table = Some(word()?).filter(|&t| t != 0),
+            // All ones: none.
+            FRA_SUPPRESS_PREFIXLEN => s.suppress = match word()? { u32::MAX => None, n if n <= 32 => Some(n as u8), _ => return Err(22) },
+            FRA_PROTOCOL | FRA_PAD => {}
+            _ => return Err(95),
+        }
+        o += (l + 3) & !3;
+    }
+    let net = |a: Option<[u8; 4]>, len: u8| match (a, len) {
+        (_, 0) => Ok(None),
+        (Some(a), 1..=32) => { let m = mask(len); Ok(Some(([a[0] & m[0], a[1] & m[1], a[2] & m[2], a[3] & m[3]], len))) }
+        _ => Err(22),
+    };
+    (s.to, s.from) = (net(to, msg[17])?, net(from, msg[18])?);
+    Ok(s)
+}
+
+fn write_rule(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
+    let s = parse_rule(msg)?;
+    if ty == RTM_DELRULE { return Ok(RtOp::DelRule(s)); }
+    let action = s.action.unwrap_or(Action::Table);
+    // Linux: a rule to a table names it, and priority 0 is that of the local table.
+    if action == Action::Table && s.table.is_none() { return Err(22); }
+    if s.table == Some(rules::TABLE_LOCAL) { return Err(95); }
+    let any = ([0; 4], 0);
+    let rule = Rule { prio: 0, invert: s.invert, from: s.from.unwrap_or(any), to: s.to.unwrap_or(any), iif: s.iif.unwrap_or_default(), oif: s.oif.unwrap_or_default(),
+        action, table: s.table.unwrap_or(0), suppress: s.suppress, proto: find_attr(msg, 12, FRA_PROTOCOL).and_then(|b| b.first().copied()).unwrap_or(0) };
+    Ok(RtOp::NewRule { rule, prio: s.prio, excl: flags & NLM_F_EXCL != 0 })
+}
+
+/// One rule of a RTM_GETRULE dump.
+fn rule_msg(r: &Rule, seq: u32, pid: u32) -> Vec<u8> {
+    let mut v = Vec::new();
+    let s = begin_msg(&mut v, RTM_NEWRULE, NLM_F_MULTI, seq, pid);
+    let act = match r.action { Action::Table => 1, Action::Blackhole => 6, Action::Unreachable => 7, Action::Prohibit => 8 };
+    v.extend_from_slice(&[AF_INET, r.to.1, r.from.1, 0, table8(r.table), 0, 0, act]);
+    put32(&mut v, if r.invert { FIB_RULE_INVERT } else { 0 });
+    attr(&mut v, FRA_TABLE, &r.table.to_ne_bytes());
+    attr(&mut v, FRA_SUPPRESS_PREFIXLEN, &r.suppress.map_or(u32::MAX, |n| n as u32).to_ne_bytes());
+    attr(&mut v, FRA_PROTOCOL, &[r.proto]);
+    attr(&mut v, FRA_PRIORITY, &r.prio.to_ne_bytes());
+    if r.to.1 != 0 { attr(&mut v, FRA_DST, &r.to.0); }
+    if r.from.1 != 0 { attr(&mut v, FRA_SRC, &r.from.0); }
+    for (ty, n) in [(FRA_IIFNAME, &r.iif), (FRA_OIFNAME, &r.oif)] {
+        if *n != [0; 16] { attr(&mut v, ty, &n[..=n.iter().position(|&c| c == 0).unwrap_or(15)]); }
+    }
+    end_msg(&mut v, s);
+    v
+}
+
+/// The rules of a namespace with the fixed ones, in order.
+fn all_rules(own: &[Rule]) -> Vec<Rule> {
+    // RTPROT_KERNEL.
+    let fixed = [(0, rules::TABLE_LOCAL), (rules::PRIO_MAIN, rules::TABLE_MAIN), (rules::PRIO_DEFAULT, rules::TABLE_DEFAULT)];
+    let mut v: Vec<Rule> = fixed.iter().map(|&(prio, table)| Rule { prio, table, proto: RTPROT_KERNEL, ..Rule::ANY }).chain(own.iter().copied()).collect();
+    v.sort_by_key(|r| r.prio); // stable: a fixed one is before others of its priority, as `rules::walk` has main and default
+    v
 }
 
 pub fn route_ent_msg(r: &RouteEnt, seq: u32, pid: u32) -> Vec<u8> {
     let mut v = Vec::new();
     let s = begin_msg(&mut v, RTM_NEWROUTE, NLM_F_MULTI, seq, pid);
-    v.extend_from_slice(&[AF_INET, r.prefix, 0, 0, RT_TABLE_MAIN,
+    v.extend_from_slice(&[AF_INET, r.prefix, 0, 0, table8(r.table),
         if r.gw.is_some() { RTPROT_BOOT } else { RTPROT_KERNEL },
         if r.gw.is_some() { RT_SCOPE_UNIVERSE } else { RT_SCOPE_LINK }, RTN_UNICAST]);
     put32(&mut v, 0);
-    attr(&mut v, RTA_TABLE, &(RT_TABLE_MAIN as u32).to_ne_bytes());
+    attr(&mut v, RTA_TABLE, &r.table.to_ne_bytes());
     if r.prefix != 0 { attr(&mut v, RTA_DST, &r.dst); }
     if let Some(g) = r.gw { attr(&mut v, RTA_GATEWAY, &g); }
     attr(&mut v, RTA_OIF, &r.oif.to_ne_bytes());
@@ -924,7 +1037,7 @@ fn new_addr(msg: &[u8], flags: u16, env: &Env) -> i32 {
 /// [`handle_request`] with a route lookup for non-dump RTM_GETROUTE.
 pub fn handle_request_r(req: &[u8], links: &[Link], pid: u32,
                         route: &dyn Fn([u8; 4]) -> Option<RouteHit>) -> Vec<Vec<u8>> {
-    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, links, routes: &[], route, lo_set: &|_| false, neighs: &|| Some(Vec::new()), apply: &|_| 95, admin: true })
+    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, rules: &|| Vec::new(), links, routes: &[], route, lo_set: &|_| false, neighs: &|| Some(Vec::new()), apply: &|_| 95, admin: true })
 }
 
 /// Answer the netlink request(s) in `req` from `env`.
@@ -997,11 +1110,16 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
                 Some((d, h)) => out.push(route_msg(d, h, links, seq, pid)),
                 None => { out.push(error_msg(101, msg, seq, pid)); ack = false; } // ENETUNREACH
             },
+            RTM_GETRULE if dump => {
+                let own = if fam == AF_INET6 { None } else { Some((env.rules)()) };
+                pack(own.map_or(Vec::new(), |r| all_rules(&r).iter().map(|r| rule_msg(r, seq, pid)).collect()), &mut out);
+                out.push(done_msg(seq, pid));
+            }
             RTM_GETNEIGH => if let Err(e) = get_neigh(msg, dump, env, seq, pid, &mut out) {
                 out.push(error_msg(e, msg, seq, pid));
                 ack = false;
             },
-            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE
+            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE | RTM_NEWRULE | RTM_DELRULE
                 if flags & NLM_F_REQUEST != 0 && !env.admin => {
                 out.push(error_msg(1, msg, seq, pid)); ack = false; // EPERM
             }
@@ -1035,6 +1153,10 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
             }
             RTM_NEWROUTE | RTM_DELROUTE if flags & NLM_F_REQUEST != 0 => {
                 let e = match parse_write(msg, ty, flags) { Ok(op) => (env.apply)(op), Err(e) => e };
+                if e != 0 { out.push(error_msg(e, msg, seq, pid)); ack = false; }
+            }
+            RTM_NEWRULE | RTM_DELRULE if flags & NLM_F_REQUEST != 0 => {
+                let e = match write_rule(msg, ty, flags) { Ok(op) => (env.apply)(op), Err(e) => e };
                 if e != 0 { out.push(error_msg(e, msg, seq, pid)); ack = false; }
             }
             // Control messages (NLMSG_NOOP..DONE) are ignored, as in Linux.
@@ -1165,6 +1287,7 @@ pub fn ifconf(links: &[Link], cap: usize) -> Vec<u8> {
 #[cfg(not(test))]
 pub fn route_lookup(d: [u8; 4]) -> Option<RouteHit> {
     use smoltcp::wire::{IpAddress, Ipv4Address};
+    if let Some(h) = super::iface::policy(0, [0; 4], d, None) { return h.map(|h| (super::vif::ifindex(h.sid), h.gw)); }
     let sid = super::iface::route_select(0, IpAddress::Ipv4(Ipv4Address::from_bytes(&d)))?;
     let gw = super::iface::snapshot().into_iter().find(|s| s.id as u32 + 1 == sid as u32)
         .and_then(|s| match (s.addr, s.gateway) {
@@ -1222,9 +1345,9 @@ pub fn current_routes(ns: u16) -> Vec<RouteEnt> {
         let m = mask(p);
         let net = [a[0] & m[0], a[1] & m[1], a[2] & m[2], a[3] & m[3]];
         let oif = s.id as u32 + 2;
-        v.push(RouteEnt { dst: net, prefix: p, gw: None, oif, prefsrc: Some(a) });
+        v.push(RouteEnt { dst: net, prefix: p, gw: None, oif, prefsrc: Some(a), table: rules::TABLE_MAIN });
         if let Some(g) = s.gateway {
-            v.push(RouteEnt { dst: [0; 4], prefix: 0, gw: Some(g), oif, prefsrc: None });
+            v.push(RouteEnt { dst: [0; 4], prefix: 0, gw: Some(g), oif, prefsrc: None, table: rules::TABLE_MAIN });
         }
     }
     v.extend(super::tunbe::routes(0));
@@ -1393,7 +1516,7 @@ mod tests {
             attr(&mut v, IFLA_LINKINFO, &li);
             end_msg(&mut v, s);
             let got = core::cell::RefCell::new(None);
-            let e = create_link(&v, NLM_F_REQUEST | NLM_F_CREATE, &Env { links: &links(), addrs6: &[], routes6: &[], route6: &|_| None, routes: &[], route: &|_| None, admin: true,
+            let e = create_link(&v, NLM_F_REQUEST | NLM_F_CREATE, &Env { links: &links(), addrs6: &[], routes6: &[], route6: &|_| None, rules: &|| Vec::new(), routes: &[], route: &|_| None, admin: true,
                 apply: &|op| { *got.borrow_mut() = Some(op); 0 }, lo_set: &|_| false, neighs: &|| None }).unwrap();
             (e, got.into_inner().map(|op| match op { RtOp::NewPlain { what, .. } => what, _ => panic!() }))
         };
@@ -1464,7 +1587,7 @@ mod tests {
             end_msg(&mut v, s);
             let mut ls = links();
             (ls[1].tap, ls[1].over) = (true, over);
-            new_link(&v, NLM_F_REQUEST, &Env { links: &ls, addrs6: &[], routes6: &[], route6: &|_| None, routes: &[], route: &|_| None, admin: true,
+            new_link(&v, NLM_F_REQUEST, &Env { links: &ls, addrs6: &[], routes6: &[], route6: &|_| None, rules: &|| Vec::new(), routes: &[], route: &|_| None, admin: true,
                 apply: &|_| 0, lo_set: &|_| false, neighs: &|| None })
         };
         assert_eq!((set(Some(Over::Macvlan(4)), true), set(Some(Over::Macvlan(4)), false), set(None, true)), (95, 0, 0));
@@ -1569,15 +1692,70 @@ mod tests {
     }
 
     fn run(req: &[u8], ls: &[Link], routes: &[RouteEnt], lo: bool) -> Vec<(u16, Vec<u8>)> {
-        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, links: ls, routes, route: &|_| None, lo_set: &|_| lo, neighs: &|| Some(neighs()), apply: &|_| 95, admin: true };
+        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, rules: &|| Vec::new(), links: ls, routes, route: &|_| None, lo_set: &|_| lo, neighs: &|| Some(neighs()), apply: &|_| 95, admin: true };
         split(&handle_request_env(req, 1, &env).concat())
+    }
+
+    #[test]
+    fn policy_rules_and_tables() {
+        let req = |ty, flags, head: &[u8], attrs: &[(u16, &[u8])]| {
+            let mut v = Vec::new();
+            let s = begin_msg(&mut v, ty, flags | NLM_F_REQUEST, 1, 0);
+            v.extend_from_slice(head);
+            for (t, b) in attrs { attr(&mut v, *t, b); }
+            end_msg(&mut v, s);
+            v
+        };
+        let n = |x: u32| x.to_ne_bytes();
+        // ip rule add from 10.1.2.0/24 iif br0 lookup 1000 pref 9
+        let head = |act, flags: u32| [&[AF_INET, 0, 24, 0, 252, 0, 0, act][..], &n(flags)].concat();
+        let attrs: [(u16, &[u8]); 4] = [(FRA_SRC, &[10, 1, 2, 3]), (FRA_IIFNAME, b"br0\0"), (FRA_TABLE, &n(1000)), (FRA_PRIORITY, &n(9))];
+        let rule = Rule { from: ([10, 1, 2, 0], 24), iif: rules::name(b"br0"), table: 1000, ..Rule::ANY };
+        assert_eq!(write_rule(&req(RTM_NEWRULE, NLM_F_EXCL, &head(1, 0), &attrs), RTM_NEWRULE, NLM_F_EXCL), Ok(RtOp::NewRule { rule, prio: Some(9), excl: true }));
+        assert_eq!(write_rule(&req(RTM_NEWRULE, 0, &head(6, FIB_RULE_INVERT), &attrs[..1]), RTM_NEWRULE, 0),
+                   Ok(RtOp::NewRule { rule: Rule { invert: true, action: Action::Blackhole, iif: [0; 16], table: 252, ..rule }, prio: None, excl: false }));
+        let sel = Sel { prio: Some(9), ..Sel::default() };
+        assert_eq!(write_rule(&req(RTM_DELRULE, 0, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &attrs[3..]), RTM_DELRULE, 0), Ok(RtOp::DelRule(sel)));
+        // A mark, a port, goto, IPv6, the local table, a cut off attribute.
+        let e = |head: &[u8], attrs: &[(u16, &[u8])]| write_rule(&req(RTM_NEWRULE, 0, head, attrs), RTM_NEWRULE, 0).unwrap_err();
+        assert_eq!((e(&head(1, 0), &[(10, &n(1))]), e(&head(1, 0), &[(24, &n(1))]), e(&head(2, 0), &attrs)), (95, 95, 95));
+        assert_eq!((e(&[AF_INET6, 0, 0, 0, 100, 0, 0, 1, 0, 0, 0, 0], &[]), e(&head(1, 0), &[(FRA_SRC, &[10, 1, 2, 3]), (FRA_TABLE, &n(255))])), (95, 95));
+        assert_eq!((e(&head(1, 0), &[]), e(&head(1, 0), &[(FRA_SRC, &[10])]), e(&[AF_INET; 3], &[])), (22, 22, 22));
+
+        // The dump: the fixed ones around it, and what it says is read back as the same rule.
+        let own = [Rule { prio: 9, suppress: Some(0), proto: 3, ..rule }];
+        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, rules: &|| own.to_vec(), links: &[], routes: &[], route: &|_| None, lo_set: &|_| false,
+                        neighs: &|| None, apply: &|_| 7, admin: false };
+        let out = handle_request_env(&req(RTM_GETRULE, NLM_F_DUMP, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[]), 5, &env).concat();
+        let (mut o, mut got) = (0, Vec::new());
+        while rd16(&out, o + 4) == RTM_NEWRULE {
+            let l = rd32(&out, o) as usize;
+            let RtOp::NewRule { mut rule, prio, .. } = write_rule(&[&out[o..o + 20], &[0], &out[o + 21..o + l]].concat(), RTM_NEWRULE, 0)
+                .unwrap_or(RtOp::NewRule { rule: Rule { table: rules::TABLE_LOCAL, ..Rule::ANY }, prio: Some(0), excl: false }) else { panic!() };
+            rule.prio = prio.unwrap();
+            got.push(rule);
+            o += l;
+        }
+        assert_eq!(rd16(&out, o + 4), NLMSG_DONE);
+        assert_eq!(got.iter().map(|r| (r.prio, r.table)).collect::<Vec<_>>(), [(0, 255), (9, 1000), (32766, 254), (32767, 253)]);
+        assert_eq!(got[1], own[0]);
+        // Writing needs the capability, and gets the answer of the table.
+        let add = req(RTM_NEWRULE, 0, &head(1, 0), &attrs);
+        let errno = |admin| i32::from_ne_bytes(handle_request_env(&add, 5, &Env { admin, ..env })[0][16..20].try_into().unwrap());
+        assert_eq!((errno(false), errno(true)), (-1, -7));
+
+        // A route of another table: parsed with it, dumped with it.
+        let r = req(RTM_NEWROUTE, 0, &[AF_INET, 0, 0, 0, 252, 3, 0, RTN_UNICAST, 0, 0, 0, 0], &[(RTA_TABLE, &n(1000)), (RTA_GATEWAY, &[10, 0, 2, 2]), (RTA_OIF, &n(2))]);
+        assert!(matches!(parse_write(&r, RTM_NEWROUTE, 0), Ok(RtOp::AddRoute { table: 1000, gw: Some([10, 0, 2, 2]), .. })));
+        let m = route_ent_msg(&RouteEnt { dst: [0; 4], prefix: 0, gw: None, oif: 2, prefsrc: None, table: 1000 }, 1, 0);
+        assert_eq!((m[20], find_attr(&m, 12, RTA_TABLE).map(|b| rd32(b, 0))), (252, Some(1000)));
     }
 
     #[test]
     fn route_dump_lists_connected_and_default() {
         let routes = alloc::vec![
-            RouteEnt { dst: [10, 0, 2, 0], prefix: 24, gw: None, oif: 2, prefsrc: Some([10, 0, 2, 15]) },
-            RouteEnt { dst: [0; 4], prefix: 0, gw: Some([10, 0, 2, 2]), oif: 2, prefsrc: None },
+            RouteEnt { dst: [10, 0, 2, 0], prefix: 24, gw: None, oif: 2, prefsrc: Some([10, 0, 2, 15]), table: rules::TABLE_MAIN },
+            RouteEnt { dst: [0; 4], prefix: 0, gw: Some([10, 0, 2, 2]), oif: 2, prefsrc: None, table: rules::TABLE_MAIN },
         ];
         let m = run(&req(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 1), &links(), &routes, false);
         assert_eq!(m.len(), 3);

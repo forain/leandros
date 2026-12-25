@@ -31,6 +31,7 @@ mod raopt;
 mod dhcp6;
 mod dhcp6time;
 mod vifsel;
+mod rules;
 mod vif;
 pub mod tundev;
 pub mod tunbe;
@@ -6551,7 +6552,7 @@ fn udp_stack(ns: u16, local: Option<IpAddress>, dest: Option<IpAddress>, scope: 
             let lo = vif::lo_up_sid(ns);
             return vif::ns_sids_dyn(ns).into_iter().find(|&s| Some(s) != lo).or(lo).ok_or(-101);
         }
-        return d.and_then(|d| vif::route_in_ns(ns, d)).ok_or(-101);
+        return dest.and_then(|d| iface::route_select(ns, d)).ok_or(-101);
     }
     if local.map_or(false, is_loopback_addr) || dest.map_or(false, is_loopback_addr) { return Ok(LO); }
     if let Some(a) = local.filter(|a| !a.is_unspecified()) {
@@ -7007,7 +7008,7 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
         .and_then(iface::holder_of)
     {
         Some(sid) if !is_loopback_addr(remote_ip) => sid,
-        _ => match bounddev::route(cns, ofd, remote_ip) { Ok(sid) => sid, Err(e) => return err_reply(e) },
+        _ => match bounddev::route_from(cns, ofd, bound_addr, remote_ip) { Ok(sid) => sid, Err(e) => return err_reply(e) },
     } };
 
     // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
@@ -7524,6 +7525,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     Ok(_) => return err_reply(-101), // being moved by another thread
                     Err(e) => return err_reply(e),
                 }
+            } else if let Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) = dest.filter(|_| sock_type == SOCK_DGRAM as u8) {
+                // A policy rule that refuses the destination: no other interface is tried.
+                if iface::policy(sock_netns(pid, slot), [0; 4], a.0, None) == Some(None) { return err_reply(-101); }
             }
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
             let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };

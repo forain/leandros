@@ -36,6 +36,52 @@ pub(crate) fn route_via(ns: u16, dst: [u8; 4], sid: Sid) -> bool {
     select_via(st, &v, dst, Some(sid)).is_some()
 }
 
+/// A namespace has or had a policy rule.
+static RULES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_rules(ns: u16) -> bool {
+    RULES.load(Ordering::Acquire) && NETNS.lock().get(&ns).is_some_and(|st| !st.rules.is_empty())
+}
+
+pub(crate) fn rules_of(ns: u16) -> Vec<crate::rules::Rule> { NETNS.lock().get(&ns).map_or(Vec::new(), |st| st.rules.clone()) }
+
+/// Change the policy rules of `ns`. The caller is in `ns` or has claimed it.
+pub(crate) fn with_rules(ns: u16, f: impl FnOnce(&mut Vec<crate::rules::Rule>) -> i32) -> i32 {
+    let mut n = NETNS.lock();
+    let r = f(&mut n.entry(ns).or_insert_with(|| NetNsState::new(ns)).rules);
+    RULES.store(true, Ordering::Release);
+    r
+}
+
+/// NIC `sid` is gone, its routes in the tables go with it.
+pub(crate) fn forget_routes(sid: Sid) {
+    if let Some(st) = NETNS.lock().get_mut(&0) { st.routes.retain(|r| r.oif != sid); }
+}
+
+/// Is `d` an address or a broadcast address of an interface of `ns` in the table?
+pub(crate) fn own(ns: u16, d: [u8; 4]) -> bool {
+    let n = NETNS.lock();
+    let Some(st) = n.get(&ns) else { return false };
+    let v = VIFS.lock();
+    let is = |&(a, p): &([u8; 4], u8)| a == d || p < 31 && crate::rules::covers(a, p, d) && u32::from_be_bytes(d) | (u32::MAX << (32 - p.max(1) as u32)) == u32::MAX;
+    st.sids.iter().any(|&s| v[s as usize].as_ref().is_some_and(|x| x.addrs.iter().any(is)))
+}
+
+/// The main table's route of `ns` to `d` over `sid`.
+pub(crate) fn main_look(ns: u16, d: [u8; 4], sid: Sid) -> Option<(u8, Hop)> {
+    let n = NETNS.lock();
+    look(n.get(&ns)?, &VIFS.lock(), crate::rules::TABLE_MAIN, d, Some(sid), 0)
+}
+
+/// Ask the rules of `ns`. `main`: for netns 0 what the main table says, as most of that is in `iface`.
+pub(crate) fn ask(ns: u16, f: &crate::rules::Flow, main: Option<(u8, Hop)>, only: Option<Sid>) -> Option<Hop> {
+    let nics = if ns == 0 { crate::iface::nics_usable() } else { 0 };
+    let n = NETNS.lock();
+    let st = n.get(&ns)?;
+    let v = VIFS.lock();
+    crate::rules::walk(&st.rules, f, |t| if ns == 0 && t == crate::rules::TABLE_MAIN { main } else { look(st, &v, t, f.dst, only, nics) })
+}
+
 /// The dynamic sids of `ns` (empty until something creates one).
 pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
     let n = NETNS.lock();

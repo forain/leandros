@@ -314,7 +314,7 @@ fn route(w: &mut Out, ns: u16) {
         w.pad_line(start, 127);
     }
     let links = crate::sysnet::links(ns);
-    for r in crate::tunbe::routes(ns) {
+    for r in crate::tunbe::routes(ns).into_iter().filter(|r| r.table == crate::rules::TABLE_MAIN) {
         let Some(l) = links.iter().find(|l| l.index == r.oif) else { continue };
         let start = w.0.len();
         let _ = write!(w, "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t0\t{:08X}\t0\t0\t0",

@@ -422,9 +422,13 @@ pub(crate) fn divert(br: Sid, rx: VecDeque<Vec<u8>>, rxsrc: VecDeque<Sid>) -> Ve
         if !srcok || host_local(dst) { continue; }
         if port == crate::vifsel::NO_PEER || port == br { continue; }
         // Another ns-0 bridge's network: route as an IP router (ip_forward on both sides).
-        if let Some(t) = bridge_for(dst) {
-            if t.br != br { route_l3(br, port, &t, f, again); continue; }
-        }
+        let to = bridge_for(dst).filter(|t| t.br != br);
+        // The policy rules come first, and may send it elsewhere or refuse it.
+        let hop = match crate::iface::policy_fwd(br, src, dst, to.as_ref().map(|t| t.br)) {
+            Some(None) => { stat(S_ING_NOROUTE); continue }
+            h => h.flatten(),
+        };
+        if let Some(t) = to.filter(|t| hop.is_none_or(|h| h.sid == t.br)) { route_l3(br, port, &t, f, again); continue; }
         let Some(p) = parse(&mut f, false) else { continue };
         ingress(br, port, bmac, f, p, again);
     }
@@ -501,7 +505,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>, again: bool) {
 fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: bool) {
     if p.proto == PROTO_UDP { stat(S_ING_UDP); }
     if f[22] <= 1 { stat(S_ING_TTL); ttl_exceeded4(br, port, &f); return; } // TTL exhausted
-    let Some((nic, nh, nicip)) = crate::iface::nic_route(p.dst) else { stat(S_ING_NOROUTE); return };
+    let Some((nic, nh, nicip)) = crate::iface::nic_route_from(br, p.src, p.dst) else { stat(S_ING_NOROUTE); return };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return };
     let now = sched::monotonic_ns();
     let tables = nfnl::has_tables(0);
@@ -874,7 +878,7 @@ fn in_icmp_err(br: Sid, port: Sid, buf: &[u8]) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some((_, nh, _)) = crate::iface::nic_route(rip) else { return true };
+    let Some(nh) = crate::iface::answer_hop(nic, br, q.to.0, rip) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     let Some(mut f) = crate::try_copy(buf) else { return true };
     if !icmperr::write(&mut f, &icmperr::Error { src: nicip, dst: rip, proto: q.proto, from: (rip, rport), to: (nicip, nat) }) { return true; }
@@ -1205,7 +1209,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some((_, nh, _)) = crate::iface::nic_route(peer.0) else { return true };
+    let Some(nh) = crate::iface::answer_hop(nic, br, p.src, peer.0) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     f[22] -= 1;
     put_src(f, p, nicip, nat);

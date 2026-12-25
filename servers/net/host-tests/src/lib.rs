@@ -9,6 +9,8 @@ extern crate alloc;
 
 #[path = "../../src/vifsel.rs"]
 mod vifsel;
+#[path = "../../src/rules.rs"]
+pub mod rules; // its tests are in the file
 #[cfg(test)]
 #[path = "../../src/vxhdr.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it

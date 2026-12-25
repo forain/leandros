@@ -5,6 +5,8 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::rules::{covers, Rule, TABLE_MAIN};
+
 pub(crate) type Sid = u8;
 /// Size of the stack table: lo + the NICs + dynamic per-netns stacks.
 pub(crate) const MAX_STACKS: usize = SHARD_BASE + MAX_SHARDS;
@@ -203,21 +205,28 @@ pub(crate) const MAX_NS0_SIDS: usize = 24;
 pub(crate) fn ns_sid_cap(ns: u16) -> usize { if ns == 0 { MAX_NS0_SIDS } else { MAX_NS_SIDS } }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Route { pub dst: [u8; 4], pub prefix: u8, pub gw: Option<[u8; 4]>, pub oif: Sid, pub metric: u32 }
+pub(crate) struct Route { pub dst: [u8; 4], pub prefix: u8, pub gw: Option<[u8; 4]>, pub oif: Sid, pub metric: u32, pub table: u32 }
+
+/// Where a packet goes: the interface and the next hop, None when it is on the link.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Hop { pub sid: Sid, pub gw: Option<[u8; 4]> }
 
 pub(crate) struct NetNsState {
     /// This namespace's loopback stack, created lazily (netns 0 uses `LO`).
     pub lo: Option<Sid>,
     /// Every dynamic sid of the namespace (lo first).
     pub sids: Vec<Sid>,
+    /// The routes of all tables.
     pub routes: Vec<Route>,
+    /// The policy rules beside the fixed ones, by priority.
+    pub rules: Vec<Rule>,
     /// Next interface index: ns != 0 starts at 2 (lo is 1); ns 0 at 16.
     pub next_ifindex: u32,
 }
 
 impl NetNsState {
     pub(crate) fn new(ns: u16) -> Self {
-        NetNsState { lo: None, sids: Vec::new(), routes: Vec::new(), next_ifindex: if ns == 0 { 16 } else { 2 } }
+        NetNsState { lo: None, sids: Vec::new(), routes: Vec::new(), rules: Vec::new(), next_ifindex: if ns == 0 { 16 } else { 2 } }
     }
 }
 
@@ -240,22 +249,36 @@ pub(crate) fn select_via(st: &NetNsState, vifs: &VifTable, dst: [u8; 4], only: O
     if dst[0] == 127 {
         return st.lo.filter(|&l| up(l));
     }
-    let mut best: Option<(u8, u32, Sid)> = None;
-    let mut consider = |prefix: u8, metric: u32, sid: Sid| {
+    look(st, vifs, TABLE_MAIN, dst, only, 0).map(|(_, h)| h.sid)
+}
+
+/// The best route of one table and its prefix length. The connected routes are in the main one. `nics`: a bit for the sid of
+/// each NIC that can be used; NICs are not in `vifs`, and a route over one is in other tables than main only.
+pub(crate) fn look(st: &NetNsState, vifs: &VifTable, table: u32, dst: [u8; 4], only: Option<Sid>, nics: u64) -> Option<(u8, Hop)> {
+    let up = |sid: Sid| sid < 64 && nics >> sid & 1 != 0 || vifs.get(sid as usize).and_then(|v| v.as_ref()).map_or(false, |v| v.admin_up);
+    let mut best: Option<(u8, u32, Hop)> = None;
+    let mut consider = |prefix: u8, metric: u32, sid: Sid, gw: Option<[u8; 4]>| {
         let better = match best { None => true, Some((p, m, _)) => prefix > p || (prefix == p && metric < m) };
-        if better && only.map_or(true, |o| o == sid) { best = Some((prefix, metric, sid)); }
+        if better && only.map_or(true, |o| o == sid) { best = Some((prefix, metric, Hop { sid, gw })); }
     };
-    for &sid in st.sids.iter().filter(|&&s| Some(s) != st.lo) {
+    for &sid in st.sids.iter().filter(|&&s| table == TABLE_MAIN && Some(s) != st.lo) {
         let Some(v) = vifs[sid as usize].as_ref() else { continue };
         if !v.admin_up { continue; }
         for &(a, p) in v.addrs.iter() {
-            if mask(a, p) == mask(dst, p) { consider(p, 0, sid); }
+            if mask(a, p) == mask(dst, p) { consider(p, 0, sid, None); }
         }
     }
-    for r in st.routes.iter() {
-        if up(r.oif) && mask(r.dst, r.prefix) == mask(dst, r.prefix) { consider(r.prefix, r.metric, r.oif); }
+    for r in st.routes.iter().filter(|r| r.table == table) {
+        if up(r.oif) && mask(r.dst, r.prefix) == mask(dst, r.prefix) { consider(r.prefix, r.metric, r.oif, r.gw); }
     }
-    best.map(|(_, _, s)| s)
+    best.map(|(p, _, h)| (p, h))
+}
+
+/// A stack finds the next hop by the destination alone. Would route `new` give it two for one address, of different tables?
+/// `direct`: a route to addresses that are on the link of its interface, for which it asks no route.
+pub(crate) fn clash(routes: &[Route], new: &Route, direct: impl Fn(&Route) -> bool) -> bool {
+    !direct(new) && routes.iter().any(|r| r.table != new.table && r.oif == new.oif && r.gw != new.gw && !direct(r)
+        && covers(r.dst, r.prefix.min(new.prefix), new.dst))
 }
 
 #[cfg(test)]
@@ -368,7 +391,7 @@ mod tests {
         assert_eq!(select(&st, &vifs, [127, 0, 0, 1]), None);
         assert_eq!(select(&st, &vifs, [10, 0, 2, 9]), Some(tap));
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
-        st.routes.push(Route { dst: [0; 4], prefix: 0, gw: Some([10, 0, 2, 2]), oif: tap, metric: 0 });
+        st.routes.push(Route { dst: [0; 4], prefix: 0, gw: Some([10, 0, 2, 2]), oif: tap, metric: 0, table: TABLE_MAIN });
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), Some(tap));
         vifs[lo as usize].as_mut().unwrap().admin_up = true;
         assert_eq!(select(&st, &vifs, [127, 0, 0, 1]), Some(lo));
@@ -377,5 +400,38 @@ mod tests {
         assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(lo)), None);
         vifs[tap as usize].as_mut().unwrap().admin_up = false;
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
+    }
+
+    #[test]
+    fn tables_and_next_hops() {
+        use crate::rules::{name, walk, Flow};
+        let mut vifs: VifTable = [const { None }; MAX_STACKS];
+        let (a, b, nic) = (FIRST, FIRST + 1, 2);
+        vifs[a as usize] = Some(vif(true, &[([10, 0, 1, 2], 24)]));
+        vifs[b as usize] = Some(vif(true, &[([10, 0, 2, 2], 24)]));
+        let mut st = NetNsState::new(1);
+        st.sids = alloc::vec![a, b];
+        let (ga, gb) = ([10, 0, 1, 1], [10, 0, 2, 1]);
+        let dflt = |gw, oif, table| Route { dst: [0; 4], prefix: 0, gw: Some(gw), oif, metric: 0, table };
+        st.routes = alloc::vec![dflt(ga, a, TABLE_MAIN), dflt(gb, b, 100), dflt([192, 168, 0, 1], nic, 101)];
+        let far = [8, 8, 8, 8];
+        // The main table is as before, whatever the others hold.
+        assert_eq!(select(&st, &vifs, far), Some(a));
+        assert_eq!(select_via(&st, &vifs, far, Some(b)), None);
+        let rules = [Rule { prio: 1, from: ([10, 0, 2, 2], 32), table: 100, ..Rule::ANY }];
+        let go = |src, dst| walk(&rules, &Flow { src, dst, iif: name(b"lo"), oif: [0; 16] }, |t| look(&st, &vifs, t, dst, None, 0));
+        assert_eq!(go([0; 4], far), Some(Hop { sid: a, gw: Some(ga) }));
+        assert_eq!(go([10, 0, 2, 2], far), Some(Hop { sid: b, gw: Some(gb) }));
+        // A NIC that is down has no routes, and connected routes are in main only.
+        assert_eq!(look(&st, &vifs, 101, far, None, 0), None);
+        assert_eq!(look(&st, &vifs, 101, far, None, 1 << nic), Some((0, Hop { sid: nic, gw: Some([192, 168, 0, 1]) })));
+        assert_eq!(look(&st, &vifs, 101, [10, 0, 1, 9], None, 0), None);
+        // Two gateways on one interface: refused, unless it is one table, one gateway or the link itself.
+        let direct = |r: &Route| r.gw.is_none() && r.dst == [10, 0, 1, 0];
+        assert!(clash(&st.routes, &dflt([10, 0, 1, 9], a, 100), direct));
+        assert!(!clash(&st.routes, &dflt([10, 0, 1, 9], a, TABLE_MAIN), direct));
+        assert!(!clash(&st.routes, &dflt(ga, a, 100), direct));
+        assert!(!clash(&st.routes, &Route { dst: [10, 0, 1, 0], prefix: 24, gw: None, oif: a, metric: 0, table: 100 }, direct));
+        assert!(clash(&st.routes, &Route { dst: [10, 9, 0, 0], prefix: 16, gw: None, oif: a, metric: 0, table: 100 }, direct));
     }
 }

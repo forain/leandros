@@ -177,7 +177,9 @@ IPv6 is built bottom-up in the same smoltcp stacks, in layers that each shipped 
 
 The UDP port belongs to the link in the namespace of the interface below: a program that binds it, or a link on a port that a program has, gets `EADDRINUSE`. A link's options can't be changed later, and options that would do nothing are refused with `EOPNOTSUPP`. When the interface below moves to another namespace, the VXLAN links on it go.
 
-Not done: a MACVLAN link on a VLAN, a VXLAN link without a route to `remote` yet, MACVLAN `passthru` and `source`, multicast groups and IPv6 between VXLAN machines, `external` links, `bridge fdb` entries, and either kind as a bridge port. Policy rules (`ip rule`) and routing tables other than `main` are `EOPNOTSUPP`.
+Not done: a MACVLAN link on a VLAN, a VXLAN link without a route to `remote` yet, MACVLAN `passthru` and `source`, multicast groups and IPv6 between VXLAN machines, `external` links, `bridge fdb` entries, and either kind as a bridge port.
+
+Policy rules (`ip rule`) and further routing tables work for IPv4 ([`rules.rs`](../../servers/net/src/rules.rs)), for the machine's own packets and for those a bridge forwards. A rule selects by `from`, `to`, `iif`, `oif` and `not`; it names a table (with `suppress_prefixlength`), `blackhole`, `unreachable` or `prohibit`. `EOPNOTSUPP`: marks, ports, protocols, user ids, `goto`, IPv6 rules, deleting the three fixed rules, and a route over a network card by another gateway than its own. A bound socket of the first namespace stays on the interface that has its address.
 
 ### Neighbours and counters
 

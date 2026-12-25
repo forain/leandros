@@ -40,6 +40,7 @@ pub(crate) const LO: Sid = 0;
 /// Size of the stack table: `lo`, one stack per possible netif, then the
 /// dynamic per-netns stacks of `vif` (sids from [`FIRST_DYN`]).
 pub(crate) use crate::vifsel::{MAX_STACKS, SHARD_BASE};
+use crate::vifsel::Hop;
 /// First dynamic sid.
 pub(crate) const FIRST_DYN: Sid = 1 + MAX_NETIF as Sid;
 
@@ -151,6 +152,12 @@ pub(crate) fn is_broadcast(addr: IpAddress) -> bool {
 /// consults its own dynamic stacks (`vif`); until the "void" gates go, what it
 /// does not hold falls through to the netns-0 table exactly as before.
 pub(crate) fn route_select(ns: u16, dst: IpAddress) -> Option<Sid> {
+    route_from(ns, [0; 4], dst)
+}
+
+/// [`route_select`] for a flow with the source address `src`, 0.0.0.0 without one: policy rules look at it.
+pub(crate) fn route_from(ns: u16, src: [u8; 4], dst: IpAddress) -> Option<Sid> {
+    if let Some(h) = v4(dst).and_then(|d| policy(ns, src, d, None)) { return h.map(|h| h.sid); }
     if ns != 0 {
         // A non-initial netns sees only its own stacks: no fall-through to
         // netns 0's lo or NICs.
@@ -163,7 +170,11 @@ pub(crate) fn route_select(ns: u16, dst: IpAddress) -> Option<Sid> {
         if crate::ip6::is_link_local(&a.0) { return None; }
         return crate::tunbe::route6_in_ns(0, a.0).or_else(|| crate::ip6::route(a));
     }
-    let d = v4(dst)?;
+    main_sid(v4(dst)?)
+}
+
+/// The main table of netns 0.
+fn main_sid(d: [u8; 4]) -> Option<Sid> {
     let n = netdev::count().min(MAX_NETIF);
     let t = IFRT.lock();
     // On-link: longest prefix, then lower metric.
@@ -185,6 +196,51 @@ pub(crate) fn route_select(ns: u16, dst: IpAddress) -> Option<Sid> {
     if let Some(s) = crate::vif::route_in_ns(0, d) { return Some(s); }
     let t = IFRT.lock();
     default_route_locked(&t, n).map(sid_of)
+}
+
+/// Its route to `d`, over interface `only` when that is given: the prefix length and the hop.
+fn main_hop(d: [u8; 4], only: Option<Sid>) -> Option<(u8, Hop)> {
+    let sid = match only { Some(s) => s, None => main_sid(d)? };
+    if sid == LO || sid >= FIRST_DYN { return crate::vif::main_look(0, d, sid); }
+    let r = rt(sid - 1);
+    let c = r.cfg.filter(|_| r.carrier)?;
+    if c.on_link(d) { return Some((c.prefix, Hop { sid, gw: None })); }
+    Some((0, Hop { sid, gw: Some(c.gateway?) }))
+}
+
+/// The NICs a route can use, a bit for each sid.
+pub(crate) fn nics_usable() -> u64 {
+    let n = netdev::count().min(MAX_NETIF);
+    IFRT.lock().iter().take(n).enumerate().filter(|(_, r)| r.carrier && r.cfg.is_some()).fold(0, |m, (i, _)| m | 1 << sid_of(i as u8))
+}
+
+/// The name of interface `sid`.
+fn name_of(sid: Sid) -> crate::rules::Name {
+    if sid == LO { return crate::rules::name(b"lo"); }
+    if sid >= FIRST_DYN { return crate::vif::VIFS.lock()[sid as usize].as_ref().map_or([0; 16], |v| v.name); }
+    netdev::get(sid as usize - 1).map_or([0; 16], |n| crate::rules::name(n.name().as_bytes()))
+}
+
+/// Where the policy rules of `ns` send a packet of this host from `src` to `d`, over `only` when the socket is bound to it. The outer
+/// None: they have no say, as there are none or `d` is no address behind a route.
+pub(crate) fn policy(ns: u16, src: [u8; 4], d: [u8; 4], only: Option<Sid>) -> Option<Option<Hop>> {
+    if !crate::vif::has_rules(ns) || d == [0; 4] || d[0] == 127 || d[0] >= 224 || crate::vif::own(ns, d) { return None; }
+    if ns == 0 && (is_nic_addr(d) || is_broadcast(IpAddress::v4(d[0], d[1], d[2], d[3]))) { return None; }
+    let main = if ns == 0 { main_hop(d, only) } else { None };
+    let f = crate::rules::Flow { src, dst: d, iif: crate::rules::name(b"lo"), oif: only.map_or([0; 16], name_of) };
+    Some(crate::vif::ask(ns, &f, main, only))
+}
+
+/// The same for a packet of a container on bridge `br` that is forwarded. `to`: the bridge that has `d` in its network.
+pub(crate) fn policy_fwd(br: Sid, src: [u8; 4], d: [u8; 4], to: Option<Sid>) -> Option<Option<Hop>> {
+    if !crate::vif::has_rules(0) { return None; }
+    let main = match to {
+        Some(sid) => Some((24, Hop { sid, gw: None })),
+        None => nic_route(d).map(|(n, nh, _)| if nh == d { (rt(n).cfg.map_or(32, |c| c.prefix), Hop { sid: sid_of(n), gw: None }) }
+                                 else { (0, Hop { sid: sid_of(n), gw: Some(nh) }) }),
+    };
+    let f = crate::rules::Flow { src, dst: d, iif: name_of(br), oif: [0; 16] };
+    Some(crate::vif::ask(0, &f, main, None))
 }
 
 /// The netif of the lowest-metric default route.
@@ -519,4 +575,20 @@ pub(crate) fn nic_route(d: [u8; 4]) -> Option<(u8, [u8; 4], [u8; 4])> {
     let i = default_route_locked(&t, n)? as usize;
     let c = t[i].cfg?;
     Some((i as u8, c.gateway?, c.addr))
+}
+
+/// [`nic_route`] for a packet that `src` on bridge `br` sends, by the policy rules.
+pub(crate) fn nic_route_from(br: Sid, src: [u8; 4], d: [u8; 4]) -> Option<(u8, [u8; 4], [u8; 4])> {
+    let Some(h) = policy_fwd(br, src, d, None) else { return nic_route(d) };
+    let h = h.filter(|h| h.sid != LO && h.sid < FIRST_DYN)?;
+    Some((h.sid - 1, h.gw.unwrap_or(d), rt(h.sid - 1).cfg?.addr))
+}
+
+/// The next hop of an answer to `d` that leaves through `nic`, where the packet it answers came in.
+pub(crate) fn answer_hop(nic: u8, br: Sid, src: [u8; 4], d: [u8; 4]) -> Option<[u8; 4]> {
+    if !crate::vif::has_rules(0) { return nic_route(d).map(|(_, nh, _)| nh); }
+    match nic_route_from(br, src, d)? {
+        (n, nh, _) if n == nic => Some(nh),
+        _ => main_hop(d, Some(sid_of(nic))).map(|(_, h)| h.gw.unwrap_or(d)),
+    }
 }

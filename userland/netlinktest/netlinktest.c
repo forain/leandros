@@ -1685,7 +1685,59 @@ static void in_child(int (*body)(void), const char *what) {
     snprintf(msg, sizeof msg, "%s (exit %d)", what, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
+/* ip rule add to 192.0.2.0/24 lookup 100 pref 50, or its deletion. */
+static int nl_rule(int s, int type, int action) {
+    unsigned char h[12] = { AF_INET, 24, 0, 0, 100, 0, 0, action };   /* struct fib_rule_hdr */
+    struct nlb m; nl_begin(&m, type, type == 32 ? NLM_F_CREATE | NLM_F_EXCL : 0, h, sizeof h);
+    int prio = 50;
+    struct in_addr in;
+    inet_pton(AF_INET, "192.0.2.0", &in);
+    nl_attr(&m, 1 /* FRA_DST */, &in, 4);
+    nl_attr(&m, 6 /* FRA_PRIORITY */, &prio, 4);
+    return nl_do(s, &m);
+}
+/* The address a new UDP socket gets towards `ip`, or the errno of connect as a small number. */
+static unsigned src_to(const char *ip) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
+    socklen_t l = sizeof a;
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    unsigned r = connect(u, (void *)&a, sizeof a) ? (unsigned)errno : getsockname(u, (void *)&a, &l) ? 0 : ntohl(a.sin_addr.s_addr);
+    close(u);
+    return r;
+}
+static int rule_body(void) {
+    static char buf[16384];
+    const unsigned a0 = 0x0a610001, a1 = 0x0a620001;   /* 10.97.0.1, 10.98.0.1 */
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nl_newplain(s, "d0", 0, 0) || nl_newplain(s, "d1", 0, 0) || up_with(s, "d0", "10.97.0.1") || up_with(s, "d1", "10.98.0.1")) return 3;
+    if (nl_route(s, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, NULL, 0, "10.97.0.2", if_nametoindex("d0"))) return 4;
+    /* default via 10.98.0.2 dev d1 table 100 */
+    struct rtmsg r; memset(&r, 0, sizeof r);
+    r.rtm_family = AF_INET; r.rtm_table = 100; r.rtm_protocol = RTPROT_BOOT; r.rtm_type = RTN_UNICAST;
+    struct nlb m; nl_begin(&m, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &r, sizeof r);
+    struct in_addr in;
+    int oif = if_nametoindex("d1");
+    inet_pton(AF_INET, "10.98.0.2", &in);
+    nl_attr(&m, RTA_GATEWAY, &in, 4);
+    nl_attr(&m, RTA_OIF, &oif, 4);
+    if (nl_do(s, &m) != 0) return 5;
+    if (src_to("192.0.2.9") != a0) return 6;   /* no rule names the table yet */
+    if (nl_rule(s, 32 /* RTM_NEWRULE */, 1 /* FR_ACT_TO_TBL */) != 0) return 7;
+    if (nl_rule(s, 32, 1) != EEXIST) return 8;
+    if (src_to("192.0.2.9") != a1 || src_to("198.51.100.9") != a0) return 9;
+    int n = dump_fam(s, 34 /* RTM_GETRULE */, 78, AF_INET, buf, sizeof buf), rules = 0;
+    for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) rules += h->nlmsg_type == 32;
+    if (rules != 4) return 10;   /* local, this one, main, default */
+    if (nl_rule(s, 33 /* RTM_DELRULE */, 1) != 0 || nl_rule(s, 33, 1) != ENOENT) return 11;
+    if (src_to("192.0.2.9") != a0) return 12;
+    if (nl_rule(s, 32, 7 /* FR_ACT_UNREACHABLE */) != 0) return 13;
+    if (src_to("192.0.2.9") != ENETUNREACH || src_to("198.51.100.9") != a0) return 14;
+    return 0;
+}
 static void over_tests(void) {
+    in_child(rule_body, "policy rules and a second routing table");
     in_child(over_body, "macvlan and vxlan links");
     in_child(vxport_body, "vxlan: its UDP port has one owner");
     in_child(twodel_body, "a link that two delete goes once");
