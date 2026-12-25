@@ -490,6 +490,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
     crate::seccomp_fd::init();
     vfs_server::set_kernel_obj_count(|| (crate::syscall::epoll_live(), memfs_server::anon_live())); // /proc/kobjcount
+    vfs_server::set_proc_link_text(|t, what| crate::syscall::proc_link_text(t, what).map_err(|e| e as i32)); // /proc/<pid>/fd/N
     vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
         let _ = write!(w, "usb_dev {}\n", usb::device_count());
         crate::kmod::exports::usb_counts(w);

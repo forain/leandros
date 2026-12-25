@@ -387,9 +387,16 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * `fdinfo` is on the tree with `procfs.fdinfo=1` (`FdinfoProv`). Off by default until its speed is measured. With it a file tells position and
   flags at the read, not at the open, and other users get EACCES for going through the folder too, as on Linux. Tests: suite `procopt`,
   proctest `fdinfo_now`.
-* Still on the intercepts: the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders, and `fdinfo` without
-  the option (the links lead to an open file or a mount and an inode, not to a path: the tree has no kind for that; the kernel follows
-  them, `proc_magic`), the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
+* `fd` is on the tree with `procfs.fd=1` (`FdProv`): the folder, and lstat and readlink of the links in it. Off by default until its speed is
+  measured. The gate of the folder decides alone (`Spec::gate_decides`: a process may always look into its own), and the text of a
+  link comes from `vfs_server::proc_link_show` with the rights of the reader at that moment (`Spec::link_try`, which may refuse).
+  With and without the option a link has the mode in which the descriptor is open and size 64, and who may not search the folder gets EACCES
+  for every name in it. Tests: proctest `fd_links`, `fd_rights`, `fd_list_changes`, `fd_other_mntns`.
+* Following such a link stays with the kernel and the VFS, with every option: it leads to an open file or to a mount and an inode (a deleted
+  file, a pipe, a file of another mount namespace), which its text does not name, and the tree hands out only texts. The mount claims the
+  folder, not the links in it; `lstat_magic_link` and `readlinkat_once` ask the tree (`proc_link_stat`, `proc_link_read`).
+* Still on the intercepts: the links `exe`, `cwd`, `root`, `ns/*` with its folder, and `fd`, `fdinfo` without
+  their options, the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
   `task_links`).
 * Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.
 
