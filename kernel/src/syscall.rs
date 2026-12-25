@@ -5846,6 +5846,7 @@ fn sys_pwritev2(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usi
 
 fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usize,
                v2: bool, write: bool) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     let pid = current_pid();
     loop {
         // One open file for all pieces (and the sync), whatever becomes of the descriptor meanwhile.
@@ -21076,6 +21077,7 @@ fn uxtrace(tag: &str, pid: u32, fd: usize, v: isize) {
 
 fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
               flags: usize, addr_ptr: usize, addrlen: usize) -> isize {
+    let addrlen = addrlen as i32 as usize; // an int: the caller may leave anything in the upper half
     let len = len.min(MAX_RW_COUNT);
     if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
@@ -25050,7 +25052,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
                        len: usize, flags: usize) -> isize {
     use fscore::range as rg;
     let pid = current_pid();
-    if flags != 0 { return -22; }
+    if flags as u32 != 0 { return -22; }
     // Negative, or a raw handle number: no descriptor.
     if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -9; }
     let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
@@ -25437,6 +25439,7 @@ fn splice_park_until(deadline: u64, mask: u64, ready: impl Fn() -> bool) -> isiz
 /// select pread/pwrite semantics (the descriptor's position is untouched
 /// and `*off` advances by the count moved).
 fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     // Both ends arrive translated (`fd_handle_args`): a socket end is its
@@ -25553,6 +25556,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
 /// another without consuming them. Same short-count and blocking rules as a
 /// pipe -> pipe splice.
 fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     let (rin, rout) = match (vfs::pipe_end_of(pid, fd_in), vfs::pipe_end_of(pid, fd_out)) {
@@ -25579,6 +25583,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
 /// Linux it waits only until it can move something, and moves what fits (or
 /// what is there).
 fn sys_vmsplice(fd: usize, iov: usize, nr_segs: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     let (ring, is_write, nonblock) = {

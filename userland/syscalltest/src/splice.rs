@@ -26,6 +26,9 @@ pub fn splice_einval(dir: &str) {
         if !(r < 0 && errno() == EBADF) { fail!(n, "pipe write end->file r={} errno={} (want EBADF)", r, strerror(errno())); break 'out; }
         let r = sys_splice(af, np, pp[1], np, 0, 0);
         if r != 0 { fail!(n, "len 0 r={} errno={} (want 0)", r, strerror(errno())); break 'out; }
+        // The flags are 32 bits wide: what a caller leaves in the upper half of the register does not count.
+        let r = unsafe { libc::syscall(libc::SYS_splice, af, np, pp[1], np, 0usize, 1u64 << 32) };
+        if r != 0 { fail!(n, "upper half of flags r={} errno={} (want 0)", r, strerror(errno())); break 'out; }
         pass(n);
     }
     if pp[0] >= 0 { close(pp[0]); close(pp[1]); }
