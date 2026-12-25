@@ -114,6 +114,23 @@ fn map_direct_slot_and_fallback() {
     assert_eq!(MAPPED.load(std::sync::atomic::Ordering::SeqCst), 0x7705);
 }
 
+extern "C" fn behind(sb: usize, fh: u64, pid: *mut u32, fd: *mut u64) -> i32 {
+    if fh == 0 { return 0; }
+    unsafe { *pid = sb as u32; *fd = fh + 1; }
+    1
+}
+
+#[test]
+fn backing_fd_slot_and_fallback() {
+    let mut t = table(info);
+    t.backing_fd = Some(behind);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7bf", KSb { ops, sb: 0x7b00 }, None).unwrap();
+    assert_eq!((fs.backing_fd(Fh(6)), fs.backing_fd(Fh(0))), (Some((0x7b00, 7)), None));
+    let ops = Box::leak(Box::new(table(info)));
+    assert_eq!(ModFs::new("v7bf0", KSb { ops, sb: 0x7c00 }, None).unwrap().backing_fd(Fh(6)), None);
+}
+
 extern "C" fn sample(sb: usize, ino: u64) -> u32 { sb as u32 + ino as u32 }
 extern "C" fn late(_sb: usize, _ino: u64, since: *mut u32) -> i32 { unsafe { if *since == 4 { return 0; } *since = 4; } -28 }
 

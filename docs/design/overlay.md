@@ -96,8 +96,11 @@ generic layer adapter (section "Write side" at the end).
   `Ino{port, ino}` (FUSE layers: none); a VfsFs layer resolves its held VFS fd to `MountedFile` -> `ino_of` inside the
   closure while the OFile is held. The overlay `Serve` keeps a `nocache` set: an inode with a redirected shared map is
   read through `read_user` (the real key) instead of the overlay's own `pc_read` copy, and its overlay-key pages are
-  dropped. A shared map with no target (legacy-tmpfs layer) is ENODEV on `=y` and `=m` alike,
-  never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
+  dropped. A file of a layer in the built-in /tmp is no inode of a `Serve`: `layer_tmp_file` finds its object through
+  `backing_fd` (also through stacked overlays) and the mapping is one of that object, as if the file had been opened in /tmp; it
+  holds the overlay's mount by `VmaRegion::via` (`port_word` for a mount without an id), and the counters below do not count it.
+  A shared map with neither is ENODEV on `=y` and `=m` alike, never a silent copy (an old module without the `backing_fd` slot);
+  other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
   copy-up keeps the LOWER frames and does not see later upper writes. A program and its ELF interpreter are mapped the
   same way (`image_inode`): all containers over one image run the same pages. Without a target that can be mapped they use the

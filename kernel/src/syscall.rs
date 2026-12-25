@@ -295,6 +295,21 @@ fn layer_file(port: u32, file_id: u64, shared: bool) -> Result<Option<(u32, fsco
     }
 }
 
+/// The built-in tmpfs file that a mapping of the overlay file open as `file_id` maps, which is no inode that `layer_file` could name.
+/// A private mapping gets it once the file was mapped shared: the overlay's own pages do not show the stores.
+fn layer_tmp_file(port: u32, file_id: u64, shared: bool) -> Option<vfs::VnodeKind> {
+    let sv = fscore::serve::get(port)?;
+    let mut next = sv.backing_fd(file_id)?;
+    for _ in 0..=vfs::ovl::MAX_DEPTH {
+        match vfs::vfs_get_node_kind(next.0, next.1)? {
+            k @ vfs::VnodeKind::TmpFile { .. } => return sv.map_behind(file_id, shared).then_some(k),
+            vfs::VnodeKind::MountedFile { port, file_id } => next = fscore::serve::get(port)?.backing_fd(file_id as u64)?,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The inode that the pages of a program or its interpreter, open as `file_id`, are read and cached by. On an overlay it is the
 /// layer's: every container over the same image runs the same pages, as with the libraries it maps, and they are not cached twice.
 fn image_inode(port: u32, file_id: u64) -> Option<(u32, fscore::SbId, u64)> {
@@ -668,6 +683,8 @@ fn mapped_mnt(rec: Option<(u16, u32)>) -> (u16, u32) {
 }
 /// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
 fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
+/// The same for the first mount of the overlay on `port`, which has no id: no `via_word` has the top bit.
+fn port_word(port: u32) -> u64 { 1 << 63 | port as u64 }
 
 /// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
 #[cfg(feature = "drv-f2fs-fs")]
@@ -3623,7 +3640,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
 static MMAP_DRM_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
-            flags: usize, fd: usize, off: usize, file: &vfs::FileRef, bars: MmapBars, tr: &mut MmapTrace) -> isize {
+            flags: usize, fd: usize, off: usize, file: &vfs::FileRef, mut bars: MmapBars, tr: &mut MmapTrace) -> isize {
     // Linux mmap flags.
     const MAP_SHARED:    usize = 0x01;
     const MAP_FIXED:     usize = 0x10;
@@ -3731,7 +3748,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     const PROT_WRITE: usize = 0x2;
     const O_WRONLY: u32 = 1;
     const O_RDWR: u32 = 2;
-    let kind = file.kind();
+    let mut kind = file.kind();
     let acc = file.access_mode();
     // As Linux, whatever the file system: a mapping needs a file that may be read, a writable shared one a file that
     // may be written too.
@@ -3742,6 +3759,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // A block device has no page cache, so a shared mapping of one is a copy like a private one. Good for reading; a store
     // would never reach the device and msync would say it had. Refused, so programs fall back to pwrite.
     if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && is_block_device(kind) { return -19; } // ENODEV
+
+    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        if let Some(mut k) = layer_tmp_file(port, file_id as u64, flags & MAP_SHARED != 0) {
+            // It counts for the overlay's mount, as it was opened there.
+            if let vfs::VnodeKind::TmpFile { writable, .. } = &mut k { *writable = acc != 0; }
+            bars.via = match mapped_mnt(file.mnt().or_else(|| vfs::fd_mnt(pid, fd))) { (0, 0) => port_word(port), m => via_word(m) };
+            kind = Some(k);
+        }
+    }
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
     // /dev/zero maps as anonymous memory (the offset is ignored), as on
@@ -13125,7 +13151,8 @@ fn do_mount(
             // Opened by the name of the bind or alias mount that this one stands on, or by its own.
             let on = vfs::alias::id_at(alias_mp).map_or((0, 0), |id| (u16::MAX, id));
             let writers = || vfs::ofd::writer_on_first(e.port) || on.1 != 0 && vfs::ofd::writer_on(e.port, on.1)
-                || mapped_for_write(|m| m.via.port == e.port && (m.via.mnt == (0, 0) || m.via.mnt == on));
+                || mapped_for_write(|m| m.via.port == e.port && (m.via.mnt == (0, 0) || m.via.mnt == on))
+                || sched::mapped_via(port_word(e.port), true) || on.1 != 0 && sched::mapped_via(via_word(on), true);
             if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.port, ro)) { return -16; }
             vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags));
             vfs::set_mount_atime(e.port, flags, true);
@@ -14142,6 +14169,7 @@ pub(crate) fn umount_overlay(target: &str, e: &vfs::MountEntry, flags: usize) ->
 fn umount_overlay_at(target: &str, port: u32, flags: usize) -> Option<isize> {
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
     if !OVL_MOUNTS.lock().iter().any(|m| m.port == port) { return None; } // another type's
+    if flags & 2 == 0 && sched::mapped_via(port_word(port), false) { return Some(-16); } // a layer's file in the built-in /tmp
     let r = crate::fstype::umount_serve_port(target, port, flags)?;
     if r == 0 {
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep

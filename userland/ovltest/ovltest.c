@@ -775,33 +775,15 @@ static void group_S(const char *tag)
     char c[NAME_N], p[256], q[256], b[64];
     OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
     const char *t = UX ? "ux" : "tx";
-    int tmpl = !strcmp(tag, "tmproot");   /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
+    int tmpl = !strcmp(tag, "tmproot");   /* files of the built-in /tmp: mapped as its objects, which the two counters do not count */
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_S%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
     build_rw_tree();
     T("mount", rw_mount(0) == 0);
-    if (tmpl) {
-        P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("enodev_open", fd >= 0);
-        if (fd >= 0) {
-            char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); int e1 = errno;
-            T("enodev_shared_rw", m == MAP_FAILED && e1 == ENODEV);
-            if (m != MAP_FAILED) munmap(m, 8192);
-            m = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0); int e2 = errno;
-            T("enodev_shared_ro_on_rdwr", m == MAP_FAILED && e2 == ENODEV);   /* mprotect-upgradable: refused too */
-            if (m != MAP_FAILED) munmap(m, 8192);
-            close(fd);
-            fd = open(p, O_RDONLY);
-            m = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
-            T("enodev_shared_ro_fallback_ok", m != MAP_FAILED && m[0] == 'a');
-            if (m != MAP_FAILED) munmap(m, 8192);
-            if (fd >= 0) close(fd);
-        }
-        um(); return;
-    }
     /* 0: a program is run from the layer's pages, also after the file was replaced by a copy in the upper layer */
     copy_prog("L1/prog");
     { long r0 = pcnt("ovl_map_redirect "); P(p, sizeof p, "M/prog");
       T("exec", run_prog(p) == 0);
-      T("exec_layer_pages", r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
+      T("exec_layer_pages", tmpl || r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
       T("exec_copied_up", chmod(p, 0700) == 0 && exists("U/prog") && run_prog(p) == 0);
       P(p, sizeof p, "U/prog"); T("exec_upper_path", run_prog(p) == 0); }
     long red0 = pcnt("ovl_map_redirect ");
@@ -824,12 +806,19 @@ static void group_S(const char *tag)
     memcpy(m, "SHARED", 6);
     /* 4: msync, remount: persisted, lower intact */
     T("smap_msync", msync(m, 8192, MS_SYNC) == 0);
-    munmap(m, 8192); close(fd);
+    /* the mapping holds the mount after its descriptor is closed */
+    close(fd);
+    { int r = umount(MPT); T("smap_umount_ebusy", r != 0 && errno == EBUSY); if (r == 0) { munmap(m, 8192); return; } }
+    T("smap_after_close", has_at("M/sm", 0, "SHARED"));
+    /* a private mapping shows what was stored through the shared one */
+    { P(p, sizeof p, "M/sm"); int pfd = open(p, O_RDONLY); char *pm = pfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, pfd, 0) : MAP_FAILED;
+      T("smap_private_sees", pm != MAP_FAILED && !memcmp(pm, "SHARED", 6)); if (pm != MAP_FAILED) munmap(pm, 4096); if (pfd >= 0) close(pfd); }
+    munmap(m, 8192);
     um();
     T("smap_remount", rw_mount(0) == 0);
     T("smap_persisted", has_at("M/sm", 0, "SHARED") && has_at("M/sm", 4096, "PAGE2") && has_at("U/sm", 0, "SHARED") && has_at("U/sm", 100, "UPPERX"));
     T("smap_lower_intact", has_at("L1/sm", 0, "aaaaaaaa") && has_at("L1/sm", 100, "aaaaaa"));
-    T("smap_counter_redirect", red0 >= 0 && pcnt("ovl_map_redirect ") > red0);
+    T("smap_counter_redirect", tmpl || red0 >= 0 && pcnt("ovl_map_redirect ") > red0);
     /* 5: munmap with no msync: write-back through the real fs */
     P(p, sizeof p, "M/sm5"); fd = open(p, O_RDWR); m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     T("smap_munmap_map", m != MAP_FAILED);

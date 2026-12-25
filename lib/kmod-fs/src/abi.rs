@@ -330,6 +330,9 @@ kfs_ops! {
     /// errors of a REMOTE file system by open file. Empty: `fsync` reports them all.
     late_sample: fn(usize, u64) -> u32;
     late_error: fn(usize, u64, *mut u32) -> i32;
+    /// (sb, fh, pid out, fd out) -> 1, or 0 for none: `FileOps::backing_fd`, the descriptor in table `pid` that a stacking file
+    /// system's open file stands for. Memory only. Empty: none.
+    backing_fd: fn(usize, u64, *mut u32, *mut u64) -> i32;
 }
 
 /// `xattr_change` flag beside XATTR_CREATE and XATTR_REPLACE: remove the attribute.

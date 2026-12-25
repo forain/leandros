@@ -291,6 +291,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Write-back errors by open file (appended after `map_direct`).** `late_sample(sb, ino) -> sample` and `late_error(sb, ino, sample in/out) -> 0 | -errno` are `FileOps::late_sample` and `late_error`: `Serve` keeps the sample with each open file of a REMOTE mount and asks after `fsync`, because a server may give several open files the same handle. Empty slots: `fsync` reports every error itself.
 
+**Descriptor behind an open file (appended after `late_error`).** `backing_fd(sb, fh, pid out, fd out) -> 1 | 0` is `FileOps::backing_fd`: the layer's descriptor that an open file of a stacking file system stands for, for mapping files of the built-in /tmp and for ETXTBSY. Memory only. An empty slot has none: a shared mapping of such a file is ENODEV.
+
 ## ABI v6 (lane fsabi6)
 
 Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

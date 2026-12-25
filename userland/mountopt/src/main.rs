@@ -248,34 +248,41 @@ fn ro_with_writer(a: &str, b: &str) -> i32 {
 }
 
 /// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
+/// With the layers on a disk, and in the kernel's own /tmp.
 fn own_ro(t: &mut T) {
-    // (The layers are on a disk: a file that a layer in the kernel's own /tmp has cannot be mapped shared.)
-    let (a, b, base) = (d("a"), d("b"), "/home/mo-own-ro");
+    own_ro_on(t, "/home/mo-own-ro", "mo_own_ro");
+    let base = d("own-ro");
+    own_ro_on(t, &base, "mo_own_ro_tmp");
+}
+
+fn own_ro_on(t: &mut T, base: &str, name: &str) {
+    let (a, b) = (d("a"), d("b"));
+    let n = |x: &str| format!("{name}_{x}");
     for x in ["l", "u", "w"] { let _ = fs::create_dir_all(format!("{base}/{x}")); }
     let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={base}/l,upperdir={base}/u,workdir={base}/w"), "overlay", &a]);
-    if r.0 != 0 { println!("mo_own_ro: SKIP ({})", r.1.trim()); let _ = fs::remove_dir_all(base); return; }
+    if r.0 != 0 { println!("{name}: SKIP ({})", r.1.trim()); let _ = fs::remove_dir_all(base); return; }
     let r = mnt(&["-o", "bind", &a, &b]);
     let _ = fs::write(format!("{a}/x"), "x");
     let q = remount_bind(&a, 1);
-    t.check("mo_own_ro_shown", r.0 == 0 && q == 0 && has(&a, &["ro"], &["rw"]) && has(&b, &["rw"], &["ro"]), (info(&a), info(&b)));
+    t.check(&n("shown"), r.0 == 0 && q == 0 && has(&a, &["ro"], &["rw"]) && has(&b, &["rw"], &["ro"]), (info(&a), info(&b)));
     let e = |p: String| fs::write(p, "y").err().map(errno_of);
     let r = (e(format!("{a}/x")), e(format!("{a}/new")), fs::remove_file(format!("{a}/x")).err().map(errno_of));
-    t.check("mo_own_ro_enforced", r == (Some(30), Some(30), Some(30)), r);
+    t.check(&n("enforced"), r == (Some(30), Some(30), Some(30)), r);
     let r = std::os::unix::net::UnixListener::bind(format!("{a}/sock")).err().map(errno_of);
-    t.check("mo_own_ro_bind_socket", r == Some(30), r);
-    t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
+    t.check(&n("bind_socket"), r == Some(30), r);
+    t.check(&n("reads"), fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
     // Opened again by its descriptor, a file is still on that mount.
     let r = fs::File::open(format!("{a}/x")).map(|f| {
         let p = format!("/proc/self/fd/{}", f.as_raw_fd());
         let again = |w: bool| fs::OpenOptions::new().read(true).write(w).open(&p).err().map(errno_of);
         (again(true), again(false))
     }).map_err(errno_of);
-    t.check("mo_own_ro_reopened", r == Ok((Some(30), None)), r);
-    t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
-    t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
+    t.check(&n("reopened"), r == Ok((Some(30), None)), r);
+    t.check(&n("bind_writes"), e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
+    t.check(&n("undone"), remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
     // EBUSY while a file is open for writing on that mount, and nothing changes; a writer on the other mount does not matter.
     let r = (ro_with_writer(&a, &b), ro_with_writer(&b, &a));
-    t.check("mo_bind_ro_writer_ebusy", r == (0, 0), r);
+    t.check(&if name == "mo_own_ro" { "mo_bind_ro_writer_ebusy".to_string() } else { n("writer_ebusy") }, r == (0, 0), r);
     um(&b);
     um(&a);
     let _ = fs::remove_dir_all(base);

@@ -2061,18 +2061,28 @@ impl Serve {
         let (ino, dir, fh, ..) = self.file_info(fid).ok_or(EBADF)?;
         if dir { return Err(EBADF); }
         let t = self.fs.map_target(Ino(ino), fh, shared)?;
-        if shared && t.is_some() {
-            self.nocache.lock().insert(ino);
-            self.nocache_any.store(true, SeqCst);
-            // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
-            // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
-            #[cfg(feature = "kstore")]
-            if let Some(sb) = self.sb_id() {
-                if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
-            }
-            self.fs.invalidate(Ino(ino), 0, 1 << 50);
-        }
+        if shared && t.is_some() { self.uncache(ino); }
         Ok(t)
+    }
+    /// The bytes of `ino` change without this mount: from now on it keeps none of its pages.
+    fn uncache(&self, ino: u64) {
+        self.nocache.lock().insert(ino);
+        self.nocache_any.store(true, SeqCst);
+        // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
+        // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
+        #[cfg(feature = "kstore")]
+        if let Some(sb) = self.sb_id() {
+            if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
+        }
+        self.fs.invalidate(Ino(ino), 0, 1 << 50);
+    }
+    /// A mapping of open file `fid` is about to map the object behind it (`backing_fd`) that no `map_target` can name. False: it need
+    /// not, as it is private and nobody has mapped the file shared so far: then the pages of this mount are right.
+    pub fn map_behind(&self, fid: u64, shared: bool) -> bool {
+        let Some((ino, dir, ..)) = self.file_info(fid) else { return false };
+        if dir { return false; }
+        if shared { self.uncache(ino); return true; }
+        self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)
     }
     /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
     pub fn file_oflags(&self, fid: u64) -> u32 {

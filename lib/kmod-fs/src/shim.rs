@@ -148,6 +148,9 @@ extern "C" fn t_umount_begin(sb: usize) { fs(sb).umount_begin() }
 extern "C" fn t_stat_ino(sb: usize, ino: u64) -> u64 { fs(sb).stat_ino(Ino(ino)) }
 extern "C" fn t_finish(sb: usize) -> i32 { rv(fs(sb).finish(), |_| ()) }
 extern "C" fn t_pin_inode(sb: usize, ino: u64, gen: u32) -> i32 { match fs(sb).pin_inode(Ino(ino), Gen(gen)) { Ok(p) => p as i32, Err(e) => -e.0 } }
+extern "C" fn t_backing_fd(sb: usize, fh: u64, pid: *mut u32, fd: *mut u64) -> i32 {
+    match fs(sb).backing_fd(Fh(fh)) { Some((p, f)) => { unsafe { *pid = p; *fd = f as u64; } 1 } None => 0 }
+}
 extern "C" fn t_unpin_inode(sb: usize, ino: u64) { fs(sb).unpin_inode(Ino(ino)) }
 extern "C" fn t_page_mkwrite(sb: usize, ino: u64, pgoff: u64) -> i32 { rv(fs(sb).page_mkwrite(Ino(ino), pgoff, &Cx::root()), |_| ()) }
 extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
@@ -312,6 +315,7 @@ pub static OPS: KFsOps = KFsOps {
     flush_pages: Some(t_flush_pages), finish: Some(t_finish), page_mkwrite: Some(t_page_mkwrite), umount_begin: Some(t_umount_begin), stat_ino: Some(t_stat_ino),
     pin_inode: Some(t_pin_inode), unpin_inode: Some(t_unpin_inode),
     xattr_change: Some(t_xattr_change), map_direct: Some(t_map_direct), late_sample: Some(t_late_sample), late_error: Some(t_late_error),
+    backing_fd: Some(t_backing_fd),
     ..KFsOps::EMPTY
 };
 

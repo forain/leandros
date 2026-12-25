@@ -524,6 +524,10 @@ impl FileOps for ModFs {
         let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, off, dst, len) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
     }
+    fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
+        let (mut pid, mut fd) = (0, 0);
+        (self.ops.backing_fd?(self.sb, fh.0, &mut pid, &mut fd) == 1).then_some((pid, fd as usize))
+    }
     fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<stack::RealTarget>> {
         // A v4 module has no slot: no target, and the kernel keeps its old answer (ENODEV for a shared map).
         let Some(f) = self.ops.map_target else { return Ok(None) };
