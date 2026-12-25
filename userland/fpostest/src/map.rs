@@ -119,7 +119,7 @@ fn memfd(c: u8, seal: bool) -> i32 {
 /// first moment the mapping is there.
 fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
     const N: u64 = 20_000;
-    let map = || unsafe { mmap(std::ptr::null_mut(), LEN, R, fl, fd, 0) };
+    let map = |hint: *mut u8| unsafe { mmap(hint, LEN, R, fl, fd, 0) };
     let (addr, end, given, seen) = (AtomicU64::new(1), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let mut moved = 0;
     let mut rnd = Rounds::new(N);
@@ -132,14 +132,14 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
                 if unsafe { mprotect(at, LEN, then) } == 0 { given.fetch_add(1, SeqCst); } else if errno() == EACCES { seen.fetch_add(1, SeqCst); }
             }
         });
-        // The thread has its stack: from now on nothing else is mapped, and every mapping gets this address.
+        // Every mapping asks for this address: the stack of an earlier thread can go late and leave a hole that the kernel would prefer.
         while addr.load(SeqCst) == 1 { std::hint::spin_loop(); }
-        let at = map();
+        let at = map(std::ptr::null_mut());
         assert!(at as isize != -1, "mmap: errno {}", errno());
         unsafe { munmap(at, LEN); }
         addr.store(at as u64, SeqCst);
         for i in &mut rnd {
-            let p = map();
+            let p = map(at);
             if p != at { moved += 1; }
             dup::spin(i % 64 * 20);
             unsafe { munmap(p, LEN); }

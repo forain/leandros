@@ -6,6 +6,7 @@
 //! Every layer call may sleep, for as long as it likes on a FUSE layer. So the locks are those of `lock.rs`, one per object as
 //! in Linux: names change under the lock of their directory, one thread copies an object up while others that need the copy
 //! wait, and what happens to one file does not wait for the daemon that serves another.
+use crate::key;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -90,10 +91,10 @@ impl OvlFs {
     /// find). `lost`: the object it was the name of. Within `changing`.
     fn changed(&self, dino: u64, name: &[u8], now: Option<u64>, lost: Option<&Node>) {
         let key = (dino, name.to_vec());
-        let mut st = self.st.lock();
+        let mut st = self.st.lock_keyed(&key::ST);
         match now { Some(i) => { st.dents.insert(key, i); } None => { st.dents.remove(&key); } }
         if let Some(n) = lost {
-            let p = n.parent.lock();
+            let p = n.parent.lock_keyed(&key::PARENT);
             if p.0 == dino && p.1 == name { n.gone.store(true, Ordering::SeqCst); }
         }
     }
@@ -102,7 +103,7 @@ impl OvlFs {
     fn is_under(&self, mut ino: u64, top: u64) -> R<bool> {
         loop {
             if ino == top { return Ok(true); }
-            let p = self.node(ino)?.parent.lock().0;
+            let p = self.node(ino)?.parent.lock_keyed(&key::PARENT).0;
             if p == ino { return Ok(false); }
             ino = p;
         }
@@ -157,7 +158,7 @@ impl OvlFs {
     /// Does `name` exist (not whited out) in a lower layer of directory `dir`?
     fn lower_has(&self, dir: Ino, name: &[u8]) -> R<bool> {
         self.again(dir.0, || {
-            let stack = self.node(dir.0)?.stack.lock().copies.clone();
+            let stack = self.node(dir.0)?.stack.lock_keyed(&key::STACK).copies.clone();
             self.stack_has(&stack, name)
         })
     }
@@ -270,7 +271,7 @@ impl OvlFs {
     /// `up` is a new object of the upper layer. Its inode number may be a recycled one: the node of the previous owner (its
     /// merge stack, its parent) must not be found by it.
     fn forget_previous(&self, up: Ino) {
-        let old = self.st.lock().nodes.remove(&self.tag(0, up));
+        let old = self.st.lock_keyed(&key::ST).nodes.remove(&self.tag(0, up));
         drop(old);
     }
 
@@ -337,7 +338,7 @@ impl OvlFs {
     /// Upper file `up` of node `n` is a metadata-only copy: give it the data `need` asks for. The xattr goes last, so after
     /// a crash, an error or a kill the file is still read from below. The caller holds `Node::cpl`.
     fn finish_data(&self, n: &Node, up: Ino, need: Need) -> R<()> {
-        let src = n.stack.lock().data;
+        let src = n.stack.lock_keyed(&key::STACK).data;
         let Some(src) = src else { return Ok(()) };
         if need == Need::Meta { return Ok(()); }
         let fs = self.ufs();
@@ -367,7 +368,7 @@ impl OvlFs {
             let _ = fs.setattr(up, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
         }
         self.layers[0].changing(|fs| fs.xattr_remove(up, self.opaque_ns(), b"overlay.metacopy"))?;
-        n.stack.lock().data = None;
+        n.stack.lock_keyed(&key::STACK).data = None;
         self.nt(up);
         Ok(())
     }
@@ -379,7 +380,7 @@ impl OvlFs {
         if !self.rw { return Err(EROFS); }
         let n = self.node(ino)?;
         let (li, up) = self.top(&n);
-        if li == 0 && (need == Need::Meta || n.stack.lock().data.is_none()) { return Ok(up); }
+        if li == 0 && (need == Need::Meta || n.stack.lock_keyed(&key::STACK).data.is_none()) { return Ok(up); }
         self.with_upper(ino, need, false, |_, up| Ok(up))
     }
 
@@ -413,7 +414,7 @@ impl OvlFs {
             // The highest one whose parent is in the upper layer already.
             let (mut at, mut an) = (ino, n.clone());
             loop {
-                let p = an.parent.lock().0;
+                let p = an.parent.lock_keyed(&key::PARENT).0;
                 if p == at { return Err(EIO); }
                 let pn = self.node(p)?;
                 if self.top(&pn).0 == 0 { break; }
@@ -432,7 +433,7 @@ impl OvlFs {
         let (li, rino) = self.top(n);
         if li == 0 { return Ok(()); }
         // Neither changes while we hold `cpl`: who takes the name away needs it too.
-        let ((pino, name), named) = { let p = n.parent.lock(); (p.clone(), !n.gone.load(Ordering::SeqCst)) };
+        let ((pino, name), named) = { let p = n.parent.lock_keyed(&key::PARENT); (p.clone(), !n.gone.load(Ordering::SeqCst)) };
         let (pli, pup) = self.top(&*self.node(pino)?);
         if named && pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
         let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
@@ -443,7 +444,7 @@ impl OvlFs {
         let file = if a.is_dir() { Vec::new() } else { alloc::vec![(0u16, new)] };
         {
             // Both at once: who finds the new top finds where its data is.
-            let mut st = n.stack.lock();
+            let mut st = n.stack.lock_keyed(&key::STACK);
             if a.is_dir() { st.copies.insert(0, (0, new)); } else { st.copies = file; }
             st.data = meta_only.then_some(src);
         }
@@ -477,15 +478,15 @@ impl OvlFs {
     /// object would go with the name: it is kept open until they are done. The caller holds `Node::cpl`.
     fn keep(&self, n: &Node) {
         let (li, up) = self.top(n);
-        if li != 0 || n.below.load(Ordering::SeqCst) == 0 || n.kept.lock().is_some() { return; }
+        if li != 0 || n.below.load(Ordering::SeqCst) == 0 || n.kept.lock_keyed(&key::KEPT).is_some() { return; }
         if !self.layers[0].reading(|fs| fs.getattr(up)).is_ok_and(|a| a.kind() == S_IFREG) { return; }
         // Without memory for it the name goes all the same.
         let Ok((fh, _)) = self.ufs().open(up, 0, &self.cx) else { return };
-        *n.kept.lock() = Some((up, fh));
+        *n.kept.lock_keyed(&key::KEPT) = Some((up, fh));
         if n.below.load(Ordering::SeqCst) == 0 { self.unkeep(n); }
     }
     fn unkeep(&self, n: &Node) {
-        let k = n.kept.lock().take();
+        let k = n.kept.lock_keyed(&key::KEPT).take();
         if let Some((up, fh)) = k { self.layers[0].reading(|fs| fs.release(up, fh)); }
     }
     /// One less has, or is getting, `n` open by way of a lower layer (`Node::below`).
@@ -495,7 +496,7 @@ impl OvlFs {
     /// else the parent's lower path plus its name.
     fn lower_path(&self, ino: u64) -> R<Vec<u8>> {
         let n = self.node(ino)?;
-        let (pino, name) = n.parent.lock().clone();
+        let (pino, name) = n.parent.lock_keyed(&key::PARENT).clone();
         if pino == ino { return Ok(Vec::new()); }
         let (li, r) = self.top(&n);
         if self.has_upper && li == 0 {
@@ -730,7 +731,7 @@ impl OvlFs {
         if isdir {
             // Without redirect_dir=on only a directory that exists in the upper layer alone can move; a merged or lower
             // one moves with an `overlay.redirect` naming where its lower layers hold it.
-            let upper_only = { let st = sn.stack.lock(); st.copies.len() == 1 && st.copies[0].0 == 0 };
+            let upper_only = { let st = sn.stack.lock_keyed(&key::STACK); st.copies.len() == 1 && st.copies[0].0 == 0 };
             if !upper_only {
                 if !self.redirect_on.load(Ordering::Relaxed) { return Err(EXDEV); }
                 let p = self.lower_path(se.ino.0)?;
@@ -784,7 +785,7 @@ impl OvlFs {
             match wh.take() { Some(w) => self.put_whiteout(&w, spup, on), None => Ok(()) }
         })();
         let mut to = (nd.0, nn.to_vec());
-        core::mem::swap(&mut *sn.parent.lock(), &mut to);
+        core::mem::swap(&mut *sn.parent.lock_keyed(&key::PARENT), &mut to);
         self.changed(od.0, on, None, None);
         self.changed(nd.0, nn, Some(se.ino.0), tn.as_deref());
         for t in [parked, wh].into_iter().flatten() { self.rm_rf(self.workd, &t); }

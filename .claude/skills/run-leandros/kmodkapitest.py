@@ -19,6 +19,8 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 KT = os.environ.get("KTEST_NAME", "kmodkapi")
 # KTEST_EXPECT=<regex>: a deliberately fatal ktest; success = the regex shows in the console log (no PASS line, no [WDOG]).
 EXPECT = os.environ.get("KTEST_EXPECT", "")
+# KTEST_SHELL_MAY_DIE=1: the ktest uses up the memory during the boot, which can kill the login shell; its PASS line then counts as booted.
+SHELL_MAY_DIE = os.environ.get("KTEST_SHELL_MAY_DIE") == "1"
 
 
 def drv(*args, timeout=200, env=None):
@@ -63,6 +65,9 @@ def main():
         # The ktest runs beside the boot. A fatal one may end the kernel before the shell prompt that `start` waits for.
         ended = rc != 0 and bool(EXPECT) and re.search(EXPECT, serial_log(env) or "") is not None
         if ended: print("the expected report came before the shell prompt")
+        if rc != 0 and SHELL_MAY_DIE and f"[KTEST] {KT} PASS" in (serial_log(env) or ""):
+            ended = True
+            print("no shell prompt: the ktest used up the memory during the boot, and passed")
         check("boot", rc == 0 or ended, out[-200:])
         log = ""
         end = time.time() + 240

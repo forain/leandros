@@ -227,6 +227,11 @@ const LC_PN: usize = LC_N / LC_PARTS;
 type LcTab = Split<LcPart, { LC_CPUS * LC_PARTS }, 1>;
 type DTab = Split<Mutex<Bucket<DEnt>>, { DBUCKETS / 64 }, 64>;
 type ITab = Split<Mutex<Bucket<IEnt>>, { IBUCKETS / 64 }, 64>;
+/// Kinds for the lock checker. Nobody holds two locks of one of them.
+static DC: spin::held::LockKey = spin::held::LockKey("dentry cache bucket");
+static IC: spin::held::LockKey = spin::held::LockKey("inode cache bucket");
+static NC: spin::held::LockKey = spin::held::LockKey("no-capability cache shard");
+static FT: spin::held::LockKey = spin::held::LockKey("open file table shard");
 type Gens = Split<AtomicU64, { GSH / 512 }, 512>;
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
@@ -282,18 +287,18 @@ struct NoCap(Split<Mutex<(u64, [Option<u64>; 4], usize)>, 2, 32>);
 impl NoCap {
     fn new() -> Option<NoCap> { Some(NoCap(Split::new(|| Mutex::new((0, [None; 4], 0)))?)) }
     fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % 64] }
-    fn has(&self, ino: u64) -> bool { self.sh(ino).lock().1.contains(&Some(ino)) }
-    fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock().0 }
+    fn has(&self, ino: u64) -> bool { self.sh(ino).lock_keyed(&NC).1.contains(&Some(ino)) }
+    fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock_keyed(&NC).0 }
     /// `gen`: what `gen` said before the filesystem was asked.
     fn put(&self, ino: u64, gen: u64) {
-        let mut s = self.sh(ino).lock();
+        let mut s = self.sh(ino).lock_keyed(&NC);
         if s.0 != gen || s.1.contains(&Some(ino)) { return; }
         let at = s.2 % 4;
         s.1[at] = Some(ino);
         s.2 = at + 1;
     }
     fn forget(&self, ino: u64) {
-        let mut s = self.sh(ino).lock();
+        let mut s = self.sh(ino).lock_keyed(&NC);
         s.0 += 1;
         for e in s.1.iter_mut() { if *e == Some(ino) { *e = None; } }
     }
@@ -408,7 +413,7 @@ impl FShard {
     fn insert(&self, f: &mut Option<OFile>, state: &AtomicU32) -> Result<usize, Errno> {
         let (mut chunk, mut spare) = (None, Vec::new());
         loop {
-            let mut g = self.0.lock();
+            let mut g = self.0.lock_keyed(&FT);
             if state.load(SeqCst) != TAKES { return Err(EAGAIN); }
             if let Some(i) = g.insert(f) { return Ok(i); }
             if g.len() >= FMAX { return Err(Errno(24)); }
@@ -430,7 +435,7 @@ impl Files {
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
         let s = (fid >> 16) as usize;
-        self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
+        self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock_keyed(&FT)
     }
     /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full; ENOENT: the mount is gone (it
     /// was there when the name was looked up; now the name leads nowhere); `VFS_ESHUT`: look the name up again; EINTR: killed while it waited for an unmount to end.
@@ -467,7 +472,7 @@ impl Files {
     /// `f` may change the path.
     fn each_mut(&self, mut f: impl FnMut(&mut OFile)) {
         for s in &self.0[..FSHARDS] {
-            for o in s.0.lock().iter_mut().flatten() {
+            for o in s.0.lock_keyed(&FT).iter_mut().flatten() {
                 let was = npath(&o.path);
                 f(o);
                 let is = npath(&o.path);
@@ -475,7 +480,7 @@ impl Files {
             }
         }
     }
-    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock_keyed(&FT).iter().flatten().any(|o| f(o))) }
     /// No file goes in any more, if none is in.
     fn end(&self) -> bool {
         if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
@@ -488,13 +493,13 @@ impl Files {
     fn clear(&self) {
         let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
-            let mut g = s.0.lock();
+            let mut g = s.0.lock_keyed(&FT);
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
             g.v.clear();
             g.free = 0;
         }
     }
-    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
+    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock_keyed(&FT))).sum() }
 }
 
 /// Locks for the names of sticky directories, by inode number.
@@ -1036,7 +1041,7 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
         let g = &self.ngen[fnv(parent, name) % GSH];
         g.fetch_add(1, SeqCst);
-        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name));
+        self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC).v.retain(|e| !(e.parent == parent && &*e.name == name));
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
@@ -1053,7 +1058,7 @@ impl Serve {
         self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.ngen[fnv(parent, name) % GSH];
         g.fetch_add(1, SeqCst);
-        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
         drop(b);
         g.fetch_add(1, SeqCst);
@@ -1074,7 +1079,7 @@ impl Serve {
         self.nocap.forget(ino);
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
-        self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+        self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC).v.retain(|e| e.ino != ino);
         if cb { self.fs.invalidate(Ino(ino), off, len); }
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
@@ -1093,8 +1098,8 @@ impl Serve {
     pub fn shrink_names(&self) -> usize {
         self.bump_ns_gen();
         let mut n = 0usize;
-        for b in self.dc.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
-        for b in self.ic.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        for b in self.dc.iter() { let mut g = b.lock_keyed(&DC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        for b in self.ic.iter() { let mut g = b.lock_keyed(&IC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
         { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
         n
     }
@@ -1219,7 +1224,7 @@ impl Serve {
     /// `(inode, generation, negative, keep)`; `keep`: a negative entry without expiry that is asked for at least the second time.
     fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, u32, bool, bool)> {
         let ep = self.epoch();
-        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         let i = b.v.iter().position(|e| e.parent == parent && &*e.name == name)?;
         let e = &mut b.v[i];
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
@@ -1229,17 +1234,17 @@ impl Serve {
     }
     /// Is `(parent, name)` cached as missing? Does not count as a lookup of the name (`seen`).
     fn known_missing(&self, host: &dyn Host, parent: u64, name: &[u8]) -> bool {
-        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.iter().find(|e| e.parent == parent && &*e.name == name)
             .map_or(false, |e| e.neg && e.epoch == self.epoch() && (e.expires == TTL_FOREVER || host.now_ns() < e.expires))
     }
     /// Drop the dentry `(parent, name)` if it still is the one of this inode.
     fn dforget(&self, parent: u64, name: &[u8], ino: u64, gen: u32) {
-        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name && e.ino == ino && e.gen == gen));
+        self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC).v.retain(|e| !(e.parent == parent && &*e.name == name && e.ino == ino && e.gen == gen));
     }
     /// The dentry `(parent, name)` is cached with no expiry.
     fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
-        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
     }
     /// The guard an unlink reads BEFORE its filesystem call, for `dput_gone`.
@@ -1282,7 +1287,7 @@ impl Serve {
     fn dput_locked(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>, made: Option<u64>) {
         let e = DEnt { parent, name: name.into(), ino, gen, neg, seen: false, expires, epoch };
         {
-            let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+            let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
             let count = &self.made[fnv(parent, name) % GSH];
             if made.is_some_and(|m| count.load(SeqCst) != m) { return; }
             if let Some((q, now, keep, sh)) = seq {
@@ -1310,7 +1315,7 @@ impl Serve {
     }
     /// `iput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
     fn iput_in(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
-        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         if let Some((q, now, keep, sh)) = fill {
             if (if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q { return; }
             if keep && b.v.iter().any(|e| e.ino == ino && e.epoch == epoch && (e.expires == TTL_FOREVER || now < e.expires)) { return; }
@@ -1412,7 +1417,7 @@ impl Serve {
     fn iview_x(&self, host: &dyn Host, ino: u64, hint: Option<(u64, &[u8])>, exp_out: &mut u64, fh: Option<Fh>) -> R<IView> {
         let ep = self.epoch();
         {
-            let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+            let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
                     self.stats.bump(Stat::IHit);
@@ -1441,14 +1446,14 @@ impl Serve {
     #[cfg(feature = "kstore")]
     fn iview_forever(&self, ino: u64) -> Option<Attr> {
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         b.v.iter().find(|e| e.ino == ino && e.epoch == ep && e.expires == TTL_FOREVER).map(|e| e.attr)
     }
 
     /// The cached attributes of `ino` if still valid; never asks the filesystem.
     pub fn iview_peek(&self, host: &dyn Host, ino: u64) -> Option<Attr> {
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         b.v.iter().find(|e| e.ino == ino && e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires)).map(|e| e.attr)
     }
 
@@ -2084,7 +2089,7 @@ impl Serve {
     pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock(fid).get_mut(fid as usize) { f.pos = pos; } }
     /// The end of the path inode `ino` was opened by (any of its open files), into `out`: its length, 0 when none is open.
     pub fn open_path_tail(&self, ino: u64, out: &mut [u8]) -> usize {
-        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().find(|f| f.ino == ino && !f.path.is_empty()).map(|f| {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock_keyed(&FT).iter().flatten().find(|f| f.ino == ino && !f.path.is_empty()).map(|f| {
             let n = f.path.len().min(out.len());
             out[..n].copy_from_slice(&f.path[f.path.len() - n..]);
             n
@@ -2125,7 +2130,7 @@ impl Serve {
     }
     /// Inode and path (cut to 128 bytes) of one open file, for reports.
     pub fn an_open_file(&self) -> Option<(u64, [u8; 128], usize)> {
-        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().next().map(|f| {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock_keyed(&FT).iter().flatten().next().map(|f| {
             let mut p = [0u8; 128];
             let n = f.path.len().min(p.len());
             p[..n].copy_from_slice(&f.path[..n]);
@@ -2166,7 +2171,7 @@ impl Serve {
         // carries the old generation, and one that saw the gap between the two still dies at the second bump.
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
-        self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+        self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC).v.retain(|e| e.ino != ino);
         g.fetch_add(1, SeqCst);
     }
     /// The generation of `ino`'s attribute shard: read it BEFORE the filesystem call whose `PostAttrs` `post_inode` publishes.
@@ -2191,7 +2196,7 @@ impl Serve {
     fn post_inode_in(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Attr, mode: u8) {
         self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
-        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         if g.load(SeqCst) != g0 {
             // Someone else bumped the shard: drop (always safe), exactly as drop_inode does.
             g.fetch_add(1, SeqCst);
@@ -2689,7 +2694,7 @@ impl Serve {
         if self.owner_gate.load(Relaxed) != 0 { return None; }
         let (ino, ..) = self.file_info(fid)?;
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         let e = b.v.iter().find(|e| e.ino == ino)?;
         if e.epoch != ep || !(e.expires == TTL_FOREVER || host.now_ns() < e.expires) { return None; }
         self.stats.bump(Stat::IHit);
@@ -3151,7 +3156,7 @@ impl Serve {
         for _ in 0..512 {
             if cur == self.root { ok = true; break; }
             let hint = {
-                let b = self.ic[fnv(cur, b"") % IBUCKETS].lock();
+                let b = self.ic[fnv(cur, b"") % IBUCKETS].lock_keyed(&IC);
                 b.v.iter().find(|e| e.ino == cur && e.parent != 0).map(|e| (e.parent, e.name.clone()))
             };
             let Some((p, n)) = hint else { break };

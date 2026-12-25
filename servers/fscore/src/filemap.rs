@@ -29,6 +29,8 @@ use crate::errno::*;
 use crate::traits::*;
 use crate::types::*;
 
+static FM: spin::held::LockKey = spin::held::LockKey("file mappings of a mount");
+
 pub const PG: usize = 4096;
 pub const PAGE: u64 = 4096;
 /// Largest readahead / fill run in pages.
@@ -278,17 +280,17 @@ impl Mappings {
     pub const fn counted() -> Self { Self::with(Some(&LIVE)) }
     const fn with(live: Option<&'static AtomicUsize>) -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1), live } }
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
-        let mut g = self.m.lock();
+        let mut g = self.m.lock_keyed(&FM);
         let base = self.gen.load(Ordering::Acquire);
         g.entry(ino.0).or_insert_with(|| {
             if let Some(n) = self.live { n.fetch_add(1, Ordering::Relaxed); }
             Arc::new(Mapping { err: ErrSeq::with_base(base) })
         }).clone()
     }
-    pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock().get(&ino.0).cloned() }
+    pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock_keyed(&FM).get(&ino.0).cloned() }
     /// Forget every mapping (the mount is gone).
     pub fn clear(&self) {
-        let old = core::mem::take(&mut *self.m.lock());
+        let old = core::mem::take(&mut *self.m.lock_keyed(&FM));
         for m in old.values() { self.dropped(m); }
     }
     fn dropped(&self, m: &Mapping) {
@@ -296,21 +298,21 @@ impl Mappings {
         self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel);
     }
     pub fn forget(&self, ino: Ino) {
-        if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
+        if let Some(m) = self.m.lock_keyed(&FM).remove(&ino.0) { self.dropped(&m); }
     }
     /// Forget `ino`'s mapping if `pred` holds, atomically: nobody else holds the mapping (an in-flight writeback or
     /// fsync keeps its `Arc`, so an error it is about to record is never lost), and `pred` is evaluated under the map lock.
     pub fn forget_if(&self, ino: Ino, pred: impl FnOnce(&Mapping) -> bool) -> bool {
-        let mut g = self.m.lock();
+        let mut g = self.m.lock_keyed(&FM);
         let ok = match g.get(&ino.0) { Some(m) => Arc::strong_count(m) == 1 && pred(m), None => false };
         if ok { if let Some(m) = g.remove(&ino.0) { self.dropped(&m); } }
         ok
     }
-    pub fn len(&self) -> usize { self.m.lock().len() }
+    pub fn len(&self) -> usize { self.m.lock_keyed(&FM).len() }
     /// The inodes that have a mapping, ascending.
     /// Empty without memory for the list (the periodic sweep, its only user, then waits for the next round).
     pub fn inos(&self) -> alloc::vec::Vec<u64> {
-        let g = self.m.lock();
+        let g = self.m.lock_keyed(&FM);
         let mut v = alloc::vec::Vec::new();
         if v.try_reserve_exact(g.len()).is_ok() { v.extend(g.keys().copied()); }
         v

@@ -19,6 +19,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::vec::Vec;
 use spin::Mutex;
 
+/// Kinds for the lock checker: every node and mount has these locks, and each would be a kind of its own.
+pub(crate) mod key {
+    use spin::held::LockKey;
+    pub static STACK: LockKey = LockKey("overlay node stack");
+    pub static PARENT: LockKey = LockKey("overlay node parent");
+    pub static KEPT: LockKey = LockKey("overlay node kept handle");
+    pub static INVAL: LockKey = LockKey("overlay invalidate hook");
+    pub static INVAL_SB: LockKey = LockKey("overlay layer invalidate hook");
+    pub static ST: LockKey = LockKey("overlay mount state");
+}
+
 use fscore::stack::Layer;
 use fscore::*;
 
@@ -87,7 +98,7 @@ impl Node {
         Arc::new(Node { stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
             dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None) })
     }
-    fn is_root(&self) -> bool { self.parent.lock().1.is_empty() }
+    fn is_root(&self) -> bool { self.parent.lock_keyed(&key::PARENT).1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
@@ -101,7 +112,7 @@ struct Lent<'a> { o: &'a OvlFs, id: u64, fh: Fh }
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
         let last = {
-            let mut st = self.o.st.lock();
+            let mut st = self.o.st.lock_keyed(&key::ST);
             let end = match st.files.get_mut(&self.id) { Some(f) => { f.lent -= 1; f.gone && f.lent == 0 } None => false };
             if end { st.files.remove(&self.id) } else { None }
         };
@@ -207,16 +218,16 @@ impl OvlFs {
 
     pub(crate) fn is_volatile(&self) -> bool { self.volatile_.load(Ordering::Relaxed) }
 
-    pub fn set_inval(&self, f: Arc<dyn Fn(u64, u64, u64) + Send + Sync>) { *self.inval.lock() = Some(f); }
+    pub fn set_inval(&self, f: Arc<dyn Fn(u64, u64, u64) + Send + Sync>) { *self.inval.lock_keyed(&key::INVAL) = Some(f); }
 
     /// Module glue: the invalidation routed through the kernel's superblock handle; `bind_kernel_serve(sb)` turns it into `set_inval`.
-    pub fn set_inval_sb(&self, f: Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>) { *self.inval_sb.lock() = Some(f); }
+    pub fn set_inval_sb(&self, f: Arc<dyn Fn(usize, u64, u64, u64) + Send + Sync>) { *self.inval_sb.lock_keyed(&key::INVAL_SB) = Some(f); }
 
     /// The kernel's sleep and wake-up for the write side's locks; without it (host tests) a thread that must wait spins.
     pub fn set_waits(&self, w: Arc<dyn Waits>) { self.waits.set(w); }
 
     pub(crate) fn do_inval(&self, ino: u64, off: u64, len: u64) {
-        let f = self.inval.lock().clone();
+        let f = self.inval.lock_keyed(&key::INVAL).clone();
         if let Some(f) = f { f(ino, off, len); }
     }
 
@@ -263,14 +274,14 @@ impl OvlFs {
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock().nodes.insert(rino, Node::new(stack, None, 0, 0, (rino, Vec::new())));
+        fs.st.lock_keyed(&key::ST).nodes.insert(rino, Node::new(stack, None, 0, 0, (rino, Vec::new())));
         Ok(fs)
     }
 
     /// The overlay inode number of real inode `real` of layer `li` (stable, equal in stat and readdir).
     pub(crate) fn tag(&self, li: u16, real: Ino) -> u64 { if self.samefs { real.0 } else { real.0 | ((li as u64 + 1) << 56) } }
 
-    pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock().nodes.get(&ino).cloned().ok_or(ESTALE) }
+    pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock_keyed(&key::ST).nodes.get(&ino).cloned().ok_or(ESTALE) }
 
     /// `f`, which uses node `ino`, and once more when a layer does not know an object of it any more. A file system whose table of
     /// files is full (FUSE, NFS) forgets those not used for long, and nothing tells it that the overlay still has their numbers.
@@ -285,7 +296,7 @@ impl OvlFs {
         let mut at = ino;
         loop {
             let Ok(n) = self.node(at) else { return false };
-            let (up, root) = { let p = n.parent.lock(); (p.0, p.1.is_empty()) };
+            let (up, root) = { let p = n.parent.lock_keyed(&key::PARENT); (p.0, p.1.is_empty()) };
             if root { break; } // the directories the layers are rooted at are never forgotten
             if way.len() == 4096 || way.try_reserve(1).is_err() { return false; }
             way.push(n);
@@ -295,10 +306,10 @@ impl OvlFs {
         way.iter().rev().all(|n| (0..3).any(|_| self.find_again(n)))
     }
     fn find_again(&self, n: &Node) -> bool {
-        let (old, data) = { let s = n.stack.lock(); (s.copies.clone(), s.data) };
+        let (old, data) = { let s = n.stack.lock_keyed(&key::STACK); (s.copies.clone(), s.data) };
         let lost = |li: u16, i: Ino| matches!(self.layers[li as usize].reading(|fs| fs.getattr(i)), Err(e) if e == ESTALE);
         if !old.iter().any(|c| lost(c.0, c.1)) && !data.is_some_and(|d| lost(d.li, d.ino)) { return true; }
-        let (pino, name) = { let p = n.parent.lock(); if n.gone.load(Ordering::SeqCst) { return false; } p.clone() };
+        let (pino, name) = { let p = n.parent.lock_keyed(&key::PARENT); if n.gone.load(Ordering::SeqCst) { return false; } p.clone() };
         let Ok(dn) = self.node(pino) else { return false };
         let Ok((hit, found, li, e)) = self.lookup_layers(&dn, &name) else { return false };
         // The same object, as far as one can tell (`same`), in the same layers; only what was forgotten may have another number now.
@@ -309,7 +320,7 @@ impl OvlFs {
             (Some(a), Some(b)) if a.li == b.li && a.gen == b.gen && (a.ino == b.ino || lost(a.li, a.ino)) => {}
             _ => return false,
         }
-        let mut s = n.stack.lock();
+        let mut s = n.stack.lock_keyed(&key::STACK);
         if s.copies != old || s.data != data { return false; }
         let before = core::mem::replace(&mut s.copies, hit);
         s.data = found;
@@ -367,7 +378,7 @@ impl OvlFs {
 
     /// Where the data of `n` is: its top copy, or the layer below a metadata-only one.
     pub(crate) fn data_of(&self, n: &Node) -> Data {
-        let s = n.stack.lock();
+        let s = n.stack.lock_keyed(&key::STACK);
         s.data.unwrap_or(Data { li: s.copies[0].0, ino: s.copies[0].1, gen: n.gen })
     }
     fn data_src(&self, n: &Node) -> (usize, Ino) { let d = self.data_of(n); (d.li as usize, d.ino) }
@@ -375,7 +386,7 @@ impl OvlFs {
     /// Attributes of `n`: the top copy's, with the blocks of a metadata-only copy counted where the data is. `check`: ESTALE
     /// when one of the two is not the object that was looked up any more.
     fn attrs(&self, n: &Node, check: bool) -> R<Attr> {
-        let ((li, r), d) = { let s = n.stack.lock(); (s.copies[0], s.data) };
+        let ((li, r), d) = { let s = n.stack.lock_keyed(&key::STACK); (s.copies[0], s.data) };
         let mut a = self.layers[li as usize].reading(|fs| fs.getattr(r))?;
         if check { Self::same(n, li as usize, &a)?; }
         if let Some(d) = d {
@@ -390,7 +401,7 @@ impl OvlFs {
 
     pub(crate) fn dir_xwh(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'x') }
 
-    pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s.copies[0].0 as usize, s.copies[0].1) }
+    pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock_keyed(&key::STACK); (s.copies[0].0 as usize, s.copies[0].1) }
 
     /// `a` was just read from node `n`'s top object, in layer `li`. ESTALE when that is another object of the lower layer than the one looked up:
     /// the layer was changed directly, which nobody supports, but it must not show or copy foreign data. A file system without generations
@@ -404,7 +415,7 @@ pub(crate) fn is_whiteout(a: &Attr) -> bool { a.kind() == S_IFCHR && a.rdev == 0
 
 impl SuperOps for OvlFs {
     fn bind_kernel_serve(&self, sb: usize) {
-        let f = self.inval_sb.lock().clone();
+        let f = self.inval_sb.lock_keyed(&key::INVAL_SB).clone();
         if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
     }
     fn info(&self) -> FsInfo {
@@ -436,12 +447,12 @@ impl InodeOps for OvlFs {
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let snap = {
-            let cached = if cookie == 0 { None } else { self.st.lock().snaps.get(dir.0) };
+            let cached = if cookie == 0 { None } else { self.st.lock_keyed(&key::ST).snaps.get(dir.0) };
             match cached {
                 Some(s) => s,
                 None => {
                     let s = Arc::new(self.build_snapshot(dir.0)?);
-                    let old = self.st.lock().snaps.put(dir.0, s.clone());
+                    let old = self.st.lock_keyed(&key::ST).snaps.put(dir.0, s.clone());
                     drop(old); // without the lock
                     s
                 }
@@ -453,7 +464,7 @@ impl InodeOps for OvlFs {
             at = i + 1;
         }
         // The call that finds nothing more. Another one still in the middle gets a new listing.
-        if at == cookie && cookie != 0 { let old = self.st.lock().snaps.done(dir.0, &snap); drop(old); }
+        if at == cookie && cookie != 0 { let old = self.st.lock_keyed(&key::ST).snaps.done(dir.0, &snap); drop(old); }
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
@@ -525,7 +536,7 @@ impl OvlFs {
         let mut dead = None;
         if self.rw {
             let key = (dir.0, name.to_vec());
-            let cached = self.st.lock().dents.get(&key).copied();
+            let cached = self.st.lock_keyed(&key::ST).dents.get(&key).copied();
             if let Some(i) = cached {
                 match self.known(i) {
                     Ok(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Ok(e)),
@@ -544,7 +555,7 @@ impl OvlFs {
         let new = Node::new(hit, data, e.attr.gen, shown, (dir.0, name.to_vec()));
         let key = (dir.0, name.to_vec());
         let known = {
-            let mut st = self.st.lock();
+            let mut st = self.st.lock_keyed(&key::ST);
             // Under `st`, as `changed`: a change that begins after this test removes the name entered here.
             if dn.changes.load(Ordering::SeqCst) != began { return None; }
             // Another lookup of this name may have been faster, and the file copied up and written since: its node stays, and
@@ -560,7 +571,7 @@ impl OvlFs {
                 // The number of an object removed directly from the lower layer came back, or a metadata-only copy found other data below:
                 // nothing known about the old one counts. (An upper file that has lost its `data` was completed since we looked.)
                 let reused = st.nodes.get(&ino).is_some_and(|o| {
-                    let (o_li, o_data) = { let s = o.stack.lock(); (s.copies[0].0, s.data) };
+                    let (o_li, o_data) = { let s = o.stack.lock_keyed(&key::STACK); (s.copies[0].0, s.data) };
                     (o_li != 0 && o.gen != new.gen) || (o_data != data && (o_li != 0 || (o_data.is_some() && data.is_some())))
                 });
                 let old = if reused {
@@ -591,7 +602,7 @@ impl OvlFs {
         if name.len() > 255 { return Err(ENAMETOOLONG); }
         let (follow, metacopy) = (self.redirect_follow.load(Ordering::Relaxed), self.metacopy.load(Ordering::Relaxed));
         // Where to look: in the copies of the parent, or from the layers' roots on once a redirect said an absolute path.
-        let mut dirs: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
+        let mut dirs: Vec<(u16, Ino)> = dn.stack.lock_keyed(&key::STACK).copies.clone();
         let mut w = Walk { name: name.to_vec(), redirected: false, dir: false, meta: false, stop: false }; // bounded: a name
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
@@ -766,8 +777,8 @@ impl OvlFs {
     fn build_snapshot(&self, dir: u64) -> R<snap::Snap> { self.again(dir, || self.list_layers(dir)) }
     fn list_layers(&self, dir: u64) -> R<snap::Snap> {
         let n = self.node(dir)?;
-        let parent = n.parent.lock().0;
-        let dstack: Vec<(u16, Ino)> = n.stack.lock().copies.clone();
+        let parent = n.parent.lock_keyed(&key::PARENT).0;
+        let dstack: Vec<(u16, Ino)> = n.stack.lock_keyed(&key::STACK).copies.clone();
         let mut out = snap::Snap::default();
         out.add(b".", dir, DirKind::Dir)?;
         out.add(b"..", parent, DirKind::Dir)?;
@@ -793,7 +804,7 @@ impl OvlFs {
                     key.1.clear();
                     key.1.try_reserve(name.len()).map_err(|_| ENOMEM)?;
                     key.1.extend_from_slice(name);
-                    let st = self.st.lock();
+                    let st = self.st.lock_keyed(&key::ST);
                     st.dents.get(&key).map(|i| st.nodes.get(i).map_or(*i, |n| n.shows(*i)))
                 } else { None };
                 out.add(name, cached.unwrap_or_else(|| self.tag(li, ino)), kind)?;
@@ -811,7 +822,7 @@ impl FileOps for OvlFs {
     fn release(&self, _ino: Ino, fh: Fh) {
         let _counted = self.waits.finishing();
         let f = { // the lock is not held in the layer's `release`
-            let mut st = self.st.lock();
+            let mut st = self.st.lock_keyed(&key::ST);
             let st = &mut *st;
             if let Some(f) = st.files.get(&fh.0) { st.readers.remove(&(f.li, f.rino.0, fh.0)); }
             match st.files.get_mut(&fh.0) { Some(f) if f.lent != 0 => { f.gone = true; None } _ => st.files.remove(&fh.0) }
@@ -830,7 +841,7 @@ impl FileOps for OvlFs {
         let Some((li, r, h)) = self.ofile(fh) else { return Ok(()) };
         let l = &self.layers[li as usize];
         let done = l.reading(|fs| fs.fsync(r, h, datasync));
-        done.and(fscore::filemap::late_once(&*l.fs, r, |f| if let Some(x) = self.st.lock().files.get_mut(&fh.0) { f(&mut x.late) }))
+        done.and(fscore::filemap::late_once(&*l.fs, r, |f| if let Some(x) = self.st.lock_keyed(&key::ST).files.get_mut(&fh.0) { f(&mut x.late) }))
     }
     fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, &self.cx), None => Err(EBADF) }
@@ -905,7 +916,7 @@ impl OvlFs {
         let Some((li, rino, fh, of)) = r? else { return Ok((Fh(0), OpenFlags(0))) };
         let l = &self.layers[li as usize];
         let late = l.fs.late_sample(rino);
-        let mut st = self.st.lock();
+        let mut st = self.st.lock_keyed(&key::ST);
         st.next_fh += 1;
         let id = st.next_fh;
         if l.by_path && flags & 3 != 1 { st.readers.insert((li, rino.0, id)); }
@@ -947,7 +958,7 @@ impl OvlFs {
     fn lend(&self, li: usize, r: Ino) -> Option<Lent<'_>> {
         self.waits.critical(true);
         let got = {
-            let mut st = self.st.lock();
+            let mut st = self.st.lock_keyed(&key::ST);
             let id = st.readers.range((li as u16, r.0, 0)..=(li as u16, r.0, u64::MAX)).next().map(|x| x.2);
             id.and_then(|id| st.files.get_mut(&id).map(|f| { f.lent += 1; (id, f.fh) }))
         };
@@ -955,7 +966,7 @@ impl OvlFs {
     }
 
     /// (layer, real ino, layer fh) of open file `fh`.
-    fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
+    fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock_keyed(&key::ST).files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
 }
 
 impl AddressSpaceOps for OvlFs {

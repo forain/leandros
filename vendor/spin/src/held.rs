@@ -79,6 +79,7 @@ pub fn park_poll() {
     }
 }
 
+type LdHook = fn(u8, usize, Option<&'static LockKey>, Option<&'static core::panic::Location<'static>>);
 static LD_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Lockdep event: a blocking acquire about to spin (before the CAS).
@@ -87,18 +88,26 @@ pub const LD_ENTER: u8 = 0;
 pub const LD_TRY: u8 = 1;
 /// Lockdep event: a release.
 pub const LD_EXIT: u8 = 2;
+/// Lockdep event: [`LD_ENTER`] with another lock of the same key held, in an order that the place explains.
+pub const LD_NESTED: u8 = 3;
+
+/// What all locks of one kind have in common for the lock checker: a static per kind, given at the acquires (`lock_keyed`), so
+/// that nothing is stored in the lock. Without a key every lock is a kind of its own, by its address. The name is for reports.
+/// The checker keeps the address of the static, so it must not be in a module that can be unloaded. (It is not: a module has
+/// its own copy of this crate, whose lockdep hook nobody sets.)
+pub struct LockKey(pub &'static str);
 
 /// Install the lockdep-lite hook (`sched::lockdep`, only with `lockdep=1|strict`):
-/// `(event, address of the lock word, call site)`. One relaxed load when unset.
-pub fn set_lockdep_hook(f: fn(u8, usize, Option<&'static core::panic::Location<'static>>)) {
+/// `(event, address of the lock word, its key, call site)`. One relaxed load when unset.
+pub fn set_lockdep_hook(f: LdHook) {
     LD_HOOK.store(f as usize, Ordering::Release);
 }
 
 #[inline(always)]
-pub(crate) fn ld(ev: u8, addr: usize, loc: Option<&'static core::panic::Location<'static>>) {
+pub(crate) fn ld(ev: u8, addr: usize, key: Option<&'static LockKey>, loc: Option<&'static core::panic::Location<'static>>) {
     let h = LD_HOOK.load(Ordering::Relaxed);
     if h != 0 {
-        let f: fn(u8, usize, Option<&'static core::panic::Location<'static>>) = unsafe { core::mem::transmute(h) };
-        f(ev, addr, loc);
+        let f: LdHook = unsafe { core::mem::transmute(h) };
+        f(ev, addr, key, loc);
     }
 }

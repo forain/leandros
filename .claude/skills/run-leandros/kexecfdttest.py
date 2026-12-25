@@ -29,6 +29,9 @@ REPO = driver.REPO_ROOT
 PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port", "unix:" + driver.SERIAL_SOCK]
 ENV = dict(os.environ, LEANDROS_PI_SERIAL="unix:" + driver.SERIAL_SOCK, LEANDROS_PI_LOGIN="root:root")
 KEEP = " kexec.keep_fdt_hole=1" if os.environ.get("KEXECFDT_NOFIX") == "1" else ""
+# The lock checker option of this run (runtests.py puts it into the command line it boots with). A kernel that loads
+# its successor without --reuse-cmdline would lose it, and the rest of the group would go on unchecked.
+LD = "".join(" " + w for w in os.environ.get("LEANDROS_RUN_CMDLINE", "").split() if w.startswith("lockdep="))[-40:]
 KX = "/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd"
 # A >1500-byte append whose last knob must reach the next kernel's /proc/cmdline
 # (lane cmdline: the kernel used to keep only 512 bytes). It must stay well below
@@ -200,7 +203,7 @@ def main():
     check("gen0 -> gen1", kexec_exec("kexec.gen=1") == 0)
     # gen1 loads gen2 without --reuse-cmdline, so gen2 carries no knob but KEEP.
     m1 = mark()
-    rc, out = guest(f"{KX} --append='kexec.gen=2{KEEP}'")
+    rc, out = guest(f"{KX} --append='kexec.gen=2{KEEP}{LD}'")
     lg = log_from(m1)
     mm = re.search(r"\[KEXEC\] loaded:.*?bootinfo=(0x[0-9a-fA-F]+)", lg)
     seg = re.findall(r"dest seg: (0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)", lg)
@@ -217,7 +220,7 @@ def main():
     check("X1 is the first 16 KiB above the image", 0 <= x1 - seg_end < 0x4000, f"({x1 - seg_end:#x} above)")
     check("gen1 -> gen2", kexec_exec("kexec.gen=2") == 0)
     # gen2: plain load for gen3 (its own FDT is wherever the allocator puts it).
-    rc, out = guest(f"{KX} --append='kexec.gen=3 {LONG}'")
+    rc, out = guest(f"{KX} --append='kexec.gen=3{LD} {LONG}'")
     check("gen2 load", rc == 0, out.strip()[-80:])
     check("gen2 -> gen3", kexec_exec("kexec.gen=3") == 0)
     _, cl = guest("cat /proc/cmdline")
@@ -230,7 +233,7 @@ def main():
     rc, out = patch_image(off, new_end - paddr)
     check("patch image", rc == 0, out.strip()[-60:])
     m3 = mark()
-    rc, out = guest(f"/bin/kexec -l /tmp/k.elf --initrd=/boot/kexec-initrd --append='kexec.gen=4 kexec.test_straggler=3'; echo KRC=$?")
+    rc, out = guest(f"/bin/kexec -l /tmp/k.elf --initrd=/boot/kexec-initrd --append='kexec.gen=4 kexec.test_straggler=3{LD}'; echo KRC=$?")
     lg3 = log_from(m3)
     krc = re.search(r"KRC=(\d+)", out)
     check("gen3 kexec -l past X1 rc=0", bool(krc) and krc.group(1) == "0", out.strip()[-120:] + " ".join(re.findall(r"destination [^\n]*", lg3))[:100])
@@ -239,7 +242,7 @@ def main():
     # lane pikexec: gen4 kexecs with kexec.test_straggler=3 (a CPU spinning in
     # uart::getc, IRQs masked, RX lock held). gen5 must come up with 4 CPUs.
     if krc and krc.group(1) == "0":
-        rc, out = guest(f"{KX} --append='kexec.gen=5 kexec.test_straggler=3 kexec.test_straggler_mode=sleep'")
+        rc, out = guest(f"{KX} --append='kexec.gen=5 kexec.test_straggler=3 kexec.test_straggler_mode=sleep{LD}'")
         check("gen4 load", rc == 0, out.strip()[-80:])
         check("gen4 -> gen5 (straggler CPU)", kexec_exec("kexec.gen=5") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
@@ -247,7 +250,7 @@ def main():
     # lane pikexec3: gen5 kexecs with a CPU looping msleep(1) under a spin::Mutex
     # (the brcmf radio loop); it must still park. gen6 must have 4 CPUs.
     if krc and krc.group(1) == "0":
-        rc, out = guest(f"{KX} --append='kexec.gen=6 kexec.test_straggler=3 kexec.test_straggler_mode=lock'")
+        rc, out = guest(f"{KX} --append='kexec.gen=6 kexec.test_straggler=3 kexec.test_straggler_mode=lock{LD}'")
         check("gen5 load (sleep straggler)", rc == 0, out.strip()[-80:])
         check("gen5 -> gen6 (msleep straggler)", kexec_exec("kexec.gen=6") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
@@ -256,7 +259,7 @@ def main():
     # lane pikexec5: gen6 kexecs with CPU 3 spinning (IRQs masked) on a spin::Mutex
     # that another CPU holds and parked with. It must park via spin's relax hook.
     if krc and krc.group(1) == "0":
-        rc, out = guest(f"{KX} --append='kexec.gen=7 kexec.test_straggler=3 kexec.test_straggler_mode=rq'")
+        rc, out = guest(f"{KX} --append='kexec.gen=7 kexec.test_straggler=3 kexec.test_straggler_mode=rq{LD}'")
         check("gen6 load (lock straggler)", rc == 0, out.strip()[-80:])
         check("gen6 -> gen7 (spin lock straggler)", kexec_exec("kexec.gen=7") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
@@ -264,7 +267,7 @@ def main():
         check("lock straggler path exercised", "spinning on a spin::Mutex held by a parked CPU" in log_from(0))
         # lane pikexec7: gen7 kexecs with CPU 3 spinning (IRQs masked) on a run-queue
         # lock another CPU holds forever; it must park via tlb_service_pending().
-        rc, out = guest(f"{KX} --append='kexec.gen=8 kexec.test_straggler=3 kexec.test_straggler_mode=busy'")
+        rc, out = guest(f"{KX} --append='kexec.gen=8 kexec.test_straggler=3 kexec.test_straggler_mode=busy{LD}'")
         check("gen7 load (rq straggler)", rc == 0, out.strip()[-80:])
         check("gen7 -> gen8 (rq lock straggler)", kexec_exec("kexec.gen=8") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")
@@ -272,7 +275,7 @@ def main():
         check("rq straggler path exercised", "spinning on a run-queue lock held by a parked CPU" in log_from(0))
         # lane pistragglerfix: gen8 kexecs with CPU 3 looping the brcmf-style busy pass
         # (spin::Mutex held, IRQs masked, only masked_poll_point() as a poll point).
-        rc, out = guest(f"{KX} --append='kexec.gen=9'")
+        rc, out = guest(f"{KX} --append='kexec.gen=9{LD}'")
         check("gen8 load (busy straggler)", rc == 0, out.strip()[-80:])
         check("gen8 -> gen9 (busy straggler)", kexec_exec("kexec.gen=9") == 0)
         rc, out = guest("grep -c '^processor' /proc/cpuinfo")

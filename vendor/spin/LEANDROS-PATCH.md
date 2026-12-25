@@ -31,6 +31,11 @@ a successful `try_lock` (`LD_TRY`), the guard drop and `force_unlock`
 `#[track_caller]`. One relaxed load when unset; the kernel installs it only
 with `lockdep=1|strict` (sched/src/lockdep.rs).
 
+Lane w6/lockdep (2026-12-24): `held::LockKey`, `lock_keyed` and `try_lock_keyed`: the locks of one kind (one per
+file, pipe, hash bucket) give the hook a common static, so that the checker makes one class of them. `ld_enter` and
+`try_lock_quiet` are the two halves of `lock` for callers that spin by themselves (`TrackedMutex`); `LD_NESTED`
+marks a second lock of the same kind. The lock itself is as before.
+
 Lane kallocpol (2026-12-20): `held::set_rw_hook`, called when an `RwLock` guard
 is made or dropped and around a `Once` initialiser. `sched::spinheld` counts
 them apart from the mutexes; only the allocator slow path reads that count (it

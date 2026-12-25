@@ -187,6 +187,14 @@ impl<T: ?Sized, R: RelaxStrategy> Mutex<T, R> {
             inner: self.inner.lock(),
         }
     }
+
+    /// LeandrOS: see `held::LockKey`.
+    #[cfg(not(feature = "use_ticket_mutex"))]
+    #[inline(always)]
+    #[track_caller]
+    pub fn lock_keyed(&self, key: &'static crate::held::LockKey) -> MutexGuard<T> {
+        MutexGuard { inner: self.inner.lock_keyed(key) }
+    }
 }
 
 impl<T: ?Sized, R> Mutex<T, R> {
@@ -211,6 +219,29 @@ impl<T: ?Sized, R> Mutex<T, R> {
     #[inline(always)]
     pub unsafe fn force_unlock(&self) {
         self.inner.force_unlock()
+    }
+
+    /// LeandrOS: see `SpinMutex::ld_enter`.
+    #[cfg(not(feature = "use_ticket_mutex"))]
+    #[inline(always)]
+    #[track_caller]
+    pub fn ld_enter(&self, ev: u8, key: Option<&'static crate::held::LockKey>) {
+        self.inner.ld_enter(ev, key)
+    }
+
+    /// LeandrOS: see `SpinMutex::try_lock_quiet`.
+    #[cfg(not(feature = "use_ticket_mutex"))]
+    #[inline(always)]
+    pub fn try_lock_quiet(&self) -> Option<MutexGuard<T>> {
+        self.inner.try_lock_quiet().map(|guard| MutexGuard { inner: guard })
+    }
+
+    /// LeandrOS: see `held::LockKey`.
+    #[cfg(not(feature = "use_ticket_mutex"))]
+    #[inline(always)]
+    #[track_caller]
+    pub fn try_lock_keyed(&self, key: &'static crate::held::LockKey) -> Option<MutexGuard<T>> {
+        self.inner.try_lock_keyed(key).map(|guard| MutexGuard { inner: guard })
     }
 
     /// Try to lock this [`Mutex`], returning a lock guard if successful.

@@ -57,6 +57,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::irqctx;
 use crate::task::Pid;
+use spin::held::LockKey;
 
 extern "C" {
     fn arch_interrupt_save() -> usize;
@@ -240,6 +241,17 @@ impl RawSpinLock {
         f
     }
 
+    /// [`Self::lock_irqsave`] of a lock that is one of many of a kind.
+    #[inline]
+    #[track_caller]
+    pub fn lock_irqsave_keyed(&self, key: &'static LockKey) -> IrqFlags {
+        let f = irq_save();
+        irqctx::atomic_inc();
+        if crate::lockdep::on() { crate::lockdep::acquire_irqsafe_keyed(self as *const _ as usize, key, true); }
+        self.lock_raw();
+        f
+    }
+
     /// Release and restore the IRQ state from [`Self::lock_irqsave`].
     #[inline]
     pub fn unlock_irqrestore(&self, f: IrqFlags) {
@@ -264,11 +276,25 @@ impl RawSpinLock {
     /// unchanged).
     #[inline]
     #[track_caller]
-    pub fn try_lock_irqsave(&self) -> Option<IrqFlags> {
+    pub fn try_lock_irqsave(&self) -> Option<IrqFlags> { self.try_lock_irqsave_as(None) }
+
+    /// [`Self::try_lock_irqsave`] of a lock that is one of many of a kind.
+    #[inline]
+    #[track_caller]
+    pub fn try_lock_irqsave_keyed(&self, key: &'static LockKey) -> Option<IrqFlags> { self.try_lock_irqsave_as(Some(key)) }
+
+    #[inline(always)]
+    #[track_caller]
+    fn try_lock_irqsave_as(&self, key: Option<&'static LockKey>) -> Option<IrqFlags> {
         let f = irq_save();
         if self.locked.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             irqctx::atomic_inc();
-            if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(self as *const _ as usize, false); }
+            if crate::lockdep::on() {
+                match key {
+                    Some(k) => crate::lockdep::acquire_irqsafe_keyed(self as *const _ as usize, k, false),
+                    None => crate::lockdep::acquire_irqsafe(self as *const _ as usize, false),
+                }
+            }
             Some(f)
         } else {
             irq_restore(f);
@@ -657,6 +683,10 @@ fn park_until_granted_or(lock: &RawSpinLock, list: *mut WaitList, node: *mut Wai
     }
 }
 
+/// The short lock inside each sleeping lock and wait queue below. There is one per open file, pipe, buffer and so on. Nobody
+/// holds two of them.
+static INNER: LockKey = LockKey("ksync inner lock");
+
 // ── KSemaphore ───────────────────────────────────────────────────────────────
 
 /// Counting semaphore. `down*` sleep (task context); `up` is callable from
@@ -677,7 +707,7 @@ impl KSemaphore {
 
     /// Take one unit without waiting.
     pub fn try_down(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let c = unsafe { &mut *self.count.get() };
         let ok = *c > 0;
         if ok { *c -= 1; }
@@ -704,7 +734,7 @@ impl KSemaphore {
                 relax();
             }
         }
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let c = unsafe { &mut *self.count.get() };
         if *c > 0 {
             *c -= 1;
@@ -725,7 +755,7 @@ impl KSemaphore {
 
     /// Release one unit. Any context.
     pub fn up(&self) {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let w = unsafe { (*self.waiters.get()).pop_front() };
         let pid = match w {
             Some(n) => unsafe { (*n).granted = true; (*n).pid },
@@ -737,7 +767,7 @@ impl KSemaphore {
 
     /// Current count (racy snapshot; negative never, waiters are separate).
     pub fn count(&self) -> i64 {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let c = unsafe { *self.count.get() };
         self.lock.unlock_irqrestore(f);
         c
@@ -745,7 +775,7 @@ impl KSemaphore {
 
     /// True if a task is queued waiting (racy snapshot).
     pub fn has_waiters(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let w = unsafe { !(*self.waiters.get()).is_empty() };
         self.lock.unlock_irqrestore(f);
         w
@@ -795,7 +825,7 @@ impl KRawMutex {
     /// Like [`Self::try_lock`] but never waits for the internal spinlock either
     /// (panic path: another CPU may be dead inside it).
     pub fn try_lock_nowait(&self) -> bool {
-        let Some(f) = self.lock.try_lock_irqsave() else { return false };
+        let Some(f) = self.lock.try_lock_irqsave_keyed(&INNER) else { return false };
         let ok = unsafe { *self.owner.get() } == 0;
         if ok { unsafe { self.set_owner_me(); } }
         self.lock.unlock_irqrestore(f);
@@ -804,7 +834,7 @@ impl KRawMutex {
 
     #[track_caller]
     pub fn try_lock(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let ok = unsafe { *self.owner.get() } == 0;
         if ok { unsafe { self.set_owner_me(); } }
         self.lock.unlock_irqrestore(f);
@@ -821,7 +851,7 @@ impl KRawMutex {
     /// for hung-task reports. Takes only this mutex's internal spinlock (a few
     /// instructions per waiter), never the mutex itself.
     pub fn waiters_snapshot(&self) -> (usize, Pid, u64) {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let mut n = 0usize;
         let head = unsafe { (*self.waiters.get()).head };
         let (pid, t0) = if head.is_null() { (0, 0) } else { unsafe { ((*head).pid, (*head).t0) } };
@@ -855,7 +885,7 @@ impl KRawMutex {
                 relax();
             }
         }
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         if unsafe { *self.owner.get() } == 0 {
             unsafe { self.set_owner_me(); }
             self.lock.unlock_irqrestore(f);
@@ -879,7 +909,7 @@ impl KRawMutex {
     /// # Safety contract (not enforced)
     /// Only the owner may unlock.
     pub fn unlock(&self) {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         // The count belongs to the recorded owner (it may differ from the
         // caller after a non-leader exec exchanged pids).
         let prev = unsafe { *self.owner.get() };
@@ -909,7 +939,7 @@ impl KRawMutex {
     /// guarantees at least one spinner that will `try_lock` or queue after this call.
     pub fn unlock_steal(&self, spinners: &core::sync::atomic::AtomicU32, steals: &core::sync::atomic::AtomicU32, max_steals: u32) {
         use core::sync::atomic::Ordering;
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         // Decided under the internal spinlock: a spinner that timed out leaves
         // `spinners` before it enqueues, and its enqueue needs this spinlock, so
         // a nonzero count seen here means it will still `try_lock` (it finds the
@@ -948,7 +978,7 @@ impl KRawMutex {
     /// every running CPU queued behind it, costs one wake-up latency per acquisition; taking the
     /// idle lock instead lets running CPUs keep going. False when there is no pending hand-off.
     pub fn reclaim_handoff(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let h = unsafe { *self.handoff.get() };
         let ok = !h.is_null() && unsafe { *self.owner.get() } != 0 && unsafe { (*h).reclaims } < MAX_RECLAIMS;
         if ok {
@@ -973,7 +1003,7 @@ impl KRawMutex {
     pub fn lock_class(&self, class: LockClass, deadline: u64) -> bool {
         if self.try_lock() { return true; }
         let sleep = irqctx::might_sleep_lenient();
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         if unsafe { *self.owner.get() } == 0 {
             unsafe { self.set_owner_me(); }
             self.lock.unlock_irqrestore(f);
@@ -1016,7 +1046,7 @@ impl KRawMutex {
         }
         self.lock.unlock_irqrestore(f);
         loop {
-            let f2 = self.lock.lock_irqsave();
+            let f2 = self.lock.lock_irqsave_keyed(&INNER);
             if unsafe { core::ptr::read_volatile(&(*np).granted) } {
                 self.lock.unlock_irqrestore(f2);
                 return true;
@@ -1112,7 +1142,7 @@ impl KRawRwLock {
     }
 
     pub fn try_read(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let ok = unsafe { !*self.writer.get() && (*self.waiters.get()).is_empty() };
         if ok { unsafe { *self.readers.get() += 1; } klock_inc(holder_irqoff()); }
         self.lock.unlock_irqrestore(f);
@@ -1120,7 +1150,7 @@ impl KRawRwLock {
     }
 
     pub fn try_write(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let ok = unsafe { !*self.writer.get() && *self.readers.get() == 0 };
         if ok { unsafe { *self.writer.get() = true; } klock_inc(holder_irqoff()); }
         self.lock.unlock_irqrestore(f);
@@ -1140,7 +1170,7 @@ impl KRawRwLock {
             while !try_it(self) { relax(); }
             return;
         }
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let free = unsafe {
             if kind == KIND_READER { !*self.writer.get() && (*self.waiters.get()).is_empty() }
             else { !*self.writer.get() && *self.readers.get() == 0 }
@@ -1161,7 +1191,7 @@ impl KRawRwLock {
     }
 
     pub fn read_unlock(&self) {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         klock_dec(holder_irqoff());
         unsafe {
             let r = &mut *self.readers.get();
@@ -1171,7 +1201,7 @@ impl KRawRwLock {
     }
 
     pub fn write_unlock(&self) {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         klock_dec(holder_irqoff());
         unsafe { *self.writer.get() = false; }
         self.grant_and_unlock(f);
@@ -1211,7 +1241,7 @@ impl KRawRwLock {
             self.lock.unlock_irqrestore(f);
             for &p in &pids[..n] { crate::kwake(p); }
             if !more { return; }
-            f = self.lock.lock_irqsave();
+            f = self.lock.lock_irqsave_keyed(&INNER);
         }
     }
 
@@ -1354,7 +1384,7 @@ impl KWaitQueue {
     /// Wake the longest-waiting task. Any context. Returns whether one was
     /// queued.
     pub fn wake_one(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let pid = unsafe {
             match (*self.waiters.get()).pop_front() {
                 Some(n) => { (*n).granted = true; (*n).pid }
@@ -1371,7 +1401,7 @@ impl KWaitQueue {
         loop {
             let mut pids = [0 as Pid; 16];
             let mut n = 0;
-            let f = self.lock.lock_irqsave();
+            let f = self.lock.lock_irqsave_keyed(&INNER);
             unsafe {
                 let list = &mut *self.waiters.get();
                 while n < pids.len() {
@@ -1391,7 +1421,7 @@ impl KWaitQueue {
 
     /// True if any task is queued (snapshot).
     pub fn has_waiters(&self) -> bool {
-        let f = self.lock.lock_irqsave();
+        let f = self.lock.lock_irqsave_keyed(&INNER);
         let w = unsafe { !(*self.waiters.get()).is_empty() };
         self.lock.unlock_irqrestore(f);
         w

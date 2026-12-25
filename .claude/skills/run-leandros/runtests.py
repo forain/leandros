@@ -89,6 +89,7 @@ Options:
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
+                             lockdep  host:lockdeptest.py alone (ktest=lockdep lockdep=1: the lock order checker finds its planted faults; opt-in)
                              lateflush host:lateflushtest.py alone (ktest=lateflush: pages behind a late TLB flush are collected before memory is refused; opt-in)
                              pctrunc  host:pctrunctest.py alone (ktest=pctrunc: page-cache truncate against fills in flight and stale sizes; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
@@ -1518,6 +1519,7 @@ SUITES = {
     "ksyncsleep": ["host:ksyncsleeptest.py"],
     # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
     "mkwrite": ["host:mkwritetest.py"],
+    "lockdep": ["host:lockdeptest.py"],  # ktest=lockdep lockdep=1: the lock order checker finds its planted faults. Opt-in.
     "lateflush": ["host:lateflushtest.py"],  # ktest=lateflush: pages behind a late TLB flush are collected before memory is refused
     "pctrunc": ["host:pctrunctest.py"],  # ktest=pctrunc: page-cache truncate against fills in flight and stale sizes
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
@@ -2384,7 +2386,10 @@ def lockdep_state(output):
     m = re.search(r"^lockdep (\w+) classes \d+ edges \d+ overflow (\d+) edge_full (\d+)[^\r\n]*", output, re.M)
     if not m:
         return False, "no summary in /proc/lockdep"
-    return m[1] != "off", m[0] + (" (tables full: not every lock was checked)" if int(m[2]) or int(m[3]) else "")
+    full = int(m[2]) or int(m[3])
+    sites = re.findall(r"^site (\d+) ([^\r\n]+)", output, re.M)[:5]
+    return m[1] != "off", m[0] + (" (tables full: not every lock was checked; most classes: "
+                                  + ", ".join(f"{n}x {w.strip()}" for n, w in sites) + ")" if full else "")
 
 
 def guest_state(output):
@@ -2966,6 +2971,7 @@ BY_HAND = {
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
     "sshfs": "installs sshfs from the package server, so it needs the network",
+    "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}
@@ -3430,7 +3436,7 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run(GUARD_QUERY + ("; grep '^lockdep ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
                         now = guest_state(q["output"])
                         if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
                             print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
@@ -3480,6 +3486,9 @@ def main(argv, _claimed=False):
             check_vm()
             if lock_sum:
                 print(f"--- {lock_sum}", flush=True)
+            elif lockdep and lockdep != "lockdep=0":
+                # A group of `host:` scripts that boot their own VMs asks nothing of a VM of ours: say so, a missing line looks like "all fine".
+                print(f"--- lockdep not checked in this group: {'every command boots its own VM' if cmds and all(self_boots(c) for c in cmds) else 'no summary was read from /proc/lockdep'}", flush=True)
             how = lost_console() if driver._qemu_pid() is not None else None
             if how:  # no command follows that would notice
                 lost(how)

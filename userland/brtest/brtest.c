@@ -1068,6 +1068,13 @@ static void bridge_l2(void) {
     close(hl);
     /* a netns that ran TCP may be reaped late (veth lane note): compare against what is left now */
     int base_m = count_master(s, bidx), base_v = count_veth(s);
+    /* the ports and vifs of an ended netns go away one by one: wait until the counts are the same on 10 reads in a row (20 s at most) */
+    for (int same = 0, w = 0; same < 10 && w < 1000; w++) {
+        int m = count_master(s, bidx), v = count_veth(s);
+        same = (m == base_m && v == base_v) ? same + 1 : 0;
+        base_m = m; base_v = v;
+        usleep(20000);
+    }
     /* bridge_getlink (ports whose peer stays in the host netns, so they outlive the children) */
     CHECK("bridge_getlink: persistent ports vethQ/vethR enslaved at create",
           veth_new_m(s, "vethQ", "vethX", -1, bidx) == 0 && veth_new_m(s, "vethR", "vethY", -1, bidx) == 0);
