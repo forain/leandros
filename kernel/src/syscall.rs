@@ -13987,6 +13987,8 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
                 }
             }));
+            #[cfg(feature = "drv-overlay-fs")]
+            fs2.set_forgot(alloc::sync::Arc::new(move || if let Some(sv) = fscore::serve::get(port) { sv.bump_ns_gen(); }));
             let m = OvlMnt { mp, port, layers: pins.keep(), mid, sbs: sbs.take(), volatile_, depth, left: false };
             OVL_MOUNTS.lock().push(m);
             // (In a mount namespace the flags are those of the mount node.)

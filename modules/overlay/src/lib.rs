@@ -110,6 +110,7 @@ impl FsType for OvlType {
         if st.flags & OVL_F_LAYER_READ != 0 { built.set_layer_read(true); }
         if st.flags & OVL_F_VOLATILE != 0 { built.set_volatile()?; }
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
+        built.set_forgot_sb(Arc::new(|sb| { unsafe { sys_fsk::kapi_serve_bump_ns_gen(sb); } }));
         Ok(built)
     }
 }

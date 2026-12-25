@@ -33,6 +33,10 @@ generic layer adapter (section "Write side" at the end).
 * A layer that answers ESTALE for a file has forgotten it (the full table of a FUSE or NFS mount): the overlay looks the file and the
   directories above it up again by name, takes the new numbers if it is the same object (layers and generation), and asks once more
   (`OvlFs::again`). Host tests: `servers/overlay/tests/forgotten.rs`.
+* The overlay itself keeps at most 65,536 nodes (`MAX_NODES`): above that a lookup makes it forget the ones not used for longest
+  (`OvlFs::trim`), and the generic layer asks for every name again. What is open, mapped by its overlay number or above such a node
+  stays. A node that a new lookup would give another number (a copied-up file, a hard link of a lower file) and one that is neither a
+  file nor a directory go only when there are 131,072: `st_ino` of a copied-up file can change then, as it does at the next mount.
 * `st_dev` is the overlay's anonymous device; `st_ino` = the top copy's real ino, tagged `ino | (layer+1) << 56`
   when the layers are not on one fs (`Arc::ptr_eq` of the layer fs objects) so (dev, ino) stays unique; the
   readdir `d_ino` is computed the same way, so `d_ino == st_ino`.
