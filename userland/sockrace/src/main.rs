@@ -546,23 +546,34 @@ fn waits() {
 }
 
 /// Says that a case begins; if it is not over (dropped) after 20 s, that is a failure and the end of the program.
-struct Limit(Arc<AtomicU32>);
+///
+/// The cases fork children that start threads. std holds a lock while a thread starts and while it ends (its list of stack guards),
+/// and a child made in that moment has it taken for ever: its first new thread never runs, on Linux too. So the thread of a `Limit`
+/// has started when `new` returns, takes no lock while the case runs, and is gone after the drop.
+struct Limit { over: Arc<AtomicU32>, h: Option<std::thread::JoinHandle<()>> }
 impl Limit {
     fn new(what: String) -> Self {
         println!("sockrace: start {what}");
-        let over = Arc::new(AtomicU32::new(0));
-        let o = over.clone();
-        std::thread::spawn(move || {
+        let (over, runs) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (o, r) = (over.clone(), runs.clone());
+        let h = std::thread::spawn(move || {
+            r.store(1, SeqCst);
             let t = Instant::now();
             while o.load(SeqCst) == 0 {
                 if t.elapsed() > Duration::from_secs(20) { println!("sockrace: FAIL {what}: not over after 20 s"); waits(); std::process::exit(1); }
                 ms(20);
             }
         });
-        Self(over)
+        while runs.load(SeqCst) == 0 { ms(1); }
+        Self { over, h: Some(h) }
     }
 }
-impl Drop for Limit { fn drop(&mut self) { self.0.store(1, SeqCst); } }
+impl Drop for Limit {
+    fn drop(&mut self) {
+        self.over.store(1, SeqCst);
+        if let Some(h) = self.h.take() { let _ = h.join(); }
+    }
+}
 
 /// A blocked accept has the number of its descriptor from the start and keeps it: no other call gets it or can use it, and it is
 /// free again however the accept ends.
