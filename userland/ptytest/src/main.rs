@@ -1121,11 +1121,11 @@ unsafe fn test_master_eio() -> bool {
     report(b"master_eof_is_eio", before && opened && after)
 }
 
-// ── 13b. a closed peer polls as a hangup, not as readable ───────────────────
+// ── 13b. poll of a terminal whose peer is closed ────────────────────────────
 //
-// Linux reports EPOLLHUP alone for a terminal whose other side is closed (and
-// EPOLLIN only while input waits); a consumer that reads on EPOLLIN would
-// otherwise see a readability that the read refuses with EIO. Both directions.
+// As measured on Linux: the master after its slave closed is OUT|HUP (IN only
+// while output waits, as the read fails with EIO); the slave after its master
+// closed is hung up, IN|OUT|ERR|HUP (the read is EOF).
 
 unsafe fn poll_mask(fd: c_int) -> u32 {
     let ep = epoll_create1(0);
@@ -1143,6 +1143,7 @@ unsafe fn poll_mask(fd: c_int) -> u32 {
 unsafe fn test_closed_peer_poll() -> bool {
     const IN: u32 = 1;
     const HUP: u32 = 0x10;
+    const HUNG: u32 = 0x1d; // IN | OUT | ERR | HUP
     // The master after its slave closed.
     let (m, n) = match open_master(true) {
         Some(x) => x,
@@ -1165,7 +1166,7 @@ unsafe fn test_closed_peer_poll() -> bool {
     let sm = if s2 >= 0 { poll_mask(s2) } else { u32::MAX };
     close(s2);
     let ok = s >= 0 && mm != u32::MAX && mm & HUP != 0 && mm & IN == 0
-        && sm != u32::MAX && sm & HUP != 0 && sm & IN == 0;
+        && sm == HUNG;
     if !ok {
         out(b"  closed_peer_poll: master ");
         out_num(mm as usize);
