@@ -13080,10 +13080,13 @@ fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
     if vfs::cgroupfs::is_path(&host) { host.truncate(vfs::cgroupfs::ROOT.len()); }
     // The mount the descriptor was opened through names it (bwrap 0.12 mounts
     // onto O_PATH fds of /newroot/<x>, whose backing is also visible under /oldroot).
-    // As Linux, `vfs.mnttree=1`: not by a mount of another namespace, nor by a detached one.
-    if let Some((n, ..)) = at.mnt.filter(|_| sched::ns::first_mntns() != 0) {
+    // As Linux, `vfs.mnttree=1`: not by a mount of another namespace, nor by a detached one. (One of the first namespace, opened
+    // before the caller left it, still names the same place here, as without the option.)
+    let first = sched::ns::first_mntns();
+    if let Some((n, m, _)) = at.mnt.filter(|m| first != 0 && mns != 0 && m.0 != 0 && m.0 != u16::MAX) {
         let n = n as sched::ns::NsId;
-        if mns != 0 && n != 0 && n != mns && at.mnt.is_some_and(|m| m.0 != u16::MAX) && vfs::mnt::attached_at(n).is_none_or(|a| a.0 != mns) { return Err(-22); }
+        let gone = if n == mns { m != 0 && vfs::mnt::flags_opt(n, m).is_none() } else { n != first && vfs::mnt::attached_at(n).is_none_or(|a| a.0 != mns) };
+        if gone { return Err(-22); }
     }
     let via = if mns != 0 {
         match at.mnt {
@@ -15394,7 +15397,10 @@ fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef
 /// one of the two is to be read-only. None: `source` is no such volume of the type `ty`.
 fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flags: usize, mflags: u8) -> Option<isize> {
     if !host_tree(mns) { return None; }
-    let dev = drivers::blkdev::dev_path(drivers::blkdev::resolve_source(source, crate::boot_cmdline(), crate::boot_disk())?.ok()?);
+    let (line, boot) = (crate::boot_cmdline(), crate::boot_disk());
+    let dev = if source == "/dev/root" { drivers::blkdev::dev_path(drivers::blkdev::resolve_root(line, boot).ok()?) }
+        else if source.starts_with("/dev/") { source }
+        else { drivers::blkdev::dev_path(drivers::blkdev::resolve_source(source, line, boot)?.ok()?) };
     let e = vfs::mounts().find(|e| e.device == dev && e.fstype == ty && !e.prefix.starts_with("/.leandros-detached/"))?;
     let root = e.prefix.as_bytes();
     // Held until the mount has a reference of its own. A volume from boot has no superblock here, and stays.

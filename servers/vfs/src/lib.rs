@@ -7799,19 +7799,21 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
         // The working or root directory of a process: the way goes on in the directory itself, not at the name in the link.
-        if let Some((pid, what @ (ProcDir::Root | ProcDir::Cwd), len)) = (first && !last && ns == own).then(|| proc_dir_link(&x.backing)).flatten() {
-            if len == x.backing.len() {
-                let (dir, to) = proc_hop(pid, matches!(what, ProcDir::Root)).ok_or(-2)??;
-                // (In another namespace, or outside the caller's root: no name here leads there.)
-                if to != ns || mnt::is_sb_path(&dir) || !(root.is_empty() || alias::under(&dir, root)) { return Err(-2); }
-                if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
-                hops += 1;
-                if hops > SYMLINK_MAX_HOPS { return Err(-40); }
-                floor = root;
-                cur.clear();
-                cur.extend_from_slice(dir.strip_suffix(b"/").unwrap_or(&dir));
-                continue;
-            }
+        let link = if first && !last && ns == own && x.backing.starts_with(b"/proc/") {
+            let p = proc_self_num(&x.backing);
+            proc_dir_link(&p).filter(|l| l.2 == p.len())
+        } else { None };
+        if let Some((pid, what @ (ProcDir::Root | ProcDir::Cwd), _)) = link {
+            let (dir, to) = proc_hop(pid, matches!(what, ProcDir::Root)).ok_or(-2)??;
+            // (In another namespace, or outside the caller's root: no name here leads there.)
+            if to != ns || mnt::is_sb_path(&dir) || !(root.is_empty() || alias::under(&dir, root)) { return Err(-2); }
+            if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
+            hops += 1;
+            if hops > SYMLINK_MAX_HOPS { return Err(-40); }
+            floor = root;
+            cur.clear();
+            cur.extend_from_slice(dir.strip_suffix(b"/").unwrap_or(&dir));
+            continue;
         }
         // (The root of a mount is not in the directory its source is in.)
         let up = if x.ns_prefix_len == cur.len() { 0 } else { x.backing.iter().rposition(|&b| b == b'/').unwrap_or(0) };
@@ -7850,6 +7852,15 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     mnt::moves::pass(ns, &x.backing)?;
     bindpin_verify(ns, x.mnt_id)?;
     Ok(Some((ns, cur, x.backing, x.mnt_id)))
+}
+
+/// `p` with the numbers of the caller in place of `/proc/self` and `/proc/thread-self`, which a walk leaves as they are.
+fn proc_self_num(p: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
+    let me = sched::current_pid();
+    let (num, rest) = if let Some(r) = p.strip_prefix(b"/proc/self/") { (alloc::format!("/proc/{}/", pv(sched::tgid_of(me))), r) }
+        else if let Some(r) = p.strip_prefix(b"/proc/thread-self/") { (alloc::format!("/proc/{}/task/{}/", pv(sched::tgid_of(me)), pv(me)), r) }
+        else { return p.into() };
+    [num.as_bytes(), rest].concat().into() // bounded: PATH_MAX and two numbers
 }
 
 /// ENOENT or ENOTDIR when the backing path `p`, behind which a path goes on with `.` or `..`, is no directory.
