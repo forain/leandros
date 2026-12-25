@@ -1336,6 +1336,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_stdev_distinct() { failures += 1; }
     if !test_statx_mnt_id() { failures += 1; }
     if !test_stat_fstat_dev() { failures += 1; }
+    if !test_fdinfo_shared_offset() { failures += 1; }
     if !test_statx_mnt_id_ns() { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends
@@ -4410,6 +4411,44 @@ unsafe fn test_statx_mnt_id() -> bool {
 #[cfg(target_arch = "x86_64")]  const SYS_MOUNT_RAW: usize = 165;
 #[cfg(target_arch = "aarch64")] const SYS_UNSHARE_RAW: usize = 97;
 #[cfg(target_arch = "x86_64")]  const SYS_UNSHARE_RAW: usize = 272;
+
+/// The offset in `/proc/self/fdinfo/N` is the open file description's: a copy made by dup shows what was written, read or
+/// sought through the other descriptor.
+unsafe fn test_fdinfo_shared_offset() -> bool {
+    let name = b"fdinfo_shared_offset\0";
+    let p = b"/tmp/.vfstest_fdinfo\0".as_ptr();
+    unlink(p);
+    let a = open(p, O_CREAT | O_RDWR, 0o600);
+    let b = dup(a);
+    let mut ok = a >= 0 && b >= 0;
+    // `pos:\t<digits>\n` is the first line.
+    let pos = |fd: i32| -> i64 {
+        let mut path = [0u8; 32];
+        let pre = b"/proc/self/fdinfo/";
+        path[..pre.len()].copy_from_slice(pre);
+        let (mut n, mut div) = (pre.len(), 1);
+        while fd / div >= 10 { div *= 10; }
+        while div > 0 { path[n] = b'0' + (fd / div % 10) as u8; n += 1; div /= 10; }
+        let f = open(path.as_ptr(), O_RDONLY, 0);
+        if f < 0 { return -1; }
+        let mut t = [0u8; 64];
+        let r = read(f, t.as_mut_ptr() as *mut _, t.len());
+        close(f);
+        if r < 6 || &t[..5] != b"pos:\t" { return -2; }
+        t[5..r as usize].iter().take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (c - b'0') as i64)
+    };
+    if ok {
+        ok &= write(a, b"12345".as_ptr() as *const _, 5) == 5 && pos(b) == 5 && pos(a) == 5;
+        ok &= lseek(b, 1, 0) == 1 && pos(a) == 1;
+        let mut c = [0u8; 2];
+        ok &= read(a, c.as_mut_ptr() as *mut _, 2) == 2 && c == *b"23" && pos(b) == 3;
+        ok &= write(b, b"x".as_ptr() as *const _, 1) == 1 && pos(a) == 4 && lseek(a, 0, 1) == 4;
+    }
+    if b >= 0 { close(b); }
+    if a >= 0 { close(a); }
+    unlink(p);
+    report(name, ok)
+}
 
 /// stat(path) and fstat(open(path)) report the same st_dev and st_ino for devices, a pty slave,
 /// /proc and /sys objects (musl ttyname() depends on it), and the console fds 0-2 agree with

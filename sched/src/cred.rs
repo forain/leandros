@@ -528,6 +528,9 @@ pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], 
         if res == task::RLIMIT_CPU && nl[0] != task::RLIM_INFINITY {
             super::CPU_RLIMIT_SET.store(true, core::sync::atomic::Ordering::Relaxed);
         }
+        if res == task::RLIMIT_FSIZE && nl[0] != task::RLIM_INFINITY {
+            super::FSIZE_RLIMIT_SET.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
     Ok(old)
 }

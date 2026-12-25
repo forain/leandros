@@ -5020,6 +5020,15 @@ pub fn rlimit_of(pid: Pid, res: usize) -> u64 {
     rq.find_pid(tgid).map_or(task::RLIM_INFINITY, |l| l.rlimits[res][0])
 }
 
+/// Some process was given a finite RLIMIT_FSIZE (never cleared). The default is no limit.
+pub static FSIZE_RLIMIT_SET: AtomicBool = AtomicBool::new(false);
+/// [`rlimit_of`] for `RLIMIT_FSIZE`: no lock until some process was given such a limit.
+#[inline]
+pub fn fsize_limit_of(pid: Pid) -> u64 {
+    if !FSIZE_RLIMIT_SET.load(Ordering::Relaxed) { return task::RLIM_INFINITY; }
+    rlimit_of(pid, task::RLIMIT_FSIZE)
+}
+
 /// RLIMIT_FSIZE check of a write or size change of a regular file by `pid`
 /// reaching `[pos, pos + len)`: `Ok(len')` with the length cut at the limit
 /// (a write straddling it is short, as Linux's generic_write_checks), or

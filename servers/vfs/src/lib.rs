@@ -758,6 +758,9 @@ fn tmp_write_bounce(src: *const u8, n: usize, round: &dyn Fn(*const u8, usize) -
     Ok(w)
 }
 
+/// No errno: see [`tmp_write_round`].
+const TMP_WRITE_SNAP: i64 = i64::MIN;
+
 /// What one round of a tmpfs write did.
 struct TmpWrote {
     n: usize,
@@ -769,6 +772,8 @@ struct TmpWrote {
 
 /// One round of a write to a built-in tmpfs file, under the tmpfs locks. `share`: the shared description whose offset is
 /// used and advanced; else the bytes go to `at` (or to the end of the file with `append`).
+///
+/// `Err(TMP_WRITE_SNAP)`: the slot is not a plain file (`Snap`), nothing was done.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append: bool, fsize: u64,
@@ -782,6 +787,7 @@ fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append
         drop(t);
         kcred = Some(cred_of(pid));
     };
+    if !matches!(tmp[idx].snap(), Snap::No) { return Err(TMP_WRITE_SNAP); }
     match &kcred {
         Some(c) => tmp_kill_setid(&mut tmp, idx, c),
         None => { let o = tmp_owner(&tmp, idx); tmp_kill_filecap(&mut tmp, o) }
@@ -1905,7 +1911,10 @@ pub fn vmo_release_frames(frames: &[usize]) {
 /// Store the offset a read or write of `fd` ended at. Another thread may have closed `fd` meanwhile and even opened
 /// something else under the number: the descriptor is only touched while it still names the same description `id`; the
 /// description of `kind` gets the offset in any case (the caller's [`PosGuard`] keeps it alive).
+///
+/// With a shared offset (`tmpofd`) that one is the only one read, so the descriptor is not looked up.
 fn tmp_pos_store(pid: u32, fd: usize, id: u32, mut kind: VnodeKind, new_pos: usize) {
+    if id != 0 && matches!(kind, VnodeKind::TmpFile { ofd, .. } if ofd != 0) { return tmp_pos_set(&mut kind, new_pos); }
     let mut tbls = TblSlot::new();
     if let Some(t) = find_tbl(pid, &mut tbls) {
         if t.fds.used(fd) && t.fds[fd].ofd == id && matches!(t.fds[fd].kind, VnodeKind::TmpFile { .. }) {
@@ -15590,15 +15599,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let id = ent.ofd;
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
-            let snap = { let tmp = TMP_FILES.lock(); tmp[idx].snap() };
-            match snap {
-                Snap::No => {}
-                Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System => return err_reply(proc_write_errno(idx)),
-                Snap::Cgroup(_) => return err_reply(-9),
-            }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
-            let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
+            let fsize = sched::fsize_limit_of(pid);
             let share = (ofd != 0 && at.is_none()).then_some(ofd as usize);
             let base = at.unwrap_or_else(|| if share.is_some() { 0 } else { tmp_pos_get(&kind) });
             // One round writes everything, unless a page of the source left
@@ -15613,12 +15615,21 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 };
                 match r {
                     Ok(w) => { done += w.n; new_pos = w.end; if w.last { break; } }
+                    Err(TMP_WRITE_SNAP) => {
+                        let snap = TMP_FILES.lock()[idx].snap();
+                        return match snap {
+                            Snap::Set(w) => snap_write(pid, idx, w, buf, count),
+                            Snap::Proc | Snap::System => err_reply(proc_write_errno(idx)),
+                            Snap::Cgroup(_) | Snap::No => err_reply(-9),
+                        };
+                    }
                     Err(e) if done == 0 => return make_reply(e),
                     Err(_) => break,
                 }
             }
             let n = done;
-            if at.is_some() { return val_reply(n as u64); }
+            // A shared offset was moved by the round, under the lock of the bytes.
+            if at.is_some() || share.is_some() { return val_reply(n as u64); }
             tmp_pos_store(pid, fd, id, kind, new_pos);
             val_reply(n as u64)
         }
@@ -15880,7 +15891,8 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
     let Some(ent) = entry_of(pid, fd, h, tbls, &mut own) else { return err_reply(-9) };
     // A directory's cursor and the offset of a static file or a device are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
-    let dpos = desc_pos(&*ent) as i64;
+    // A regular tmpfs file has its own (`tmpofd`).
+    let dpos = match ent.kind { VnodeKind::TmpFile { ofd, .. } if ofd != 0 => 0, _ => desc_pos(&*ent) as i64 };
     match &mut ent.kind {
         VnodeKind::RamFile { data, .. } => {
             // For a pseudo-directory `pos` is the getdents64 cursor, so
