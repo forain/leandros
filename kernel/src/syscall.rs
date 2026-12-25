@@ -14931,7 +14931,7 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         Ok(r) => r,
         Err(e) => { vfs::mnt::sb_put(sb); return Err(e as isize); }
     };
-    vfs::tmpfs_instance_set_attr(sb, flags, o.size_pages);
+    if let Err(e) = vfs::tmpfs_instance_set_attr(sb, flags, o.size_pages) { vfs::mnt::sb_put(sb); return Err(e as isize); }
     Ok((sb, root))
 }
 

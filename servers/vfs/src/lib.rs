@@ -11478,12 +11478,13 @@ fn tmpfs_inst_attr(n: u32) -> (u8, usize) {
     TMPFS_INST_ATTR.lock().iter().find(|e| e.0 == n).map_or((0, 0), |e| (e.1, e.2))
 }
 
-/// Record the mount flags (MS_* bits) and size limit of instance `n`.
-pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) {
+/// Record the mount flags (MS_* bits) and size limit of instance `n`. ENOMEM: they are as before.
+pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) -> Result<(), i32> {
     let f = (ms_flags & (TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
-    let mut t = TMPFS_INST_ATTR.lock();
+    let mut t = fscore::room::lock_room(&TMPFS_INST_ATTR, 1)?;
     t.retain(|e| e.0 != n);
     if f != 0 || size_pages != 0 { t.push((n, f, size_pages)); }
+    Ok(())
 }
 
 /// Options of a tmpfs mount(2) data string.
@@ -11554,7 +11555,7 @@ fn tmpfs_inst_used_pages(tmp: &TmpPool, vmos: &[Option<TmpVmo>], n: u32) -> usiz
     let root = tmpfs_inst_root(n);
     let Some(top) = tmp_find(tmp, &root) else { return 0 };
     let mut used = 0;
-    for idx in tmp.subtree(top) {
+    for idx in tmp.below(top) {
         if let Some(v) = vmos[idx].as_ref() { if !v.borrowed { used += v.resident_pages(); } }
     }
     used
@@ -11569,16 +11570,14 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
     let n: u32 = match core::str::from_utf8(name).ok().and_then(|x| x.parse().ok()) { Some(n) => n, None => return };
     let root_buf = tmpfs_inst_root(n);
     let root = &root_buf[..];
-    let mut objs: Vec<u32> = Vec::new();
     {
         let mut tmp = TMP_FILES.lock();
         let Some(top) = tmp_find(&tmp, root) else { TMPFS_INST_ATTR.lock().retain(|e| e.0 != n); return };
-        let mut all = tmp.subtree(top);
-        all.reverse(); // children before parents
-        all.push(top);
-        for idx in all {
-            if !tmp[idx].in_use() { continue; }
-            if let Some(o) = tmp_drop_name(&mut tmp, idx, TmpOpen) { objs.push(o); }
+        // Children before parents, without a list: the lock is held, and nobody could be told of a shortage.
+        loop {
+            let idx = tmp.leaf(top);
+            if let Some(o) = tmp_drop_name(&mut tmp, idx, TmpOpen) { drop(tmp); dmabuf_release(o); tmp = TMP_FILES.lock(); }
+            if idx == top { break; }
         }
         // Files still open, those unlinked before included, keep the flags of the mount they were on.
         let gone = TmpMnt::Gone(tmpfs_inst_attr(n).0);
@@ -11589,7 +11588,6 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
         }
         TMPFS_INST_ATTR.lock().retain(|e| e.0 != n);
     }
-    for o in objs { dmabuf_release(o); }
 }
 
 /// The initial namespace's mount table as a tree, for copying into a new
@@ -20269,19 +20267,10 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         return err_reply(-13);
     }
 
-    // Directory: check every descendant fits under the new prefix *before*
-    // mutating anything (the target's removal too), so a failure leaves the
-    // pool untouched.
-    let grow = new.len() as isize - old.len() as isize;
-    let under_old = |e: &TmpFileEntry| {
-        let p = e.path();
-        !e.ephemeral() && p.len() > old.len() && &p[..old.len()] == old && p[old.len()] == b'/'
-    };
-    // The pool's child index names exactly the subtree, parents first.
-    let subtree = if src_is_dir { tmp.subtree(idx) } else { Vec::new() };
-    if subtree.iter().any(|&i| under_old(&tmp[i]) && (tmp[i].path().len() as isize + grow) as usize > MAX_TMP_PATH - 1) {
-        return err_reply(-36); // ENAMETOOLONG
-    }
+    // The new paths, and whether they fit, *before* mutating anything (the target's removal too), so a failure leaves the pool
+    // untouched.
+    let mut moves = Vec::new();
+    if let Err(e) = tmp_moves(&tmp, &mut moves, idx, old, new) { return err_reply(e); }
 
     // Destination handling, POSIX order: type mismatches first, then the
     // implicit removal of an existing target.
@@ -20304,30 +20293,29 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         clobbered = true;
     }
 
-    if !src_is_dir {
-        tmp.set_path(idx, new);
-        drop(tmp);
-        dmabuf_release(clobbered_obj.unwrap_or(0));
-        if clobbered { pool_exe_moved(new, None); }
-        pool_exe_moved(old, Some(new));
-        return ok_reply();
-    }
-
-    // The directory first, then its contents top-down: each re-pathed slot
-    // is re-linked under its (already re-pathed) parent.
-    tmp.set_path(idx, new);
-    let mut buf: Vec<u8> = Vec::with_capacity(MAX_TMP_PATH);
-    for i in subtree {
-        if !tmp[i].in_use() || !under_old(&tmp[i]) { continue; }
-        buf.clear();
-        buf.extend_from_slice(new);
-        buf.extend_from_slice(&tmp[i].path()[old.len()..]);
-        tmp.set_path(i, &buf);
-    }
+    tmp.set_paths(moves);
     drop(tmp);
     dmabuf_release(clobbered_obj.unwrap_or(0));
+    if clobbered && !src_is_dir { pool_exe_moved(new, None); }
     pool_exe_moved(old, Some(new));
     ok_reply()
+}
+
+/// Add to `moves` slot `top`, called `from`, and what is below it, parents first, with the paths they get when it is called `to`.
+/// The pool's lock is held: ENOMEM rather than to wait.
+fn tmp_moves(tmp: &TmpPool, moves: &mut Vec<(usize, Vec<u8>)>, top: usize, from: &[u8], to: &[u8]) -> Result<(), i32> {
+    let all = || core::iter::once(top).chain(tmp.below(top));
+    moves.try_reserve(all().count()).map_err(|_| -12)?;
+    for i in all() {
+        let rest = &tmp[i].path()[from.len()..];
+        if to.len() + rest.len() > MAX_TMP_PATH - 1 { return Err(-36); } // ENAMETOOLONG
+        let mut p = Vec::new();
+        p.try_reserve_exact(to.len() + rest.len()).map_err(|_| -12)?;
+        p.extend_from_slice(to);
+        p.extend_from_slice(rest);
+        moves.push((i, p));
+    }
+    Ok(())
 }
 
 /// RENAME_EXCHANGE in the pool: slot `a`, called `old` in the directory `old_dir`, and what is called `new` in `new_dir` get each
@@ -20345,19 +20333,7 @@ fn tmp_exchange(tmp: &mut TmpPool, (old, old_dir, a): (&[u8], &[u8], usize), (ne
     }
     // Everything that gets a new path, parents first.
     let mut moves: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (top, from, to) in [(a, old, new), (b, new, old)] {
-        let below = if tmp[top].is_dir { tmp.subtree(top) } else { Vec::new() };
-        if moves.try_reserve(1 + below.len()).is_err() { return Err(-12); }
-        for i in core::iter::once(top).chain(below) {
-            let rest = &tmp[i].path()[from.len()..];
-            if to.len() + rest.len() > MAX_TMP_PATH - 1 { return Err(-36); }
-            let mut p = Vec::new();
-            if p.try_reserve_exact(to.len() + rest.len()).is_err() { return Err(-12); }
-            p.extend_from_slice(to);
-            p.extend_from_slice(rest);
-            moves.push((i, p));
-        }
-    }
+    for (top, from, to) in [(a, old, new), (b, new, old)] { tmp_moves(tmp, &mut moves, top, from, to)?; }
     tmp.set_paths(moves);
     Ok(())
 }
