@@ -501,13 +501,35 @@ pub fn chrdev_release(handle: u64) -> bool {
     match c { Some(c) => { if chr_busy(&c) { return false; } chrdev_take(&c); true } None => true }
 }
 
-/// Descriptor `fd` of the calling task as an open file description of device `handle`.
+/// Descriptors that a mount through the mount API has taken (FSCONFIG_SET_FD): the thread that mounts, the number, the open file.
+static MOUNT_FDS: spin::Mutex<Vec<(u32, i32, vfs_server::VnodeKind)>> = spin::Mutex::new(Vec::new());
+
+/// While this lives, [`kapi_fd_chrdev`] in this thread finds the open file that the mount has taken for its `fd` option, whatever the
+/// number means in the table of descriptors by now. The caller of the mount holds a reference on the file.
+pub struct MountFd(u32);
+impl MountFd {
+    pub fn new(fd: i32, k: vfs_server::VnodeKind) -> MountFd {
+        let me = sched::current_pid();
+        MOUNT_FDS.lock().push((me, fd, k));
+        MountFd(me)
+    }
+}
+impl Drop for MountFd {
+    fn drop(&mut self) {
+        let mut g = MOUNT_FDS.lock();
+        if let Some(i) = g.iter().rposition(|e| e.0 == self.0) { g.remove(i); }
+    }
+}
+
+/// Descriptor `fd` of the calling task (or of the mount it makes, [`MountFd`]) as an open file description of device `handle`.
 #[no_mangle]
 pub extern "C" fn kapi_fd_chrdev(fd: i32, handle: i64, out: *mut KChrFd) -> i32 {
     if out.is_null() { return -22; }
     if fd < 0 { return -9; }
     let Some(c) = CHRS.lock().iter().find(|c| c.handle == handle).cloned() else { return -19 };
-    match vfs_server::vfs_get_node_kind(sched::current_pid(), fd as usize) {
+    let me = sched::current_pid();
+    let taken = MOUNT_FDS.lock().iter().rev().find(|e| e.0 == me && e.1 == fd).map(|e| e.2);
+    match taken.or_else(|| vfs_server::vfs_get_node_kind(me, fd as usize)) {
         Some(vfs_server::VnodeKind::DynamicDevice { port, dev_id, open_id }) if port == c.port && dev_id == 0 && c.open.lock().contains(&open_id) => {
             unsafe { *out = KChrFd { open_id, _pad: 0, ctx: c.ctx }; }
             0

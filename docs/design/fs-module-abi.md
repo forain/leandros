@@ -185,7 +185,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
 | `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EAGAIN ("device in use") while any open file description is live; unregister -16 |
-| `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs |
+| `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs. In a mount made through `fsconfig(FSCONFIG_SET_FD)` it is the open file taken there, also when the number is closed or used again |
 
 **Serve binding.** `fstype::serve_mount_pinned` calls `Fs::bind_serve(Weak<dyn Any>)` after `Serve::new`; `ModFs` records
 `sb -> Weak<Serve>` (`kmod_fs::adapter::bound_serve`) and calls the module's `serve_bound(sb)` slot, which the shim turns into

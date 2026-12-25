@@ -14452,6 +14452,11 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         }
     }
     let fl = vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) };
+    // The mount API has taken the open file of the `fd` option: the module gets that one, as sys_mount_fuse does.
+    let _fd = c.ex.pin.and_then(|k| {
+        let fd = ctx.params.iter().rev().find(|p| p.0 == "fd")?.1.as_deref()?.parse().ok()?;
+        Some(crate::kmod::exports::MountFd::new(fd, k))
+    });
     let r = match rw {
         Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, fl, false,
             |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
