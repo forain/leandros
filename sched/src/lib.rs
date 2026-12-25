@@ -8790,19 +8790,28 @@ pub fn irqs_masked() -> bool {
 }
 
 pub fn preempt_check() {
+    if preempt_try() { return; }
+    // Put off: the way back to user mode asks again, not only the next tick.
+    let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
+    if PREEMPT_NEEDED[id].load(Ordering::Relaxed) { rseq::resched_at_return(id); }
+}
+
+/// [`preempt_check`] without a second try: `false` = no switch is allowed here.
+pub(crate) fn preempt_try() -> bool {
     let id = unsafe { cpu_id() };
     // Hot path is one relaxed load. When preemption is disabled the flag is
     // deliberately LEFT SET rather than swapped out: the tick is deferred to
     // the next check, never dropped.
     if PREEMPT_DISABLE[id.min(MAX_CPUS - 1)].load(Ordering::Relaxed) != 0 {
-        return;
+        return false;
     }
     // Holding a plain spin::Mutex disables preemption, as a spinlock does on
     // Linux; the tick is deferred the same way.
-    if spinheld::held() != 0 { return; }
+    if spinheld::held() != 0 { return false; }
     if PREEMPT_NEEDED[id.min(MAX_CPUS - 1)].swap(false, Ordering::Relaxed) {
         yield_now("preempt");
     }
+    true
 }
 
 /// `preempt_check` for a vCPU thread about to enter its guest: that is its way out of the kernel, so a cgroup that has
