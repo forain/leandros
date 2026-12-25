@@ -452,24 +452,63 @@ struct TmpVmo {
     maps: u32,
     /// Those of `maps` that were made through a descriptor open for writing.
     wmaps: u32,
+    /// Its place in `TMP_ZOMBIES`, there since it has an `id`: the last name goes under locks where nothing may be allocated.
+    grave: Option<alloc::boxed::Box<Grave>>,
 }
+/// An element of [`Zombies`].
+struct Grave { vmo: Option<TmpVmo>, next: Option<alloc::boxed::Box<Grave>> }
 
 /// Objects whose last descriptor/name went away while VMAs still map them
 /// (the fd is closed right after mmap by most shm users). Faults of those
 /// mappings are served from here; the entry dies with its last VMA.
-static TMP_ZOMBIES: Mutex<alloc::vec::Vec<TmpVmo>> = Mutex::new(alloc::vec::Vec::new());
+static TMP_ZOMBIES: Mutex<Zombies> = Mutex::new(Zombies { first: None });
+
+struct Zombies { first: Option<alloc::boxed::Box<Grave>> }
+impl Zombies {
+    /// Allocates nothing. Err: it has no place, as it never had an identity.
+    fn push(&mut self, mut vmo: TmpVmo) -> Result<(), TmpVmo> {
+        let Some(mut g) = vmo.grave.take() else { return Err(vmo) };
+        g.vmo = Some(vmo);
+        g.next = self.first.take();
+        self.first = Some(g);
+        Ok(())
+    }
+    fn find(&mut self, id: u64) -> Option<&mut TmpVmo> {
+        let mut at = self.first.as_deref_mut();
+        while let Some(g) = at {
+            if g.vmo.as_ref().is_some_and(|v| v.id == id) { return g.vmo.as_mut(); }
+            at = g.next.as_deref_mut();
+        }
+        None
+    }
+    fn take(&mut self, id: u64) -> Option<alloc::boxed::Box<Grave>> {
+        let mut at = &mut self.first;
+        while at.as_ref()?.vmo.as_ref().map_or(true, |v| v.id != id) { at = &mut at.as_mut()?.next; }
+        let mut g = at.take()?;
+        *at = g.next.take();
+        Some(g)
+    }
+}
+
+/// What [`vmo_assign_id`] needs for the VMO in slot `idx`, made before the locks. Err: no memory.
+fn vmo_grave(idx: usize) -> Result<Option<alloc::boxed::Box<Grave>>, ()> {
+    if TMP_VMOS.lock().get(idx).and_then(|v| v.as_ref()).is_some_and(|v| v.id != 0) { return Ok(None); }
+    fscore::room::one(Grave { vmo: None, next: None }).map(Some).map_err(|_| ())
+}
 
 /// Low bits of a VMO identity: the TMP_VMOS slot.
 const VMO_ID_IDX_BITS: u32 = 16;
 static VMO_ID_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// The identity of the VMO in slot `idx`, assigning one if it has none.
-fn vmo_assign_id(vmo: &mut TmpVmo, idx: usize) -> u64 {
+/// The identity of the VMO in slot `idx`, assigning one if it has none. None: it has none, and `grave` (of [`vmo_grave`]) was
+/// not made, as the slot was another file's then.
+fn vmo_assign_id(vmo: &mut TmpVmo, idx: usize, grave: Option<alloc::boxed::Box<Grave>>) -> Option<u64> {
     if vmo.id == 0 {
+        vmo.grave = Some(grave?);
         let serial = VMO_ID_SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         vmo.id = (serial << VMO_ID_IDX_BITS) | idx as u64;
     }
-    vmo.id
+    Some(vmo.id)
 }
 
 /// Slot of a VMO identity (the VMO there must still carry `id`).
@@ -561,7 +600,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
-                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0 }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, grave: None }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -1032,7 +1071,7 @@ fn vmo_free_slot(owner: usize) -> Option<u32> {
 
 /// Tear down a VMO already taken out of `TMP_VMOS` (see `vmo_free_slot`).
 #[must_use = "the dmabuf reference must be dropped, with TMP_FILES released"]
-fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
+fn vmo_free_owned(mut vmo: TmpVmo) -> Option<u32> {
     // Borrowed (dmabuf) VMOs alias frames the DRM layer owns — dropping the
     // slot must forget the page list WITHOUT freeing; the buddy block is
     // freed by the DRM layer once the LAST reference goes, and this slot
@@ -1045,8 +1084,7 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
     // VMAs still name this object (lazy shared mappings with unfaulted pages):
     // keep it findable by id until the last of them goes.
     if vmo.maps > 0 && vmo.id != 0 {
-        TMP_ZOMBIES.lock().push(vmo);
-        return None;
+        match TMP_ZOMBIES.lock().push(vmo) { Ok(()) => return None, Err(v) => vmo = v }
     }
     for phys in vmo.pages.iter() { tmp_page_put(phys); }
     None
@@ -1065,7 +1103,7 @@ pub fn vmo_retain(id: u64, writer: bool) {
             return;
         }
     }
-    if let Some(v) = TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id) { v.maps += 1; }
+    if let Some(v) = TMP_ZOMBIES.lock().find(id) { v.maps += 1; }
 }
 
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
@@ -1082,15 +1120,10 @@ pub fn vmo_release(id: u64, writer: bool) {
     }
     let dead = {
         let mut z = TMP_ZOMBIES.lock();
-        match z.iter().position(|v| v.id == id) {
-            Some(i) => {
-                z[i].maps = z[i].maps.saturating_sub(1);
-                if z[i].maps == 0 { Some(z.swap_remove(i)) } else { None }
-            }
-            None => None,
-        }
+        let last = z.find(id).is_some_and(|v| { v.maps = v.maps.saturating_sub(1); v.maps == 0 });
+        if last { z.take(id) } else { None }
     };
-    if let Some(v) = dead { for phys in v.pages.iter() { tmp_page_put(phys); } }
+    if let Some(v) = dead.and_then(|g| g.vmo) { for phys in v.pages.iter() { tmp_page_put(phys); } }
 }
 
 /// Prepare a lazy mapping (`MAP_SHARED`, or a private alias) of `[off, off+len)` of the tmpfs/memfd
@@ -1106,6 +1139,7 @@ pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
     off.checked_add(len)?.checked_add(4095)?;
+    let grave = vmo_grave(idx).ok()?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if vmos[idx].is_none() {
@@ -1115,7 +1149,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     }
     let vmo = vmos[idx].as_mut().unwrap();
     if vmo.borrowed { return None; }
-    Some(vmo_assign_id(vmo, idx))
+    vmo_assign_id(vmo, idx, grave)
 }
 
 /// Resolve `(pid, fd)` to the owning tmpfs slot index, or `None` if the fd is
@@ -1417,7 +1451,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
             pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, grave: None,
         });
         // The descriptor's reference, before anybody can take the slot for one to collect.
         let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
@@ -1706,6 +1740,7 @@ fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Resul
     let n = (len + 4095) / 4096;
     let need_pages = first.checked_add(n).ok_or(REFUSED)?;
 
+    let grave = vmo_grave(idx).map_err(|_| -12)?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if *same != 0 && vmos[idx].as_ref().map_or(0, |v| v.id) != *same { return Err(REFUSED); }
@@ -1720,7 +1755,7 @@ fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Resul
     }
 
     let vmo = vmos[idx].as_mut().unwrap();
-    let id = vmo_assign_id(vmo, idx);
+    let id = vmo_assign_id(vmo, idx, grave).ok_or(-12)?;
     *same = id;
     // A borrowed (dmabuf) VMO's page list is IMMUTABLE. Two reasons, and the
     // first one is a pre-existing leak this closes:
@@ -1814,7 +1849,7 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
         }
     }
     let mut z = TMP_ZOMBIES.lock();
-    match z.iter_mut().find(|v| v.id == id) {
+    match z.find(id) {
         Some(vmo) => fill(vmo, p0, off, out),
         None => (0, false),
     }
@@ -1825,7 +1860,7 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
 pub fn vmo_may_map_to(id: u64, end: usize) -> bool {
     let ok = |v: &TmpVmo| !v.borrowed || end.div_ceil(4096) <= v.pages.len();
     if let Some(v) = TMP_VMOS.lock().get(vmo_id_slot(id)).and_then(|v| v.as_ref()).filter(|v| v.id == id) { return ok(v); }
-    TMP_ZOMBIES.lock().iter().find(|v| v.id == id).map_or(true, ok)
+    TMP_ZOMBIES.lock().find(id).map_or(true, |v| ok(v))
 }
 
 /// `/proc/<pid>/maps` name of the VMO `id` into `out` (its tmpfs path; a
@@ -19953,7 +19988,7 @@ pub fn vmo_punch_hole(id: u64, off: usize, end: usize) -> i64 {
             None => None,
         }
     };
-    let r = named.or_else(|| TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id).map(|v| punch(v, off, end)));
+    let r = named.or_else(|| TMP_ZOMBIES.lock().find(id).map(|v| punch(v, off, end)));
     match r {
         Some(Ok((first, last))) if last > first => { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); 0 }
         Some(Err(e)) => e,

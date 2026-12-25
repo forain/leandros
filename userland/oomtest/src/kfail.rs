@@ -214,6 +214,22 @@ fn a_memfd() -> i64 {
     unsafe { close(fd); }
     r
 }
+/// A file of tmpfs that is mapped, loses its name and its descriptor, and is read through the mapping after that.
+fn a_unlinkmapped() -> i64 {
+    let fd = step!(unsafe { open(NEWF.as_ptr(), 0o102 | 0o1000, 0o600) }) as i32;
+    let mut r = rc_of(unsafe { ftruncate(fd, 8192) } as i64);
+    let mut m = std::ptr::null_mut();
+    if r >= 0 {
+        m = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 1, fd, 0) };
+        r = if m as isize == -1 { -(errno() as i64) } else { 0 };
+    }
+    unsafe { unlink(NEWF.as_ptr()); close(fd); }
+    if r < 0 { return r; }
+    // The second page has its first access only now.
+    let ok = unsafe { m.write_volatile(1); m.add(4096).write_volatile(2); m.read_volatile() == 1 && m.add(4096).read_volatile() == 2 };
+    unsafe { munmap(m, 8192); }
+    if ok { 0 } else { -1000 }
+}
 fn a_fork() -> i64 {
     let p = unsafe { fork() };
     if p == 0 { unsafe { _exit(0) } }
@@ -295,13 +311,13 @@ fn a_fanotify() -> i64 {
 }
 
 /// Cases without a list of known sites yet: they run in `kfail-locked`, with `kfail.noknown=1` and when `kfail.only` names them.
-const UNSWEPT: &[&str] = &["inotify", "fanotify"];
+const UNSWEPT: &[&str] = &["inotify", "fanotify", "unlinkmapped"];
 
 /// (name, action, runs-as-exec-leaf)
 const CASES: &[(&str, Action)] = &[
     ("open", a_open), ("creat", a_creat), ("stat", a_stat), ("getdents", a_getdents), ("xattr", a_xattr),
     ("epoll", a_epoll), ("unixmsg", a_unixmsg), ("udp", a_udp), ("tcpsock", a_tcpsock), ("pipe", a_pipe),
-    ("mmap", a_mmap), ("memfd", a_memfd), ("fork", a_fork), ("rw", a_rw), ("proc", a_proc),
+    ("mmap", a_mmap), ("memfd", a_memfd), ("unlinkmapped", a_unlinkmapped), ("fork", a_fork), ("rw", a_rw), ("proc", a_proc),
     ("inotify", a_inotify), ("fanotify", a_fanotify),
 ];
 
