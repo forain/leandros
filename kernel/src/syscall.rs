@@ -12629,7 +12629,11 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
         // This walk works on names of the caller's mount tree.
         if mns != 0 && at.map_or_else(|| fd_hidden_host(mns, &FdPlace::of(dirfd)), |a| fd_hidden_host(mns, a)).map_or(false, |h| !vfs::alias::under(&h, b"/proc")) { return Err(-2); }
         match at.map_or_else(|| fd_abs_path(dirfd), |a| a.abs()) {
-            Some(v) => resolve_ns(&v)?,
+            // (`abs` leaves out the caller's root, but for a directory outside of it: no name in there is that one's.)
+            Some(v) => match sched::current_root_arc() {
+                Some(r) if mns == 0 && r.len() > 1 && at.map_or_else(|| fd_hidden_host(mns, &FdPlace::of(dirfd)), |a| fd_hidden_host(mns, a)).is_some() => return Err(-2),
+                _ => resolve_ns(&v)?,
+            },
             None => return Err(-9), // EBADF (or not a directory we can name)
         }
     };
@@ -19398,7 +19402,7 @@ fn dots_may(base: &[u8], raw: &[u8]) -> Result<(), isize> {
 
 /// Component-wise resolution of a path with a trailing slash or a `..` after a name: every name before a `..` or
 /// the final slash must exist and be a directory (or a symlink to one, followed); the result is the canonical
-/// namespace path, which `resolve_ns` then only has to vet. Cold: the plain path never gets here.
+/// namespace path with the caller's root in it, which only [`ns_nameable`] has to see. Cold: the plain path never gets here.
 fn path_walk(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], mode: PathMode, dir: bool) -> Result<Vec<u8>, isize> {
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
@@ -19504,7 +19508,7 @@ fn resolve_at_ns_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: Option<&FdPla
     // An absolute path ignores the dirfd entirely, per POSIX.
     if dirfd == AT_FDCWD || raw.first() == Some(&b'/') {
         if raw.first() != Some(&b'/') && cwd_held().is_some() { return Err(-2); } // as below
-        return if walk { resolve_ns(&path_walk(dirfd, None, raw, mode, need_dir)?) } else {
+        return if walk { ns_nameable(path_walk(dirfd, None, raw, mode, need_dir)?) } else {
             if dots_ask(raw) { dots_may(&resolve_ns(if raw.first() == Some(&b'/') { b"/" } else { b"." })?, raw)?; }
             resolve_ns(raw)
         };
@@ -19515,12 +19519,12 @@ fn resolve_at_ns_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: Option<&FdPla
     // backing path reinterpreted as a namespace path (that can name another
     // file); callers that cannot walk it by backing path fail closed.
     if fd_hidden_host(sched::current_mntns(), at).is_some() { return Err(-2); }
-    if walk { return resolve_ns(&path_walk(dirfd, Some(at), raw, mode, need_dir)?); }
+    if walk { return ns_nameable(path_walk(dirfd, Some(at), raw, mode, need_dir)?); }
     let base = match at.abs() {
         Some(b) => b,
         None    => return resolve_ns(raw),
     };
-    dots_may(&base, raw)?;
+    if dots_ask(raw) { dots_may(&resolve_ns(&base)?, raw)?; }
     // base + '/' + relative, then normalise "." / ".." the usual way.
     let mut joined = base;
     if joined.last() != Some(&b'/') { joined.push(b'/'); }
@@ -19585,8 +19589,15 @@ fn resolve_ns(path: &[u8]) -> Result<Vec<u8>, isize> {
     }
     if out.is_empty() { out.push(b'/'); }
     if out.len() > 1 && out.last() == Some(&b'/') { out.pop(); }
+    ns_nameable_in(out, root.as_deref())
+}
+
+/// A finished namespace path (the caller's root is in it already, so not for [`resolve_ns`] again), or ENOENT for one that no
+/// program may name.
+fn ns_nameable(ns: Vec<u8>) -> Result<Vec<u8>, isize> { ns_nameable_in(ns, sched::current_root_arc().as_deref()) }
+fn ns_nameable_in(out: Vec<u8>, root: Option<&[u8]>) -> Result<Vec<u8>, isize> {
     // The void root's name is not observable from outside it.
-    if vfs::alias::under(&out, vfs::VOID_ROOT) && root.as_deref() != Some(vfs::VOID_ROOT) {
+    if vfs::alias::under(&out, vfs::VOID_ROOT) && root != Some(vfs::VOID_ROOT) {
         return Err(-2);
     }
     // nsfs has no path (Linux): `/.leandros-ns/..` is the synthetic source of a
