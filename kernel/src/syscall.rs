@@ -13444,9 +13444,47 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-/// What keeps an eject and an O_EXCL open away from the device of a mount that is being made. (In this order: the claim keeps
-/// the thread from being removed before both are given back.)
-struct BlkClaim(#[allow(dead_code)] vfs::block::Mounting, #[allow(dead_code)] drivers::blkdev::DiskClaim);
+/// The disks, whole or by a partition, that a mount is being made from ([`disk_key`]).
+static DISK_TURNS: spin::Mutex<[Option<usize>; 32]> = spin::Mutex::new([None; 32]);
+static DISK_TURN_WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+
+/// The same number for a disk and its partitions, also of a loop device.
+fn disk_key(dev_idx: usize) -> usize {
+    if let Some(n) = crate::loopdisk::number(dev_idx) { return usize::MAX - n as usize; }
+    drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or(dev_idx, |p| p as usize)
+}
+
+/// Mounts of one disk are made one after the other: the next one sees in the tables what the one before it mounted.
+struct DiskTurn(usize);
+impl DiskTurn {
+    /// Waits for the turn, or for a slot; None: the caller is being killed. The caller cannot be removed while it has it
+    /// (`DiskClaim`).
+    fn take(key: usize) -> Option<DiskTurn> {
+        let mut got = false;
+        DISK_TURN_WQ.wait_event_killable_deadline(|| {
+            if got { return true; }
+            got = crate::fstype::masked(|| {
+                let mut t = DISK_TURNS.lock();
+                if t.contains(&Some(key)) { return false; }
+                let Some(e) = t.iter_mut().find(|e| e.is_none()) else { return false };
+                *e = Some(key);
+                true
+            });
+            got
+        }, u64::MAX);
+        got.then_some(DiskTurn(key))
+    }
+}
+impl Drop for DiskTurn {
+    fn drop(&mut self) {
+        crate::fstype::masked(|| for e in DISK_TURNS.lock().iter_mut() { if *e == Some(self.0) { *e = None; } });
+        DISK_TURN_WQ.wake_all();
+    }
+}
+
+/// What keeps an eject, an O_EXCL open and other mounts of the disk away from the device of a mount that is being made. (In
+/// this order: the claim keeps the thread from being removed before all are given back.)
+struct BlkClaim(#[allow(dead_code)] vfs::block::Mounting, #[allow(dead_code)] DiskTurn, #[allow(dead_code)] drivers::blkdev::DiskClaim);
 
 /// Device, read-only, mount point, and the claim on the device: hold it until the mount is in its file system's table.
 fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, BlkClaim), isize> {
@@ -13497,13 +13535,14 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     };
 
     let Some(claim) = drivers::blkdev::claim_mount(dev_idx) else { return Err(-16) }; // EBUSY
+    let Some(turn) = DiskTurn::take(disk_key(dev_idx)) else { return Err(-4) }; // EINTR, never seen: the caller is being killed
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
     // EBUSY: the whole disk of this partition is mounted, or a partition of this disk. (The caller looks for the device itself.)
     if drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])
-        .into_iter().any(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d)) { return Err(-16); }
-    let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, claim); // EBUSY: open with O_EXCL
+        .into_iter().chain(crate::loopdisk::relatives(dev_idx)).any(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d)) { return Err(-16); }
+    let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, turn, claim); // EBUSY: open with O_EXCL
 
     if !probe(dev_idx) { return Err(-22); } // EINVAL
 
@@ -15299,14 +15338,18 @@ impl fscore::detach::Detached for FuseDetached {
     fn dev(&self) -> Option<usize> { self.0.dev }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
+        // What is written may wait for the daemon: not in the task that reaps for everybody.
+        let Some(apart) = crate::fstype::Apart::new() else {
+            fscore::detach::register(self);
+            return crate::fsdetach::retry_reap();
+        };
         // A file opened just now keeps the mount after all.
         if !self.0.shut(|| mmap_files_on_port(self.0.port)) {
             fscore::detach::register(self);
             return crate::fsdetach::kick_reap();
         }
-        // What is written may wait for the daemon: not in the task that reaps for everybody.
         let (g, mark) = (self.0, self.0.mark());
-        crate::fstype::unmount_apart(move || { g.finish(); drop(mark); }, false);
+        apart.run(move || { g.finish(); drop(mark); });
     }
 }
 
@@ -15329,7 +15372,7 @@ pub(crate) fn umount_fuse(target_str: &str, e: &vfs::MountEntry, umount_flags: u
     } else if gone.dev.is_some() {
         // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
         let mark = gone.mark();
-        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); }, true);
+        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); });
     } else { gone.finish(); }
     let r = 0;
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }

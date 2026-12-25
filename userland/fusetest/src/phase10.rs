@@ -16,7 +16,8 @@ const F10: u64 = 2; const CTL10: u64 = 4; const D10: u64 = 5;
 /// Shared with the daemons: 0 = LOOKUPs of "d/wait", 1 = FORGETs of "d" while one waited, 2 = FALLOCATEs, 3 = RENAME2s,
 /// 4 = the events of the last POLL, 5 = what the device said to wrong writes (bits, see `wrong_writes`), 6 = FORGETs of "d"
 /// while no LOOKUP waited, 7 = answers to INTERRUPT that were taken: bit 0 EAGAIN, bit 1 ENOSYS to the one that came again,
-/// bit 2 one with a body was not, 8 = how long DESTROY takes, in 100 ms, 9 = answered DESTROYs, 10 = taken ones.
+/// bit 2 one with a body was not, 8 = how long DESTROY takes, in 100 ms, 9 = answered DESTROYs, 10 = taken ones,
+/// 20 to 24 see `mounts_at_once`.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn add(i: usize) { SH.add(i).write_volatile(sh(i) + 1); }
@@ -152,6 +153,80 @@ unsafe fn free_again(src: &[u8], n: u32) -> (i32, bool) {
     last
 }
 
+/// `a` and `b`, a disk and its partition, mounted at the same moment by two processes, `rounds` times: how often exactly one of
+/// them got it and the other one EBUSY. Shared words: 20 = the round that may go, 21 and 22 = the round each is ready for, 23 and 24 =
+/// what mount(2) said (negated errno + 1000).
+unsafe fn mounts_at_once(a: &[u8], b: &[u8], rounds: u32) -> u32 {
+    let mut one = 0;
+    let mut odd = 0;
+    mkdir(M10.as_ptr(), 0o755); mkdir(M10B.as_ptr(), 0o755);
+    SH.add(20).write_volatile(0); SH.add(21).write_volatile(0); SH.add(22).write_volatile(0);
+    for round in 1..=rounds {
+        let mut pids = [0; 2];
+        for (i, (src, at)) in [(a, M10), (b, M10B)].into_iter().enumerate() {
+            pids[i] = fork();
+            if pids[i] == 0 {
+                let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+                let mut o = [0u8; 128];
+                let head = b"fd=000,rootmode=40000,";
+                o[..head.len()].copy_from_slice(head);
+                o[head.len()..head.len() + ALL.len()].copy_from_slice(ALL);
+                o[3] = b'0' + (fd / 100 % 10) as u8; o[4] = b'0' + (fd / 10 % 10) as u8; o[5] = b'0' + (fd % 10) as u8;
+                SH.add(21 + i).write_volatile(round);
+                while sh(20) != round { core::hint::spin_loop(); }
+                let r = mount(src.as_ptr(), at.as_ptr(), b"fuseblk\0".as_ptr(), 0, o.as_ptr());
+                SH.add(23 + i).write_volatile((1000 + if r == 0 { 0 } else { -get_errno() }) as u32);
+                exit(0); // and with it the connection: the umount waits for nobody
+            }
+        }
+        if pids[0] < 0 || pids[1] < 0 { for p in pids { if p > 0 { kill_child(p); } } break; }
+        SH.add(23).write_volatile(0); SH.add(24).write_volatile(0);
+        for _ in 0..1000 { if sh(21) == round && sh(22) == round { break; } usleep(1000); }
+        SH.add(20).write_volatile(round);
+        for p in pids { let mut st = 0i32; wait4(p, &mut st, 0, core::ptr::null_mut()); }
+        let got = [sh(23) as i32 - 1000, sh(24) as i32 - 1000];
+        if got[0] == 0 { umount10(M10); }
+        if got[1] == 0 { umount10(M10B); }
+        if got == [0, -16] || got == [-16, 0] { one += 1; } else if odd == 0 {
+            odd = round;
+            say(b"  round "); num(round as i64); say(b": "); num(got[0] as i64); say(b" "); num(got[1] as i64); say(b"\n");
+        }
+    }
+    one
+}
+
+/// A partition of a loop device is the same bytes as the whole one, as with any disk.
+unsafe fn loop_disk_or_partition(whole: &[u8]) {
+    let mut part = [0u8; 40];
+    let n = whole.iter().position(|&c| c == 0).unwrap_or(0);
+    part[..n].copy_from_slice(&whole[..n]);
+    part[n] = b'p'; part[n + 1] = b'1';
+    // BLKPG_ADD_PARTITION: start, length, number, two names
+    let mut pa = [0u64; 19];
+    pa[0] = 65536; pa[1] = 524288; pa[2] = 1;
+    let arg = [1u64, 152, pa.as_ptr() as u64]; // op and flags, datalen, data
+    let fd = open(whole.as_ptr(), O_RDWR, 0);
+    let added = fd >= 0 && ioctl(fd, 0x1269, arg.as_ptr() as usize) == 0;
+    if fd >= 0 { close(fd); }
+    if !added { say(b"  BLKPG: errno "); num(get_errno() as i64); say(b"\n"); }
+    let mut got = [0; 4];
+    for (i, (x, y)) in [(whole, &part[..]), (&part[..], whole)].into_iter().enumerate() {
+        let (dp, r) = mount10(M10, b'W', ALL, b"fuseblk\0", x);
+        let (dq, r2) = mount10(M10B, b'X', ALL, b"fuseblk\0", y);
+        if r2 == 0 { umount10(M10B); }
+        if dq > 0 { kill_child(dq); }
+        if r == 0 { umount10(M10); }
+        if dp > 0 { kill_child(dp); }
+        got[2 * i] = r; got[2 * i + 1] = r2;
+    }
+    say(b"  whole="); num(got[0] as i64); say(b" partition then="); num(got[1] as i64);
+    say(b" partition="); num(got[2] as i64); say(b" whole then="); num(got[3] as i64); say(b"\n");
+    verdict(b"fuse10_loop_disk_or_partition", added && got == [0, -16, 0, -16]);
+    let one = if added { mounts_at_once(whole, &part, 60) } else { 0 };
+    say(b"  one of two="); num(one as i64); say(b" of 60\n");
+    verdict(b"fuse10_loop_mounts_at_once", one == 60);
+}
+
 /// What a `fuseblk` mount holds, and for how long.
 unsafe fn fuseblk_device() {
     const VDA: &[u8] = b"/dev/vda\0";
@@ -214,6 +289,9 @@ unsafe fn fuseblk_device() {
         if dp > 0 { kill_child(dp); }
         say(b"  partition="); num(part as i64); say(b" whole disk="); num(whole as i64); say(b"\n");
         verdict(b"fuse10_fuseblk_disk_or_partition", r == 0 && part == -16 && r1 == 0 && whole == -16);
+        let one = mounts_at_once(VDA, b"/dev/vda1\0", 60);
+        say(b"  one of two="); num(one as i64); say(b" of 60\n");
+        verdict(b"fuse10_fuseblk_mounts_at_once", one == 60);
     }
 
     // a loop device and its file are let go when the lazily unmounted file system is through
@@ -249,6 +327,11 @@ unsafe fn fuseblk_device() {
             say(b"  loop mount="); num(r as i64); say(b" status later="); num(errno as i64); say(b"\n");
             verdict(b"fuse10_loop_released_after_lazy_umount", sized && r == 0 && um == 0 && answered && errno == 6);
         }
+    }
+
+    match attach(IMG.as_ptr(), &LoopOpts { wanted: true, ..LoopOpts::default() }, false) {
+        Err(e) => { say(b"  loop device: errno "); num(e as i64); say(b"\n"); verdict(b"fuse10_loop_disk_or_partition", false); }
+        Ok(a) => loop_disk_or_partition(&a.dev),
     }
 
     // a device that can only be read: EROFS, also for a remount
