@@ -11880,7 +11880,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>, first: bool) -> Resul
         let pg = mnt::ns0_prop(&r.0);
         let mut m = mnt::Mnt { id: base + i as u32, made: r.6, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
             sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1)).or_else(|| mqueue::inst_of(&r.1)).or_else(|| mnt::ns0::overlay_inst_of(&r.1))
-                .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, fstype: r.2,
+                .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, over_root: false, fstype: r.2,
             device: boxed(&r.3)?, opts: Default::default(), pin: None, vgen: 0 };
         if pid == 0 && i != 0 { m.parent = base; m.mp = boxed(&r.0)?; }
         out.push(m);
