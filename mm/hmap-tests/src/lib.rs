@@ -4,6 +4,10 @@
 extern crate self as mm; // the name exepath.rs knows it by
 #[path = "../../src/hmap.rs"]
 pub mod hmap;
+#[path = "../../src/spare.rs"]
+pub mod spare;
+#[path = "../../src/pagevec.rs"]
+pub mod pagevec;
 #[path = "../../../sched/src/exepath.rs"]
 pub mod exepath;
 #[path = "../../src/kfail.rs"]
@@ -21,6 +25,10 @@ pub mod buddy {
     pub fn reserve_pages() -> usize { 0 }
     pub fn try_alloc(_order: usize) -> Option<usize> { None }
     pub fn free(_p: usize, _order: usize) {}
+}
+pub mod failinj {
+    pub const PAGEVEC: usize = 0;
+    pub fn fail(_site: usize) -> bool { false }
 }
 pub fn phys_to_virt(p: usize) -> usize { p }
 pub mod slab {
@@ -60,13 +68,31 @@ mod tests {
     use std::cell::Cell;
 
     struct Counting;
-    thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
+    thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; static REFUSE: Cell<bool> = const { Cell::new(false) }; }
     unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 { let _ = ALLOCS.try_with(|n| n.set(n.get() + 1)); System.alloc(l) }
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 { let _ = ALLOCS.try_with(|n| n.set(n.get() + 1)); if REFUSE.try_with(Cell::get) == Ok(true) { return std::ptr::null_mut(); } System.alloc(l) }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) { System.dealloc(p, l) }
     }
     #[global_allocator]
     static A: Counting = Counting;
+
+    /// A list that finds no memory under the lock grows with the block that was made for it afterwards.
+    #[test]
+    fn a_refused_list_grows_at_the_second_try() {
+        use crate::spare::{grow, refill};
+        let under_lock = |v: &mut Vec<usize>, n| { REFUSE.set(true); let r = grow(v, n); REFUSE.set(false); r };
+        let mut v = vec![1usize, 2];
+        assert!(!under_lock(&mut v, 64) && v == [1, 2]);
+        refill();
+        assert!(!under_lock(&mut v, 32)); // another size
+        assert!(under_lock(&mut v, 64) && v == [1, 2] && v.capacity() == 64);
+        assert!(!under_lock(&mut Vec::new(), 64)); // it was the only one
+        refill();
+        assert!(under_lock(&mut Vec::new(), 32) && under_lock(&mut Vec::new(), 64));
+        // More than the stock holds: the oldest go, and nothing fails.
+        for n in 1..40 { let mut l = Vec::new(); assert!(!under_lock(&mut l, n)); refill(); assert!(under_lock(&mut l, n)); }
+        for n in 1..40 { under_lock(&mut Vec::new(), n); if n % 4 == 0 { refill(); } }
+    }
 
     /// Everything that is done under the lock allocates nothing, however many entries there are. (A `BTreeMap` does.)
     #[test]

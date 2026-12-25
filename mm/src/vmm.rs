@@ -5348,7 +5348,7 @@ impl VmaRegion {
         if !self.written_applies(idx) { return true; }
         let need = idx / 64 + 1;
         if self.written.len() >= need { return true; }
-        if crate::failinj::fail(crate::failinj::WRITTEN) || self.written.try_reserve(need - self.written.len()).is_err() { return false; }
+        if crate::failinj::fail(crate::failinj::WRITTEN) || (self.written.try_reserve(need - self.written.len()).is_err() && !crate::spare::grow(&mut self.written, need)) { return false; }
         self.written.resize(need, 0);
         true
     }

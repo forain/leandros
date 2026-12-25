@@ -9293,6 +9293,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             if over != 0 {
                 if oom::on_memcg_oom(over as u16, (over >> 16) as usize) { return true; }
             } else if !mm::buddy::below_reserve(64) {
+                mm::spare::refill();
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }

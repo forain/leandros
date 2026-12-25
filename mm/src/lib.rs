@@ -25,6 +25,7 @@ pub mod pagecache;
 pub mod pageref;
 pub mod shmem;
 pub mod pagevec;
+pub mod spare;
 pub mod failinj;
 pub mod kfail;
 pub mod memcg;

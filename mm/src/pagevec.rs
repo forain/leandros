@@ -77,7 +77,7 @@ fn place(ci: usize) -> (usize, usize, usize) {
 
 /// `n` empty lists in `v`, which is empty itself. False: no memory, `v` stays empty.
 fn fill<T>(v: &mut Vec<Vec<T>>, n: usize) -> bool {
-    if crate::failinj::fail(crate::failinj::PAGEVEC) || v.try_reserve_exact(n).is_err() { return false; }
+    if crate::failinj::fail(crate::failinj::PAGEVEC) || !crate::spare::grow(v, n) { return false; }
     v.resize_with(n, Vec::new);
     true
 }
@@ -114,7 +114,7 @@ impl PageVec {
         if ci < FLAT { return true; } // `try_resize` did it
         let (n, g, _) = place(ci);
         if self.more.len() <= n {
-            if crate::failinj::fail(crate::failinj::PAGEVEC) || self.more.try_reserve_exact(n + 1 - self.more.len()).is_err() { return false; }
+            if crate::failinj::fail(crate::failinj::PAGEVEC) || !crate::spare::grow(&mut self.more, n + 1) { return false; }
             self.more.resize_with(n + 1, Vec::new);
         }
         let node = &mut self.more[n];
@@ -137,7 +137,7 @@ impl PageVec {
         let had = c.capacity();
         if had < need {
             let want = need.next_power_of_two().min(CHUNK);
-            if crate::failinj::fail(crate::failinj::PAGEVEC) || c.try_reserve_exact(want - c.len()).is_err() { return false; }
+            if crate::failinj::fail(crate::failinj::PAGEVEC) || !crate::spare::grow(c, want) { return false; }
         }
         c.resize(need, 0);
         let got = c.capacity() - had;
@@ -308,7 +308,7 @@ impl PageVec {
         if n > self.len {
             let want = n.div_ceil(CHUNK).min(FLAT);
             if want > self.head.len()
-                && (crate::failinj::fail(crate::failinj::PAGEVEC) || self.head.try_reserve_exact(want - self.head.len()).is_err()) { return false; }
+                && (crate::failinj::fail(crate::failinj::PAGEVEC) || !crate::spare::grow(&mut self.head, want)) { return false; }
         }
         self.resize(n, 0);
         true
