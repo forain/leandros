@@ -654,7 +654,7 @@ def nichop(peer, sh, scale):
     r6 = [x.split() for x in sh("cat /proc/net/ipv6_route", 30)[1].splitlines()]
     d6 = sorted((int(x[5], 16), i, x[9]) for i, x in enumerate(r6) if len(x) == 10 and x[0] == "0" * 32 and x[1] == "00" and x[9] != "lo")
     check("eth0 is preferred", d4 and d6 and d4[0][2] == d6[0][2] == "eth0" and {x[2] for x in d4} == {x[2] for x in d6} == {"eth0", "eth1"}, f"v4 {d4} v6 {d6}")
-    sh("/bin/brtest nichop_serve > /tmp/nichop.log 2>&1 &", 30)
+    sh("(/bin/brtest nichop_serve > /tmp/nichop.log 2>&1 &)", 30)  # sh puts a `;` behind the command
     log = [""]
 
     def served():

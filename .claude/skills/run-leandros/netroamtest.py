@@ -17,9 +17,11 @@ The simulated Wi-Fi gets two data paths (LEANDROS_NIC2=wifisim on SLIRP
 
 sshd listens on 0.0.0.0:22 from boot; a UDP echo server
 (`netcheck --udp-echo 7777`) is started before any churn. Host forwards:
-eth0 ssh (driver), path 1 ssh + udp, path 2 ssh + udp. When a UDP echo is
-missing, the test prints the last frames of that path (QEMU's packet dump),
-the server's log and whether the path's first UDP client still gets an answer.
+eth0 ssh (driver), path 1 ssh + udp, path 2 ssh + udp. QEMU's user network on
+macOS forwards only the first client of a UDP port, so a further client whose
+datagrams never reached the guest's card (QEMU's packet dump) is no failure
+while the first still gets its echo. When an echo is missing otherwise, the test
+prints the last frames of that path and the server's log.
 
 Steps (`netroam_<step>: PASS|FAIL detail`):
   legacy_auto   the legacy NetA autoconnects with priority 0
@@ -269,16 +271,31 @@ def main(argv):
         return wait_addr(prefix, secs) if prefix else (rc, out)
 
     first = {}      # UDP port of a path -> its first client, kept open
+    n_new = [0]     # further clients so far, for a payload of their own
 
     def udp_check(uport, tag):
+        """A UDP echo over the path. QEMU's user network on macOS forwards only the first client of a
+        UDP port: when nothing of a further client has reached the guest's card, the first one decides."""
         if uport not in first:
             first[uport] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             return udp_echo(uport, 10 * scale, s=first[uport])
-        if udp_echo(uport, 10 * scale):
+        n_new[0] += 1
+        payload = b"netroam-new-%d." % n_new[0]
+        if udp_echo(uport, 10 * scale, payload=payload):
             return True
-        old = udp_echo(uport, 3 * scale, payload=b"netroam-first", s=first[uport])
-        print(f"netroamtest: {tag}: no UDP echo for a new client; the path's first client gets {'one' if old else 'none'}", flush=True)
-        for ln in last_frames(os.path.join(tmp, "net1.pcap" if uport == u1 else "net2.pcap")):
+        dump = os.path.join(tmp, "net1.pcap" if uport == u1 else "net2.pcap")
+        try:
+            with open(dump, "rb") as f:
+                arrived = payload in f.read()
+        except OSError:
+            arrived = True
+        old = udp_echo(uport, 10 * scale, payload=b"netroam-first", s=first[uport])
+        if old and not arrived:
+            print(f"netroamtest: {tag}: the host forwarded nothing of a further UDP client; the path's first client gets its echo", flush=True)
+            return True
+        print(f"netroamtest: {tag}: no UDP echo for a further client, whose datagrams {'reached' if arrived else 'did not reach'} "
+              f"the guest's card; the path's first client gets {'one' if old else 'none'}", flush=True)
+        for ln in last_frames(dump):
             print(f"netroamtest:   {ln}", flush=True)
         _, out = sh("tail -n 5 /tmp/udpecho.log; cat /proc/net/udp", 30)
         print("netroamtest:   server: " + out.strip().replace("\n", "\nnetroamtest:   "), flush=True)
@@ -335,7 +352,7 @@ def main(argv):
             verdict("a_listen", ok, d)
             if udp:
                 got = [udp_check(u1, f"client {n + 2}") for n in range(3)]
-                verdict("udp_again", all(got), f"{sum(got)} of 3 further clients got their echo")
+                verdict("udp_again", all(got), f"{sum(got)} of 3 checks with a further client passed")
             iw_bad = iw_shows("NetA")
             sh("netctl save NetB netb-pass-123", 60)
             b = connect("NetB", "10.0.4.", 60)
