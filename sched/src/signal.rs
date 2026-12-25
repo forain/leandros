@@ -860,6 +860,7 @@ fn deliver_round(frame_ptr: usize, restart: &mut Option<(u64, u64)>) -> bool {
                 // one-shot SA_RESETHAND. `old_mask`, sampled before any of
                 // this, is what goes into the frame's `uc_sigmask` and what
                 // `rt_sigreturn` puts back.
+                let more;
                 {
                     let mut rq = super::RUN_QUEUE.lock();
                     let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(0);
@@ -879,6 +880,7 @@ fn deliver_round(frame_ptr: usize, restart: &mut Option<(u64, u64)>) -> bool {
                             }
                         }
                     }
+                    more = sig_work_locked(&rq, pid);
                 }
 
                 // aarch64: always return through the kernel-provided
@@ -928,8 +930,9 @@ fn deliver_round(frame_ptr: usize, restart: &mut Option<(u64, u64)>) -> bool {
                     continue;
                 }
 
-                // One signal delivered; re-check for more on the next syscall return.
-                return false;
+                // Another signal that this handler's mask leaves open: its frame goes on top, so that its handler runs first
+                // (Linux takes all that are due before it returns). One that comes from here on interrupts the handler.
+                return more;
             }
         }
     }
