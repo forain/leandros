@@ -166,7 +166,9 @@ pub fn plan(prog: &str, args: &[String], is_dir: &dyn Fn(&str) -> bool) -> Plan 
                 's' => flags.push("--no-messages".into()),
                 'y' => flags.push("-i".into()),
                 'U' | 'u' => {}
-                'i' | 'v' | 'c' | 'l' | 'n' | 'h' | 'H' | 'q' | 'w' | 'x' | 'o' | 'a' => {
+                // rg's -h is its help
+                'h' => flags.push("--no-filename".into()),
+                'i' | 'v' | 'c' | 'l' | 'n' | 'H' | 'q' | 'w' | 'x' | 'o' | 'a' => {
                     flags.push(format!("-{f}"));
                 }
                 'L' => flags.push("--files-without-match".into()),
@@ -278,6 +280,12 @@ mod tests {
     fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
     fn nodir(_: &str) -> bool { false }
     fn tail(p: &Plan) -> Vec<String> { p.rg_args[6..].to_vec() }
+
+    #[test]
+    fn no_file_names() {
+        let p = plan("grep", &s(&["-hE", "a", "f", "g"]), &nodir);
+        assert_eq!(tail(&p), s(&["--no-filename", "-e", "a", "f", "g"]));
+    }
 
     #[test]
     fn bre_operators() {
