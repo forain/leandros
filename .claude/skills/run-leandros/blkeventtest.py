@@ -64,6 +64,17 @@ def main():
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print("FAIL blkevent: boot or login")
             return 1
+        # udevd looks at the devices of the boot (`udevadm trigger`) on its own time, which can be after the login. A stick plugged in
+        # before that gets an `add` of this look too, with the SYNTH_UUID of an event written into `uevent`.
+        end = time.time() + 120
+        while True:
+            o = sh("ls /run/udev/ready.$(cat /proc/sys/kernel/random/boot_id) && echo REA''DY")
+            if "READY" in o or time.time() > end:
+                break
+            time.sleep(1)
+        check("udevd has looked at the devices of the boot", "READY" in o, o[-300:])
+        if fails:
+            return 1
         sh("rm -f /tmp/uev.log; (uevtest log 600 >/tmp/uev.log 2>&1 &); sleep 1; cat /tmp/uev.log")
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": "st", "file": {"driver": "file", "filename": img}}), timeout=60)
         d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": "st", "id": "stick"}), timeout=60)
