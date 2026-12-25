@@ -17379,11 +17379,18 @@ fn own_proc_dir(kp: &KPath) -> Vec<u8> {
     v
 }
 
+/// Does `ns` lead through a /proc link to a directory (`/proc/<pid>/cwd`, `root` or `fd/<n>`)?
+fn through_magic(ns: &[u8]) -> bool {
+    let named = |l: &[u8]| l.ends_with(b"/cwd") || l.ends_with(b"/root") || l.last().is_some_and(u8::is_ascii_digit);
+    ns.iter().enumerate().any(|(i, &c)| c == b'/' && named(&ns[..i]) && is_magic_link(&ns[..i]))
+}
+
 /// The path without symbolic links of the directory that the user's path names and `kp` leads to: what getcwd shows, and what `..`
 /// goes up from. None: it is that of `kp`, or cannot be told, or the names lead somewhere else by now.
 fn linkless(path_ptr: usize, kp: &KPath) -> Option<Vec<u8>> {
     let ns = resolve_scoped(AT_FDCWD, None, &copy_user_path(path_ptr).ok()?, 0, true).ok()?;
-    if ns == kp.ns_bytes() { return None; }
+    // (The walk keeps a /proc link to a directory in the name; `kp` has the name of that directory.)
+    if ns == kp.ns_bytes() || through_magic(&ns) { return None; }
     let there = KPath::from_ns(ns.clone()).and_then(|k| stat_id(&k)).ok()?;
     (stat_id(kp) == Ok(there)).then_some(ns)
 }
