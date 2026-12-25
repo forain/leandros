@@ -25115,8 +25115,7 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
 /// access mode or an O_APPEND destination, EISDIR, EINVAL for non-regular files and for an
 /// overlapping range inside one file, EOVERFLOW/EFBIG on offset arithmetic, EPERM on an immutable
 /// destination); cross-mount copies are allowed (Linux >= 5.19). The chain is same-fs remap, then
-/// the filesystem's own copy, then this generic positional read/write copy. No filesystem
-/// implements remap or its own copy yet (`cfr_plan` picks `Generic`), so every copy lands here.
+/// the filesystem's own copy (both in `vfs::copy_range_fs`), then this generic positional read/write copy.
 /// A NULL offset pointer uses and advances the descriptor's own position; a non-NULL one is read
 /// and advanced and leaves the position alone. Like Linux, no lock is held over the position for
 /// the whole copy: two copies from one shared description may copy the same bytes.
@@ -25162,9 +25161,10 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
             Err(e) => return e,
         }
     };
-    // Two files of one FUSE mount: the daemon copies; ENOSYS (EOPNOTSUPP here) = the read/write loop below.
+    // Two files of one FUSE mount: the daemon copies. Of one volume whose files can share blocks: the whole blocks are shared.
+    // EOPNOTSUPP (ENOSYS of the daemon) = the read/write loop below.
     if want > 0 {
-        if let Some(r) = vfs::copy_range_fs(pid, &fin, off_in as u64, &fout, off_out as u64, want) {
+        if let Some(r) = vfs::copy_range_fs(pid, &fin, off_in as u64, fd_out, &fout, off_out as u64, want) {
             if r != -95 {
                 if r > 0 {
                     if off_in_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_in_ptr, off_in + r); }

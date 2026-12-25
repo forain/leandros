@@ -156,6 +156,9 @@ impl Serve {
     pub fn kill_priv_at_w(&self, ino: u64, c: &xattr::Cred, cx: &Cx, now_ns: u64, append: bool, pos: u64) -> R<()> {
         self.kill_priv_g(&ClockHost(now_ns), ino, c, cx, ModGate::Write { append, pos })
     }
+    /// Can files of this volume share blocks (FICLONE)?
+    pub fn can_remap(&self) -> bool { self.fs.remap().is_some() }
+    pub fn is_dir_file(&self, fid: u64) -> bool { self.file_info(fid).is_some_and(|f| f.1) }
     /// `FS_IMMUTABLE_FL | FS_APPEND_FL` bits (0x10 / 0x20) of the inode behind open file `fid`; 0 when unknown.
     pub fn iflags_of_file(&self, fid: u64, now_ns: u64) -> u32 {
         let Some((ino, ..)) = self.file_info(fid) else { return 0 };
@@ -377,8 +380,14 @@ impl Serve {
                 let (ino_o, dir_o, fh_o, _, fl_o) = self.file_info(a(2)).ok_or(Wr::E(EBADF))?;
                 if dir_i || dir_o { return Err(Wr::E(EISDIR)); }
                 if fl_i & 1 != 0 || !can_write(fl_o) || fl_o & 0o2000 != 0 { return Err(Wr::E(EBADF)); }
+                let clone = if a(6) == 1 { Some(self.fs.remap().ok_or(Wr::E(EOPNOTSUPP))?) } else { None };
+                // what is refused leaves the set-ID bits
+                if let Some(m) = clone { m.remap_check(Ino(ino_i), a(1), Ino(ino_o), a(3), a(4))?; }
                 self.kill_priv_g(host, ino_o, c, cx, ModGate::Write { append: false, pos: a(3) })?;
-                let r = self.fs.copy_file_range(Ino(ino_i), fh_i, a(1), Ino(ino_o), fh_o, a(3), a(4), cx);
+                let r = match clone {
+                    Some(m) => m.remap_range(Ino(ino_i), a(1), Ino(ino_o), a(3), a(4), crate::types::RemapFlags(crate::types::RemapFlags::CLONE)),
+                    None => self.fs.copy_file_range(Ino(ino_i), fh_i, a(1), Ino(ino_o), fh_o, a(3), a(4), cx),
+                };
                 self.drop_inode(ino_o);
                 Ok(r? as i64)
             })(),

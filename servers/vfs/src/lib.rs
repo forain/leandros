@@ -3998,18 +3998,63 @@ fn fuse_port_slow(port: u32) -> bool {
     MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk" || e.fstype.starts_with("fuseblk.")))
 }
 
-/// `copy_file_range(2)` between two files of one FUSE mount: the daemon copies (FUSE_COPY_FILE_RANGE). `None`: not applicable
-/// (not both on one FUSE mount); `Some(-EOPNOTSUPP)`: the daemon has no such request, the caller uses its read/write loop.
-pub fn copy_range_fs(pid: u32, a: &FileRef, off_in: u64, b: &FileRef, off_out: u64, len: u64) -> Option<i64> {
-    let pid = sched::tgid_of(pid);
+/// `copy_file_range(2)` between two files of one mount that does it itself: a FUSE daemon copies (FUSE_COPY_FILE_RANGE), a volume
+/// whose files can share blocks clones the whole blocks. `None`: not applicable (not both on one such mount); `Some(-EOPNOTSUPP)`:
+/// nothing was done, the caller uses its read/write loop. `fd_out`: the number of `b`, for inotify.
+pub fn copy_range_fs(pid: u32, a: &FileRef, off_in: u64, fd_out: usize, b: &FileRef, off_out: u64, len: u64) -> Option<i64> {
     let (Some((p1, f1)), Some((p2, f2))) = (a.mounted(), b.mounted()) else { return None };
-    if p1 != p2 || !fuse_port(p1) { return None; }
+    if p1 != p2 { return None; }
+    if fuse_port(p1) { return Some(copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, false)); }
+    if !can_clone(p1) { return None; }
+    // `len` lies inside the source: 0 would look like its end
+    Some(match copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, false) { 0 => -95, r => clone_done(pid, p1, fd_out, b, r) })
+}
+/// Is `port` a volume whose files can share blocks?
+fn can_clone(port: u32) -> bool { fscore::serve::get(port).is_some_and(|s| s.can_remap()) }
+/// After a clone of `r` bytes to `b`: what a write does, IN_MODIFY and the flush for O_SYNC and O_DSYNC.
+fn clone_done(pid: u32, port: u32, fd: usize, b: &FileRef, r: i64) -> i64 {
+    let (true, Some(e), Some((_, id))) = (r > 0, b.e, b.mounted()) else { return r };
+    if inotify::files_watched() { inotify_fd_event(pid, fd, inotify::IN_MODIFY, Some(b)); }
+    let kind = if e.flags & 0o4010000 == 0o4010000 { FSYNC_KIND_FILE } else if e.flags & 0o10000 != 0 { FSYNC_KIND_DATA } else { return r };
+    let mut m = Message::empty();
+    m.tag = VFS_FSYNC;
+    m.data[0..8].copy_from_slice(&(id as u64).to_le_bytes());
+    m.data[8..16].copy_from_slice(&kind.to_le_bytes());
+    match reply_val(&call_port(port, m)) { e if e < 0 => e, _ => r }
+}
+/// `VFS_COPY_RANGE`; `clone`: all of it as shared blocks, or an error.
+fn copy_range_msg(pid: u32, p1: u32, f1: u32, off_in: u64, f2: u32, off_out: u64, len: u64, clone: bool) -> i64 {
+    let pid = sched::tgid_of(pid);
     let mut m = Message::empty();
     m.tag = VFS_COPY_RANGE;
     for (i, v) in [f1 as u64, off_in, f2 as u64, off_out, len].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
     m.data[40..48].copy_from_slice(&(pid as u64).to_le_bytes());
+    m.data[48..56].copy_from_slice(&(clone as u64).to_le_bytes());
     let r = call_port(p1, m);
-    Some(i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8])))
+    i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]))
+}
+
+/// FICLONE and FICLONERANGE: `r` is (source, its offset, length or 0 for the rest, offset in the destination). `None`: not both on
+/// one volume whose files can share blocks. The checks are in the order of Linux, those of the ranges are with the file system.
+fn clone_range(pid: u32, src: &FileRef, fd: usize, dst: &FileRef, [so, len, doff]: [u64; 3]) -> Option<i64> {
+    let (Some((p1, f1)), Some((p2, f2))) = (src.mounted(), dst.mounted()) else { return None };
+    if p1 != p2 || !can_clone(p1) { return None; }
+    let (Some(s), Some(d)) = (copy_facts_on(src), copy_facts_on(dst)) else { return Some(-9) };
+    if fscore::serve::get(p1).is_some_and(|v| v.is_dir_file(f1 as u64) || v.is_dir_file(f2 as u64)) { return Some(-21); }
+    if !s.readable || !d.writable || d.append { return Some(-9); }
+    if d.iflags & 0x30 != 0 { return Some(-1); }
+    let ends = |o: u64| o.checked_add(len).is_some_and(|e| e <= i64::MAX as u64);
+    if !ends(so) || !ends(doff) { return Some(-22); }
+    // past RLIMIT_FSIZE nothing is cloned: a clone is never shortened
+    let n = if len == 0 { s.size.saturating_sub(so) } else { len };
+    if n > 0 {
+        match sched::fsize_check(pid, sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE), doff, n as usize) {
+            Ok(m) if m as u64 == n => {}
+            Ok(_) => return Some(-27),
+            Err(e) => return Some(e as i64),
+        }
+    }
+    Some(clone_done(pid, p1, fd, dst, copy_range_msg(pid, p1, f1, so, f2, doff, len, true)))
 }
 
 /// True when the mount served on `port` is a filesystem that honours O_DIRECT (f2fs, xfs).
@@ -19412,8 +19457,19 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Optio
             _ => None,
         };
     }
-    // Reflink family: no filesystem here implements remap_file_range yet, so the verdict is the
-    // pure dispatch of `fscore::range::clone_dispatch` (EXDEV across superblocks, else EOPNOTSUPP).
+    // Reflink family. Two files of a volume that can share blocks: `clone_range`. For the rest the verdict is the pure
+    // dispatch of `fscore::range::clone_dispatch` (EXDEV across superblocks, else EOPNOTSUPP); FIDEDUPERANGE has nobody yet.
+    if matches!(cmd, FICLONE | FICLONERANGE) {
+        let [sfd, r @ ..] = if cmd == FICLONE { [arg as i32 as i64 as u64, 0, 0, 0] } else {
+            match sched::uaccess::read_user::<[u64; 4]>(arg) { Some(v) => v, None => return Some(err_reply(-14)) }
+        };
+        // both files are held until the end of the clone
+        let src = if sfd as i64 >= 0 { fd_ref(pid, sfd as usize) } else { FileRef::none() };
+        let own = if h.is_some() { FileRef::none() } else { fd_ref(pid, fd) };
+        if let Some(r) = clone_range(pid, &src, fd, h.unwrap_or(&own), r) {
+            return Some(if r < 0 { err_reply(r as i32) } else { ok_reply() });
+        }
+    }
     let me = copy_facts(pid, fd)?;
     let src_fd: i64 = match cmd {
         FICLONE => arg as i64,

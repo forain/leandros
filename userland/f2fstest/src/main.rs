@@ -17,6 +17,7 @@ mod crash;
 mod full;
 mod fsbench;
 mod lxbench;
+mod clone;
 mod cmpto;
 mod fsx;
 mod fsyncsub;
@@ -120,6 +121,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 } else { d };
                 return fsx::fsx(dir, num(3, 10000).max(1), num(4, 0x9E3779B97F4A7C15));
             }
+            b"clone" => return clone::clone(dir),
             b"cmpto" if argc >= 5 => {
                 let len = arg(argv, 4).iter().filter(|c| c.is_ascii_digit()).fold(0u64, |a, &c| a * 10 + (c - b'0') as u64);
                 return cmpto::cmpto(*argv.add(2), *argv.add(3), len);
