@@ -183,6 +183,11 @@ through `install_cached`. Not yet measured. To decide about the default (quiet h
 cmdline changed between the two sides:
 
 * rows `mmap_fault_cached`, `mmap_sparse`, `mmap_sparse1m`, `exec_small` on root, f2fs, xfs and tmpfs;
-* cells `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, `mm.farun=1 mm.faadapt=1`;
+* rows `memfd_map`, `memfd_rfault`, `memfd_fault`, `memfd_shm` of `/bin/memfdbench`;
+* cells `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, `mm.farun=1 mm.faadapt=1`; the memfd rows also with `memfd.memfs=1`;
+* on x86_64 under KVM and on a Pi 5 (Cortex-A76), where one barrier for a run instead of one a page counts most;
+* the file rows, once for each cell, with `FSROWS` naming the rows (`scripts/perfab/perfab.sh` is quiet by itself, and runs on a
+  Pi 5 too): `PERFAB_L_CMDLINE="mm.farun=1" FSROWS="mmap_cached mmap_sparse mmap_sparse1m exec" scripts/perfab/perfab.sh --no-a --groups fs --reps 5 all`;
+* the memfd rows: boot the image with the words of the cell and run `/bin/memfdbench`, five boots of each cell in turn;
 * flip `mm.farun` if the fault rows gain and nothing loses more than 2 %; flip `mm.faadapt` only if `mmap_sparse1m`
   (time and `rss_pages_per_touch`) also stays level.
