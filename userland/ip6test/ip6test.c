@@ -1741,6 +1741,39 @@ static void test_ra_two_pios(void) {
     if (nl >= 0) close(nl);
 }
 
+/* An RA from another router of the network (not the one slirp plays), with this preference and lifetime. */
+static const unsigned char ROUTER_B[16] = { 0xfe, 0x80, [13] = 0xbb, [15] = 0x0b };
+static int inject_ra_b(unsigned char pref, unsigned life) {
+    unsigned char ra[16] = { 134, 0, 0, 0, 64, pref, life >> 8, life };
+    return nic_send6(ROUTER_B, ALLNODES, 58, 255, ra, sizeof ra, 1);
+}
+/* Is router B in the route table, and is `first` the default route in use (the first of the table)? */
+static int routers_wait(int b_listed, const unsigned char *first) {
+    for (int i = 0; i < 50; i++) {
+        unsigned char now[16]; char hb[40], l[256]; int seen = 0;
+        hex16(ROUTER_B, hb);
+        FILE *f = fopen("/proc/net/ipv6_route", "r");
+        while (f && fgets(l, sizeof l, f)) if (strstr(l, hb)) seen = 1;
+        if (f) fclose(f);
+        if (seen == b_listed && find_router(now) && !memcmp(now, first, 16)) return 1;
+        usleep(100000);
+    }
+    return 0;
+}
+/* Two routers (RFC 4861 6.3.4, RFC 4191): each speaks for itself, the higher preference is used. */
+static void test_ra_two_routers(void) {
+    unsigned char a[16];
+    if (!find_router(a)) { CHECK("ra_two_routers: a router to begin with", 0); return; }
+    int r = inject_ra_b(0x18, 600);
+    CHECK("ra_two_routers: one of low preference does not replace the router in use", r == 0 && routers_wait(1, a));
+    r = inject_ra_b(0x18, 0);
+    CHECK("ra_two_routers: the end of one leaves the other", r == 0 && routers_wait(0, a));
+    r = inject_ra_b(0x08, 600);
+    CHECK("ra_two_routers: one of high preference is used", r == 0 && routers_wait(1, ROUTER_B));
+    r = inject_ra_b(0x08, 0);
+    CHECK("ra_two_routers: and the first again when it ends", r == 0 && routers_wait(0, a));
+}
+
 /* A Reply with two IA_NA addresses binds both (each /128, in if_inet6, rtnetlink and the dhcp6 detail
  * line); the one with the short valid lifetime ends alone, with its own RTM_DELADDR. */
 static int d6_addrs_line_has(const char *h1, const char *h2) {
@@ -2054,6 +2087,7 @@ int main(int argc, char **argv) {
     test_dhcp6_renew();
     test_dhcp6_rapid();
     test_ra_two_pios();
+    test_ra_two_routers();
     test_dhcp6_two_addrs();
     test_dhcp6_duid();
     test_vif_ns_if_inet6();

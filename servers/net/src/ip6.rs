@@ -20,6 +20,7 @@ use spin::Mutex;
 use drivers::netdev::{self, MAX_NETIF};
 use crate::iface::{self, Sid, FIRST_DYN};
 use crate::raopt::{parse_dnssl, parse_rdnss, ra_mtu_ok};
+use crate::rtrlist::{self, Routers};
 
 /// The link-local address installed on each netif's stack.
 static LL: Mutex<[Option<[u8; 16]>; MAX_NETIF]> = Mutex::new([None; MAX_NETIF]);
@@ -333,12 +334,13 @@ struct Slaac {
     addrs: [Option<([u8; 16], u64)>; SLAAC_MAX],
     /// On-link prefixes learned (with L flag): prefix, length, expiry; each expires on its own.
     pfx: [Option<([u8; 16], u8, u64)>; PFX_MAX],
-    /// Default router (its link-local address) and when its lifetime ends.
-    router: Option<([u8; 16], u64)>,
+    /// The default routers heard, and the one in use (its link-local address).
+    routers: Routers,
+    router: Option<[u8; 16]>,
     rs_sent: u8,
     next_rs: u64,
 }
-impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: [None; PFX_MAX], router: None, rs_sent: 0, next_rs: 0 }; }
+impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: [None; PFX_MAX], routers: Routers::NONE, router: None, rs_sent: 0, next_rs: 0 }; }
 /// Netifs that received a router advertisement (IF_RA_RCVD).
 /// The MTU a router advertised (RA option 5) per netif, 0 = none. Linux ndisc_router_discovery:
 /// ignored below IPV6_MIN_MTU (1280) or above the device MTU (1500 here), else it becomes the
@@ -512,7 +514,7 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
     let iid: [u8; 8] = match LL.lock()[id] { Some(l) => l[8..16].try_into().unwrap(), None => return };
     let mut changed = false;
     let mut dns_changed = false;
-    iface::serial(&[b"[NET] ra: ", alloc::format!("id={} router lifetime {} s\r\n", id, rlife).as_bytes()]);
+    iface::serial(&[b"[NET] ra: ", alloc::format!("id={} router lifetime {} s, preference {}\r\n", id, rlife, rtrlist::pref_of(icmp[5])).as_bytes()]);
     // Options.
     let mut o = &icmp[16..];
     while o.len() >= 8 {
@@ -574,22 +576,36 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
         o = &o[l..];
     }
     if dns_changed { dns_publish(); }
-    // Router.
-    let mut t = SLAAC.lock();
-    if rlife == 0 {
-        if t[id].router.take().is_some() { drop(t); s.interface.routes_mut().remove_default_ipv6_route(); ROUTERS.lock().retain(|e| e.0 != sid); changed = true; }
-    } else {
-        let new = t[id].router.map_or(true, |r| r.0 != src);
-        t[id].router = Some((src, now + rlife as u64 * SEC));
-        drop(t);
-        if new {
-            let _ = s.interface.routes_mut().add_default_ipv6_route(Ipv6Address(src));
-            ROUTERS.lock().retain(|e| e.0 != sid);
-            ROUTERS.lock().push((sid, src, 1024));
-            changed = true;
+    // Router: this advertisement speaks for its sender only.
+    SLAAC.lock()[id].routers.heard(rtrlist::Router { addr: src, until: now + rlife as u64 * SEC, pref: rtrlist::pref_of(icmp[5]) }, now);
+    changed |= use_router(id, s, now);
+    if changed { iface::notify(id as u8); }
+}
+
+/// Drop the routers of `id` whose lifetime is over and make the best of the others the default route. True if the routes
+/// changed (stack lock held by the caller).
+fn use_router(id: usize, s: &mut crate::NetStack, now: u64) -> bool {
+    let sid = iface::sid_of(id as u8);
+    let (cur, all) = {
+        let mut t = SLAAC.lock();
+        t[id].routers.expire(now);
+        (t[id].router, t[id].routers)
+    };
+    let new = all.pick(cur, |_| false);
+    if new != cur {
+        SLAAC.lock()[id].router = new;
+        match new {
+            Some(a) => { let _ = s.interface.routes_mut().add_default_ipv6_route(Ipv6Address(a)); }
+            None => { s.interface.routes_mut().remove_default_ipv6_route(); }
         }
     }
-    if changed { iface::notify(id as u8); }
+    // The table lists every router, the one in use first (`best` takes the first of equal ones).
+    let list = || new.into_iter().chain(all.iter().map(|r| r.addr).filter(|a| Some(*a) != new)).map(|a| (sid, a, 1024));
+    let mut t = ROUTERS.lock();
+    if t.iter().filter(|e| e.0 == sid).copied().eq(list()) { return new != cur; }
+    t.retain(|e| e.0 != sid);
+    t.extend(list());
+    true
 }
 
 fn withdraw_addr(id: usize, s: &mut crate::NetStack, a: &[u8; 16]) {
@@ -640,12 +656,7 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
     if dns_expire(id, now, false) { dns_publish(); }
     let st = SLAAC.lock()[id];
     for (a, _) in st.addrs.iter().flatten().filter(|a| a.1 <= now) { withdraw_addr(id, s, a); iface::notify(nif.id); }
-    if st.router.map_or(false, |r| r.1 <= now) {
-        SLAAC.lock()[id].router = None;
-        s.interface.routes_mut().remove_default_ipv6_route();
-        ROUTERS.lock().retain(|e| e.0 != iface::sid_of(nif.id));
-        iface::notify(nif.id);
-    }
+    if use_router(id, s, now) { iface::notify(nif.id); }
     for (i, p) in st.pfx.iter().enumerate() {
         let Some((pfx, _, e)) = *p else { continue };
         if e > now { continue; }
@@ -672,7 +683,7 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
         return None;
     }
     let mut next = ONE_SHOT;
-    for e in st.addrs.iter().flatten().map(|a| a.1).chain(st.pfx.iter().flatten().map(|p| p.2)).chain(st.router.map(|r| r.1)) { next = next.min(e); }
+    for e in st.addrs.iter().flatten().map(|a| a.1).chain(st.pfx.iter().flatten().map(|p| p.2)).chain(st.routers.iter().map(|r| r.until)) { next = next.min(e); }
     if let Some(e) = dns_next(id) { next = next.min(e); }
     if next == ONE_SHOT { None } else { Some(next.saturating_sub(now).max(1_000_000)) }
 }
