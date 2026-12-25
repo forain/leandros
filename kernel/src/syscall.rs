@@ -21440,11 +21440,16 @@ fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
 /// False: `it`, copied before the probe, is no longer the registration (removed, added anew or changed by epoll_ctl meanwhile,
 /// `mseq`). The event must not be reported then: it carries the old data, and noting it would take the edge from the new
 /// registration, whose event would never come. EPOLL_CTL_GEN has moved, so the caller makes another pass before it sleeps.
+/// False too when another thread that waits on the instance has reported this event since `it` was copied: a one-shot event, and
+/// one edge of an EPOLLET registration, go to one thread.
 #[must_use]
 fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) -> bool {
     let mut ep = EPOLL_INSTANCES.lock();
     let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd) && x.mseq == it.mseq))
         else { return false };
+    if it.events & EPOLLONESHOT != 0 && !x.armed { return false; }
+    // `it` had another number, or there would be no event to report.
+    if it.events & EPOLLET != 0 && seq == Some(x.last_seq) { return false; }
     if let Some(s) = seq { x.last_seq = s; }
     if it.events & EPOLLONESHOT != 0 { x.armed = false; }
     true
@@ -23136,7 +23141,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                         // already delivered); the entry stays ready.
                         efault = true; c.ents[i].ready = true; break;
                     }
-                    if it.events & (EPOLLET | EPOLLONESHOT) != 0 && !ep_fired(inst, &it, seq) { stale = true; continue; }
+                    if !ep_fired(inst, &it, seq) { stale = true; continue; }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
                     if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                     n += 1;
