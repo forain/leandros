@@ -244,8 +244,7 @@ pub fn set_mode_strict() -> isize {
 pub fn filter_flags_ok(flags: u32) -> bool {
     let has = |f: u32| flags & f != 0;
     flags & !(FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_NEW_LISTENER | FLAG_TSYNC_ESRCH | FLAG_WAIT_KILLABLE_RECV) == 0
-        // ESRCH only makes sense with TSYNC. Both a tid and a descriptor as the result: TSYNC must say ESRCH instead.
-        && (!has(FLAG_TSYNC_ESRCH) || has(FLAG_TSYNC))
+        // Both a tid and a descriptor as the result: TSYNC must say ESRCH instead. (ESRCH without TSYNC has no meaning.)
         && (!(has(FLAG_TSYNC) && has(FLAG_NEW_LISTENER)) || has(FLAG_TSYNC_ESRCH))
         && (!has(FLAG_WAIT_KILLABLE_RECV) || has(FLAG_NEW_LISTENER))
 }
@@ -331,9 +330,9 @@ pub fn action_avail(action: u32) -> isize {
 
 fn strict_allows(nr: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
-    { matches!(nr, 63 | 64 | 93 | 94 | 139) } // read write exit exit_group rt_sigreturn
+    { matches!(nr, 63 | 64 | 93 | 139) } // read write exit rt_sigreturn: exit_group is not in Linux's list either
     #[cfg(target_arch = "x86_64")]
-    { matches!(nr, 0 | 1 | 60 | 231 | 15) }
+    { matches!(nr, 0 | 1 | 60 | 15) }
 }
 
 /// Syscall-entry hook. `None` = run the syscall; `Some(ret)` = skip it and

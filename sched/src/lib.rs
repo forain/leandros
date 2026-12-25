@@ -7674,7 +7674,9 @@ static PIDS_REUSED: AtomicBool = AtomicBool::new(false);
 
 /// Pid numbers that a [`ProcessHold`] keeps from being handed out.
 static PID_HOLDS: Mutex<alloc::vec::Vec<Pid>> = Mutex::new(alloc::vec::Vec::new());
-fn pid_held(pid: Pid) -> bool { PID_HOLDS.lock().contains(&pid) }
+/// Also a number that a descriptor table is still entered under: its thread was removed without its exit teardown and the table is
+/// not given back yet (`drop_tables_left`). A new thread of that number would get the table.
+fn pid_held(pid: Pid) -> bool { fdkey::any() && fdkey::override_of(pid).is_some() || PID_HOLDS.lock().contains(&pid) }
 
 /// While it exists, a pid number means the process it was taken for, or nobody: the process may die and be reaped, but its number is
 /// not given to another one. For the short time in which a system call works on a process by number; never across a wait for

@@ -6606,18 +6606,21 @@ const TIMER_ABSTIME: usize = 1;
 /// seconds into the future became a sleep of however long the machine has
 /// been up plus a few seconds, and a wall-clock deadline became decades.
 fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
-    // The _ALARM clocks need CAP_WAKE_ALARM, as in Linux once the time was read.
-    if matches!(clkid as i32, 8 | 9) && rqtp_ptr != 0 {
-        if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
-        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    // Linux's order: the clock, whether it can be slept on, the time, what the clock itself asks for.
+    match clkid as i32 {
+        0..=2 | 7..=9 | 11 => {}
+        // CLOCK_THREAD_CPUTIME_ID, MONOTONIC_RAW, the _COARSE clocks and those behind a descriptor.
+        3..=6 => return -95, // EOPNOTSUPP
+        id if id < 0 && id & 7 == 3 => return -95,
+        id if id < 0 => {}
+        _ => return -22, // EINVAL
     }
-    // MONOTONIC_RAW and the _COARSE clocks cannot be slept on, relative or absolute
-    // (Linux: EOPNOTSUPP once the time was read).
-    if matches!(clkid as i32, 4 | 5 | 6) {
-        if rqtp_ptr != 0 {
-            if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
-        }
-        return -95; // EOPNOTSUPP
+    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
+    if matches!(clkid as i32, 8 | 9) && !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    if (clkid as i32) < 0 {
+        // The CPU clock of a process or a thread; a thread cannot wait for its own.
+        let own = matches!(!(clkid as i32 >> 3) as u32, 0) || sched::pidns::from_cur(!(clkid as i32 >> 3) as u32).ok() == Some(current_pid());
+        if clkid & 4 != 0 && own || cpu_clock(clkid as i32, false).is_none() || flags & TIMER_ABSTIME != 0 { return -22; }
     }
     // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
     let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
@@ -6625,12 +6628,10 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if flags & TIMER_ABSTIME == 0 {
         return sys_nanosleep(rqtp_ptr, rmtp_ptr);
     }
-    if rqtp_ptr == 0 { return 0; }
-    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
         CLOCK_REALTIME => sched::realtime_to_monotonic_ns(ns),
         CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
+        CLOCK_PROCESS_CPUTIME_ID => return -22, // no sleep until an instant of a CPU clock
         _ => ns,
     };
     // A deadline already in the past is not an error; it is a completed sleep.
