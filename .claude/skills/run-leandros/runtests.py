@@ -1163,6 +1163,7 @@ SUITES = {
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
+    "ip6": ["/bin/ip6test"],
     "unixsock": ["/bin/scmtest", "/bin/scmtest bind"],
     "peercred": ["/bin/scmtest", "/bin/scmtest cred"],
     "netlink": ["/bin/netlinktest"],
