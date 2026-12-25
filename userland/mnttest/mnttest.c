@@ -302,26 +302,11 @@ static int ns_counts_settled(int *live, int *sbs) {
     return 0;
 }
 
-/* Minor of the "major:minor" mountinfo field of the mount at `mp` (0 = not found). */
-static unsigned long mount_dev_minor(const char *mp) {
-    static char buf[65536];
-    if (slurp("/proc/self/mountinfo", buf, sizeof buf) <= 0) return 0;
-    char pat[160];
-    snprintf(pat, sizeof pat, " %s ", mp);
-    for (char *ln = buf; ln && *ln; ln = strchr(ln, '\n') ? strchr(ln, '\n') + 1 : NULL) {
-        char *eol = strchr(ln, '\n');
-        char *h = strstr(ln, pat);
-        if (!h || (eol && h > eol)) continue;
-        unsigned id, parent, maj, mnr;
-        if (sscanf(ln, "%u %u %u:%u", &id, &parent, &maj, &mnr) == 4) return ((unsigned long)maj << 8) | mnr;
-    }
-    return 0;
-}
-
-/* Is the superblock with this dev minor live? Identity, not a global count:
- * other tasks mount and unmount concurrently, so sb_count deltas flake. */
+/* Is the superblock with this st_dev live? Identity, not a global count:
+ * other tasks mount and unmount concurrently, so sb_count deltas flake.
+ * sb_devs lists dev_t values as st_dev has them: from minor 256 on a dev_t is not the number 0:minor. */
 static int sb_dev_live(unsigned long dev) {
-    static char buf[16384];
+    static char buf[65536];
     if (slurp("/proc/mntselftest", buf, sizeof buf) <= 0) return -1;
     char *q = strstr(buf, "sb_devs=");
     if (!q) return -1;
@@ -1543,6 +1528,53 @@ static void devpts_copies(void) {
     rmdir(d);
 }
 
+/* The st_dev of a tmpfs that is mounted at `d` for this look only (0: no mount). */
+static dev_t tmpfs_dev_once(const char *d) {
+    struct stat st;
+    if (mount("shm", d, "tmpfs", 0, "size=64k") != 0) return 0;
+    dev_t dev = stat(d, &st) == 0 ? st.st_dev : 0;
+    umount(d);
+    return dev;
+}
+
+/* The anonymous device numbers of superblocks: given back at umount, and listed right past minor 255. */
+static void tmpfs_devs(void) {
+    const char *base = "/root/mt-tfs-devs.d";
+    enum { CYCLES = 600, MANY = 256 };
+    char d[64];
+    mkdir(base, 0755);
+    snprintf(d, sizeof d, "%s/c", base);
+    mkdir(d, 0755);
+    dev_t first = tmpfs_dev_once(d);
+    int done = 0;
+    while (done < CYCLES && tmpfs_dev_once(d)) done++;
+    dev_t last = tmpfs_dev_once(d);
+    printf("# tmpfs minor %u before and %u after %d mount/umount cycles\n", minor(first), minor(last), done);
+    /* the lowest free minor is handed out: one that stays taken per cycle would push it up by CYCLES */
+    report("tfs_dev_reused", done == CYCLES && first && last && minor(last) <= minor(first) + 16);
+    rmdir(d);
+    static dev_t dev[MANY];
+    int n = 0;
+    for (; n < MANY; n++) {
+        struct stat st;
+        snprintf(d, sizeof d, "%s/%d", base, n);
+        mkdir(d, 0755);
+        if (mount("shm", d, "tmpfs", 0, "size=64k") != 0 || stat(d, &st) != 0) break;
+        dev[n] = st.st_dev;
+    }
+    /* MANY instances held at once: the minors reach past 255, whatever was mounted before */
+    int ok = n == MANY, high = 0;
+    for (int i = 0; ok && i < MANY; i++) if (minor(dev[i]) > 255) { high++; ok = sb_dev_live(dev[i]) == 1; }
+    printf("# %d tmpfs mounts, %d of them with a minor above 255\n", n, high);
+    report("tfs_sb_registered_high_minor", ok && high > 0);
+    for (int i = n < MANY ? n : MANY - 1; i >= 0; i--) {
+        snprintf(d, sizeof d, "%s/%d", base, i);
+        umount(d);
+        rmdir(d);
+    }
+    rmdir(base);
+}
+
 static void tmpfs_anywhere(void) {
     const char *d = "/root/mt-tfs.d";
     int live0 = 0, sb0 = 0, live1 = 0, sb1 = 0;
@@ -1583,9 +1615,9 @@ static void tmpfs_anywhere(void) {
     report("tfs_nosuid_flag_fd", sfd >= 0 && fstatfs(sfd, &sf) == 0 && (sf.f_flags & 6) == 6);
     if (sfd >= 0) close(sfd);
     ns_counts(&live1, &sb1);
-    unsigned long tdev = mount_dev_minor(d);
-    printf("# tfs count delta (old verdict) %d, churn running; mount dev minor %lu\n", sb1 - sb0, tdev);
-    report("tfs_sb_registered", sb_dev_live(tdev) == 1);
+    dev_t tdev = stat(d, &st1) == 0 ? st1.st_dev : 0;
+    printf("# tfs count delta (old verdict) %d, churn running; sb_count %d, mount dev minor %u\n", sb1 - sb0, sb1, minor(tdev));
+    report("tfs_sb_registered", tdev && sb_dev_live(tdev) == 1);
     /* A mount root is an existing name: creating it again is EEXIST (bubblewrap mkdirs its mount points). */
     errno = 0; r = mkdir(d, 0755); report("tfs_mkdir_root_eexist", r < 0 && errno == EEXIST);
     errno = 0; r = rmdir(d); report("tfs_rmdir_root_ebusy", r < 0 && errno == EBUSY);
@@ -5837,6 +5869,7 @@ int main(int argc, char **argv) {
     mount_userns_perm();
     setns_mnt_suite();
     tmpfs_anywhere();
+    tmpfs_devs();
     netns_suite();
     fdpath_suite();
     fdmounts_suite();
