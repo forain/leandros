@@ -63,6 +63,7 @@ kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
 | `kapi_fs_unregister(handle) -> 0` | `-16` (EBUSY) while a superblock, mount or lookup of the type is live |
 | `kapi_blk_raw_read(dev, off, buf, len)` | read a block device by registry index (sector aligned) |
 | `kapi_blk_info(dev, *KBlkInfo)` | sector size, bytes, read-only, removable |
+| `kapi_blk_path(dev, buf, cap)` | the `/dev/...` name of the device; its length |
 | `kapi_free_bytes()` | free physical memory |
 | `kapi_user_pages_pin(ptr, write, *pa, n)`, `kapi_user_pages_unpin(*pa, n)` | user pages for device DMA (direct I/O) |
 | `kapi_shrinker_register(owner, name, nlen, *KShrinkOps, ctx) -> handle`, `kapi_shrinker_unregister(handle)` | a cache that `drop_caches` and a memory shortage reach |

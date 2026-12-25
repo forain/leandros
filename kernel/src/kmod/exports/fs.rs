@@ -236,6 +236,15 @@ pub extern "C" fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32 {
     0
 }
 
+#[no_mangle]
+pub extern "C" fn kapi_blk_path(dev: u64, out: *mut u8, cap: usize) -> isize {
+    if out.is_null() { return -22; }
+    if drivers::blkdev::describe(dev as usize).is_none() { return -6; }
+    let p = drivers::blkdev::dev_path(dev as usize).as_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), out, p.len().min(cap)); }
+    p.len() as isize
+}
+
 /// Free physical memory in bytes.
 #[no_mangle]
 pub extern "C" fn kapi_free_bytes() -> u64 { (mm::buddy::free_pages() as u64).saturating_mul(4096) }

@@ -142,6 +142,7 @@ const _: kmod_fs::abi::FsUnregisterFn = kapi_fs_unregister;
 const _: kmod_fs::abi::FsAbiFn = kapi_fs_abi;
 const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
 const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
+const _: kmod_fs::abi::BlkPathFn = kapi_blk_path;
 const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
 const _: kmod_fs::abi::BlkFenceOwnFn = kapi_blk_fence_own;
 const _: kmod_fs::abi::BlkFenceReleaseFn = kapi_blk_fence_release;
@@ -551,6 +552,7 @@ ksymtab! {
     sym!("kapi_fs_abi", kapi_fs_abi),
     sym!("kapi_blk_raw_read", kapi_blk_raw_read),
     sym!("kapi_blk_info", kapi_blk_info),
+    sym!("kapi_blk_path", kapi_blk_path),
     sym!("kapi_blk_fence_own", kapi_blk_fence_own),
     sym!("kapi_blk_fence_release", kapi_blk_fence_release),
     sym!("kapi_blk_write", kapi_blk_write),

@@ -98,6 +98,7 @@ sched/src/uaccess.rs copy_from_user copy=1 user_range_ok first
 sched/src/uaccess.rs copy_to_user copy=1 user_range_ok first
 sched/src/uaccess.rs write_user copy=2 user_range_ok first
 sched/src/uaccess.rs write_user_u32_nofault copy=1 user_range_ok first
+servers/f2fs/src/kenv_mod.rs copy_raw copy=1 a wrapper without a check: its users are listed
 servers/f2fs/src/lib.rs dio_transfer copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 servers/f2fs/src/lib.rs read_file_data_planned copy=3 validate_user_buf in the read and write calls; else a kernel buffer
 servers/f2fs/src/lib.rs write_file_data copy=3 validate_user_buf in the read and write calls; else a kernel buffer

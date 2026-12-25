@@ -4477,7 +4477,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
         let (port, ino) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
             if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
-        } else if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.name != "f2fs") {
+        } else if let Some(sv) = fscore::serve::get(port).filter(|sv| !crate::f2fsfs::serves(sv.info.name)) {
             // MS_ASYNC starts nothing, as on Linux.
             if flags & MS_SYNC != 0 { sv.msync(ino).map_or_else(|e| e.neg() as isize, |_| 0) } else { 0 }
         } else {
@@ -14395,8 +14395,9 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     mount_fstype(c, &ty, &*fst, rw.then_some(tree))
 }
 
-/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write. f2fs always.
 fn fs_rw_allowed(fstype: &str) -> bool {
+    if fstype == "f2fs" { return true; }
     let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
     crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }

@@ -1,6 +1,10 @@
 //! The kernel's one door to f2fs. With `CONFIG_F2FS_FS=y` it is the server crate; without it the few calls that stay are
-//! answered here as for a kernel with no f2fs volume. No other file names `f2fs_server` (a loadable f2fs replaces this
-//! file, not its callers).
+//! answered here as for a kernel with no f2fs volume. No other file names `f2fs_server`. With `CONFIG_F2FS_FS=m`
+//! (`mod-f2fs-fs`) the answers are the same: the volumes of the loadable module are mounts of `fstype`, like those of xfs.
+
+/// Is a mount of a type of this name served by the server behind this door? (Not when f2fs is a loadable module.)
+#[inline]
+pub fn serves(fstype: &str) -> bool { cfg!(feature = "drv-f2fs-fs") && fstype == "f2fs" }
 
 #[cfg(feature = "drv-f2fs-fs")]
 pub use f2fs_server::*;

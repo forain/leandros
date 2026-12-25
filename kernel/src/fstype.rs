@@ -729,7 +729,7 @@ pub(crate) fn start_local_flusher() {
 /// registered elsewhere; a detached f2fs is left out here.
 fn live_serves() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
     fscore::room::gather(|| MOUNTS.lock(), |t| t.len(), |t, l| for m in t.iter() { l.push(m.serve.clone()); }).into_iter()
-        .chain(fscore::detach::ports().filter_map(fscore::serve::get).filter(|sv| sv.info.name != "f2fs"))
+        .chain(fscore::detach::ports().filter_map(fscore::serve::get).filter(|sv| !crate::f2fsfs::serves(sv.info.name)))
 }
 
 /// sync(2) of the remote mounts that write back themselves (NFS): as on Linux it returns when the server has the data, or when the

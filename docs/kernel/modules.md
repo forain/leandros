@@ -210,6 +210,17 @@ Tristate symbols and their module (default `y` unless noted; slot numbers in [mo
 
 `EXT4_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_EXT4_FS=m` builds `modules/ext4` (slots 524-531) from the same `servers/ext4` crate as the built-in server, with the same small `kenv.rs` seam as FAT. One module registers `ext4`, `ext3` and `ext2` (aliases `fs ext4`, `fs ext3`, `fs ext2`), all `RDONLY_ONLY` (`ext4.rw=1` needs the built-in server); `rmmod ext4` is EAGAIN while a volume is mounted. Test: `runtests --suite ext4mod`.
 
+## f2fs as f2fs.kmod
+
+`F2FS_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_F2FS_FS=m` builds `modules/f2fs` (slots 546-561) from the same `servers/f2fs` crate as the built-in server; `kenv.rs` chooses between the kernel crates and `kenv_mod.rs`, which is the same names over the `kapi_*` calls. With `=y` those names are plain re-exports: nothing is called indirectly that was not before.
+
+- `mount -t f2fs` autoloads it (`fs f2fs`), read-write without a switch. This also works for the root: `init` mounts `/dev/root` from the initrd, where the module lies. `rmmod f2fs` is EAGAIN while a volume is mounted, so a system whose root is f2fs never unloads it.
+- The volumes are ordinary mounts of the generic path (`kernel/src/fstype.rs`), like those of xfs: further mounts of a device show the same instance, and shutdown makes them read-only one after the other.
+- Other than built in: `/sys/fs/f2fs`, `/proc/f2fsstat` and the f2fs lines of `iostat=` are missing; a volume that was mounted read-only cannot be remounted read-write (EROFS; one that a remount made read-only can); a volume that was remounted read-only keeps the write fence of its device until the unmount; data goes through the page cache one copy more (no zero-copy direct I/O).
+- An SD card behind `sdhci` has no raw access for modules, so its volumes need `F2FS_FS=y`.
+
+Test: `runtests --suite f2fsmod`; farm kernel variant: `fleet run --kcfg f2fsmod` (`configs/f2fsmod.config`).
+
 ## Unloading modules
 
 `rmmod <name>` or `kmodctl rmmod <name>` (root only; `delete_module(2)`). The kernel closes the module's upper gate and drains calls into it, checks for users, unbinds its devices, runs the module's `unload_quiesce` power-management hooks, quiesces PCI/IRQ/hrtimer/kthread registrations, closes the lower gate, runs the module's `exit`, then frees the slot and unmaps the image. `kmodctl load` of the same file afterwards starts a fresh generation.

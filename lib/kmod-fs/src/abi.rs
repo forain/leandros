@@ -400,6 +400,7 @@ pub type FsUnregisterFn = unsafe extern "C" fn(i64) -> i32;
 pub type FsAbiFn = unsafe extern "C" fn() -> u32;
 pub type BlkRawReadFn = unsafe extern "C" fn(u64, u64, *mut u8, usize) -> i32;
 pub type BlkInfoFn = unsafe extern "C" fn(u64, *mut KBlkInfo) -> i32;
+pub type BlkPathFn = unsafe extern "C" fn(u64, *mut u8, usize) -> isize;
 pub type FreeBytesFn = unsafe extern "C" fn() -> u64;
 pub type BlkFenceOwnFn = unsafe extern "C" fn(u64) -> i64;
 pub type BlkFenceReleaseFn = unsafe extern "C" fn(i64) -> i32;
@@ -463,6 +464,8 @@ pub mod sys_fs {
         /// Read `len` bytes at byte offset `off` of block device `dev` (registry index). 0 or -EIO / -ENXIO.
         pub fn kapi_blk_raw_read(dev: u64, off: u64, buf: *mut u8, len: usize) -> i32;
         pub fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32;
+        /// The `/dev/...` name of block device `dev`, at most `cap` bytes of it. Its whole length, or -ENXIO.
+        pub fn kapi_blk_path(dev: u64, out: *mut u8, cap: usize) -> isize;
         /// Free physical memory in bytes.
         pub fn kapi_free_bytes() -> u64;
 
