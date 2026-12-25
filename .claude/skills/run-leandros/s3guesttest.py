@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""s3guesttest.py [arch] [tag]: suspend to RAM and back in a guest (x86_64).
+"""s3guesttest.py [arch] [tag] [nvme]: suspend to RAM and back in a guest (x86_64).
 
 Runs `runtests.py --suite s3guest` in a VM of its own with `pm.s3=1 nosmp`. The guest part is
 `/bin/suspendtest --s3`: it arms the RTC alarm, sleeps, and checks clocks, timers, steal time and disks after the wake, twice. This script
 then reads the kernel's log of the sleeps: real resumes, every virtio device set up again, and on KVM the clock record of the boot CPU registered
-again. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
+again. With `nvme` the root file system is on an NVMe disk, whose controller loses its queues in the sleep: the disk checks
+of the guest part then need the driver's own hooks, and their two lines are read too. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
 """
 import glob
 import hashlib
@@ -16,6 +17,7 @@ SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 tag = sys.argv[2] if len(sys.argv) > 2 else f"s3guest-{arch}"
+NVME = "nvme" in sys.argv[3:]
 BOOT_TIMEOUT = int(os.environ.get("S3GUEST_BOOT_TIMEOUT", "600"))
 
 
@@ -41,9 +43,12 @@ def judge(log):
     out = [("s3_core_restore", has("core restore done"), ""),
            ("s3_resumed_twice", len(wakes) == 2 and all("RTC 1" in x for x in wakes), f"{len(wakes)} wakes; {wakes[-1][-150:] if wakes else ''}"),
            ("s3_complete", sum("S3: resume complete" in x for x in lines) >= 3, ""),
-           ("s3_devices", sum("resume virtio-blk" in x for x in virtio) == 2 and not bad, "; ".join(bad)[-300:]),
+           ("s3_devices", (NVME or sum("resume virtio-blk" in x for x in virtio) == 2) and not bad, "; ".join(bad)[-300:]),
            ("s3_canary", not has("S3 VERIFY FAILED"), ""),
            ("s3_no_panic", "KERNEL PANIC" not in log, "")]
+    if NVME:
+        nv = [x for x in hooks if "resume nvme:" in x]
+        out.append(("s3_nvme", len(nv) == 2 and all("set up again" in x for x in nv), "; ".join(nv)[-200:] or "no hook ran"))
     pv = [x.strip() for x in lines if "[TSCSYNC] resume" in x]
     if pv:  # only where the kernel uses KVM's clock record
         out.append(("s3_pvclock", all("registered again" in x and "not stable" not in x for x in pv), pv[-1][-120:]))
@@ -61,9 +66,13 @@ def main():
     # Short: it lands in the path of a unix socket.
     rid = f"{hashlib.sha1(os.environ.get('LEANDROS_RUN_ID', 'x').encode()).hexdigest()[:8]}-s3-{os.getpid()}"
     env = dict(os.environ, LEANDROS_RUN_ID=rid, FFSESSION_OUT=base)
+    more = []
+    if NVME:
+        env["LEANDROS_ROOTFS_BUS"] = "nvme"
+        more = ["--cmdline", "pm.s3=1 nosmp nvme.quirks=amzn nvme.rw=1"]
     bad, said = 0, ""
     try:
-        p = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), arch, tag, "--suite", "s3guest"],
+        p = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), arch, tag, "--suite", "s3guest", *more],
                            env=env, timeout=BOOT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         said = p.stdout or ""
         print(said, end="", flush=True)

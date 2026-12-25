@@ -1101,6 +1101,8 @@ SUITES = {
                 "host:deadtimertest.py",
                 # A real suspend to RAM, woken by the RTC alarm (x86_64; own boot with pm.s3=1 nosmp, ~2 min).
                 "host:s3guesttest.py",
+                # The same with the root on an NVMe disk: the driver's suspend and resume hooks.
+                "host:s3guesttest.py x86_64 s3guest-nvme nvme",
                 *ALONENEW,
                 # Must stay last: it stops this VM and boots its own (wifi_sim
                 # self-test on a second NIC, see wifisimtest.py).
@@ -1562,6 +1564,7 @@ SUITES = {
     # Suspend to RAM and back (x86_64): the guest part alone (needs pm.s3=1 nosmp), and with its own boot.
     "s3guest": ["/bin/suspendtest --s3"],
     "s3guesthost": ["host:s3guesttest.py"],
+    "s3guestnvme": ["host:s3guesttest.py x86_64 s3guest-nvme nvme"],
     # Virtio-blk I/O error completion: a mapped-page fault must SIGBUS, read() EIO (own boots, ~22 s; in regress).
     "blkfault": ["host:blkfaulttest.py"],
     # NVMe command timeout: the driver resets the controller and the stalled

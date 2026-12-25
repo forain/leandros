@@ -648,7 +648,8 @@ State: S3 works end to end in QEMU x86_64 (`echo +6 > wakealarm; echo mem > stat
 guest for it. The wake resets the virtio devices. Each driver saves its device's setup before the sleep and programs it again after
 (`lib/src/virtio_state.rs`, hooks `virtio-*`); a freeze without a sleep leaves a running device alone. The GPU driver also makes the
 resources with guest memory again, so the console and a software-rendered desktop come back; 3D contexts are lost to their programs
-(`ECANCELED`). NVMe has no such hooks yet.
+(`ECANCELED`). The NVMe driver shuts its controllers down
+(`CC.SHN`) before the sleep and resets them after it (`runtests.py x86_64 <tag> --suite s3guestnvme`); not tried on a real drive.
 On the laptop the first attempt did not come back and needed the power button; the AP-park step (to drop `nosmp`) and a
 supervised retry with the xHCI layer in place have not been done. Treat laptop S3 as unresolved; the freeze cycle is the
 part proven on hardware paths.
