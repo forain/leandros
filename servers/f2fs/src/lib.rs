@@ -9505,7 +9505,8 @@ fn shared_outcome(_t: &vol::TableGuard, dev_idx: usize, fl: vfs_server::MountFla
         dbg_str("[F2FS] device already mounted with the opposite read-only state\n");
         return Some(MountRes::Busy);
     }
-    if mp == b"/" { return Some(MountRes::Busy); }
+    // (A mount namespace of its own shows the instance it made, no other one.)
+    if mp == b"/" || vfs_server::mnt::is_sb_path(mp) { return Some(MountRes::Busy); }
     // Where the volume is registered NOW: `mount_prefix` is the one it was mounted at, stale after a pivot_root (the root volume).
     let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
     if mp == src.as_bytes() { return Some(MountRes::Busy); }

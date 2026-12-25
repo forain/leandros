@@ -13560,7 +13560,7 @@ pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
         if crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
         Some(d)
     } else { None };
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev, false)
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev, vfs::mnt::is_sb_path(c.target.bytes()))
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -15184,6 +15184,22 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
         let (set, clr) = vfs::ms_set_clear(flags);
+        // Without MS_BIND the volume changes, too. (Linux asks for CAP_SYS_ADMIN over the user namespace that mounted it.)
+        if flags & MS_BIND == 0 {
+            if let Some(e) = vfs::mnt::sb_root_at(mns, &target).and_then(|r| served_on(&r)) {
+                if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; }
+                let _stay = sched::ksync::must_finish();
+                let data = || -> Result<alloc::string::String, isize> {
+                    let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
+                    let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                    core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
+                };
+                let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount)
+                    .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, Some(flags), &data)).unwrap_or(0);
+                if r != 0 { return r; }
+                return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+            }
+        }
         return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
     if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
@@ -15269,7 +15285,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
             if crate::fstype::get_or_load("overlay").is_none() { return -19; } // ENODEV
             return mount_overlay_ns(mns, &tns, source_m, flags, data_m, mflags0);
         }
-        _ => return -22, // EINVAL
+        _ => return mount_served_ns(mns, &tns, &ty, source_m, &fstype, flags, data_m, ex, mflags0),
     }
     // The mount itself: `add_mount`.
     let flags = if vfs::tmpfs_always_nosuid(&tns) { flags | 2 } else { flags }; // MS_NOSUID
@@ -15278,6 +15294,67 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
+}
+
+/// mount(2) in a mount namespace of its own of the types that are for the administrator of the machine alone: those on a disk, NFS
+/// and devtmpfs. A hidden superblock holds the volume, as in [`mount_fuse_ns`]. A volume that is mounted already is EBUSY.
+fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef, source_m: MStr, fstype: &[u8], flags: usize, data_m: MStr, ex: &MountExtra, mflags: u8) -> isize {
+    // Owning the mount namespace is not enough.
+    if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; } // EPERM
+    let source = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
+    let device: &[u8] = if source.is_empty() { b"none" } else { &source };
+    if ty.name() == "devtmpfs" {
+        return match vfs::mnt::add_mount(mns, tns, b"/dev", 0, "devtmpfs", device, mflags) { Ok(_) => 0, Err(e) => e as isize };
+    }
+    let Some(mount) = ty.def().mount else { return -22 }; // EINVAL: registered, not mountable
+    let (Ok(source), Ok(fstype)) = (core::str::from_utf8(&source), core::str::from_utf8(fstype)) else { return -22 };
+    if !crate::fsdetach::start_reaper() { return -12; } // the end of the mount may need it
+    // Made whole or not at all, also when the process is killed (as in `sys_mount`).
+    let _stay = sched::ksync::must_finish();
+    let _loops = crate::loopdisk::Mounting;
+    let (sb, root) = match vfs::mnt::sb_create(ty.def().entry.name, Some(served_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    let r = (|| {
+        let Ok(at) = core::str::from_utf8(&root) else { return -22 };
+        // Read-only is the volume's; the other flags are those of the mount node.
+        let r = mount(&MountCall { source, target: &KPath::raw(&root), target_str: at, fstype, flags: flags & 1, data: data_m, ex });
+        if r != 0 { return r; }
+        let Some(e) = vfs::top_mount_at(at) else { return -22 };
+        // `st_dev` and mountinfo say the same.
+        vfs::mnt::sb_set_dev(sb, e.dev);
+        let mflags = if e.rdonly { mflags | vfs::mnt::MNT_RDONLY } else { mflags };
+        // A disk that was named by its label has its own name in the list of mounts.
+        let device = if e.device.starts_with("/dev/") { e.device.as_bytes() } else { device };
+        match vfs::mnt::add_mount(mns, tns, &root, sb, e.fstype, device, mflags) { Ok(_) => 0, Err(e) => e as isize }
+    })();
+    // Without a mount node the superblock has no reference: putting it takes the volume down again.
+    if r != 0 { vfs::mnt::sb_put(sb); }
+    r
+}
+
+/// The destroy hook of the superblocks [`mount_served_ns`] makes: the last mount node of the volume went. As MNT_DETACH: open files
+/// keep it. Without them everything is written and the device is free when this returns.
+fn served_sb_destroy(root: &[u8]) {
+    let Ok(at) = core::str::from_utf8(root) else { return };
+    let Some(e) = vfs::top_mount_at(at) else { return }; // the mount was refused
+    if !e.fstype.starts_with("fuse") && crate::fstype::is_remote_port(e.port) {
+        // The task that ends does not wait for a server.
+        crate::fstype::detach_remote_port(at, e.port);
+        return crate::fstype::reap_detached();
+    }
+    // A volume that cannot be written any more goes all the same: nobody could name it to try again.
+    for how in [2, 3] {
+        let mut r = None;
+        crate::fstype::for_each(&mut |d| if r.is_none() { if let Some(u) = d.umount { r = u(at, &e, how); } });
+        if r == Some(0) || vfs::top_mount_at(at).is_none() { break; }
+        crate::serial_print_str(&alloc::format!("[VFS] {} on {}: umount failed ({})\n", e.fstype, e.device, r.unwrap_or(-22)));
+    }
+    crate::loopdisk::reap();
+}
+
+/// The volume of the hidden superblock with the root `root`, if [`mount_served_ns`] made it.
+fn served_on(root: &[u8]) -> Option<vfs::MountEntry> {
+    let e = vfs::top_mount_at(core::str::from_utf8(root).ok()?)?;
+    (!e.fstype.starts_with("fuse") && e.fstype != "overlay" && e.fstype != "tmpfs").then_some(e)
 }
 
 /// A file system that shows the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
@@ -15294,6 +15371,12 @@ fn may_show_ns(ty: &str) -> bool {
 fn may_reveal(mns: sched::ns::NsId, ty: &str, fl: u8) -> bool {
     mns == 0 || !matches!(ty, "proc" | "sysfs") || sched::ns::current_userns() == 0
         || vfs::mnt::fully_visible(mns, if ty == "proc" { "proc" } else { "sysfs" }, fl)
+}
+
+/// Has the volume served on `port` an open file or a mapping?
+fn served_busy(port: u32) -> bool {
+    drain_map_holds();
+    fscore::serve::get(port).is_some_and(|s| s.open_files() > 0) || mmap_files_on_port(port) || sched::mapped_via(port_word(port), false)
 }
 
 /// umount2(2) in a namespace other than the initial one.
@@ -15324,6 +15407,14 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             }
             if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
                 if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb)) { return -16; }
+                // The last mount of a volume. What takes long is written while it is still there: a caller who is killed meanwhile
+                // leaves it as it was. Files may be opened in that time.
+                if let Some(e) = (local == 1).then(|| vfs::mnt::sb_root(sb)).flatten().and_then(|r| served_on(&r)) {
+                    let busy = || served_busy(e.port);
+                    if busy() { return -16; }
+                    if !crate::fstype::sync_for_umount(e.port) { return -4; }
+                    if busy() || id.is_some_and(|id| vfs::ofd::opened_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id))) { return -16; }
+                }
             }
         }
         return match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) {

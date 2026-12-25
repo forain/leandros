@@ -60,8 +60,9 @@ through mount(2) so they are covered.
 * A frozen mount is not a real detached mount: a failure inside the filesystem (bad source,
   mkfs missing) shows at move_mount, not at CMD_CREATE/fsmount; open_tree/mount_setattr/fchdir on
   an fsmount fd are EINVAL.
-* f2fs/xfs are mountable only where mount(2) can mount them (ns 0); mount namespaces still limit
-  fresh mounts to tmpfs/proc/sysfs/mqueue/cgroup2/devpts.
+* A disk, NFS or fuseblk file system mounted in a mount namespace of its own needs `CAP_SYS_ADMIN` in the initial user namespace.
+  It is served at a hidden root (`mnt::sb_create`) and goes with its last mount. A volume that is mounted already, in any
+  namespace, is EBUSY there (Linux shows the same superblock again).
 * A further mount of an f2fs volume goes by a **door**: a second entry of the volume in the routing table at a hidden path
   (`/.leandros-sb/vol/<port>-<n>`, `Registry::add_door`), which is the source of its alias. What is mounted on or below one mount point
   does not show at the other. An open file keeps the door in its path; watches and mount namespaces use the

@@ -1559,6 +1559,16 @@ pub fn sb_put(id: SbId) -> bool {
 pub fn sb_root(id: SbId) -> Option<Vec<u8>> { SB.lock().iter().find(|e| e.id == id).map(|e| e.root.clone()) }
 pub fn sb_dev(id: SbId) -> Option<u64> { SB.lock().iter().find(|e| e.id == id).map(|e| e.dev) }
 pub fn sb_refs(id: SbId) -> Option<u32> { SB.lock().iter().find(|e| e.id == id).map(|e| e.refs) }
+/// The superblock is on the device `dev`: it has that number, and its own anonymous one is free again.
+pub fn sb_set_dev(id: SbId, dev: u64) {
+    let old = match SB.lock().iter_mut().find(|e| e.id == id) { Some(e) if e.dev != dev => core::mem::replace(&mut e.dev, dev), _ => return };
+    crate::anon_dev_free(old);
+}
+/// The root of the hidden superblock that the mount at exactly `target` shows.
+pub fn sb_root_at(ns: NsId, target: &[u8]) -> Option<Vec<u8>> {
+    let sb = { let g = NS.lock(); let t = &g.get(&ns)?.mnts; match walk_idx(t, target)? { (i, off) if off == target.len() => t[i].sb, _ => return None } };
+    sb_root(sb)
+}
 /// Number of live superblock instances (baseline checks).
 pub fn sb_count() -> usize { SB.lock().len() }
 /// Anonymous `st_dev` minors of every live superblock (identity checks that

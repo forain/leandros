@@ -912,8 +912,14 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
 }
 /// MNT_DETACH of a REMOTE mount on a hidden superblock root, whose last mount node went. Nothing is waited for here (this may be a task that
 /// ends): its end waits for the last user, and for the daemon in a thread of its own. The mount started the reaper.
-#[cfg(feature = "mod-fuse-fs")]
 pub(crate) fn detach_remote_port(root: &str, port: u32) { umount_serve_once(root, port, 2, true); }
+/// Is the server of the generic mount on `port` somewhere else (NFS, a FUSE daemon)?
+pub(crate) fn is_remote_port(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port && is_remote(&m.serve)) }
+/// What takes long in the unmount of the volume on `port`, while it is still there. False: the caller is being killed.
+pub(crate) fn sync_for_umount(port: u32) -> bool {
+    let Some(sv) = fscore::serve::get(port) else { return true };
+    if is_remote(&sv) { sv.fs.sync_fs(true) != Err(fscore::Errno(4)) } else { sv.sync_before_umount().is_ok() }
+}
 /// `later`: the end is never this caller's, and nobody asks again, so there is no failure for want of memory.
 fn umount_serve_once(target: &str, port: u32, flags: usize, later: bool) -> Option<isize> {
     let detach = flags & 2 != 0;
