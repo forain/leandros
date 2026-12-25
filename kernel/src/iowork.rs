@@ -34,7 +34,7 @@ const HELD: Limits = Limits { max: 64 << 20, reserve: 8 << 20, share: 32 << 20 }
 pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64),
     /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send>,
     /** bytes of memory it has besides `run` */ pub bytes: usize,
-    /** a write the program was told is under way: done also if it ends with exit_group or execve ([`finish_owed`]) */ pub owed: bool }
+    /** a write the program was told is under way: done also if it ends with exit_group or execve ([`finish_owed`]) or is killed ([`process_ends`]) */ pub owed: bool }
 
 /// Bytes by user. Its lock is the last one taken.
 static USERS: spin::Mutex<Shares> = spin::Mutex::new(Shares::new());
@@ -84,6 +84,7 @@ static USED: AtomicBool = AtomicBool::new(false);
 pub fn enable() {
     mm::vmm::set_space_end_hook(space_ended);
     sched::set_thread_exit_hook(thread_exits);
+    sched::set_process_end_hook(process_ends);
 }
 
 fn key(serial: u32, place: usize) -> u64 { sched::poll_key(sched::poll_class::IO_WORKER, serial.wrapping_mul(64) | place as u32) }
@@ -139,6 +140,25 @@ pub fn finish_owed() {
     let Some(p) = mine(false) else { return };
     p.st.lock().closing = true;
     p.quiet.wait_event_killable_deadline(|| p.owed.load(Ordering::Acquire) == 0, u64::MAX);
+}
+
+/// The hook of the end of a process: its threads do the writes that are owed and that no worker has begun, as Linux finishes them
+/// after a kill. Whoever queued one comes here later, and the last thread after all others, so none stays behind.
+fn process_ends() {
+    if !USED.load(Ordering::Acquire) || sched::borrows_mm() { return; }
+    let _end = MustFinish::new();
+    let Some(p) = mine(false) else { return };
+    if p.owed.load(Ordering::Acquire) == 0 { return; }
+    let own = IoCred::current();
+    loop {
+        let next = { let mut s = p.st.lock(); s.work.iter().position(|(w, _)| w.owed).and_then(|i| s.work.remove(i)) };
+        let Some((w, _paid)) = next else { break };
+        w.cred.adopt();
+        (w.run)(Ok(w.file.take()));
+        p.is_over(true);
+    }
+    // The parent is told whose process it was.
+    if let Some(c) = own { c.adopt(); }
 }
 
 impl Pool {

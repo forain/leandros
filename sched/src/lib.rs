@@ -162,6 +162,8 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_SETTLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// [`set_thread_exit_hook`].
 static THREAD_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// [`set_process_end_hook`].
+static PROCESS_END_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// See [`register_group_settled_hook`].
 static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -11698,6 +11700,14 @@ pub fn exit(code: i32) -> ! {
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
+    if last || dying_ns != 0 {
+        let ends = PROCESS_END_HOOK.load(Ordering::Acquire);
+        if !ends.is_null() {
+            // SAFETY: only `set_process_end_hook` stores here.
+            let hook: fn() = unsafe { core::mem::transmute(ends) };
+            hook();
+        }
+    }
     if pid != tgid { run_exit_teardown(pid); }
     if last {
         // An execve that a kill beat had some threads removed by their CPUs already, and left the rest to the kill:
@@ -12789,6 +12799,11 @@ pub fn register_exit_settle_hook(hook: fn()) {
 
 /// Runs in every thread of a process at the start of its [`exit`], where it may sleep.
 pub fn set_thread_exit_hook(hook: fn()) { THREAD_EXIT_HOOK.store(hook as *mut (), Ordering::Release); }
+
+/// Runs in [`exit`] of the last thread of a process, and with `killunwind` of every thread of one that is killed or has called
+/// exit_group: memory and descriptors are still there, no signal ends a wait any more, and no thread is in a system call that the
+/// last one could miss. It may sleep.
+pub fn set_process_end_hook(hook: fn()) { PROCESS_END_HOOK.store(hook as *mut (), Ordering::Release); }
 
 /// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
 /// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's

@@ -104,10 +104,10 @@ impl IoCred {
     /// The caller's.
     pub fn current() -> Option<IoCred> { RUN_QUEUE.lock().find_pid(current_pid()).map(IoCred::of) }
 
-    /// The calling worker has these from now on. They are those of a thread of the same process, so nothing about the process changes.
+    /// The calling worker, or a thread in `exit`, has these from now on. They are those of a thread of the same process, so nothing about the process changes.
     pub fn adopt(&self) {
         let mut rq = RUN_QUEUE.lock();
-        let Some(t) = rq.find_pid_mut(current_pid()).filter(|t| t.io_worker) else { return };
+        let Some(t) = rq.find_pid_mut(current_pid()).filter(|t| t.io_worker || t.exiting) else { return };
         if IoCred::of(t) == *self { return; }
         crate::uidcount::moved(t.uid, self.ids[0]);
         [t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.fsuid, t.fsgid] = self.ids;
