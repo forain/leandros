@@ -447,49 +447,6 @@ fork_ret_to_user:
     pop   r11             // restore user RFLAGS
     // GS already restored by restore_user_gs at function entry.
     jmp   iretq_to_user
-
-// ── arch_execve_return — drop into user space at a new entry / stack ──────
-//
-// Called from sched::replace_address_space after the new address space is
-// installed.  Constructs an IRETQ frame on the kernel stack and iretq's.
-// Never returns.
-//
-// System V AMD64 calling convention: rdi = entry, rsi = user_sp.
-//
-// GDT layout (from arch/x86_64/src/gdt.rs):
-//   0x18 = user data  (DPL 3)  → SS  = 0x18|3 = 0x1B
-//   0x20 = user code  (DPL 3)  → CS  = 0x20|3 = 0x23
-//   RFLAGS = 0x202 (IF=1, reserved bit 1 set)
-.global arch_execve_return
-.type   arch_execve_return, @function
-arch_execve_return:
-    call  restore_user_gs
-
-    // Build 5-word IRET frame: [RIP, CS, RFLAGS, RSP, SS]
-    // Pushed in reverse order (stack grows down).
-    push  0x1B            // SS  = user data selector
-    push  rsi             // RSP = user stack pointer
-    push  0x202           // RFLAGS = IF=1
-    push  0x23            // CS  = user code selector
-    push  rdi             // RIP = entry point
-    // Zero all general-purpose registers so the new process starts clean.
-    xor   rax, rax
-    xor   rbx, rbx
-    xor   rcx, rcx
-    xor   rdx, rdx
-    xor   rsi, rsi
-    xor   rdi, rdi
-    xor   rbp, rbp
-    xor   r8,  r8
-    xor   r9,  r9
-    xor   r10, r10
-    xor   r11, r11
-    xor   r12, r12
-    xor   r13, r13
-    xor   r14, r14
-    xor   r15, r15
-    // GS already restored by restore_user_gs at function entry.
-    jmp   iretq_to_user
 "#);
 
 extern "C" {

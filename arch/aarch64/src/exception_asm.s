@@ -328,26 +328,8 @@ ret_to_user_fork:
     mov  x0, #0
     str  x0, [sp, #0]
     mov  x0, sp
-    bl   ptrace_first_return    // a traced child stops before its first instruction
+    bl   check_and_deliver_signals    // the first return owes what every return does
     b    ret_to_user
-
-.globl arch_execve_return
-arch_execve_return:
-    // x0=entry, x1=sp
-    msr  elr_el1, x0
-    msr  sp_el0,  x1
-    mov  x0, #0
-    msr  spsr_el1, x0
-    // Reset the user TLS register.  A freshly exec'd program has no TLS yet;
-    // per the aarch64 ABI it must start with tpidr_el0 = 0 so libc sets up its
-    // own TLS.  Unlike x86_64 (where libc queries the kernel-maintained FS base
-    // via arch_prctl), aarch64 reads tpidr_el0 directly, and this register
-    // survives the address-space replacement — leaving it set to the previous
-    // program's TLS pointer makes musl skip TLS init and use a stale TCB
-    // (garbage allocator mspace → first malloc hangs).
-    msr  tpidr_el0, xzr
-    // Ensure ttbr0 is set (caller should have set it, but we can do it here too)
-    eret
 
 // SError (asynchronous external abort). Logged and survived instead of the
 // fatal exc_unexpected spin: an async abort from a device access is usually a

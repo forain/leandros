@@ -877,12 +877,6 @@ pub(crate) fn vfork_done(frame: usize, child: Pid) {
     if current_traced() { event(frame, EV_VFORK_DONE, child as u64); }
 }
 
-/// First return of a new task to user mode: a traced one stops here (`user_rip_fixup` on x86_64, `ret_to_user_fork` on aarch64).
-#[no_mangle]
-pub extern "C" fn ptrace_first_return(frame: usize) {
-    if current_traced() { crate::signal::check_and_deliver_signals(frame); }
-}
-
 // ── execve ───────────────────────────────────────────────────────────────────
 
 /// An execve is deciding about the new image's credentials: nobody attaches to this process until the image is in place
@@ -916,8 +910,9 @@ pub(crate) fn limits_exec(t: &Task) -> bool {
     t.ptrace.as_ref().map_or(false, |l| l.tracer != 0 && !l.cred.as_ref().map_or(false, |c| c.capable(t.userns.id())))
 }
 
-/// The new image of a traced thread is in place: report the exec and the end of the system call, then start it through an
-/// ordinary user frame, so that signals and stops come before its first instruction.
+/// The new image is in place: start it through an ordinary user frame, so that signals, stops and a switch that is due come
+/// before its first instruction, as on any return to user mode. A traced thread reports the exec and the end of the system
+/// call first.
 pub(crate) fn exec_return(entry: usize, user_sp: usize) -> ! {
     let Some(top) = RUN_QUEUE.lock().find_pid(super::current_pid()).map(|t| t.kernel_stack + super::KERNEL_STACK_SIZE) else {
         super::exit_group_signal(SIGKILL);
@@ -929,7 +924,7 @@ pub(crate) fn exec_return(entry: usize, user_sp: usize) -> ! {
         core::ptr::write_bytes(f as *mut u8, 0, UserFrame::SIZE);
         #[cfg(target_arch = "x86_64")]
         {
-            // As `arch_execve_return` builds it.
+            // Ring 3, interrupts on, all other registers 0.
             (*f).rip = entry as u64;
             (*f).cs = 0x23;
             (*f).rflags = 0x202;
@@ -942,9 +937,25 @@ pub(crate) fn exec_return(entry: usize, user_sp: usize) -> ! {
             (*f).sp_el0 = user_sp as u64;
             // The root in use, as the exception entry records it.
             core::arch::asm!("mrs {}, ttbr0_el1", out(reg) (*f).pt, options(nomem, nostack, preserves_flags));
+            // A new program has no TLS yet and must start with tpidr_el0 = 0, so that its libc sets it up: the register
+            // outlives the switch of the address space, and musl would go on with the TCB of the old program.
             core::arch::asm!("msr tpidr_el0, xzr", options(nomem, nostack, preserves_flags));
         }
     }
+    if current_traced() { exec_report(frame); }
+    // The call ends here for the accounts too.
+    super::note_syscall_exit(0);
+    // SAFETY: the frame is complete and lies at the top of this thread's own kernel stack, whose lower part is given up here.
+    // Both stubs look for signals and stops first (`check_and_deliver_signals`).
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov rsp, {f}", "jmp fork_ret_to_user", f = in(reg) frame, options(noreturn));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov sp, {f}", "b ret_to_user_fork", f = in(reg) frame, options(noreturn));
+    }
+}
+
+fn exec_report(frame: usize) {
     let (legacy, old, nr) = {
         let rq = RUN_QUEUE.lock();
         rq.find_pid(super::current_pid()).and_then(|t| t.ptrace.as_ref())
@@ -953,14 +964,6 @@ pub(crate) fn exec_return(entry: usize, user_sp: usize) -> ! {
     if legacy { let _ = super::deliver_signal(super::current_pid(), SIGTRAP, SigInfo::user(super::current_pid(), super::current_uid())); }
     else { event(frame, EV_EXEC, old as u64); }
     syscall_exit(frame, nr as usize, 0);
-    // SAFETY: the frame is complete and lies at the top of this thread's own kernel stack, whose lower part is given up here.
-    // Both stubs look for signals and stops first (`ptrace_first_return`).
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov rsp, {f}", "jmp fork_ret_to_user", f = in(reg) frame, options(noreturn));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("mov sp, {f}", "b ret_to_user_fork", f = in(reg) frame, options(noreturn));
-    }
 }
 
 // ── Signals sent to a tracee ─────────────────────────────────────────────────

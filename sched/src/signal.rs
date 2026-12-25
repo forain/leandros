@@ -345,11 +345,12 @@ pub fn force_noncanonical_sigsegv(frame_ptr: usize) {
     if !user_rip_ok(frame_ptr) { super::exit_group_signal(SIGSEGV); }
 }
 
-/// Called by `fork_ret_to_user` (a child copies its parent's frame).
+/// Called by `fork_ret_to_user`, the first return of a new task (a child copies its parent's frame) and of a new image:
+/// what is due on any return to user mode is due here too (rseq's CPU number, signals, a trace stop, a switch).
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
-    super::ptrace::ptrace_first_return(frame_ptr);
+    check_and_deliver_signals(frame_ptr);
     if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
 }
 

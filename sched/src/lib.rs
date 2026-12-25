@@ -12408,7 +12408,7 @@ pub fn replace_address_space(
             t.heap_end      = heap_start;
             // The new program starts with a TLS base of 0 (Linux `start_thread`). The
             // register is what counts: the next switch away from this task saves it
-            // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
+            // over the copy in ctx. exec_return zeroes tpidr_el0 on aarch64;
             // on x86-64 the FS and GS bases are cleared here.
             slot::publish(t);
             #[cfg(target_arch = "aarch64")]
@@ -12442,10 +12442,6 @@ pub fn replace_address_space(
     };
     // The process is the new image in all its parts.
     exec_change_end(current_tgid());
-
-    extern "C" {
-        fn arch_execve_return(entry: usize, user_sp: usize) -> !;
-    }
 
     unsafe {
         // Switch to the new root BEFORE dropping the old address space:
@@ -12484,8 +12480,7 @@ pub fn replace_address_space(
         // A non-canonical ELF entry would #GP the iretq in ring 0.
         #[cfg(target_arch = "x86_64")]
         if entry as u64 >= (1u64 << 47) { exit_group_signal(11); }
-        if ptrace::current_traced() { ptrace::exec_return(entry, user_sp); }
-        arch_execve_return(entry, user_sp);
+        ptrace::exec_return(entry, user_sp);
     }
 }
 
