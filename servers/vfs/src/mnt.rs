@@ -2436,15 +2436,24 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
 }
 
 /// The superblock id when `p` names a devpts instance, or names or lies below the queues of an IPC namespace.
-fn own_inst(p: &[u8]) -> Option<u32> { crate::devpts::inst_of_backing(p).or_else(|| crate::mqueue::inst_of(p)) }
+fn own_inst(p: &[u8]) -> Option<u32> { crate::devpts::inst_of_backing(p).or_else(|| crate::mqueue::inst_of(p)).or_else(|| overlay_inst_of(p)) }
 
-/// The superblock id when `p` names (or lies below) a tmpfs instance root
-/// `/.leandros-sb/tmpfs/<id>`.
-pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
-    let r = p.strip_prefix(b"/.leandros-sb/tmpfs/".as_slice())?;
+/// The superblock id when `p` names or lies below an overlay's own root `/.leandros-sb/overlay/<id>`.
+pub fn overlay_inst_of(p: &[u8]) -> Option<u32> { inst_below(p, b"/.leandros-sb/overlay/") }
+fn inst_below(p: &[u8], dir: &[u8]) -> Option<u32> {
+    let r = p.strip_prefix(dir)?;
     let end = r.iter().position(|&c| c == b'/').unwrap_or(r.len());
     core::str::from_utf8(&r[..end]).ok()?.parse().ok()
 }
+/// [`tmpfs_sb_at`] for an overlay with a root of its own.
+pub fn overlay_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
+    let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| overlay_inst_of(&a.source))? };
+    Some((sb, super::sb_refs(sb)?))
+}
+
+/// The superblock id when `p` names (or lies below) a tmpfs instance root
+/// `/.leandros-sb/tmpfs/<id>`.
+pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> { inst_below(p, b"/.leandros-sb/tmpfs/") }
 
 /// The tmpfs instance exposed by the alias mounted exactly at `mountpoint`, with its reference count
 /// (1 = this is the instance's last mount).
@@ -2761,9 +2770,9 @@ pub fn honours_suid(id: u32) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
 }
 
-/// Is `id` a further mount of an f2fs volume, and do set-ID bits count on it?
+/// Is `id` a further mount of an f2fs volume or an overlay with a root of its own, and do set-ID bits count on it?
 pub fn suid_volume(id: u32) -> bool {
-    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "f2fs" && a.suid && a.flags & super::MNT_NOSUID == 0)
+    ALIASES.lock().iter().any(|a| a.gen == id && matches!(a.fstype, "f2fs" | "overlay") && a.suid && a.flags & super::MNT_NOSUID == 0)
 }
 
 /// The mount point of the alias whose mount point is exactly `path`.
@@ -2786,7 +2795,7 @@ pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'sta
 /// memory is only taken while no lock is held: the ids first, then one mount at a time. False: no memory.
 pub fn each(f: &mut dyn FnMut(&Row)) -> bool {
     let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None, dev: None };
-    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source), &a.source), &mut row, f)
+    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source).or_else(|| overlay_inst_of(&a.source)), &a.source), &mut row, f)
         && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None, &m.0), &mut row, f)
 }
 fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>, &'a [u8]),

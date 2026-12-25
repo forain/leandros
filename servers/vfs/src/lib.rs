@@ -9761,6 +9761,9 @@ fn is_tmp_path(path: &[u8]) -> bool {
     tmpfs_root_of(path).is_some() && !(TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) != 0 && mounted_inside_tmpfs(path))
 }
 
+/// Is the backing path `path` in a tmpfs that the VFS serves itself, by path?
+pub fn builtin_tmpfs_path(path: &[u8]) -> bool { is_tmp_path(path) }
+
 /// Is the backing path `path` a directory that the VFS serves itself, whatever the file systems have there? Nobody can rename it.
 pub fn own_dir(path: &[u8]) -> bool {
     RAMFS_DIRS.contains(&path) || [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| alias::under(path, r))
@@ -10738,7 +10741,8 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
     let ok = alias::each(&mut |r| {
         let mp = &r.mountpoint[..];
         // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
-        let fl = alias::shown_flags(mp) | if alias::suid_at(mp) { 0 } else { mnt::MNT_NOSUID };
+        let fl = alias::shown_flags(mp) | if alias::suid_at(mp) { 0 } else { mnt::MNT_NOSUID }
+            | r.sb.filter(|_| r.fstype == "overlay").and_then(mnt::sb_root).map_or(0, |p| MOUNTS.lock().iter().any(|e| e.in_use && e.rdonly && e.prefix.as_bytes() == &p[..]) as u8 * mnt::MNT_RDONLY);
         match root.as_deref() {
             Some(jail) if jail.len() > 1 => {
                 if alias::under(mp, jail) { line(w, r, if mp.len() == jail.len() { b"/" } else { &mp[jail.len()..] }, fl); }
@@ -11644,7 +11648,8 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         }
         let xf = shown(&mp, &src);
         // A door closes with the mount in this namespace: the copy goes by the volume's own path.
-        add(&mp, &own_path(&src), fs, &dev, mnt::MNT_NOSUID | xf, made)?;
+        let nosuid = if fs == "overlay" && alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
+        add(&mp, &own_path(&src), fs, &dev, nosuid | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
     for (mp, made) in alias::self_binds()? {
@@ -11668,7 +11673,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         };
         let pg = mnt::ns0_prop(&r.0);
         let mut m = mnt::Mnt { id: base + i as u32, made: r.6, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
-            sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1)).or_else(|| mqueue::inst_of(&r.1))
+            sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1)).or_else(|| mqueue::inst_of(&r.1)).or_else(|| mnt::ns0::overlay_inst_of(&r.1))
                 .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, fstype: r.2,
             device: boxed(&r.3)?, opts: Default::default(), pin: None, vgen: 0 };
         if pid == 0 && i != 0 { m.parent = base; m.mp = boxed(&r.0)?; }

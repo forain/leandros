@@ -60,10 +60,6 @@ fn d(n: &str) -> String { format!("{BASE}/{n}") }
 
 struct T { fails: u32 }
 impl T {
-    /// A fault that has the card `card`: said, but not a failure of this program.
-    fn known(&mut self, name: &str, card: &str, ok: bool, more: impl std::fmt::Debug) {
-        if ok { println!("{name}: PASS"); } else { println!("{name}: SKIP (known fault, card {card}) {more:?}"); }
-    }
     fn check(&mut self, name: &str, ok: bool, more: impl std::fmt::Debug) {
         if ok { println!("{name}: PASS"); } else { self.fails += 1; println!("{name}: FAIL {more:?}"); }
     }
@@ -1625,10 +1621,8 @@ fn covered_dirs(t: &mut T) {
             if r.0 != 0 { println!("mo_covered_{what}_{kind}: SKIP ({})", r.1.trim()); continue; }
             let _ = fs::write(format!("{dir}/f"), "above");
             let got = (read(&fd, "f"), read(&fd, "sub/g"), read(&fs_, "g"), fs::read_to_string(format!("{dir}/f")).unwrap_or_default());
-            // (The kernel's own /tmp looks names up by their path.)
-            let known = what == "tmp" && kind == "overlay";
             let (name, right) = (format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()));
-            if known { t.known(&name, "covered-tmp-overlay", right, &got) } else { t.check(&name, right, &got) }
+            t.check(&name, right, &got);
             // Up into a directory with a mount on it is up into that mount, and further up out of it again.
             let up = (read(&fs_, "../f"), read(&fs_, "../../cd/f"));
             t.check(&format!("{name}_dotdot"), up == ("above".into(), "above".into()), &up);

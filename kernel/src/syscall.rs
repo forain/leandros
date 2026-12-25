@@ -13143,6 +13143,11 @@ fn do_mount(
             vfs::alias::set_flags_of(id, fl);
             // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
             if vfs::alias::f2fs_device_of(id).is_some() { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
+            // An overlay with a root of its own: exec asks the file system there.
+            if vfs::alias::overlay_sb_at(alias_mp).is_some() {
+                vfs::alias::set_suid_of(id, flags & 2 == 0);
+                if let Some(e) = vfs::top_mount_at(t) { vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags)); }
+            }
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
@@ -13207,7 +13212,10 @@ fn do_mount(
                 vfs::set_mount_atime(entry.port, flags, flags & 32 != 0);
                 vfs::set_mount_own(entry.port, Some(false), flags & vfs::MS_NOSYMFOLLOW != 0); // the volume has the state now
             }
-            if let Some(id) = own { vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags)); }
+            if let Some(id) = own {
+                vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
+                if entry.fstype == "overlay" && vfs::mnt::is_sb_path(entry.prefix.as_bytes()) { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
+            }
         }
         return r;
     }
@@ -13856,10 +13864,43 @@ impl overlay_server::Waits for OvlWaits {
 /// mount -t overlay in the initial mount namespace.
 #[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
+    // The built-in tmpfs finds its files by their path, so a mount with the path of one of its directories would hide that directory
+    // from descriptors opened before, too. There the overlay gets a root of its own and is shown at the mount point, like a tmpfs.
+    // (On top of another alias mount it stays a mount on that one's path: a place has one alias.)
+    let mp = c.target.ns_bytes();
+    if vfs::builtin_tmpfs_path(c.target.bytes()) && vfs::alias::id_at(mp).is_none() { return mount_overlay_shown(c, mp); }
     match ovl_mount_at(c.data, c.flags, c.target_str, false) {
         Ok(_) => 0,
         Err(e) => e,
     }
+}
+
+/// Take down the overlay on the hidden superblock root `root`, whose last mount went.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+fn ovl_sb_destroy(root: &[u8]) {
+    let _stay = sched::ksync::must_finish();
+    ovl_prune_stale();
+    if let Ok(r) = core::str::from_utf8(root) { ovl_take_down(r); }
+}
+
+/// An overlay on a hidden superblock root, shown at `mp` by an alias mount, which holds it.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+fn mount_overlay_shown(c: &MountCall<'_>, mp: &[u8]) -> isize {
+    match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+    let (sb, root) = match vfs::mnt::sb_create("overlay", Some(ovl_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    vfs::mnt::sb_get(sb); // dropped below: an overlay that is not mounted goes with it
+    let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(c.data, c.flags, r, false), Err(_) => Err(-22) };
+    let r = r.and_then(|(_, marked)| vfs::alias::add(mp, &root, "overlay", if c.source.is_empty() { b"overlay" } else { c.source.as_bytes() }).map_err(|e| {
+        // The mounter's credential is still registered here: the overlay goes with its superblock, below.
+        if let Some((work, cx)) = marked { overlay_server::unmark_volatile(&work, &cx); }
+        e as isize
+    }));
+    if r.is_ok() {
+        if ns0_mnt_flags(c.flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(c.flags)); }
+        if let Some(id) = vfs::alias::id_at(mp) { vfs::alias::set_suid_of(id, c.flags & 2 == 0); } // MS_NOSUID
+    }
+    vfs::mnt::sb_put(sb);
+    match r { Ok(()) => 0, Err(e) => e }
 }
 
 /// mount -t overlay in mount namespace `mns` at its path `tns`: the overlay is made on a hidden superblock root and
@@ -13867,8 +13908,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
 fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usize, data_m: MStr, mflags: u8) -> isize {
     let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
-    fn destroy(root: &[u8]) { ovl_prune_stale(); if let Ok(r) = core::str::from_utf8(root) { ovl_take_down(r); } }
-    let (sb, root) = match vfs::mnt::sb_create("overlay", Some(destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    let (sb, root) = match vfs::mnt::sb_create("overlay", Some(ovl_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
     let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
     let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
         // The mounter's credential is still registered here: the overlay goes with its superblock, below.
@@ -13884,7 +13924,7 @@ fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
     let Some(root) = vfs::mnt::sb_root(sb) else { return false };
     let Ok(root) = core::str::from_utf8(&root) else { return false };
     let Some(port) = OVL_MOUNTS.lock().iter().find(|m| m.mp == root).map(|m| m.port) else { return false };
-    crate::fstype::serve_busy(port)
+    crate::fstype::serve_busy(port) || sched::mapped_via(port_word(port), false)
 }
 
 /// Build and serve an overlay at backing path `target`. With `upperdir`/`workdir` it is writable (copy-up, whiteouts,
@@ -14018,8 +14058,8 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
             fs2.set_forgot(alloc::sync::Arc::new(move || if let Some(sv) = fscore::serve::get(port) { sv.bump_ns_gen(); }));
             let m = OvlMnt { mp, port, layers: pins.keep(), mid, sbs: sbs.take(), volatile_, depth, left: false };
             OVL_MOUNTS.lock().push(m);
-            // (In a mount namespace the flags are those of the mount node.)
-            if !hidden { new_mount_extras(port, flags); }
+            // (In a mount namespace the flags are those of the mount node, and on a root of its own those of the alias mount.)
+            if !vfs::mnt::is_sb_path(mp.as_bytes()) { new_mount_extras(port, flags); }
             if let Some(d) = upper_dir { vfs::mnt::moves::upper_set(port, d); }
             Ok((mp, marked))
         }
@@ -15284,6 +15324,7 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
         }
     }
     if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return refused(-16); }
+    if !lazy && over.is_none() && vfs::alias::overlay_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && ovl_sb_busy(sb)) { return refused(-16); }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {

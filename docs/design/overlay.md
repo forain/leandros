@@ -78,8 +78,12 @@ generic layer adapter (section "Write side" at the end).
   `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid
   with the mounter's credentials (no file-system-specific hook). `ovl/real.rs` stays: it is the path-op transport of
   `VfsFs` (and the `/proc/sys/fs/ovl_selftest` self-test).
-* The overlay mount point must be a path that is its own backing path (a directory of the root volume, not inside
-  a tmpfs instance): the mount table is keyed by backing path.
+* The mount table is keyed by backing path. An overlay mounted on a directory of the built-in tmpfs (`/tmp`), whose files are found by
+  their path, therefore gets a root of its own (`/.leandros-sb/overlay/<id>`) and is shown at the mount point by an alias mount, like a
+  tmpfs there and like the overlays of a mount namespace: descriptors opened below the directory before still have its files
+  (`mount_overlay_shown`, mountopt `mo_covered_*`). Such mounts count against the limit of alias mounts. On top of another alias mount
+  the overlay is a mount on that one's path, as is every other file system mounted over a directory of `/tmp`; there an older
+  descriptor sees the new mount.
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
