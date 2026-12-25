@@ -15152,7 +15152,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
     let mflags0 = vfs::ms_to_mnt(0, flags, false);
-    #[cfg(feature = "drv-fuse-fs")]
+    #[cfg(any(feature = "drv-fuse-fs", feature = "mod-fuse-fs"))]
     if ty.name() == "fuse" {
         let Ok(name) = core::str::from_utf8(&fstype) else { return -22 };
         return mount_fuse_ns(mns, &tns, source_m, name, flags, data_m, ex, mflags0);
@@ -15494,27 +15494,40 @@ fn fuse_gone(gone: fuse_server::Gone, later: bool, lazy: bool) {
 /// The destroy hook of the hidden superblock of a FUSE mount in a mount namespace of its own: the last mount node of it went.
 /// Lazy, as MNT_DETACH: open files keep the file system, and the daemon's answers are waited for in a thread of its own, not here
 /// (this may be a task that ends).
-#[cfg(feature = "drv-fuse-fs")]
+#[cfg(any(feature = "drv-fuse-fs", feature = "mod-fuse-fs"))]
 fn fuse_sb_destroy(root: &[u8]) {
     let Ok(prefix) = core::str::from_utf8(root) else { return };
     let Some((port, plen)) = vfs::route_port_of(root) else { return };
     if plen != root.len() { return; }
-    let Ok((gone, _later, _stay)) = fuse_server::unmount(prefix, port, true) else { return };
-    // Its end waits for the last user, and for the daemon in a thread of its own.
-    fscore::detach::register(alloc::sync::Arc::new(FuseDetached(gone)));
-    crate::fsdetach::start_reaper();
-    crate::fstype::reap_detached();
+    #[cfg(feature = "drv-fuse-fs")]
+    {
+        let Ok((gone, _later, _stay)) = fuse_server::unmount(prefix, port, true) else { return };
+        // Its end waits for the last user, and for the daemon in a thread of its own.
+        fscore::detach::register(alloc::sync::Arc::new(FuseDetached(gone)));
+        crate::fsdetach::start_reaper();
+        crate::fstype::reap_detached();
+    }
+    #[cfg(not(feature = "drv-fuse-fs"))]
+    crate::fstype::detach_remote_port(prefix, port);
 }
 
 /// mount(2) of a FUSE file system in a mount namespace of its own (Linux allows it to whoever may mount there): a hidden superblock
 /// holds the instance and each copy of the namespace's tree its reference, as for tmpfs.
-#[cfg(feature = "drv-fuse-fs")]
+#[cfg(any(feature = "drv-fuse-fs", feature = "mod-fuse-fs"))]
 fn mount_fuse_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, mflags: u8) -> isize {
     if fstype.starts_with("fuseblk") { return -22; } // its device is claimed in the initial namespace only
     let source = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(source) = core::str::from_utf8(&source) else { return -22 };
+    if !crate::fsdetach::start_reaper() { return -12; } // the end of the mount needs it
     let (sb, root) = match vfs::mnt::sb_create("fuse", Some(fuse_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    #[cfg(feature = "drv-fuse-fs")]
     let r = sys_mount_fuse(source, &root, fstype, flags, data_m, ex, None, true);
+    // The module's mount: as in the initial namespace, on the hidden root.
+    #[cfg(not(feature = "drv-fuse-fs"))]
+    let r = match core::str::from_utf8(&root) {
+        Ok(at) => mount_module(&MountCall { source, target: &KPath::raw(&root), target_str: at, fstype, flags, data: data_m, ex }),
+        Err(_) => -22,
+    };
     if r != 0 { vfs::mnt::sb_put(sb); return r; }
     crate::fstype::start_remote_flusher();
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());

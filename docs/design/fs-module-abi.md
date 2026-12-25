@@ -223,6 +223,8 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * **Kernel side for REMOTE types**: a mount whose `FsFeatures::REMOTE` is set gets the non-mappable `ServeFast` (`can_map() == false`: a fault cannot
   wait for a daemon) whose `pread`/`pwrite` go to `read_file`/`write_file` with the caller's credentials (set-id kill, O_APPEND through
   `append_write`), exactly what the built-in `FuseFast` did; other writable module types fall back to the message path.
+* **Mount namespaces**: `mount_fuse_ns` puts the module's mount on a hidden superblock root, as the built-in server's. When its last mount node goes it
+  is detached (`detach_remote_port`): open files keep it and the module, and DESTROY is waited for in a thread of its own.
 * **FUSE_FALLOCATE** needs a handle but the `fallocate` slot has none: the module uses a writable open handle of the inode.
 * **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
   `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at

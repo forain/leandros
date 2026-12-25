@@ -903,14 +903,19 @@ pub fn umount_serve(target: &str, e: &vfs::MountEntry, flags: usize) -> Option<i
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
     loop {
-        match umount_serve_once(target, port, flags) {
+        match umount_serve_once(target, port, flags, false) {
             // MNT_DETACH knows no EBUSY: a file was opened after the look for users. Now it is seen.
             Some(-16) if flags & 2 != 0 => {}
             r => return r,
         }
     }
 }
-fn umount_serve_once(target: &str, port: u32, flags: usize) -> Option<isize> {
+/// MNT_DETACH of a REMOTE mount on a hidden superblock root, whose last mount node went. Nothing is waited for here (this may be a task that
+/// ends): its end waits for the last user, and for the daemon in a thread of its own. The mount started the reaper.
+#[cfg(feature = "mod-fuse-fs")]
+pub(crate) fn detach_remote_port(root: &str, port: u32) { umount_serve_once(root, port, 2, true); }
+/// `later`: the end is never this caller's, and nobody asks again, so there is no failure for want of memory.
+fn umount_serve_once(target: &str, port: u32, flags: usize, later: bool) -> Option<isize> {
     let detach = flags & 2 != 0;
     // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
     if !detach { crate::syscall::drain_map_holds(); }
@@ -931,11 +936,12 @@ fn umount_serve_once(target: &str, port: u32, flags: usize) -> Option<isize> {
     // Lazy: until the last file or mapping goes, or the daemon has what was written, and with a block device (`fuseblk`) has
     // answered DESTROY. A mount with a medium of its own goes this
     // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
-    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()));
+    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()) || later);
     if held || detach && !remote {
-        if !crate::fsdetach::start_reaper() { return Some(-12); }
+        if !crate::fsdetach::start_reaper() && !later { return Some(-12); }
         let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
-        let d = match fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port))) { Ok(d) => d, Err(e) => return Some(e as isize) };
+        let d = ServeDetached(m.clone(), fscore::fast::key_range_of_port(port));
+        let d = if later { Arc::new(d) } else { match fscore::room::arc(d) { Ok(d) => d, Err(e) => return Some(e as isize) } };
         let mark = {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
