@@ -52,7 +52,7 @@ pub struct Srv {
     pub faults: VecDeque<(u32, Fault)>,
     /// How often each operation was carried out (replays do not count).
     pub done: BTreeMap<u32, u64>,
-    pub slots: u32, pub delegate: bool, pub delegs: u64, pub unstable_only: bool, pub short_io: Option<usize>, pub refuse: bool, pub hangup: bool,
+    pub slots: u32, pub delegate: bool, pub delegs: u64, pub unstable_only: bool, pub short_io: Option<usize>, pub refuse: bool, pub hangup: bool, /** answers nothing, does nothing */ pub mute: bool, /** ms before every answer */ pub slow: u64,
     pub max_io: u32, pub no_grace: bool, pub fileids: BTreeMap<u64, u64>,
     /// READDIR: the cookies given out, by directory and name.
     cookies: BTreeMap<(u64, Vec<u8>), u64>,
@@ -71,7 +71,7 @@ impl Server {
         files.insert(ROOT_INO, Inode { ftype: ft::DIR, mode: 0o755, nlink: 2, change: 1, ..Inode::default() });
         Arc::new(Server { m: Mutex::new(Srv { files, next: 100, sessions: BTreeMap::new(), clients: BTreeMap::new(), opens: BTreeMap::new(), known: BTreeSet::new(), lock_states: BTreeMap::new(), locks: Vec::new(),
             boot: 1, grace: false, ids: 1, faults: VecDeque::new(), done: BTreeMap::new(), slots: 16, delegate: false, delegs: 0, unstable_only: false,
-            short_io: None, refuse: false, hangup: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new(), cookies: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
+            short_io: None, refuse: false, hangup: false, mute: false, slow: 0, max_io: 65536, no_grace: false, fileids: BTreeMap::new(), cookies: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
     }
     pub fn lock(&self) -> MutexGuard<'_, Srv> { self.m.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn env(self: &Arc<Server>) -> Arc<HostEnv> { Arc::new(HostEnv { srv: self.clone(), t0: Instant::now(), m: Mutex::new(()), cv: Condvar::new(), logs: Mutex::new(Vec::new()) }) }
@@ -754,6 +754,8 @@ impl MockConn {
         let mut gids = vec![gid];
         for _ in 0..n { gids.push(c.u32().unwrap()); }
         assert_eq!((c.left(), d.u32().unwrap(), d.u32().unwrap()), (0, 0, 0));
+        let slow = { let s = self.srv.lock(); if s.mute { return true; } s.slow };
+        if slow != 0 { std::thread::sleep(Duration::from_millis(slow)); }
         let (body, fault) = self.srv.lock().compound(&mut d, uid, gids);
         match fault { Some(Fault::DropBefore | Fault::DropAfter) => return false, Some(Fault::Silent) => return true, _ => {} }
         let mut e = Enc::new();
@@ -803,10 +805,13 @@ impl Conn for MockConn {
 
 thread_local! {
     static KILLED: Cell<bool> = const { Cell::new(false) };
+    static LEAVING: Cell<bool> = const { Cell::new(false) };
     static PROCESS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 /// Pretend that the calling thread's process was killed.
 pub fn set_killed(on: bool) { KILLED.with(|k| k.set(on)); }
+/// Pretend that the calling thread is in the exit of a killed process.
+pub fn set_leaving(on: bool) { LEAVING.with(|k| k.set(on)); }
 /// The calling thread belongs to a process that others kill by setting `killed`, also while the thread is in a call.
 pub fn in_process(killed: Arc<AtomicBool>) { PROCESS.with(|p| *p.borrow_mut() = Some(killed)); }
 
@@ -829,6 +834,7 @@ impl Env for HostEnv {
     }
     fn wake(&self, _ev: &Event) { drop(self.m.lock().unwrap()); self.cv.notify_all(); }
     fn killed(&self) -> bool { KILLED.with(|k| k.get()) || PROCESS.with(|p| p.borrow().as_ref().is_some_and(|k| k.load(Ordering::Acquire))) }
+    fn leaving(&self) -> bool { LEAVING.with(|k| k.get()) }
     fn spawn(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool { std::thread::Builder::new().name(name.into()).spawn(f).is_ok() }
     fn log(&self, msg: &str) { self.logs.lock().unwrap().push(msg.into()); }
 }

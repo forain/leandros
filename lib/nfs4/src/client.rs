@@ -44,6 +44,8 @@ pub struct Config {
     pub soft: Option<u32>,
     pub rsize: u32,
     pub wsize: u32,
+    /// How long the exit of a killed process waits for a server that sends nothing (`Client::must_leave`).
+    pub leave_ns: u64,
 }
 
 #[derive(Default)]
@@ -73,6 +75,9 @@ struct St {
     good: bool,
     /// Set by `finish_within`: without a reply for the first, and in any case at the second, requests are given up.
     heard: u64, last: Option<(u64, u64)>,
+    /// When the silent server was last given up by a killed process, and until when none waits because single requests hang
+    /// (`must_leave`).
+    down: u64, stuck: u64,
     sending: bool, xid: u32,
     calls: Vec<Option<Arc<Call>>>, busy: [bool; MAX_SLOTS], seq: [u32; MAX_SLOTS], nslots: usize, limit: usize,
     sid: Option<[u8; 16]>, sgen: u64, clientid: u64, cs_seq: u32,
@@ -201,7 +206,7 @@ impl Client {
         let xid = u32::from_be_bytes([cfg.verifier[4], cfg.verifier[5], cfg.verifier[6], cfg.verifier[7]]);
         let c = Arc::new(Client {
             env, cfg, stats: Stats::default(), lim: Mutex::new(Limits::default()),
-            st: Mutex::new(St { conn: None, gen: 0, connecting: false, next_try: 0, back: SEC, good: false, heard: 0, last: None, sending: false, xid, calls, busy: [false; MAX_SLOTS], seq: [1; MAX_SLOTS],
+            st: Mutex::new(St { conn: None, gen: 0, connecting: false, next_try: 0, back: SEC, good: false, heard: 0, last: None, down: 0, stuck: 0, sending: false, xid, calls, busy: [false; MAX_SLOTS], seq: [1; MAX_SLOTS],
                 nslots: 0, limit: 0, sid: None, sgen: 0, clientid: 0, cs_seq: 0, need: 0, up: false, renewed: 0, checked: 0, opens: Vec::new(), locks: Vec::new(), late: Vec::new(), stop: 0 }),
             chg: Event::new(), gate: Event::new(), work: Event::new(), rx: Event::new(), nap: Event::new(),
             threads: AtomicU32::new(0), state_runs: AtomicBool::new(false), owners: AtomicU64::new(1),
@@ -247,7 +252,7 @@ impl Client {
             }
             let who = Who::Final(end);
             // A server gives the client ID back only when nothing is open any more.
-            while self.give_up(who).is_ok() {
+            while self.give_up(who, u64::MAX).is_ok() {
                 let l = { let mut s = self.st.lock(); match s.late.pop() { Some(l) => Ok(l), None => Err(s.opens.pop()) } };
                 let l = match l {
                     Ok(l) => l,
@@ -283,8 +288,9 @@ impl Client {
         for e in [&self.chg, &self.gate, &self.work, &self.rx, &self.nap] { signal(&*self.env, e); }
     }
 
-    /// Why `who` must not wait any longer.
-    fn give_up(&self, who: Who) -> Res<()> {
+    /// Why `who`, who began to wait at `since`, must not wait any longer.
+    fn give_up(&self, who: Who, since: u64) -> Res<()> { self.give_up_as(who, since, true) }
+    fn give_up_as(&self, who: Who, since: u64, asked: bool) -> Res<()> {
         let (stop, heard, last) = { let s = self.st.lock(); (s.stop, s.heard, s.last) };
         if stop == 2 || (stop == 1 && who == Who::State) { return Err(Error::Os(ENOTCONN)); }
         if let Who::Final(end) = who { if self.env.now_ns() >= end { return Err(Error::Os(ETIMEDOUT)); } }
@@ -293,7 +299,23 @@ impl Client {
             if now >= end || now >= heard.saturating_add(quiet) { return Err(Error::Os(ETIMEDOUT)); }
         }
         if who != Who::State && self.env.killed() { return Err(Error::Os(EINTR)); }
+        if who == Who::User && self.must_leave(since, asked) { return Err(Error::Os(EINTR)); }
         Ok(())
+    }
+    /// The caller closes the files of a killed process and has waited since `since` for long enough: the server has sent nothing for
+    /// `leave_ns`, or it answers others but not this request for six times that. What is not written stays dirty, for the
+    /// file system to write later. The next wait does not begin again: a silent server costs a process one such time, not
+    /// one for each file. `asked`: a reply is due now.
+    pub fn must_leave(&self, since: u64, asked: bool) -> bool {
+        let (now, quiet) = (self.env.now_ns(), self.cfg.leave_ns);
+        let hung = quiet.saturating_mul(6);
+        let (known, silent) = {
+            let s = self.st.lock();
+            ((s.down != 0 && s.heard <= s.down) || now < s.stuck, asked && now >= s.heard.max(since).saturating_add(quiet))
+        };
+        if !(known || silent || now >= since.saturating_add(hung)) || !self.env.leaving() { return false; }
+        if !known { let mut s = self.st.lock(); if silent { s.down = now; } else { s.stuck = now.saturating_add(hung); } }
+        true
     }
     /// The end of a mount, in a thread that nobody can kill: from now on requests are given up once the server has sent no reply for
     /// `quiet` ns, and all of them after `total` ns.
@@ -303,11 +325,13 @@ impl Client {
         self.wake_all();
     }
     /// Sleep `ns` unless there is a reason to give up.
-    pub(crate) fn pause(&self, who: Who, ns: u64) -> Res<()> {
+    pub(crate) fn pause(&self, who: Who, ns: u64) -> Res<()> { self.pause_in(who, ns, self.env.now_ns()) }
+    /// [`pause`](Self::pause) as a part of a wait that began at `since`.
+    pub(crate) fn pause_in(&self, who: Who, ns: u64, since: u64) -> Res<()> {
         let end = self.env.now_ns() + ns;
         loop {
             let seen = self.nap.seq();
-            self.give_up(who)?;
+            self.give_up_as(who, since, false)?;
             let now = self.env.now_ns();
             if now >= end { return Ok(()); }
             self.env.wait(&self.nap, seen, end.min(now + SEC));
@@ -373,6 +397,8 @@ impl Client {
 
     /// Send the request on connection `gen`; whole records only, one sender at a time.
     fn send(&self, call: &Call, conn: &Arc<dyn Conn>, gen: u64, who: Who, deadline: u64) -> Res<()> {
+        let start = self.env.now_ns();
+        let deadline = if who == Who::User && self.env.leaving() { deadline.min(start.saturating_add(self.cfg.leave_ns.saturating_mul(3))) } else { deadline };
         loop {
             let seen = self.gate.seq();
             {
@@ -380,7 +406,7 @@ impl Client {
                 if s.gen != gen || s.conn.is_none() { return Ok(()); }
                 if !s.sending { s.sending = true; break; }
             }
-            self.give_up(who)?;
+            self.give_up(who, start)?;
             if self.env.now_ns() >= deadline { return Ok(()); }
             self.env.wait(&self.gate, seen, deadline.min(self.env.now_ns() + SEC));
         }
@@ -481,7 +507,7 @@ impl Client {
             let seen = call.ev.seq();
             let sent = { let m = call.m.lock(); if m.done.is_some() { return Ok(true); } m.sent };
             let (gen, live) = { let s = self.st.lock(); if call.sgen != 0 && s.sgen != call.sgen { return Ok(false); } (s.gen, s.conn.is_some()) };
-            self.give_up(who)?;
+            self.give_up(who, start)?;
             let now = self.env.now_ns();
             if now >= soft_end { return Err(Error::Os(ETIMEDOUT)); }
             if !live || sent != gen {
@@ -543,6 +569,7 @@ impl Client {
     }
 
     fn acquire(&self, who: Who, end: u64) -> Res<(usize, u32, [u8; 16], u64, u32, u32)> {
+        let start = self.env.now_ns();
         loop {
             let seen = self.chg.seq();
             {
@@ -558,7 +585,7 @@ impl Client {
                     }
                 }
             }
-            self.give_up(who)?;
+            self.give_up(who, start)?;
             let now = self.env.now_ns();
             if now >= end { return Err(Error::Os(ETIMEDOUT)); }
             self.env.wait(&self.chg, seen, end.min(now + 5 * SEC));
@@ -642,7 +669,7 @@ impl Client {
         let call = Arc::new(Call { xid, sgen, seq, sid, req, m: Mutex::new(buf), ev: Event::new(), kind: match late { None => Kind::Plain, Some(Late::Open) => Kind::Open(*cred), Some(Late::Lock(l, o)) => Kind::Lock(l.clone(), o.clone()), Some(Late::Data(f)) => Kind::Data(*f) } });
         { let mut s = self.st.lock(); if s.sgen != sgen { return Once::Again; } s.calls[i] = Some(call.clone()); }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
-        let mut back = 100 * MS;
+        let (mut back, start) = (100 * MS, self.env.now_ns());
         loop {
             let r = self.exchange(&call, who).and_then(|live| {
                 if !live { return Ok(None); }
@@ -666,7 +693,7 @@ impl Client {
                 Some(Once::Done(Ok(mut rd))) => return Once::Done(parse(&mut rd)),
                 None => {
                     { let mut m = call.m.lock(); m.reply = reply; m.done = None; m.sent = 0; }
-                    if let Err(e) = self.pause(who, back) { self.orphan(&call, i); return Once::Done(Err(e)); }
+                    if let Err(e) = self.pause_in(who, back, start) { self.orphan(&call, i); return Once::Done(Err(e)); }
                     back = (back * 2).min(DELAY_MAX);
                 }
             }
@@ -686,10 +713,11 @@ impl Client {
     /// newer one that is sent now. The new one's caller waits as for its own request.
     pub(crate) fn settled(&self, fh: &FileHandle) -> Res<()> {
         let end = match self.cfg.soft { Some(n) => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), None => u64::MAX };
+        let start = self.env.now_ns();
         loop {
             let seen = self.chg.seq();
             if !self.st.lock().calls.iter().flatten().any(|c| matches!(&c.kind, Kind::Data(f) if f == fh) && c.m.lock().orphan) { return Ok(()); }
-            self.give_up(Who::User)?;
+            self.give_up(Who::User, start)?;
             let now = self.env.now_ns();
             if now >= end { return Err(Error::Os(ETIMEDOUT)); }
             self.env.wait(&self.chg, seen, end.min(now + SEC));
@@ -699,7 +727,9 @@ impl Client {
     /// Run a COMPOUND until the server has an answer other than "later" or "no such session".
     pub(crate) fn run_as<T>(&self, who: Who, cred: &Cred, sh: Shape, late: Option<Late>, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
         let end = match self.cfg.soft { Some(n) if who == Who::User => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), _ => u64::MAX };
-        let (mut back, mut lost) = (100 * MS, 0);
+        let (mut back, mut lost, start) = (100 * MS, 0, self.env.now_ns());
+        // Not even begun: a request that nobody waits for would hold a slot.
+        if who == Who::User && self.must_leave(start, true) { return Err(Error::Os(EINTR)); }
         loop {
             match self.once(who, cred, &sh, late, end, build, parse) {
                 Once::Done(Err(Error::Nfs(st::DELAY | st::GRACE))) => {}
@@ -712,7 +742,7 @@ impl Client {
                 }
             }
             if self.env.now_ns() >= end { return Err(Error::Os(ETIMEDOUT)); }
-            self.pause(who, back)?;
+            self.pause_in(who, back, start)?;
             back = (back * 2).min(DELAY_MAX);
         }
     }
@@ -755,6 +785,7 @@ impl Client {
     }
 
     fn regain(&self, o: &Open, used: u32, end: u64) -> Res<()> {
+        let start = self.env.now_ns();
         loop {
             let seen = self.chg.seq();
             {
@@ -765,7 +796,7 @@ impl Client {
                 m.suspect = true;
             }
             self.ask(0, need::CHECK);
-            self.give_up(Who::User)?;
+            self.give_up(Who::User, start)?;
             let now = self.env.now_ns();
             if now >= end { return Err(Error::Os(ETIMEDOUT)); }
             self.env.wait(&self.chg, seen, end.min(now + SEC));

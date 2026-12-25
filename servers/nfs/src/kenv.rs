@@ -111,6 +111,8 @@ mod imp {
         fn wake(&self, ev: &Event) { sched::wake_poll_key(sched::poll_key(sched::poll_class::NFS, ev.id())); }
         // A service thread never has a signal, so this is false there.
         fn killed(&self) -> bool { sched::signal::fatal_signal_pending() }
+        // Not the exit of a program that ends by itself: as on Linux that waits for a hard mount until somebody kills it.
+        fn leaving(&self) -> bool { sched::killunwind::in_exit() == Some(true) }
         fn spawn(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn(name, f).is_some() }
         fn log(&self, msg: &str) {
             unsafe extern "C" { fn arch_serial_putc(b: u8); }

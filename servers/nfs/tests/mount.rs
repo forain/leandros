@@ -779,6 +779,32 @@ fn listing_while_removing() {
     fs.shutdown();
 }
 
+/// A killed program has unsaved data in several files and a lock, and the server says nothing: its exit is over soon, the data is
+/// not taken for written, and the server gets it, and the lock back, when it answers again.
+#[test]
+fn a_killed_programs_exit_does_not_wait_for_a_silent_server() {
+    let s = Server::new();
+    let mut o = opts("timeo=5");
+    o.leave_ns = 700_000_000;
+    let fs = NfsFs::mount(s.env(), o).unwrap();
+    let sv: &'static Arc<Serve> = Box::leak(Box::new(Serve::new(fs.clone(), "/")));
+    fs.bind_serve(Arc::downgrade(sv) as _);
+    let files: Vec<(Ino, Fh)> = (0..12u8).map(|i| create(&fs, fs.root(), &[b'u', b'a' + i])).collect();
+    for (ino, fh) in &files { write(&fs, *ino, *fh, 0, b"unsaved").unwrap(); }
+    s.lock().mute = true;
+    nfs4::mock::set_leaving(true);
+    let t = Instant::now();
+    for (ino, fh) in &files { assert!(fs.flush(*ino, *fh).is_err(), "taken for written"); fs.release(*ino, *fh); }
+    let took = t.elapsed();
+    nfs4::mock::set_leaving(false);
+    assert!(took >= Duration::from_millis(600) && took < Duration::from_secs(5), "{took:?}");
+    let ids: Vec<u64> = (0..12u8).map(|i| s.find(ROOT_INO, &[b'u', b'a' + i]).unwrap()).collect();
+    assert!(ids.iter().all(|i| s.stable(*i).is_empty()));
+    s.lock().mute = false;
+    until("the data arrives", || ids.iter().all(|i| s.stable(*i) == b"unsaved") && s.live_opens() == 0);
+    fs.shutdown();
+}
+
 /// Programs are killed in the middle of their calls while replies get lost, as in `killed_in_a_call` of /bin/nfstest. The mount goes
 /// on, and when it ends nothing of them is left on the server.
 #[test]

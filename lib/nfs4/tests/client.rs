@@ -11,7 +11,7 @@ use nfs4::proto::*;
 use nfs4::{Cred, FileHandle};
 
 fn cfg() -> Config {
-    Config { owner: b"test-1".to_vec(), verifier: *b"boot0001", machine: b"host".to_vec(), timeo_ns: 300_000_000, soft: None, rsize: 1 << 20, wsize: 1 << 20 }
+    Config { owner: b"test-1".to_vec(), verifier: *b"boot0001", machine: b"host".to_vec(), timeo_ns: 300_000_000, soft: None, rsize: 1 << 20, wsize: 1 << 20, leave_ns: 10_000_000_000 }
 }
 fn mount(s: &Arc<Server>) -> (Arc<Client>, FileHandle) { mount_cfg(s, cfg()) }
 fn mount_cfg(s: &Arc<Server>, c: Config) -> (Arc<Client>, FileHandle) {
@@ -138,6 +138,50 @@ fn killed_task_leaves_nothing_behind() {
     set_killed(false);
     until("late close", || s.live_opens() == 0);
     for _ in 0..40 { c.getattr(&ROOT, &root).unwrap(); }
+    c.stop();
+}
+
+/// The exit of a killed process waits for a server that answers, however slowly, and only `leave_ns` for one that does not; that
+/// time counts once, not for each request. The server gets the data later from somebody else.
+#[test]
+fn leaving_task_waits_only_for_a_live_server() {
+    let s = Server::new();
+    for n in [&b"f"[..], b"g"] { s.put(ROOT_INO, n, ft::REG, 0o644, b"x"); }
+    let (c, root) = mount_cfg(&s, Config { leave_ns: 600_000_000, ..cfg() });
+    let (f, g) = (c.open_name(&ROOT, &root, b"f", 3).unwrap(), c.open_name(&ROOT, &root, b"g", 3).unwrap());
+    let id = s.find(ROOT_INO, b"f").unwrap();
+    set_leaving(true);
+    s.lock().slow = 200;
+    let t = Instant::now();
+    for i in 0..8u8 { c.write_stable(&f.open, &[(i as u64, &[b'0' + i])]).unwrap(); }
+    assert!(t.elapsed() > Duration::from_millis(1200), "the server was not slow");
+    assert_eq!(s.stable(id), b"01234567");
+    { let mut s = s.lock(); s.slow = 0; s.mute = true; }
+    let t = Instant::now();
+    assert_eq!(c.write_stable(&f.open, &[(0, b"new")]).err(), Some(Error::Os(4)));
+    let first = t.elapsed();
+    assert!(first >= Duration::from_millis(550) && first < Duration::from_secs(5), "{first:?}");
+    let t = Instant::now();
+    for _ in 0..20 { assert_eq!(c.write_stable(&g.open, &[(0, b"new")]).err(), Some(Error::Os(4))); }
+    c.close(&g.open);
+    assert!(t.elapsed() < Duration::from_millis(500), "each request waited again: {:?}", t.elapsed());
+    set_leaving(false);
+    assert_eq!(s.stable(id), b"01234567");
+    s.lock().mute = false;
+    // One that is not leaving waits, and the next that leaves gets its answers again.
+    c.write_stable(&f.open, &[(0, b"new")]).unwrap();
+    set_leaving(true);
+    c.write_stable(&f.open, &[(3, b"er")]).unwrap();
+    // It answers everybody but this one: bounded as well.
+    for _ in 0..200 { s.fault(op::WRITE, Fault::Status(st::DELAY)); }
+    let t = Instant::now();
+    assert_eq!(c.write_stable(&f.open, &[(0, b"never")]).err(), Some(Error::Os(4)));
+    assert!(t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    set_leaving(false);
+    s.lock().faults.clear();
+    until("close", || s.live_opens() == 1);
+    c.close(&f.open);
+    assert_eq!((s.live_opens(), s.stable(id)), (0, b"newer567".to_vec()));
     c.stop();
 }
 
