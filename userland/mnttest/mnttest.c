@@ -4672,13 +4672,13 @@ static int e7x_ns0_view(int m) {
     /* The last field tells about the file system, not about this mount of it. */
     if (!rc && tree_on()) {
         for (int ro = 0; !rc && ro < 2; ro++) {
-            if (mount("t", "/tmp/e7x/vw", "tmpfs", ro ? MS_RDONLY : 0, NULL) < 0) return 20;
+            if (mount("tmpfs", "/tmp/e7x/vw", "tmpfs", ro ? MS_RDONLY : 0, NULL) < 0) return 20;
             if (!ro && mount(NULL, "/tmp/e7x/vw", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) rc = 21;
             n = slurp("/proc/self/mountinfo", b, sizeof b);
             l = n > 0 ? strstr(b, " /tmp/e7x/vw ro,") : NULL;
             char *e = l ? strchr(l, '\n') : NULL;
             if (e) *e = 0;
-            if (!rc && (!l || !strstr(l, ro ? " - tmpfs t ro" : " - tmpfs t rw"))) { printf("  mountinfo line (ro=%d): %.120s\n", ro, l ? l : "none"); rc = 22 + ro; }
+            if (!rc && (!l || !strstr(l, ro ? " - tmpfs tmpfs ro" : " - tmpfs tmpfs rw"))) { printf("  mountinfo line (ro=%d): %.120s\n", ro, l ? l : "none"); rc = 22 + ro; }
             umount("/tmp/e7x/vw");
         }
     }
