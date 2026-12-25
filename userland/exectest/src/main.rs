@@ -553,7 +553,9 @@ unsafe fn test_setuid_mounts(overlay: bool) -> i32 {
     let on = |flags: u64| {
         let (ty, data): (&[u8], *const u8) = if !overlay { (b"tmpfs\0", core::ptr::null()) }
             else { (b"overlay\0", if flags & REMOUNT != 0 { core::ptr::null() } else { b"lowerdir=/tmp/.exectest-lay\0".as_ptr() }) };
-        mount(ty.as_ptr(), dir.as_ptr(), ty.as_ptr(), flags, data) == 0
+        // An overlay without an upper layer is read-only: a remount must ask for that too (EROFS).
+        let ro = if overlay && flags & REMOUNT != 0 && flags & BIND == 0 { 1 } else { 0 };
+        mount(ty.as_ptr(), dir.as_ptr(), ty.as_ptr(), flags | ro, data) == 0
     };
     let mut failures = 0;
     mkdir(dir.as_ptr(), 0o755);
