@@ -92,6 +92,11 @@ pub(crate) struct Node {
     pub(crate) below: AtomicU32,
     /// Its upper object, held open for those of `below` since its name is gone: (upper ino, handle).
     pub(crate) kept: Mutex<Option<(Ino, Fh)>>,
+    /// Open files of it in any layer, and opens under way.
+    pub(crate) opens: AtomicU32,
+    /// The name in the workdir that its upper object has as long as it is open, when it has lost its last one here or never had one.
+    /// Not counted as a link.
+    pub(crate) scrap: Mutex<Option<Vec<u8>>>,
     /// `St::clock` when it was last asked for.
     used: AtomicU64,
     /// A regular file or a directory: an open one is in `St::files`.
@@ -103,7 +108,8 @@ impl Node {
     fn new(stack: Vec<(u16, Ino)>, data: Option<Data>, gen: u32, shown: u64, parent: (u64, Vec<u8>), kind: u32) -> Arc<Node> {
         Arc::new(Node { used: AtomicU64::new(0), plain: kind == S_IFREG || kind == S_IFDIR, mapped: AtomicBool::new(false),
              stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
-            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None) })
+            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None),
+            opens: AtomicU32::new(0), scrap: Mutex::new(None) })
     }
     fn is_root(&self) -> bool { self.parent.lock_keyed(&key::PARENT).1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
@@ -178,7 +184,6 @@ pub struct OvlFs {
     /// The mounter's credentials: every layer access runs as them.
     pub(crate) cx: Cx,
     pub(crate) st: Mutex<St>,
-    pub(crate) seq: AtomicU64,
     /// Who waits for the locks in the nodes and for `ren`. The spin locks here and in the nodes are for the tables only: a
     /// layer call may sleep, so none of them is held across one.
     pub(crate) waits: lock::Waiting,
@@ -291,7 +296,7 @@ impl OvlFs {
             };
         }
         let fs = Arc::new(OvlFs { max_nodes: AtomicUsize::new(MAX_NODES), forgot: Mutex::new(None), forgot_sb: Mutex::new(None), layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), layer_read: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
+            waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
             // an earlier directory with the same (recycled) inode number, or by a lookup before this mount.
@@ -477,6 +482,7 @@ impl OvlFs {
         let ((li, r), d) = { let s = n.stack.lock_keyed(&key::STACK); (s.copies[0], s.data) };
         let mut a = self.layers[li as usize].reading(|fs| fs.getattr(r))?;
         if check { Self::same(n, li as usize, &a)?; }
+        if li == 0 && n.scrap.lock_keyed(&key::KEPT).is_some() { a.nlink = a.nlink.saturating_sub(1); }
         if let Some(d) = d {
             match self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino)).and_then(|b| d.check(&b).map(|_| b)) {
                 Ok(b) => a.blocks = b.blocks,
@@ -1009,9 +1015,11 @@ impl OvlFs {
         let _counted = self.waits.finishing();
         // Counted before it is known which layer it will be: who takes the name away meanwhile keeps the upper object.
         n.below.fetch_add(1, Ordering::SeqCst);
+        n.opens.fetch_add(1, Ordering::SeqCst);
         let r = self.open_layer(ino, &n, flags);
         let lower = matches!(&r, Ok(Some((li, ..))) if *li != 0);
         if !lower { self.below_done(&n); }
+        if r.is_err() { self.open_done(&n); }
         let (li, rino, fh, of) = r?.unwrap_or((DIR, Ino(0), Fh(0), OpenFlags(0)));
         let l = self.layers.get(li as usize);
         let late = l.map_or(0, |l| l.fs.late_sample(rino));
@@ -1041,9 +1049,11 @@ impl OvlFs {
     }
 
     fn end_file(&self, f: OFile) {
-        if f.li == DIR { return; }
+        if f.li == DIR { f.node.opens.fetch_sub(1, Ordering::SeqCst); return; }
+        let _counted = self.waits.finishing();
         self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh));
         if f.below { self.below_done(&f.node); }
+        self.open_done(&f.node);
     }
 
     /// Read file `r` of layer `li`. A layer that reads by handle does so by one that is open already, whoever opened it: FUSE

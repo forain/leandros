@@ -35,6 +35,8 @@ struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
     /// The path, and the generation: a number comes back when its object is gone, and is bound again as another one.
     by_ino: BTreeMap<u64, (Vec<u8>, u32)>,
+    /// Second names given by `link`, and the number of the file: when the path of that is gone it is the one here.
+    links: BTreeMap<Vec<u8>, u64>,
     gen: u32,
     next: u64,
     /// The devices seen, for `num`.
@@ -68,6 +70,14 @@ impl T {
         self.gen = self.gen.checked_add(1).unwrap_or(1); // (0: no generation)
         self.by_ino.insert(i, (path.to_vec(), self.gen));
         (i, self.gen)
+    }
+    /// `path` is gone.
+    fn unbind(&mut self, path: &[u8]) {
+        // The number of the file that this was a second name of, if it had come down to it.
+        if let Some(i) = self.links.remove(path) { if self.by_ino.get(&i).is_some_and(|b| b.0 == path) { self.by_ino.remove(&i); } }
+        let Some(i) = self.by_path.remove(path) else { return };
+        let other = self.links.iter().find(|(_, &x)| x == i).map(|(p, _)| p.clone());
+        match (other, self.by_ino.get_mut(&i)) { (Some(p), Some(b)) => b.0 = p, _ => { self.by_ino.remove(&i); } }
     }
 }
 
@@ -127,7 +137,7 @@ impl VfsFs {
         let mut t = self.t.lock_keyed(&TK);
         let kids: Vec<Vec<u8>> = t.by_path.range(path.to_vec()..).take_while(|(k, _)| k.starts_with(path))
             .filter(|(k, _)| k.len() == path.len() || k[path.len()] == b'/').map(|(k, _)| k.clone()).collect();
-        for k in kids { if let Some(i) = t.by_path.remove(&k) { t.by_ino.remove(&i); } }
+        for k in kids { t.unbind(&k); }
     }
 
     fn moved(&self, from: &[u8], to: &[u8]) {
@@ -136,6 +146,7 @@ impl VfsFs {
         let kids: Vec<(Vec<u8>, u64)> = t.by_path.range(from.to_vec()..).take_while(|(k, _)| k.starts_with(from))
             .filter(|(k, _)| k.len() == from.len() || k[from.len()] == b'/').map(|(k, v)| (k.clone(), *v)).collect();
         for (k, i) in kids {
+            t.links.remove(&k);
             t.by_path.remove(&k);
             let mut nk = to.to_vec();
             nk.extend_from_slice(&k[from.len()..]);
@@ -351,7 +362,9 @@ impl InodeOps for VfsFs {
         let src = self.path(ino)?;
         let p = join(&self.path(dir)?, name);
         real::link(self.pid, &src, &p).map_err(en)?;
-        self.entry(&p)
+        let e = self.entry(&p)?;
+        self.t.lock_keyed(&TK).links.insert(p, ino.0);
+        Ok(e)
     }
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, _cx: &Cx) -> R<()> {
         let p = join(&self.path(dir)?, name);

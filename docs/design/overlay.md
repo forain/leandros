@@ -153,7 +153,13 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
   what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. An object
   whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
-  workdir and is removed at the next mount. No other name shows the change.
+  workdir (`Node::scrap`, not counted in `st_nlink`) and is removed when the last open file of it is closed, or at the next mount when only
+  an O_PATH descriptor led to it. No other name shows the change.
+* An upper layer that finds its files by path (`VfsFs`: a mounter who is not root, the built-in tmpfs; FUSE) loses a file with its last
+  name. When a file that is open is removed or replaced, `OvlFs::keep` gives it a hard link in the workdir until it is closed, so that
+  fstat, fchmod and reads through the descriptor go on (`T::links` lets the adapter find it there). Without hard links in the upper file
+  system (some FUSE servers), and for an O_PATH descriptor or a mapping alone, they fail with ESTALE as before.
+* A rename holds `Node::cpl` of what it moves and of what it replaces, the smaller inode number first.
 * A directory takes the place of a whiteout or an empty directory with RENAME_EXCHANGE, in one step as on Linux. Where the upper
   file system refuses it (path-based layers, `VfsFs`; memfs and f2fs have it) what is replaced waits in the workdir until the change is done, and is put back when it
   fails; a crash between the two steps shows the lower directory again.

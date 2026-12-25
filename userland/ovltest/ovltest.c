@@ -1593,6 +1593,18 @@ static int ns_child(uid_t uid)
       if (umount(MPT) == 0 || errno != EBUSY) return 15;
       close(fd); }
     P(p, sizeof p, "U/nf"); if (stat(p, &sb) || sb.st_uid != geteuid()) return 16;
+    /* Open files of the writable layer, one removed and one replaced: the descriptors go on, and nothing stays in the workdir. */
+    { char q[256], b[4]; int fd[2]; P(q, sizeof q, "M/nf2");
+      for (int i = 0; i < 2; i++) {
+          P(p, sizeof p, "M/nf"); fd[i] = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
+          if (fd[i] < 0 || write(fd[i], "abc", 3) != 3) return 20;
+          if (i) { int n = open(q, O_WRONLY | O_CREAT, 0644); if (n < 0 || close(n) || rename(q, p)) return 21; } else if (unlink(p)) return 21;
+          if (fstat(fd[i], &sb) || sb.st_nlink != 0 || sb.st_size != 3) { printf("# after the removal: errno=%d nlink=%d\n", errno, (int)sb.st_nlink); return 22; }
+          if (fchmod(fd[i], 0600) || fstat(fd[i], &sb) || (sb.st_mode & 0777) != 0600 || pread(fd[i], b, 3, 0) != 3 || memcmp(b, "abc", 3)) return 23;
+      }
+      if (stat(p, &sb) || sb.st_size != 0 || sb.st_nlink != 1) return 24;
+      close(fd[0]); close(fd[1]);
+      if (uid == 0 && w_scrap() != 0) return 25; }
     if (umount(MPT)) return 17;
     if (!absent("M/f")) return 18;
     /* Mounted when the namespace goes away: nothing may keep it. */
