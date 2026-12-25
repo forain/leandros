@@ -508,7 +508,7 @@ fn rw_begin(flight: Flight, op: Op, iov: Vec<[usize; 2]>, write: bool, frame: us
             let (fd, tag, bytes) = (op.fd, flight.tag(), iov.capacity() * 16);
             watch(fd, desc, if write { 4 } else { 1 }, false, tag, Box::new(Waiting { flight, op, iov, write, desc, cred }), bytes, frame);
         }
-        Some(r) => flight.done(sigpipe_if(op.fd, r, 0)),
+        Some(r) => flight.done(sigpipe_if(fd_handle(op.fd), r, 0)),
     }
 }
 
