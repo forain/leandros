@@ -328,11 +328,16 @@ def main():
                 "modprobe -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
         check("modprobe -r removes the unused soft dependency", re.search(r"^1\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
         # Parameters reach the module (nvme with disable=1 takes no device) and sysfs shows them, from options lines and arguments.
-        o = run("modprobe -r nvme; modprobe -r virtio_net; mkdir -p /tmp/mpp; echo 'options virtio_net first=5 second=6' > /tmp/mpp/a.conf; modprobe nvme disable=1; echo PD_RC=$?; "
-                "modprobe nvme; echo PN_RC=$?; modprobe -r nvme; modprobe -C /tmp/mpp virtio_net second=7; echo PO_RC=$?; cd /sys/module/virtio_net/parameters; echo P=$(cat first)-$(cat second); cd /; "
-                "modprobe -r virtio_net; rm -r /tmp/mpp; insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1) third=8; echo P3=$(cat /sys/module/virtio_net/parameters/third); "
-                "modprobe -r virtio_net; modprobe virtio_net 'bad=a b'; echo PB_RC=$?; modprobe virtio_net; echo PG=$(ls /sys/module/virtio_net/parameters 2>/dev/null | grep -c third); echo MT13_END")
-        check("module parameters reach the module and /sys/module, for this load only", all(x in o for x in ("PD_RC=1", "No such device", "PN_RC=0", "PO_RC=0", "P=5-7", "P3=8", "PB_RC=1", "PG=0")), o.strip()[-400:])
+        o = run("modprobe -r nvme; modprobe -r virtio_net; mkdir -p /tmp/mpp; echo 'options nvme spin=5 io_timeout=60' > /tmp/mpp/a.conf; modprobe nvme disable=y; echo PD_RC=$?; "
+                "modprobe nvme; echo PN_RC=$?; modprobe -r nvme; modprobe -C /tmp/mpp nvme io_timeout=0x46; echo PO_RC=$?; cd /sys/module/nvme/parameters; echo P=$(cat spin)-$(cat io_timeout); cd /; "
+                "modprobe -r nvme; rm -r /tmp/mpp; insmod $(ls /lib/modules/*/nvme.kmod /run/modules/*/nvme.kmod 2>/dev/null | head -n 1) spin=8; echo P3=$(cat /sys/module/nvme/parameters/spin); "
+                "modprobe -r nvme; modprobe virtio_net 'bad=a b'; echo PB_RC=$?; modprobe nvme; echo PG=$(ls /sys/module/nvme/parameters 2>/dev/null | grep -c spin); modprobe -r nvme; echo MT13_END")
+        check("module parameters reach the module and /sys/module, for this load only", all(x in o for x in ("PD_RC=1", "No such device", "PN_RC=0", "PO_RC=0", "P=5-70", "P3=8", "PB_RC=1", "PG=0")), o.strip()[-400:])
+        # As Linux: a name the module does not have is logged and ignored, a bad value of one it has fails the load (EINVAL).
+        o = run("modprobe -r virtio_net; modprobe virtio_net nosuch=8; echo PU_RC=$?; echo PUS=$(ls /sys/module/virtio_net/parameters 2>/dev/null | grep -c nosuch); echo PUL=$(dmesg | grep -a -c \"virtio_net: unknown parameter 'nosuch' ignored\"); "
+                "modprobe nvme spin=abc; echo PV_RC=$?; echo PVL=$(grep -c '^nvme ' /proc/modules); echo MT14_END")
+        check("unknown parameter: logged and ignored; bad value: EINVAL, not loaded",
+              all(x in o for x in ("PU_RC=0", "PUS=0", "PUL=1", "PV_RC=1", "Invalid argument", "PVL=0")), o.strip()[-400:])
         o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; kmodctl rmmod nvme; rmmod nvme; exec 3<&-; echo MT9_END")
         check("removal of a module in use fails with EAGAIN: is in use", "BUSY_RC=1" in o and "(errno 11)" in o and o.count("is in use") == 2, o.strip()[-250:])
         if arch == "aarch64":
