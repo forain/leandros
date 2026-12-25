@@ -958,6 +958,17 @@ extern "C" fn irq_kill_cb(_c: usize) {
     IRQ_KILL.store(if r == -3 { 1 + mm::slab::irq_heap_requests() - n0 } else { usize::MAX }, Ordering::Release);
 }
 
+const BIG_GROUP: sched::task::Pid = 0x7fff_ffe0;
+const BIG_MEMBERS: usize = 150;
+static BIG_KILL: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// ^C on the serial line for a group of more than 64 processes: the result and the heap requests of the interrupt.
+extern "C" fn irq_big_kill_cb(_c: usize) {
+    let n0 = mm::slab::irq_heap_requests();
+    let r = sched::kill_pgrp(BIG_GROUP, 28, sched::SigInfo::KERNEL);
+    BIG_KILL.store(if r == 0 { mm::slab::irq_heap_requests() - n0 } else { usize::MAX - 1 }, Ordering::Release);
+}
+
 fn t_irqctx() -> T {
     let mut t = T::new("irqctx");
     {
@@ -967,6 +978,39 @@ fn t_irqctx() -> T {
         while IRQ_KILL.load(Ordering::Acquire) == 0 && now() - t0 < 1_000_000_000 { kthread::msleep(2); }
         let v = IRQ_KILL.load(Ordering::Acquire);
         t.check(v == 1, &format!("a signal to a process group from an interrupt takes nothing from the heap ({:#x})", v));
+    }
+    {
+        // A group of more than 64 members, signalled from an interrupt: every member gets it, and the heap is not asked.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let placed = Arc::new(AtomicUsize::new(0));
+        let mut ths = Vec::new();
+        for _ in 0..BIG_MEMBERS {
+            let (seen, placed) = (seen.clone(), placed.clone());
+            match kthread::spawn("ktest-bigpg", move || {
+                sched::set_pgid(sched::current_pid(), BIG_GROUP);
+                placed.fetch_add(1, Ordering::AcqRel);
+                let mut got = false;
+                while !kthread::should_stop() {
+                    if !got && sched::shared_pending_signals() & (1 << 27) != 0 { got = true; seen.fetch_add(1, Ordering::AcqRel); }
+                    kthread::msleep(2);
+                }
+            }) { Some(h) => ths.push(h), None => break }
+        }
+        let t0 = now();
+        while placed.load(Ordering::Acquire) < ths.len() && now() - t0 < 5_000_000_000 { kthread::msleep(5); }
+        BIG_KILL.store(usize::MAX, Ordering::Release);
+        let tm = HrTimer::new(irq_big_kill_cb, 0, TimerMode::Irq);
+        tm.start(5_000_000, 0);
+        let t1 = now();
+        while BIG_KILL.load(Ordering::Acquire) == usize::MAX && now() - t1 < 1_000_000_000 { kthread::msleep(2); }
+        let v = BIG_KILL.load(Ordering::Acquire);
+        t.check(ths.len() > 64, &format!("{} members of the large group started", ths.len()));
+        t.check(v == 0, &format!("a signal to a group of more than 64 from an interrupt takes nothing from the heap ({:#x})", v));
+        let t2 = now();
+        while seen.load(Ordering::Acquire) < ths.len() && now() - t2 < 3_000_000_000 { kthread::msleep(5); }
+        t.check(seen.load(Ordering::Acquire) == ths.len(), &format!("every member of the large group has the signal ({} of {})", seen.load(Ordering::Acquire), ths.len()));
+        for h in &ths { h.request_stop(); }
+        for h in ths { h.join(); }
     }
     t.check(!irqctx::in_irq() && !irqctx::in_interrupt() && irqctx::irq_depth() == 0, "thread context is not IRQ context");
     t.check(irqctx::can_sleep(), "thread context may sleep");
