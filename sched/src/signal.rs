@@ -366,6 +366,7 @@ pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
 /// x86-64 `syscall_entry`).
 #[no_mangle]
 pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
+    if nothing_due(frame_ptr) { return; }
     super::lockdep::syscall_exit();
     // A restartable syscall interrupted by a signal returned EINTR and left
     // its (nr, a0) here. Linux's -ERESTARTSYS rule: re-execute it when the
@@ -400,6 +401,26 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
         super::rseq::notify_resume(frame_ptr);
         deliver_pending_signals(frame_ptr, &mut None);
     }
+}
+
+/// The usual way back to user space: every check of [`check_and_deliver_signals`] in one place, with one look at the CPU number
+/// and only loads. Interrupts are masked. `false`: something is or may be due, or it is the turn of the sampled check under
+/// the lock; the full path then finds out what (and does the counting for this return).
+#[inline(always)]
+fn nothing_due(frame_ptr: usize) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpu = unsafe { super::cpu_id() };
+    if frame_ptr == 0 || cpu >= super::MAX_CPUS { return false; }
+    if super::lockdep::on() || super::CPU_RLIMIT_SET.load(Relaxed) || super::cpu_timers_armed() { return false; }
+    if super::rseq::resume_pending_on(cpu) || super::percpu::sync_kick_owed(cpu) || !super::sig_quiet_on(cpu) { return false; }
+    if super::current_slot_idx_irqoff().map_or(true, |i| RESTART_NR[i].load(Relaxed) != 0) { return false; }
+    #[cfg(target_arch = "x86_64")]
+    if !user_rip_ok(frame_ptr) { return false; }
+    let c = &SIGFAST[cpu].0[SF_RET_FAST];
+    let n = c.load(Relaxed) + 1;
+    if n % SF_VERIFY_EVERY == 0 { return false; }
+    c.store(n, Relaxed);
+    true
 }
 
 // ── Syscall restart (SA_RESTART) ─────────────────────────────────────────────

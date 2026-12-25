@@ -230,6 +230,10 @@ pub fn flush_sync_kick_syscall() {
     flush_sync_kick();
 }
 
+/// Has `cpu` deferred a kick?
+#[inline]
+pub(crate) fn sync_kick_owed(cpu: usize) -> bool { SYNC_KICK[cpu].load(Ordering::Relaxed) != 0 }
+
 /// The waker left the CPU Blocked: this CPU picks next, so a single deferred
 /// kick is not needed. Returns the number of kicks still owed (more than one
 /// wake deferred: pay them).

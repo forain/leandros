@@ -1337,8 +1337,11 @@ static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(Atomi
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
 #[inline]
-pub fn current_sig_quiet() -> bool {
-    let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
+pub fn current_sig_quiet() -> bool { sig_quiet_on(unsafe { cpu_id() }.min(MAX_CPUS - 1)) }
+
+/// The same, for a caller that has the number of its CPU.
+#[inline]
+pub(crate) fn sig_quiet_on(cpu: usize) -> bool {
     let p = CURRENT_SIGHINT[cpu].load(Ordering::Relaxed);
     !p.is_null() && unsafe { (*p).load(Ordering::Acquire) } == 0
 }
@@ -7921,9 +7924,12 @@ pub fn cpu_timers_note(tgid: Pid, armed: bool) {
 /// thread's group has a CPU-clock timer armed.
 #[inline]
 pub fn cpu_timer_check() {
-    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 { return; }
+    if !cpu_timers_armed() { return; }
     cpu_timer_check_slow();
 }
+
+#[inline]
+pub(crate) fn cpu_timers_armed() -> bool { CPU_TIMER_N.load(Ordering::Relaxed) != 0 }
 
 #[inline(never)]
 fn cpu_timer_check_slow() {

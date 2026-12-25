@@ -175,7 +175,9 @@ pub(crate) fn notify_resume(frame_ptr: usize) {
 /// True when a dispatch since the last [`notify_resume`] asked for another
 /// one (the signal-delivery loop can stop and resume the thread elsewhere).
 #[inline]
-pub(crate) fn resume_pending() -> bool { RESUME[cpu()].load(Ordering::Relaxed) }
+pub(crate) fn resume_pending() -> bool { resume_pending_on(cpu()) }
+#[inline]
+pub(crate) fn resume_pending_on(cpu: usize) -> bool { RESUME[cpu].load(Ordering::Relaxed) }
 
 /// Signal-delivery hook: a handler frame is about to capture the user
 /// context, so an interrupted critical section must be aborted first — the
