@@ -198,6 +198,17 @@ fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> (String, Result<
     (s.label, r)
 }
 
+/// Windows makes its own volumes smaller; nothing here does. `boot`: the first sector of a partition somebody wants to change.
+pub fn refuse_to_change(part: &str, boot: &[u8]) -> Result<(), String> {
+    match ntfs::kind(boot) {
+        Kind::Other => Ok(()),
+        Kind::Ntfs | Kind::BitLocker => Err(format!(
+            "{part} is a Windows volume, LeandrOS never changes one: in Windows open Disk Management, right-click the volume, choose \"Shrink Volume\", \
+             leave the new space unallocated, shut down with \"shutdown /s /t 0\" and install with --use-free"
+        )),
+    }
+}
+
 /// What a Windows keeps free when it makes room: it needs space for its updates.
 const WINDOWS_KEEPS: u64 = 20 << 30;
 
@@ -340,6 +351,17 @@ mod tests {
         assert_eq!(ask(&[ntfs(Spec { hiber: header(b"hibr"), ..Default::default() })], 1), None);
         assert_eq!(ask(&[(BASIC_DATA_TYPE, vec![0; LEN as usize])], 1), None);
         assert_eq!(ask(&[], 1), None);
+    }
+
+    #[test]
+    fn a_windows_volume_is_never_changed() {
+        let mut fve = vec![0u8; 512];
+        fve[3..11].copy_from_slice(b"-FVE-FS-");
+        for boot in [build(&Spec::default()), build(&Spec { hiber: header(b"hibr"), ..Default::default() }), fve] {
+            let m = refuse_to_change("/dev/sda3", &boot[..512]).unwrap_err();
+            assert!(m.contains("/dev/sda3") && m.contains("Shrink Volume") && m.contains("--use-free"), "{m}");
+        }
+        assert_eq!(refuse_to_change("/dev/sda3", &[0; 512]), Ok(()));
     }
 
     #[test]

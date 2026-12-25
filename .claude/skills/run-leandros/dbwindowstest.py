@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dbwindowstest.py [arch]: install next to a Windows in QEMU (scripts/dualboot-windows-test.sh, which says what is checked).
 
-It makes its own disk and boots its own QEMU VMs (four boots). Opt-in: not in the default run. Exit 0 iff the script prints
+It makes its own disk and boots its own QEMU VMs (five boots). Opt-in: not in the default run. Exit 0 iff the script prints
 "PASS: dualboot-windows-test".
 """
 import os, subprocess, sys

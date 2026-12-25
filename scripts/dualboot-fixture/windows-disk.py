@@ -2,6 +2,8 @@
 """A disk that looks like a Windows PC's, for scripts/dualboot-windows-test.sh. No Windows and no NTFS tools are needed.
 
   windows-disk.py make IMG clean|hibernated   ESP with Windows' boot manager (a dummy), MSR, an NTFS volume, 26 GiB free
+  windows-disk.py make IMG refused            the same with three volumes nobody may install next to: one Windows wants to check,
+                                              one in use by a hibernated Windows elsewhere, one encrypted with BitLocker
   windows-disk.py check IMG BEFORE            after an install: Windows' partitions, their bytes and its ESP files are the
                                               same as in BEFORE, and only LeandrOS' own were added
   windows-disk.py boot IMG                    LeandrOS becomes what the firmware starts by itself (for a scratch copy)
@@ -13,6 +15,7 @@ import hashlib, os, struct, subprocess, sys, tempfile, uuid, zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 VOLUMES = os.path.join(HERE, "..", "..", "userland", "leandros-install", "test")
 MIB = 2048  # sectors
+REFUSED = ("dirty", "other", "bitlocker")
 TOTAL = 28 * 1024 * MIB
 ESP, MSR, WIN = (2 * MIB, 300 * MIB), (302 * MIB, 16 * MIB), (318 * MIB, 1024 * MIB)
 TYPES = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
@@ -34,7 +37,10 @@ def make(img, state):
     if os.path.exists(img):
         sys.exit(f"{img} exists")
     ents = bytearray(128 * 128)
-    for i, (t, n, (first, length)) in enumerate(zip(TYPES, NAMES, (ESP, MSR, WIN))):
+    volumes = REFUSED if state == "refused" else (state,)
+    wins = [(WIN[0] + i * WIN[1], WIN[1]) for i in range(len(volumes))]
+    more = len(volumes) - 1
+    for i, (t, n, (first, length)) in enumerate(zip(TYPES + TYPES[2:] * more, NAMES + NAMES[2:] * more, (ESP, MSR, *wins))):
         ents[i * 128:(i + 1) * 128] = struct.pack("<16s16sQQQ72s", uuid.UUID(t).bytes_le, uuid.uuid4().bytes_le, first, first + length - 1,
                                                   0, n.encode("utf-16-le"))
     disk = uuid.uuid4().bytes_le
@@ -51,10 +57,15 @@ def make(img, state):
         for at, b in ((0, mbr), (1, header(1, TOTAL - 1, 2)), (2, ents), (TOTAL - 33, ents), (TOTAL - 1, header(TOTAL - 1, 1, TOTAL - 33))):
             f.seek(at * 512)
             f.write(b)
-        for line in open(os.path.join(VOLUMES, f"ntfs-{state}.hex")):
-            off, data = line.split()
-            f.seek(WIN[0] * 512 + int(off, 16))
-            f.write(bytes.fromhex(data))
+        for volume, (first, _) in zip(volumes, wins):
+            if volume == "bitlocker":
+                f.seek(first * 512)
+                f.write(b"\xeb\x58\x90-FVE-FS-".ljust(510, b"\0") + b"\x55\xaa")
+                continue
+            for line in open(os.path.join(VOLUMES, f"ntfs-{volume}.hex")):
+                off, data = line.split()
+                f.seek(first * 512 + int(off, 16))
+                f.write(bytes.fromhex(data))
         with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(img))) as d:
             fat = os.path.join(d, "esp.img")
             run("mkfs.fat", "-C", fat, str(ESP[1] // 2), "-F", "32", "-n", "SYSTEM")
