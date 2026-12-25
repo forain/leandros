@@ -11,8 +11,12 @@
 //!    those intents and is its own tail. A record counts only as a whole (CRC), so the old log and the new one never mix.
 //! 5. The intents are finished in ordinary transactions, in the order they were logged, and the inodes on the unlinked lists are
 //!    freed. The usual rules of the log hold from here on.
+//!
+//! Shared blocks (only with `Allow::reflink`): changes of reference counts are finished like the others. Blocks that lose their
+//! last mapping there are freed after all other operations: the change of their reverse mapping can be one of those. Then the
+//! staging extents that Linux keeps for copies under way are given back (`reflink::free_staging`).
 use crate::defer::*;
-use crate::rwgate::{rw_gate_recovering, Refusal};
+use crate::rwgate::{rw_gate_recovering, Allow, Refusal};
 use crate::*;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -42,7 +46,7 @@ pub struct Plan {
     intents: Vec<Intent>,
     /// The superblock as the replay leaves it.
     pub sb: Superblock,
-    parent: bool,
+    allow: Allow,
 }
 
 /// What a recovery did.
@@ -52,6 +56,8 @@ pub struct Done {
     pub sectors: usize,
     pub intents: usize,
     pub unlinked: u32,
+    /// Staging extents given back.
+    pub staging: u32,
 }
 
 /// The device with the replayed sectors laid over it.
@@ -74,11 +80,11 @@ impl<D: BlockDev> BlockDev for Laid<'_, D> {
 
 /// Look at the volume on `dev`. None: its log is clean, there is nothing to recover. Reads only.
 pub fn plan<D: BlockDev>(dev: &D, lim: &Limits) -> core::result::Result<Option<Plan>, Refusal> {
-    plan_with(dev, lim, false)
+    plan_with(dev, lim, Allow::default())
 }
 
-/// `plan`; with `parent` a volume with parent pointers passes the gate (`rwgate::rw_gate_with`).
-pub fn plan_with<D: BlockDev>(dev: &D, lim: &Limits, parent: bool) -> core::result::Result<Option<Plan>, Refusal> {
+/// `plan`; a volume that `allow` names passes the gate (`rwgate::rw_gate_with`).
+pub fn plan_with<D: BlockDev>(dev: &D, lim: &Limits, allow: Allow) -> core::result::Result<Option<Plan>, Refusal> {
     let bad = |rule: &'static str| move |e: LogError| Refusal::new(rule, alloc::format!("{e:?}"));
     let mut b = try_zeroed(4096).map_err(bad("superblock"))?;
     dev.read(0, &mut b).map_err(bad("superblock"))?;
@@ -88,24 +94,26 @@ pub fn plan_with<D: BlockDev>(dev: &D, lim: &Limits, parent: bool) -> core::resu
     }
     let rec = recover_with(dev, &sb, lim).map_err(bad("log-replay"))?;
     // (the superblock itself can be in the log)
-    let sb = rw_gate_recovering(&Laid { dev, s: &rec.sectors }, parent)?;
+    let sb = rw_gate_recovering(&Laid { dev, s: &rec.sectors }, allow)?;
     let mut intents = Vec::new();
     for p in &rec.pending {
-        let i = Intent::parse(&sb, p).map_err(bad("log-intent"))?;
+        let i = Intent::parse(&sb, p, allow.reflink).map_err(bad("log-intent"))?;
         try_push(&mut intents, i).map_err(bad("log-intent"))?;
     }
+    // (stable: operations of one kind stay in the order of the log)
+    intents.sort_by_key(|i| i.rank());
     // they must all fit in one record, with an op header each
     if intents.iter().map(|i| i.bytes() + (1 + i.regions.len()) * OP_HDR_LEN).sum::<usize>() + 4 * OP_HDR_LEN + 16 > ICLOG_BYTES - 1024 {
         return Err(Refusal::new("log-intent", "too many unfinished operations"));
     }
-    Ok(Some(Plan { rec, intents, sb, parent }))
+    Ok(Some(Plan { rec, intents, sb, allow }))
 }
 
 impl Plan {
     /// Recover the volume. The caller owns `dev`: nobody else writes it. After an error the volume is as recoverable as before.
     pub fn run<D: LogDev>(self, mut dev: D) -> Result<(XLog<D>, Done)> {
-        let Plan { mut rec, intents, sb, parent } = self;
-        let mut done = Done { transactions: rec.stats.transactions, sectors: rec.sectors.len(), intents: intents.len(), unlinked: 0 };
+        let Plan { mut rec, intents, sb, allow } = self;
+        let mut done = Done { transactions: rec.stats.transactions, sectors: rec.sectors.len(), intents: intents.len(), unlinked: 0, staging: 0 };
         let brk = RECOVER_BREAK.load(core::sync::atomic::Ordering::Relaxed);
         let sb0 = counted_sb(&Laid { dev: &dev, s: &rec.sectors }, &sb)?;
         rec.sectors.insert(0, sb0);
@@ -117,7 +125,7 @@ impl Plan {
         stamp_stale(&mut dev, &sb, rec.head, rec.tail)?;
         // 4.
         let mut xl = XLog::open_at(dev, sb, rec.head)?;
-        xl.parent = parent;
+        xl.parent = allow.parent;
         if intents.is_empty() || brk & RECOVER_BREAK_DROP_INTENTS != 0 {
             xl.end_old_log()?;
             if brk & RECOVER_BREAK_LOG_FIRST != 0 {
@@ -126,10 +134,17 @@ impl Plan {
         } else {
             let ids = relog(&mut xl, &intents)?;
             // 5.
+            let mut late = Vec::new();
             for (i, id) in intents.into_iter().zip(ids) {
-                i.finish(&mut xl, id)?;
+                i.finish(&mut xl, id, &mut late)?;
+            }
+            for i in late {
+                i.finish(&mut xl)?;
             }
             xl.log_force()?;
+        }
+        if allow.reflink {
+            done.staging = crate::reflink::free_staging(&mut xl)?;
         }
         done.unlinked = crate::ops_ns::reclaim_unlinked(&mut xl)?;
         Ok((xl, done))

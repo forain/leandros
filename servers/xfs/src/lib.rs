@@ -468,13 +468,14 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
     let owner = Arc::new(kenv::fence_owned(dev_idx));
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     // A dirty log is only looked at here. It is recovered when nothing speaks against the mount any more.
+    let allow = xfs_log::rwgate::Allow { parent: knobs.rw_parent, reflink: false };
     let gate = if knobs.rw_recover {
-        match xfs_log::recover::plan_with(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes()), knobs.rw_parent) {
+        match xfs_log::recover::plan_with(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes()), allow) {
             Ok(Some(p)) => Ok((p.sb.clone(), Some(p))),
-            Ok(None) => xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)),
+            Ok(None) => xfs_log::rwgate::rw_gate_with(&blk, allow).map(|sb| (sb, None)),
             Err(r) => Err(r),
         }
-    } else { xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)) };
+    } else { xfs_log::rwgate::rw_gate_with(&blk, allow).map(|sb| (sb, None)) };
     let (sb, plan) = match gate {
         Ok(g) => g,
         Err(r) => { kenv::log(&r.message()); kenv::log("\n"); kenv::fence_release(&owner); return Err(EROFS); }

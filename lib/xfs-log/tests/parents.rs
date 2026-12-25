@@ -16,6 +16,7 @@ use common::sim::*;
 const CFG: NsCfg = NsCfg { read_only: false };
 const CR: Creds = Creds { uid: 0, gid: 0, umask: 0o022 };
 const NOW: (i64, u32) = (1_700_000_000, 5);
+const PARENT: rwgate::Allow = rwgate::Allow { parent: true, reflink: false };
 
 fn setup() -> Option<(XLog<SimDev>, String)> {
     let Ok(p) = std::env::var("XFS_PARENT_IMG") else {
@@ -291,13 +292,13 @@ fn a_crash_leaves_names_and_pointers_together() {
             copy(&std::path::Path::new(&d).join(format!("cut-{cut}.img")), tmp.to_str().unwrap());
         }
         let dev = SimDev::new(File::open(&tmp).unwrap());
-        let mut xl = match recover::plan_with(&dev, &Limits::default(), true).unwrap_or_else(|r| panic!("cut {cut} at {k}: {}", r.message())) {
+        let mut xl = match recover::plan_with(&dev, &Limits::default(), PARENT).unwrap_or_else(|r| panic!("cut {cut} at {k}: {}", r.message())) {
             Some(p) => {
                 dirty += 1;
                 p.run(dev).unwrap().0
             }
             None => {
-                let sb = rwgate::rw_gate_with(&dev, true).unwrap();
+                let sb = rwgate::rw_gate_with(&dev, PARENT).unwrap();
                 let mut x = XLog::open(dev, sb).unwrap();
                 x.parent = true;
                 x
@@ -337,11 +338,11 @@ fn what_linux_left_unfinished() {
         }
         assert_eq!(recover::plan(&dev, &Limits::default()).err().unwrap().rule, "parent");
         let done = |dev: SimDev| -> XLog<SimDev> {
-            let plan = recover::plan_with(&dev, &Limits::default(), true).unwrap_or_else(|r| panic!("{p}: {}", r.message()));
+            let plan = recover::plan_with(&dev, &Limits::default(), PARENT).unwrap_or_else(|r| panic!("{p}: {}", r.message()));
             match plan {
                 Some(r) => r.run(dev).unwrap_or_else(|e| panic!("{p}: {e:?}")).0,
                 None => {
-                    let sb = rwgate::rw_gate_with(&dev, true).unwrap();
+                    let sb = rwgate::rw_gate_with(&dev, PARENT).unwrap();
                     let mut x = XLog::open(dev, sb).unwrap();
                     x.parent = true;
                     x
