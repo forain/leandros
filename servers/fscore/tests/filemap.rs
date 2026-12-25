@@ -305,6 +305,33 @@ fn pinned_reads(e: &Env) {
     e.st.cheap_pins.store(true, Relaxed);
 }
 
+/// A read of cached bytes does not ask the cache for the size first; one that finds a page missing does, once.
+#[test]
+fn a_cached_read_takes_no_look_at_the_size() {
+    for policy in [WritePolicy::Memory, WritePolicy::Back] {
+        let e = env(4096);
+        let fm = e.fm(policy);
+        e.st.cheap_pins.store(true, Relaxed);
+        let d = pattern(6 * P + 100);
+        e.fs.put(INO, d.clone());
+        if policy == WritePolicy::Memory { assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize); }
+        else { assert!(rd(&fm, d.len() as u64, 0, d.len()) == d); }
+        for (pos, len) in [(0, 1), (0, P), (P + 5, P), (0, 2 * P), (100, 5 * P), (6 * P, P), (0, d.len())] {
+            let n = e.st.stat_sizes.load(Relaxed);
+            assert!(rd(&fm, d.len() as u64, pos as u64, len) == d[pos..(pos + len).min(d.len())], "{pos} {len}");
+            assert_eq!(e.st.stat_sizes.load(Relaxed), n, "{policy:?} {pos} {len}");
+        }
+    }
+    // A file the cache does not know, whose reader has an old size.
+    let e = env(64);
+    let fm = e.fm(WritePolicy::Back);
+    e.st.cheap_pins.store(true, Relaxed);
+    let d = pattern(P + 10);
+    e.fs.put(INO, d.clone());
+    assert!(rd(&fm, d.len() as u64, 0, 3 * P) == d);
+    assert_eq!(e.st.file_size(key(&fm)), Some(d.len() as u64));
+}
+
 /// A truncate between the caller's look at the size and the copy: the read ends at the new end and gives no zeros from behind it.
 #[test]
 fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {

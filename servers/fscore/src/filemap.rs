@@ -488,12 +488,10 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let st = fm.store;
     if !st.read_cache_enabled() { return read_uncached(fm, ino, size, pos, dst, len); }
     let Some(key) = fm.key(ino) else { return read_uncached(fm, ino, size, pos, dst, len); };
-    // The cache entry's size is the filesystem's word (set under its lock by every size change).
     let mut size = size;
-    if st.file_size(key).is_none() {
-        size = match settle_size(fm, ino, key, size) { Some(s) => s, None => return read_uncached(fm, ino, size, pos, dst, len) };
-        if pos >= size { return 0; }
-    }
+    // Is it known that the cache has the file's size? Not asked before the first page that is not simply copied: a file whose size
+    // the cache does not know has no page in it, so what `read_copy` finds needs no second look under the cache's lock.
+    let mut settled = false;
     let mut end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
@@ -520,6 +518,15 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                 if left != 0 { cur += (got - left) as u64; return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
                 cur += got as u64;
                 continue;
+            }
+        }
+        // The cache entry's size is the filesystem's word (set under its lock by every size change).
+        if !settled {
+            settled = true;
+            if st.file_size(key).is_none() {
+                size = match settle_size(fm, ino, key, size) { Some(s) => s, None => return uncached_rest(fm, ino, size, pos, cur, end, dst) };
+                end = end.min(size);
+                if cur >= end { break; }
             }
         }
         // Pin no more frames than this read touches (a 4 KiB pread pins one, not 64).

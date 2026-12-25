@@ -291,3 +291,24 @@ fn a_change_of_names_moves_the_path_generation_twice() {
     assert!(t.stat("/e/k").is_ok());
     moved("unlink", &["/d/a"], &|| t.op(VFS_UNLINK, &["/d/a"], &[]));
 }
+
+/// drop_caches leaves the names of files in memory (Linux: tmpfs holds its dentries); those of a disk go. Short memory frees both.
+#[test]
+fn drop_caches_keeps_the_names_of_files_in_memory() {
+    for disk in [false, true] {
+        let fs = RamFs::new();
+        fs.probe.back.store(disk, std::sync::atomic::Ordering::Relaxed);
+        let t = T { sv: Serve::new(fs.clone(), "/"), fs: fs.clone(), h: H::new() };
+        assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(t.sv.drop_names() != 0, disk);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = asked.clone();
+        *fs.probe.on_lookup.lock() = Some(Arc::new(move |_: &[u8]| { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), disk as usize);
+        assert!(t.sv.shrink_names() != 0);
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1 + disk as usize);
+    }
+}

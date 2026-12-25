@@ -11959,8 +11959,8 @@ impl mm::shrink::Shrinker for NamesShrinker {
     fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
     fn order(&self) -> u8 { 0 }
     fn count(&self) -> usize { 0 }
-    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
-        mm::shrink::ShrinkStat { freed_pages: 0, objs: fscore::serve::shrink_names_all(), kept: 0 }
+    fn scan(&self, c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: fscore::serve::shrink_names_all(c.reason == mm::shrink::Reason::Pressure), kept: 0 }
     }
 }
 struct FsMetaShrinker;

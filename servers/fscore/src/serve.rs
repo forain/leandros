@@ -1115,6 +1115,9 @@ impl Serve {
         { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
         n
     }
+    /// [`shrink_names`](Self::shrink_names) for a drop_caches(2) of the user. Of files in memory the names stay, as on Linux, where
+    /// tmpfs holds every dentry and inode it has: there is nothing to read again. A shortage of memory frees them.
+    pub fn drop_names(&self) -> usize { if self.info.wpolicy == WritePolicy::Memory { 0 } else { self.shrink_names() } }
     /// drop_caches(2), filesystem half: the fs forgets its generic and private block caches. (dropped, kept).
     pub fn shrink_fs(&self) -> (usize, usize) {
         self.fs.drop_caches(2);
@@ -3285,8 +3288,9 @@ pub fn drop_block_caches() {
     for s in all() { s.fs.drop_block_caches(); }
 }
 /// drop_caches bit 2, dentry/inode half over every mount: entries freed.
-pub fn shrink_names_all() -> usize {
-    all().map(|s| s.shrink_names()).sum()
+/// `short`: memory is short; else the user asked ([`Serve::drop_names`]).
+pub fn shrink_names_all(short: bool) -> usize {
+    all().map(|s| if short { s.shrink_names() } else { s.drop_names() }).sum()
 }
 /// drop_caches bit 2, filesystem metadata half over every mount: (dropped, kept) slots.
 pub fn shrink_fs_all() -> (usize, usize) {
