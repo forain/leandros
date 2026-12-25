@@ -938,6 +938,7 @@ pub(crate) fn take_txq(nic: u8) -> Vec<Vec<u8>> {
 
 /// Un-NATed replies for the bridge switch (after the NIC pass).
 pub(crate) fn drain_in() {
+    nfnl::free_old();
     if USED.load(Ordering::Relaxed) {
         let mut st = FWD.lock(); sweep(&mut st, sched::monotonic_ns()); // expiry timer
         let nr: Vec<(u8, Vec<u8>)> = st.nreplay.drain(..).collect();
