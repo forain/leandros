@@ -1646,6 +1646,39 @@ fn covered_dirs(t: &mut T) {
     }
 }
 
+/// The major:minor in mountinfo of the newest mount at `dir`, and what stat gives for it.
+fn dev_of_mount(dir: &str) -> (Option<String>, String) {
+    let shown = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines().rev()
+        .find(|l| l.split(' ').nth(4) == Some(dir)).and_then(|l| l.split(' ').nth(2)).map(String::from);
+    let dev = fs::metadata(dir).map_or(0, |m| m.dev());
+    (shown, format!("{}:{}", (dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & !0xff)))
+}
+
+/// mountinfo has the device number that stat gives for the files of a mount: for bind mounts too, and in every mount namespace.
+fn device_numbers(t: &mut T) {
+    let (home, b) = ("/home/mo-devnum", d("b"));
+    let _ = fs::create_dir_all(home);
+    let all = || {
+        let mut bad = Vec::new();
+        let mut look = |what: &str, dir: &str| { let (shown, real) = dev_of_mount(dir); if shown.as_deref() != Some(&real) { bad.push(format!("{what}: {shown:?}, stat {real}")); } };
+        look("/", "/");
+        look("/tmp", "/tmp");
+        for src in [home, "/usr", &d("a"), "/proc", "/dev"] {
+            let m = mnt2(src, &b, "", 4096);
+            if m != 0 { println!("  bind of {src}: errno {m}"); }
+            look(src, &b);
+            unsafe { umount2(cs(&b).as_ptr(), 2); }
+        }
+        if !bad.is_empty() { println!("  {bad:?}"); }
+        bad.len() as i32
+    };
+    let first = all();
+    t.check("mo_mountinfo_device", first == 0, first);
+    let ns = in_child(|| if unsafe { unshare(0x20000) } != 0 { 100 } else { all() });
+    t.check("mo_mountinfo_device_ns", ns == 0, ns);
+    let _ = fs::remove_dir(home);
+}
+
 /// A bind mount names the directory it was made of: what is mounted over its source later does not show in it.
 fn bind_identity(t: &mut T) {
     if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.bindid=1") { println!("mo_bindid: SKIP (vfs.bindid=1 is off)"); return; }
@@ -2518,6 +2551,7 @@ fn main() {
     over_bind_flags(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
+    device_numbers(&mut t);
     detached_whole(&mut t);
     detached_ends(&mut t);
     cwd_held(&mut t);

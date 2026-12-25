@@ -90,6 +90,8 @@ pub struct Mnt {
 }
 
 impl Mnt {
+    /// The `st_dev` of its root, for mountinfo.
+    fn dev(&self) -> u64 { sb_dev(self.sb).or_else(|| crate::dev_of_backing(&self.root)).unwrap_or(self.id as u64) }
     /// A copy, or ENOMEM (this runs under the namespace lock, where the heap cannot wait).
     fn try_clone(&self) -> Result<Mnt, i32> {
         Ok(Mnt { id: self.id, made: self.made, parent: self.parent, mp: boxed(&self.mp)?, root: boxed(&self.root)?, sb: self.sb,
@@ -1382,7 +1384,7 @@ fn push_mountpoint(v: &mut Text, t: &[Mnt], mut i: usize) {
 pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
     let g = NS.lock();
     let t = &g.get(&ns)?.mnts;
-    t.iter().find(|m| sb_dev(m.sb).unwrap_or(m.id as u64) == dev).map(|m| m.id)
+    t.iter().find(|m| m.dev() == dev).map(|m| m.id)
 }
 
 pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
@@ -1393,7 +1395,7 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
         // On a directory that was moved out of the mount it is in: no path to show.
         if out_of_tree(t, i) { continue; }
         let fuse = if m.fstype.starts_with("fuse") { crate::find_mount_port(&m.root).and_then(|p| fuse.iter().find(|f| f.0 == p)) } else { None };
-        let dev = sb_dev(m.sb).unwrap_or(m.id as u64);
+        let dev = m.dev();
         let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
         // fstype, and its root is relative to the instance directory.
@@ -2769,16 +2771,17 @@ pub fn entries() -> Result<Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u64)>, 
 }
 
 /// One alias or self-bind mount, for /proc/mounts.
-pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32> }
+pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32>,
+    /** The `st_dev` of what is mounted. */ pub dev: Option<u64> }
 
 /// `f` for every alias, then every self-bind, that is mounted now and still is when its turn comes. No lock is held in `f`, and
 /// memory is only taken while no lock is held: the ids first, then one mount at a time. False: no memory.
 pub fn each(f: &mut dyn FnMut(&Row)) -> bool {
-    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None };
-    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source)), &mut row, f)
-        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None), &mut row, f)
+    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None, dev: None };
+    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source), &a.source), &mut row, f)
+        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None, &m.0), &mut row, f)
 }
-fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>),
+fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>, &'a [u8]),
               row: &mut Row, f: &mut dyn FnMut(&Row)) -> bool {
     let mut ids: Vec<u32> = Vec::new();
     loop {
@@ -2796,12 +2799,12 @@ fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> 
                 let t = tab.lock();
                 // Entries only move towards the front (removals): look from where it was.
                 let Some(e) = t.iter().take(i + 1).rev().find(|e| id(e) == want) else { break };
-                let (d, m, fs, sb) = get(e);
+                let (d, m, fs, sb, root) = get(e);
                 if super::moves::is_out(m) { break; }
                 if d.len() <= row.device.capacity() && m.len() <= row.mountpoint.capacity() {
                     row.device.clear(); row.device.extend_from_slice(d);
                     row.mountpoint.clear(); row.mountpoint.extend_from_slice(m);
-                    (row.fstype, row.sb) = (fs, sb);
+                    (row.fstype, row.sb, row.dev) = (fs, sb, crate::dev_of_backing(root));
                     drop(t);
                     f(row);
                     break;

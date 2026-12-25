@@ -3971,6 +3971,10 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
     if r.port == 0 || r.partial { Some(r.dev) } else { None }
 }
 
+/// The `st_dev` of what lies at the backing path `path`, whoever serves it: what mountinfo shows for a mount with this root.
+/// Takes the superblock lock at most.
+pub(crate) fn dev_of_backing(path: &[u8]) -> Option<u64> { stat_dev_of_path(path).or_else(|| reg().route(path).map(|r| r.dev)) }
+
 /// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
 static MOUNTS: Mutex<alloc::vec::Vec<MountEntry>> = Mutex::new(alloc::vec::Vec::new());
 
@@ -10852,10 +10856,9 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
         w.extend_from_slice(b" ");
-        // A tmpfs instance or a further mount of an f2fs volume shows its superblock's device number (as Linux
-        // does); other aliases keep the synthetic `0:<mount id>`.
+        // The device number of what is mounted, which stat gives for the files there (as Linux does).
         let f2 = alias_f2fs_sb(r);
-        match r.sb.and_then(mnt::sb_dev).map(|d| d as u64).or(f2.map(|f| f.0)) {
+        match r.sb.and_then(mnt::sb_dev).or(f2.map(|f| f.0)).or(r.dev) {
             Some(d) => { let (ma, mi) = dev_major_minor(d); text_u32(w, ma); w.extend_from_slice(b":"); text_u32(w, mi); }
             None => { w.extend_from_slice(b"0:"); text_u32(w, mount_id); }
         }
