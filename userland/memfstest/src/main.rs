@@ -1425,6 +1425,37 @@ unsafe fn long_read(dir: &[u8], name: &[u8]) {
     verdict(name, ok);
 }
 
+/// One write(2) takes all that it is given, however much it is; so do pwrite(2) and a write at the end.
+unsafe fn long_write(dir: &[u8], name: &[u8]) {
+    const SIZE: usize = (17 << 20) + 5;
+    let marks = [0usize, (16 << 20) - 1, 16 << 20, SIZE - 1];
+    let f = at(dir, b"/longwrite");
+    let m = syscall6(MMAP, 0, SIZE, 3, 0x22, usize::MAX, 0);
+    if m <= 0 { note(b"mmap", m as i64); return verdict(name, false); }
+    let b = m as *mut u8;
+    for (i, &o) in marks.iter().enumerate() { *b.add(o) = i as u8 + 1; }
+    let mut ok = true;
+    // (O_APPEND, pwrite): the bytes are at 0, at 100, and after what is there.
+    for (append, positional, start) in [(false, false, 0), (false, true, 100), (true, false, 3)] {
+        let fd = openp(&f, O_CREAT | O_EXCL | O_RDWR | if append { O_APPEND } else { 0 }, 0o600);
+        unlinkp(&f);
+        if append { syscall3(WRITE, fd as usize, b"abc".as_ptr() as usize, 3); }
+        let r = if positional { syscall4(PWRITE, fd as usize, b as usize, SIZE, start) } else { syscall3(WRITE, fd as usize, b as usize, SIZE) };
+        let pos = syscall3(LSEEK, fd as usize, 0, 1);
+        let size = syscall3(LSEEK, fd as usize, 0, 2);
+        let data = marks.iter().enumerate().all(|(i, &o)| {
+            let mut c = [0u8; 1];
+            syscall4(PREAD, fd as usize, c.as_mut_ptr() as usize, 1, start + o) == 1 && c[0] == i as u8 + 1
+        });
+        let one = r == SIZE as isize && pos == if positional { 0 } else { (start + SIZE) as isize } && size == (start + SIZE) as isize && data;
+        if !one { note(b"written", r as i64); note(b"offset", pos as i64); note(b"size", size as i64); }
+        ok &= one;
+        closef(fd);
+    }
+    syscall3(MUNMAP, m as usize, SIZE, 0);
+    verdict(name, ok);
+}
+
 /// name_to_handle_at(2) of a name that is not there.
 unsafe fn handle_no_name() {
     for (n, p) in [(&b"handle_no_name_tmp"[..], &b"/tmp/memfst_none\0"[..]), (b"handle_no_name_mount", b"/tmp/memfsmnt/none\0"), (b"handle_no_name_proc", b"/proc/memfst_none\0")] {
@@ -1521,6 +1552,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for (dir, tag) in [(&b"/tmp"[..], &b"tmp"[..]), (b"/tmp/memfsmnt", b"mounted")] {
         dir_links(dir, tag);
         long_read(dir, if tag == b"tmp" { b"tmp_long_read" } else { b"mounted_long_read" });
+        long_write(dir, if tag == b"tmp" { b"tmp_long_write" } else { b"mounted_long_write" });
         exec_deleted(dir, tag);
     }
     handle_no_name();

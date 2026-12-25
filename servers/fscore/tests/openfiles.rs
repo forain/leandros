@@ -43,6 +43,37 @@ impl T {
     }
 }
 
+/// One write takes all that it is given, also above the 16 MiB that the file system gets at once: by the message and without it.
+#[test]
+fn a_long_write_is_whole() {
+    const APPEND: u64 = 0o2000;
+    let t = T::new();
+    let data: Vec<u8> = (0..(33usize << 20) + 7).map(|i| (i / 4093) as u8).collect();
+    let (p, n) = (data.as_ptr() as u64, data.len());
+    let same = |f: i64, at: usize| {
+        let mut b = vec![0u8; n + 1];
+        assert_eq!(t.sv.read_at(t.sv.node_of_file(f as u64).unwrap(), at as u64, b.as_mut_ptr(), n + 1), n as isize);
+        assert!(b[..n] == data[..]);
+    };
+    let f = t.open("/w", CREAT);
+    assert_eq!(t.op(VFS_WRITE, &[], &[f as u64, p, n as u64, 0]), n as i64);
+    assert_eq!(t.op(VFS_LSEEK, &[], &[f as u64, 0, 1]), n as i64, "the position is after it");
+    same(f, 0);
+    let f = t.open("/p", CREAT);
+    assert_eq!(t.op(VFS_PWRITE, &[], &[f as u64, p, n as u64, 100, 0]), n as i64);
+    assert_eq!(t.op(VFS_LSEEK, &[], &[f as u64, 0, 1]), 0);
+    same(f, 100);
+    let f = t.open("/a", CREAT | APPEND);
+    assert_eq!(t.op(VFS_WRITE, &[], &[f as u64, b"abc".as_ptr() as u64, 3, 1]), 3);
+    assert_eq!(t.op(VFS_WRITE, &[], &[f as u64, p, n as u64, 1]), n as i64);
+    assert_eq!(t.op(VFS_LSEEK, &[], &[f as u64, 0, 1]), n as i64 + 3);
+    same(f, 3);
+    t.sv.set_fastw(true);
+    let f = t.open("/f", CREAT);
+    assert_eq!(t.sv.pwrite_fid(1, &xattr::Cred::ROOT, f as u64, data.as_ptr(), n, 5, false, 0), Some(n as isize));
+    same(f, 5);
+}
+
 /// Twice each: from the filesystem and from the caches.
 #[test]
 fn create_through_dangling_links() {

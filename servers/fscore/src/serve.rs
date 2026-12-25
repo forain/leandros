@@ -2465,6 +2465,24 @@ impl Serve {
     }
 
     // ── handlers ────────────────────────────────────────────────────────────────────────────
+    /// Write `len` bytes at `pos`, or at the end of the file: the file system is given a piece at a time, the writer gets all of
+    /// it written. Short only where the file system stops, or for a killed process. How much, and the position after it; an
+    /// error only when nothing was written. `direct`: opened with O_DIRECT.
+    fn write_pieces(&self, ino: u64, fh: Fh, src: *const u8, len: usize, pos: u64, append: bool, direct: bool, cx: &Cx) -> R<(usize, u64)> {
+        const PIECE: usize = 1 << 24;
+        let (mut done, mut end) = (0, pos);
+        loop {
+            let (from, want) = (src.wrapping_add(done), (len - done).min(PIECE));
+            let r = if append { self.append_write(ino, fh, from, want, cx) }
+                else if direct { self.fs.write_file_odirect(Ino(ino), fh, end, from, want, cx).map(|n| (n, end)) }
+                else { self.fs.write_file(Ino(ino), fh, end, from, want, cx).map(|n| (n, end)) };
+            let (n, at) = match r { Err(e) if done == 0 => return Err(e), Err(_) => break, Ok(x) => x };
+            done += n;
+            end = at + n as u64;
+            if n < want || done == len || self.stopped() { break; }
+        }
+        Ok((done, end))
+    }
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
@@ -2668,14 +2686,12 @@ impl Serve {
         if dir { return Some(EISDIR.neg() as isize); }
         if !can_write(flags) { return Some(EBADF.neg() as isize); }
         if flags & 0o10000 != 0 { return None; }
-        let len = len.min(1 << 24);
         let cx = mkcx(pid, c);
         // `append` is the caller's decision (O_APPEND at the time of the call, or RWF_APPEND/NOAPPEND); only the chattr +a gate also honours
         // the open-time O_APPEND, as `m_write` does.
         let gate_append = append || flags & 0o2000 != 0;
         if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
-        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
-            else if flags & 0o40000 != 0 { self.fs.write_file_odirect(Ino(ino), fh, pos, src, len, &cx) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
+        let r = self.write_pieces(ino, fh, src, len, pos, append, flags & 0o40000 != 0, &cx).map(|x| x.0);
         self.drop_inode(ino);
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
     }
