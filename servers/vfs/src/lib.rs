@@ -4611,7 +4611,7 @@ pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
 
 /// The token of [`proc_mnt_open`] for the mount namespace of task `pid`.
 pub fn proc_mnt_token(pid: u32) -> u64 {
-    let ns = sched::ns::mntns_of(pid);
+    let ns = sched::ns::shown_mntns(sched::ns::mntns_of(pid));
     let gen = if ns != 0 { sched::ns::mntns_gen(ns) } else { 0 };
     1 | (ns as u64) << 16 | (gen as u64) << 32
 }
@@ -8910,10 +8910,10 @@ pub fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]
     proc_gated(sched::current_pid(), pid, |still| {
         // The path and its namespace have to belong together: the process may change both, without an execve.
         loop {
-            let tm = sched::ns::mntns_of(pid);
+            let tm = sched::ns::shown_mntns(sched::ns::mntns_of(pid));
             if tm == 0 && sched::current_mntns() != 0 { return if still() { Err(-13) } else { Err(PROC_STALE) }; }
             let p = if is_root { Some(sched::root_arc_of(pid).unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..]))) } else { sched::cwd_arc_of(pid) };
-            if sched::ns::mntns_of(pid) == tm { return if still() { Ok(p.map(|p| (p, tm))) } else { Err(PROC_STALE) }; }
+            if sched::ns::shown_mntns(sched::ns::mntns_of(pid)) == tm { return if still() { Ok(p.map(|p| (p, tm))) } else { Err(PROC_STALE) }; }
             if sched::signal::fatal_signal_pending() { return Err(-4); }
             if sched::irqs_masked() { sched::irq_window(); }
         }
@@ -11810,15 +11810,16 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
 /// mount namespace: MOUNTS, the built-in tmpfs roots, the synthesized
 /// `/proc` `/dev` `/dev/pts` `/sys`, and the ns-0 alias/bind mounts, nested
 /// by namespace path. Every mount is private; superblock 0 (not registered).
-pub(crate) fn ns0_snapshot() -> Result<Vec<mnt::Mnt>, i32> {
+/// `first`: for the namespace of PID 1, in which every tree has a mount of its own.
+pub(crate) fn ns0_snapshot(first: bool) -> Result<Vec<mnt::Mnt>, i32> {
     let mut nssb = Vec::new();
-    let r = ns0_snapshot_with(&mut nssb);
+    let r = ns0_snapshot_with(&mut nssb, first);
     // The superblocks made for the copy go again, and their namespace references with them.
     if r.is_err() { for &(_, sb) in nssb.iter() { mnt::sb_put(sb); } }
     r
 }
 /// `nssb`: gets (mount point, superblock) of every bound nsfs file.
-fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mnt>, i32> {
+fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>, first: bool) -> Result<Vec<mnt::Mnt>, i32> {
     use fscore::room::{boxed, copy, push};
     // (ns mountpoint, backing root, fstype, device, flags, place in the list, when it was made)
     let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8, usize, u64)> = Vec::new();
@@ -11836,9 +11837,10 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
     if !have_root { add(b"/", b"/", "rootfs", b"rootfs", 0, 0)?; } // the shortest one, so first after the sort
     for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", tmpfs_flags_of(r), 0)?; }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
-        if p == b"/dev" { continue; }
+        if p == b"/dev" && !first { continue; }
         add(p, p, fs, fs.as_bytes(), 0, 0)?;
     }
+    if first && alias::id_at(b"/sys").is_none() { add(b"/sys", b"/sys", "sysfs", b"sysfs", 0, 0)?; }
     // The flags that count at a mount point: those of the file system that stands on the mount there, when one does.
     let shown = |mp: &[u8], src: &[u8]| { let fl = alias::shown_flags(mp); alias::id_at(mp).map_or(fl, |id| flags_on(id, src, fl)) };
     for (mp, src, fs, dev, made) in alias::entries()? {

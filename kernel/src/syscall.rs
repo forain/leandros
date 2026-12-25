@@ -16034,7 +16034,30 @@ fn sys_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> isize {
     let msg = make_vfs_msg(vfs::VFS_PIVOT_ROOT, &[new_path.ptr() as u64, old_path.ptr() as u64]);
     let reply = vfs::handle(&msg, pid);
     let val = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+    if val == 0 && vfs::mnt::first_tree_wanted() && sched::tgid_of(pid) == sched::init_pid() { enter_first_tree(); }
     val as isize
+}
+
+/// `vfs.mnttree=1`: init has put the root file system in place, and nothing else runs yet. It goes on in a mount namespace with a tree
+/// (docs/kernel/namespaces.md). When that fails, the machine boots as without the option.
+fn enter_first_tree() {
+    if sched::ns::first_mntns() != 0 { return; }
+    let r = (|| {
+        let n = sched::ns::new_mntns(0)?;
+        vfs::mnt::copy_first(n.id()).map_err(|e| e as isize)?;
+        let id = n.id();
+        let old = sched::ns::swap_mntns(n)?;
+        sched::ns::set_first_mntns(&sched::ns::NsRef::get(id));
+        drop(old);
+        Ok::<(), isize>(())
+    })();
+    match r {
+        Ok(()) => crate::serial_print_str("[VFS] vfs.mnttree=1: init runs in a mount namespace with a tree\n"),
+        Err(e) => {
+            crate::serial_print_str(&alloc::format!("[VFS] vfs.mnttree=1: no mount tree for init (error {}), going on without\n", e));
+            vfs::mnt::reap();
+        }
+    }
 }
 
 // ── Device enumeration syscalls (lsblk/lspci/lsusb) ───────────────────────────
@@ -18497,7 +18520,7 @@ fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, s
 }
 
 /// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.
-fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
+fn proc_same_mntns(pid: u32) -> bool { sched::ns::shown_mntns(sched::ns::mntns_of(pid)) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;

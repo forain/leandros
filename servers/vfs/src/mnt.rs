@@ -625,13 +625,22 @@ pub fn has_tree(ns: NsId) -> bool { NS.lock().contains_key(&ns) }
 /// become slaves. Call before the task switches, holding no other locks.
 pub fn copy(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Result<(), i32> {
     // Again when a rename moved mounts in between.
-    while !copy_once(src, dst, dst_owner, owner_changed)? {}
+    while !copy_once(src, dst, dst_owner, owner_changed, false)? {}
     Ok(())
 }
-fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Result<bool, i32> {
+/// `vfs.mnttree=1`: PID 1 gets a mount namespace with a tree of its own, and with it everything it starts.
+static FIRST_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn want_first_tree() { FIRST_TREE.store(true, Ordering::Relaxed); }
+pub fn first_tree_wanted() -> bool { FIRST_TREE.load(Ordering::Relaxed) }
+/// The tree of that namespace, `dst`: what namespace 0 shows now.
+pub fn copy_first(dst: NsId) -> Result<(), i32> {
+    while !copy_once(0, dst, 0, false, true)? {}
+    Ok(())
+}
+fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool, first: bool) -> Result<bool, i32> {
     let gen = moves::gen(src);
     let (mut mnts, seq) = if src == 0 {
-        (crate::ns0_snapshot()?, 0)
+        (crate::ns0_snapshot(first)?, 0)
     } else {
         let mut v = Vec::new();
         loop {
@@ -639,6 +648,8 @@ fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resu
             let Some(s) = g.get(&src) else { return Err(-22) };
             if v.capacity() >= s.mnts.len() {
                 for m in s.mnts.iter() { v.push(m.try_clone()?); }
+                // Under the lock: the last umount in `src` would end a superblock that the copy has.
+                for m in v.iter() { sb_get(m.sb); }
                 break (v, s.seq);
             }
             let want = s.mnts.len();
@@ -654,7 +665,7 @@ fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resu
     }
     for (i, m) in mnts.iter_mut().enumerate() {
         m.id = base + i as u32;
-        sb_get(m.sb);
+        if src == 0 { sb_get(m.sb); }
         if owner_changed {
             m.locked |= LOCK_MNT | LOCK_ATIME | (m.flags & 0x0f);
             if m.group != 0 { m.master = m.group; m.group = 0; }
