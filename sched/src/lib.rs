@@ -1430,6 +1430,9 @@ pub fn trigger_preempt(cpu: usize) {
         unsafe { arch_cpuidle_kick(cpu); }
         ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
+    } else {
+        // No IPI to ourselves: the way back to user mode switches.
+        rseq::resched_at_return(cpu);
     }
 }
 

@@ -381,6 +381,8 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     // A cgroup that has used up its cpu.max stops the thread before that: it
     // may go on on another CPU.
     if super::rseq::resume_pending() {
+        // A real-time task this thread woke on its own CPU runs before it.
+        if super::rseq::take_resched() { super::preempt_check(); }
         super::cgcpu::throttle_resume();
         super::rseq::notify_resume(frame_ptr);
     }
@@ -398,6 +400,8 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
         // The delivery loop can park a stopped thread and resume it on another
         // CPU; the dispatch re-armed the flag, so honour it before user space.
         if !super::rseq::resume_pending() { break; }
+        if super::rseq::take_resched() { super::preempt_check(); }
+        super::cgcpu::throttle_resume();
         super::rseq::notify_resume(frame_ptr);
         deliver_pending_signals(frame_ptr, &mut None);
     }
