@@ -878,6 +878,7 @@ SUITES = {
     "vt": ["/bin/vttest early", "/bin/vttest", "/usr/libexec/leandros-sysbus seat-test", "/bin/ptytest",
            "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
+    "seccomp": ["/bin/seccomptest"],
     "aio": ["/bin/abitest aio"],  # Linux AIO; boots with aio=1
     "uring": ["/bin/abitest uring"],  # io_uring; boots with io_uring=1
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
