@@ -19575,10 +19575,14 @@ fn close_table(key: u32) {
 
 /// Thread `tid` ends, or is gone: its private fd table dies with its last user.
 fn close_own_table(tid: u32) {
+    // While the thread is still named: an owner that leaves the table gives it another key (`fd_detach_sharers`), once. If that
+    // came first, `drop` tells the new one.
+    let seen = sched::fdkey::override_of(tid);
+    if let Some(key) = seen { vfs::waits_gone(key, Some(tid), 0); }
     if let Some((key, _tgid, last)) = sched::fdkey::drop(tid) {
         // (A plain key names another process's table: its owner frees it.)
         if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(key); }
-        else { vfs::waits_gone(key, Some(tid), 0); }
+        else if seen != Some(key) { vfs::waits_gone(key, Some(tid), 0); }
     }
 }
 

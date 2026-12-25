@@ -3154,9 +3154,11 @@ pub fn settle_handle(pid: u32, fd: usize, h: Option<usize>) -> bool {
 }
 
 /// Threads ended, maybe in the middle of a call: the numbers that they had reserved in table `key` (`reserve_handle`) are free
-/// again. `tid`: that thread, None: every thread of process `tgid`.
+/// again. `tid`: that thread, None: every thread of process `tgid`. With `tid` also those under the caller's number: the caller
+/// waits for nothing, so they are of the first thread of its process, whose number it took over in an execve.
 pub fn waits_gone(key: u32, tid: Option<u32>, tgid: u32) {
-    with_tbl_raw(key, |t| t.fds.waits_gone(|w| tid.map_or(w.tgid == tgid, |t| w.tid == t)));
+    let me = sched::current_pid();
+    with_tbl_raw(key, |t| t.fds.waits_gone(|w| tid.map_or(w.tgid == tgid, |t| w.tid == t || w.tid == me)));
 }
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
