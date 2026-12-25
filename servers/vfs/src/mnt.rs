@@ -2274,6 +2274,9 @@ pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
     ALIASES.lock().iter().find(|a| a.mountpoint == path).map(|a| (a.fstype, a.flags & ENFORCED))
 }
 
+/// Is the mount `id` a bind mount, and not one that a file system got when it was mounted?
+pub fn is_bind(id: u32) -> bool { !ALIASES.lock().iter().any(|a| a.gen == id && a.fstype != "none") }
+
 /// The mount point of the ns-0 mount with identity `id` when it shows just `source`.
 pub fn mountpoint_of(id: u32, source: &[u8]) -> Option<Vec<u8>> {
     if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id && a.source == source) { return Some(a.mountpoint.clone()); }

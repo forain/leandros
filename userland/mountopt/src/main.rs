@@ -1561,6 +1561,37 @@ fn over_bind_flags(t: &mut T) {
     }
 }
 
+/// A remount of a bind mount changes the flags of that one, not those of the file system's own mount.
+fn bind_remounted(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    // Does a set-user-ID program at `p` run as root for another user? (0 yes, 1 no)
+    let suid = |p: &str| Command::new("/proc/self/exe").args(["as-user", p]).status().ok().and_then(|s| s.code());
+    for kind in ["overlay", "tmpfs"] {
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) }
+                else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        if r.0 != 0 { println!("mo_bind_remounted_{kind}: SKIP ({})", r.1.trim()); continue; }
+        let s = format!("{a}/s");
+        put_prog(&s);
+        let _ = fs::set_permissions(&s, fs::Permissions::from_mode(0o4755));
+        let (flags, id) = (info(&a), suid(&s));
+        for (how, fl) in [("bind", MS_REMOUNT_BIND), ("plain", 32)] {
+            let m = mnt(&["-o", "bind", &a, &b]);
+            // nosuid, nodev, noexec
+            let r = unsafe { mount(cs("none").as_ptr(), cs(&b).as_ptr(), cs("none").as_ptr(), fl | 2 | 4 | 8, std::ptr::null()) };
+            let n = |x: &str| format!("mo_bind_remounted_{kind}_{how}{x}");
+            let e = (run_in(&b), dev_in(&b));
+            t.check(&n(""), m.0 == 0 && r == 0 && e == (-13, 13) && has(&b, &["noexec", "nodev"], &[]), (&m, r, e, info(&b)));
+            let e = (run_in(&a), dev_in(&a), suid(&s));
+            t.check(&n("_source"), e == (42, 0, id) && info(&a) == flags, (e, id, info(&a), &flags));
+            // A copy of the mounts asks the file system, too.
+            match copied_ns(|| run_in(&a) == 42) { None => println!("{}: SKIP (no mount namespace)", n("_copied")), r => t.check(&n("_copied"), r == Some(true), r) }
+            um(&b);
+        }
+        let _ = fs::remove_file(&s);
+        um(&a);
+    }
+}
+
 /// A file system mounted on a bind mount: a remount and an umount of the name mean the one on top.
 fn over_bind(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
@@ -2550,6 +2581,7 @@ fn main() {
     links_in_ns(&mut t);
     over_bind(&mut t);
     over_bind_flags(&mut t);
+    bind_remounted(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
     device_numbers(&mut t);

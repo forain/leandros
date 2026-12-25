@@ -13143,8 +13143,8 @@ fn do_mount(
             vfs::alias::set_flags_of(id, fl);
             // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
             if vfs::alias::f2fs_device_of(id).is_some() { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
-            // An overlay with a root of its own: exec asks the file system there.
-            if vfs::alias::overlay_sb_at(alias_mp).is_some() {
+            // An overlay with a root of its own: exec asks the file system there. (A bind mount of it has only its own flags.)
+            if vfs::alias::overlay_sb_at(alias_mp).is_some() && !vfs::alias::is_bind(id) {
                 vfs::alias::set_suid_of(id, flags & 2 == 0);
                 if let Some(e) = vfs::top_mount_at(t) { vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags)); }
             }
@@ -13207,14 +13207,15 @@ fn do_mount(
         if r == 0 {
             // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
             // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
-            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) {
+            let shown = vfs::mnt::is_sb_path(entry.prefix.as_bytes()) && own.is_some_and(|id| !vfs::alias::is_bind(id));
+            if !alias || shown {
                 vfs::set_mount_flags(entry.port, vfs::MountFlags::from_ms(flags));
                 vfs::set_mount_atime(entry.port, flags, flags & 32 != 0);
                 vfs::set_mount_own(entry.port, Some(false), flags & vfs::MS_NOSYMFOLLOW != 0); // the volume has the state now
             }
             if let Some(id) = own {
                 vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
-                if entry.fstype == "overlay" && vfs::mnt::is_sb_path(entry.prefix.as_bytes()) { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
+                if entry.fstype == "overlay" && shown { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
             }
         }
         return r;
