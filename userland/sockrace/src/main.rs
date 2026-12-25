@@ -6,7 +6,8 @@
 //!
 //! `foreign`: threads of one process call with a buffer whose pages have to be faulted in while a sibling closes both
 //! ends; other processes keep making connections and look for bytes they never sent, or miss some of theirs.
-//! `fresh`: a new socket begins with the default options, however many were made before it.
+//! `fresh`: a new socket begins with the default options, however many were made before it. It says so when no new socket had
+//! the inode number of a closed one: then the run shows little.
 //! The other cases need no luck: the call is blocked when the descriptor is closed.
 //!
 //!   sockrace                all cases
@@ -45,6 +46,8 @@ extern "C" {
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn read(fd: i32, b: *mut u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn fstat(fd: i32, st: *mut u64) -> i32;
+    fn unshare(f: i32) -> i32;
     fn dup(fd: i32) -> i32;
     fn dup2(fd: i32, to: i32) -> i32;
     fn fcntl(fd: i32, c: i32, ...) -> i32;
@@ -113,6 +116,11 @@ fn shared<T>() -> &'static T {
     let p = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
     assert!(p as isize != -1, "mmap: errno {}", errno());
     unsafe { &*(p as *const T) }
+}
+
+fn unmap<T>(p: &'static T) {
+    extern "C" { fn munmap(a: *mut u8, n: usize) -> i32; }
+    unsafe { munmap(p as *const T as *mut u8, 4096); }
 }
 
 // ── bytes in another process ────────────────────────────────────────────────
@@ -296,8 +304,12 @@ fn fresh(o: &mut Out, secs: u64) {
     };
     let (mut all, one) = ([0u64; 16], [1u64]);
     let pinned = unsafe { sched_getaffinity(0, 128, all.as_mut_ptr()) >= 0 && sched_setaffinity(0, 8, one.as_ptr()) == 0 };
+    // `st_ino`, the second field on both processors: in LeandrOS the number that the state of a socket is kept by.
+    let ino = |fd: i32| { let mut st = [0u64; 32]; assert!(unsafe { fstat(fd, st.as_mut_ptr()) } == 0, "fstat: errno {}", errno()); st[1] };
+    let (mut used, mut again) = (Vec::new(), 0);
     for i in 0..40 {
         let fd = unsafe { socket(UNIX, STREAM, 0) };
+        used.push(ino(fd));
         let (on, wait) = (1i32, [1u64, 0]);
         assert!(fd >= 0 && unsafe { setsockopt(fd, 1, PASSCRED, &on as *const i32 as *const u8, 4) } == 0, "SO_PASSCRED {i}: errno {}", errno());
         assert!(unsafe { setsockopt(fd, 1, 20, wait.as_ptr() as *const u8, 16) } == 0, "SO_RCVTIMEO {i}: errno {}", errno());
@@ -310,6 +322,7 @@ fn fresh(o: &mut Out, secs: u64) {
             let fd = unsafe { socket(UNIX, STREAM, 0) };
             assert!(fd >= 0, "socket: errno {}", errno());
             n += 1;
+            again += used.contains(&ino(fd)) as u32;
             let (cred, wait) = (get(fd, PASSCRED, &mut v), get(fd, 20, &mut v));
             shut(fd);
             if cred || wait { old = Some((n, cred, wait)); break; }
@@ -317,7 +330,9 @@ fn fresh(o: &mut Out, secs: u64) {
     }
     if pinned { unsafe { sched_setaffinity(0, 128, all.as_ptr()); } }
     o.say(old.is_none(), "fresh", &match old {
-        None => format!("{n} new sockets{} had the default options", if pinned { " on one processor" } else { "" }),
+        None => format!("{n} new sockets{} had the default options, {}", if pinned { " on one processor" } else { "" },
+                        if again == 0 { "but none had the number of a closed one: NOT REACHED, more seconds may do (-c fresh SECS)".to_string() }
+                        else { format!("{again} of them with the number of a closed one") }),
         Some((n, c, w)) => format!("new socket number {n} had the options of a closed one (SO_PASSCRED {c}, SO_RCVTIMEO {w})"),
     });
 }
@@ -609,9 +624,79 @@ fn accept_number(o: &mut Out) {
         let after = free(l);
         o.say(next == n + 1 && st == -9 && after == n, &format!("the number after a kill of a process that shares the table, {name}"),
               &format!("free before {n}, meanwhile {next}, afterwards {after}"));
+
+        // The first thread waits in a table that it shares with another process, and a thread with another table calls execve.
+        drop(limit);
+        let limit = Limit::new(format!("the number after an execve by a thread with another table, {name}"));
+        let sh = shared::<[AtomicI32; 3]>();
+        let kid = unsafe { fork() };
+        if kid == 0 {
+            std::thread::spawn(move || {
+                until(5000, || sh[0].load(SeqCst) != 0);
+                let a = [b"/proc/self/exe\0".as_ptr(), b"-free\0".as_ptr(), std::ptr::null()];
+                unsafe { execv(a[0], a.as_ptr()); _exit(255) }
+            });
+            if unsafe { unshare(0x400) } != 0 { unsafe { _exit(254) } }
+            watcher(l, n, sh);
+            unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()); _exit(253) }
+        }
+        let st = status(kid);
+        sh[1].store(1, SeqCst);
+        until(8000, || sh[2].load(SeqCst) != 0);
+        let (next, after) = (sh[0].load(SeqCst) - 1, sh[2].load(SeqCst) - 1);
+        o.say(st >= 0 && st < 253 && next == n + 1 && after == n, &format!("the number after an execve by a thread with another table, {name}"),
+              &format!("free before {n}, meanwhile {next}, afterwards {after}, status {st}"));
         drop(limit);
         shut(l);
     }
+
+    // The process that made the table ends while one that waits in it dies; a third one goes on with the table.
+    let (l, _a) = sock(UNIX, STREAM);
+    let n = free(l);
+    let (mut runs, mut kept, mut odd) = (0, 0, 0);
+    let start = Instant::now();
+    while runs < 400 && kept + odd < 5 && start.elapsed() < Duration::from_secs(10) {
+        let sh = shared::<[AtomicI32; 3]>();
+        let kid = unsafe { fork() };
+        if kid == 0 {
+            let w = unsafe { syscall(SYS_CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64) } as i32;
+            if w == 0 { unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()); _exit(0) } }
+            watcher(l, n, sh);
+            until(5000, || sh[0].load(SeqCst) != 0);
+            unsafe { kill(w, 9); }
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(runs % 100) { std::hint::spin_loop(); }
+            unsafe { _exit(0) }
+        }
+        status(kid);
+        sh[1].store(1, SeqCst);
+        until(8000, || sh[2].load(SeqCst) != 0);
+        if sh[0].load(SeqCst) - 1 != n + 1 || sh[2].load(SeqCst) == 0 { odd += 1; } else if sh[2].load(SeqCst) - 1 != n { kept += 1; }
+        unmap(sh);
+        runs += 1;
+    }
+    o.say(kept + odd == 0, "the number after a kill while the owner of the table ends",
+          &format!("{runs} rounds, {kept} times it stayed taken, {odd} times something else went wrong"));
+    shut(l);
+}
+
+/// Wait for `f`, at most `max` ms. No allocation: also for a child made by the bare clone.
+fn until(max: u32, f: impl Fn() -> bool) -> bool {
+    for _ in 0..max * 5 { if f() { return true; } std::thread::sleep(Duration::from_micros(200)); }
+    f()
+}
+
+/// A process that shares the caller's descriptor table. The lowest free number, plus 1, goes to `sh[0]` once it is not `n`; when
+/// `sh[1]` is set, to `sh[2]` once it is `n` again, or after 2 s.
+fn watcher(l: i32, n: i32, sh: &'static [AtomicI32; 3]) {
+    if unsafe { syscall(SYS_CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64) } != 0 { return; }
+    let free = || { let d = unsafe { dup(l) }; if d >= 0 { unsafe { close(d); } } d };
+    until(4000, || free() == n + 1);
+    sh[0].store(free() + 1, SeqCst);
+    until(6000, || sh[1].load(SeqCst) != 0);
+    until(2000, || free() == n);
+    sh[2].store(free() + 1, SeqCst);
+    unsafe { _exit(0) }
 }
 
 fn redirect_send(o: &mut Out) {
