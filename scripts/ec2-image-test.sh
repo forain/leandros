@@ -47,6 +47,33 @@ test_dryrun() {
         && bad "real call without LEANDROS_EC2_REAL=1 was not refused" || ok "real call refused without LEANDROS_EC2_REAL=1"
     [[ ! -e "$tmp/called" ]] && ok "refusal called nothing" || bad "refusal called: $(cat "$tmp/called")"
     rm -rf "$tmp"
+    test_cap
+}
+
+# The time cap: `run` ends the instance by itself when EC2_MAX_MINUTES is over, even when the script that started it is gone.
+# A stub `aws` (a file of this test, first in PATH, never the real one; nothing leaves this machine) answers run-instances and
+# logs every call; one "minute" lasts a second here.
+test_cap() {
+    local tmp; tmp="$(mktemp -d)"
+    printf '#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *run-instances*) echo i-stub1;; *describe-tags*) echo 1;; esac\nexit 0\n' "$tmp" > "$tmp/aws"; chmod +x "$tmp/aws"
+    local E=(env -i PATH="$tmp:/usr/bin:/bin" HOME="$tmp" LEANDROS_EC2_REAL=1 EC2_AMI_ID=ami-1 EC2_KEY_NAME=k EC2_SG_ID=sg-1
+             EC2_WATCHDOG_DIR="$tmp/wd" EC2_WATCHDOG_SECS_PER_MIN=1 EC2_WATCHDOG_RETRY_SECS=1)
+    "${E[@]}" EC2_MAX_MINUTES=abc "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && bad "EC2_MAX_MINUTES=abc was accepted" || ok "EC2_MAX_MINUTES that is no number is refused"
+    "${E[@]}" EC2_MAX_MINUTES=0 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && bad "EC2_MAX_MINUTES=0 was accepted" || ok "EC2_MAX_MINUTES=0 is refused"
+    [[ ! -e "$tmp/calls" ]] && ok "a refused cap launched nothing" || bad "a refused cap called aws: $(cat "$tmp/calls")"
+    "${E[@]}" EC2_MAX_MINUTES=2 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && ok "run with a cap" || bad "run with a cap failed"
+    local pid; pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
+    [[ -n "$pid" ]] && grep -qF "ec2-watchdog.sh" "/proc/$pid/cmdline" 2>/dev/null && ok "a watchdog runs after the script ended" || bad "no watchdog after run"
+    grep -q terminate-instances "$tmp/calls" && bad "the instance was ended before the cap" || ok "nothing is ended before the cap"
+    local n=0; while ! grep -q "terminate-instances --instance-ids i-stub1" "$tmp/calls" && (( n++ < 60 )); do sleep 0.2; done
+    grep -q "terminate-instances --instance-ids i-stub1" "$tmp/calls" && ok "the instance is ended at the cap" || bad "not ended at the cap: $(cat "$tmp/calls")"
+    # teardown stops a watchdog that is still waiting
+    "${E[@]}" EC2_MAX_MINUTES=30 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1
+    pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
+    "${E[@]}" EC2_INSTANCE_ID=i-stub1 "$SCRIPT_DIR/ec2-ami.sh" teardown x86_64 >/dev/null 2>&1
+    sleep 0.3
+    [[ -n "$pid" && ! -d "/proc/$pid" && ! -e "$tmp/wd/i-stub1.pid" ]] && ok "teardown ends the watchdog" || { bad "watchdog left after teardown (pid $pid)"; [[ -n "$pid" ]] && grep -qF ec2-watchdog.sh "/proc/$pid/cmdline" 2>/dev/null && kill -- "-$pid"; }
+    rm -rf "$tmp"
 }
 
 test_boot() {

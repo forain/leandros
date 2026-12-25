@@ -171,7 +171,10 @@ You provide:
 * [coldsnap](https://github.com/awslabs/coldsnap) installed (`cargo install coldsnap`).
 * A region, an EC2 key pair (`EC2_KEY_NAME`) and a security group allowing 22/tcp from your IP
   only (`EC2_SG_ID`).
-* A time cap (`EC2_MAX_MINUTES`) for any instance launch.
+* A time cap (`EC2_MAX_MINUTES`, a whole number of minutes) for any instance launch. `ec2-ami.sh run` and `ec2-bench.sh up`
+  start `scripts/ec2-watchdog.sh`, a process of its own that ends the instances with `terminate-instances` when the time
+  is over, also when the script was killed; `teardown` and `down` stop it. It runs on the machine that started the
+  instances: if that machine is off, nothing ends them, so check the console and run `down` by hand.
 
 ## ENA network driver and LLQ
 
@@ -263,8 +266,9 @@ doorbells, ENA fixes) has numbers from virtual machines only.
 4. Compare `report` with the tables below (same types only).
 5. `ec2-bench.sh down`, then check that its list of leftovers is empty.
 
-`EC2_MAX_MINUTES` ends only the AL2023 instances by itself (a `shutdown` in their user data). Nothing ends a LeandrOS
-instance when the script is killed: watch it, and run `down` by hand then.
+`EC2_MAX_MINUTES` ends the AL2023 instances by itself (a `shutdown` in their user data) and, through `scripts/ec2-watchdog.sh`,
+all three instances from the machine that ran `up` (also when the script is killed, not when that machine is switched off).
+Still watch the session, and run `down` by hand at the end.
 
 Method: same instance type, same AZ, same session; LeandrOS (the `lane/ec2real` f038d67af images: x86_64
 build 15:03, aarch64 build 15:37 that day) and the latest AL2023 AMI (kernel 6.18.65-130.183.amzn2023,

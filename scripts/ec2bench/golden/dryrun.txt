@@ -11,6 +11,7 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] --placement GroupName=ec2bench-x86_64 --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] --placement GroupName=ec2bench-x86_64 --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] --placement GroupName=ec2bench-x86_64 --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A i-P
 + boot probes for L A P (running, ssh banner, ssh command)
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
@@ -108,6 +109,7 @@ ami: ami-DRYRUN
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-x86_64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 terminate-instances --instance-ids i-DRY
 + aws ec2 wait instance-terminated --instance-ids i-DRY
++ ec2-watchdog.sh stop i-DRY
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-x86_64-\* --query Images\[\].ImageId --output text
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
@@ -131,6 +133,7 @@ ami: ami-DRYRUN
 ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A
 + boot probes for L A P (running, ssh banner, ssh command)
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
@@ -221,6 +224,7 @@ ami: ami-DRYRUN
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-x86_64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 terminate-instances --instance-ids i-DRY
 + aws ec2 wait instance-terminated --instance-ids i-DRY
++ ec2-watchdog.sh stop i-DRY
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-x86_64-\* --query Images\[\].ImageId --output text
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
@@ -245,6 +249,7 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] --placement GroupName=ec2bench-aarch64 --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] --placement GroupName=ec2bench-aarch64 --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] --placement GroupName=ec2bench-aarch64 --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A i-P
 + boot probes for L A P (running, ssh banner, ssh command)
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
@@ -342,6 +347,7 @@ ami: ami-DRYRUN
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-aarch64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 terminate-instances --instance-ids i-DRY
 + aws ec2 wait instance-terminated --instance-ids i-DRY
++ ec2-watchdog.sh stop i-DRY
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-aarch64-\* --query Images\[\].ImageId --output text
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
@@ -365,6 +371,7 @@ ami: ami-DRYRUN
 ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A
 + boot probes for L A P (running, ssh banner, ssh command)
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
@@ -455,6 +462,7 @@ ami: ami-DRYRUN
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-aarch64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 terminate-instances --instance-ids i-DRY
 + aws ec2 wait instance-terminated --instance-ids i-DRY
++ ec2-watchdog.sh stop i-DRY
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-aarch64-\* --query Images\[\].ImageId --output text
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY

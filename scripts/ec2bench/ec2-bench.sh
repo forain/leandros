@@ -62,7 +62,8 @@ STATE="$OUT/state.env"
 
 if (( ! DRY )); then
     [[ "${LEANDROS_EC2_REAL:-}" == 1 ]] || die "refusing a real AWS call without LEANDROS_EC2_REAL=1 (use --dry-run)"
-    [[ "$CMD" == build || "$CMD" == report ]] || { : "${EC2_KEY_NAME:?}" "${EC2_KEY_FILE:?}" "${EC2_SG_ID:?}" "${EC2_MAX_MINUTES:?}"; }
+    [[ "$CMD" == build || "$CMD" == report ]] || { : "${EC2_KEY_NAME:?}" "${EC2_KEY_FILE:?}" "${EC2_SG_ID:?}" "${EC2_MAX_MINUTES:?}"
+        [[ "$EC2_MAX_MINUTES" =~ ^[1-9][0-9]*$ ]] || die "EC2_MAX_MINUTES must be a positive whole number of minutes, not '$EC2_MAX_MINUTES'"; }
     mkdir -p "$OUT"
 else
     EC2_KEY_NAME=KEY; EC2_KEY_FILE=KEYFILE; EC2_SG_ID=sg-DRY; EC2_MAX_MINUTES=45; EC2_IMAGE="${EC2_IMAGE:-build/ec2-$ARCH.img}"
@@ -167,6 +168,11 @@ do_up() {
     local t0L t0A t0P
     t0L="$(now)"; L_ID="$(launch L "$LAMI" 1 "")"; t0A="$(now)"; A_ID="$(launch A "$AAMI" 1 "$ud")"; t0P="$(now)"; (( NOPEER )) || P_ID="$(launch P "$AAMI" 0 "$ud")"
     save_state
+    # EC2_MAX_MINUTES is kept by a process that outlives this script (the LeandrOS instance has no user data to end itself).
+    local ids="$L_ID $A_ID"; (( NOPEER )) || ids="$ids $P_ID"
+    if (( DRY )); then say "+ ec2-watchdog.sh start $EC2_MAX_MINUTES $REGION $PROFILE $ids"; else
+        "$SCRIPT_DIR/../ec2-watchdog.sh" start "$EC2_MAX_MINUTES" "$REGION" "$PROFILE" $ids >/dev/null \
+            || { aws_ ec2 terminate-instances --instance-ids $ids >/dev/null; die "the watchdog did not start: $ids were ended"; }; fi
     if (( DRY )); then say "+ boot probes for L A P (running, ssh banner, ssh command)"; else
         boot_probe L "$t0L" > "$OUT/.boot-L" & boot_probe A "$t0A" > "$OUT/.boot-A" & { (( NOPEER )) || boot_probe P "$t0P" > "$OUT/.boot-P"; } & wait
         cat "$OUT"/.boot-? > "$OUT/boot.jsonl" 2>/dev/null; cat "$OUT/boot.jsonl"
@@ -297,7 +303,10 @@ do_down() {
     say "== teardown ($NAMEP-*)"
     local ids; ids="$(awsq "i-DRY" ec2 describe-instances --filters "Name=tag:$TAGK,Values=$TAGV" "Name=tag:Name,Values=$NAMEP-*" \
         "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text)"
-    if [[ -n "$ids" ]]; then aws_ ec2 terminate-instances --instance-ids $ids >/dev/null; aws_ ec2 wait instance-terminated --instance-ids $ids; fi
+    if [[ -n "$ids" ]]; then
+        aws_ ec2 terminate-instances --instance-ids $ids >/dev/null; aws_ ec2 wait instance-terminated --instance-ids $ids
+        if (( DRY )); then say "+ ec2-watchdog.sh stop $ids"; else "$SCRIPT_DIR/../ec2-watchdog.sh" stop $ids; fi
+    fi
     local amis; amis="$(awsq "ami-DRY" ec2 describe-images --owners self --filters "Name=tag:$TAGK,Values=$TAGV" "Name=name,Values=$NAMEP-*" --query 'Images[].ImageId' --output text)"
     for ami in $amis; do
         local snap; snap="$(awsq snap-DRY ec2 describe-images --image-ids "$ami" --query 'Images[0].BlockDeviceMappings[0].Ebs.SnapshotId' --output text)"
