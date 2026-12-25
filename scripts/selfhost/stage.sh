@@ -13,6 +13,9 @@
 #        builds with --offline and nothing changes underneath a comparison
 #   leandros-src.tar.gz `git archive HEAD` (committed state only, minus artifacts/)
 #   guest-build-kernel.sh  the in-guest driver, run inside an Alpine chroot
+#
+# LEANDROS_SELFHOST_STDS="x86_64-unknown-none ..."  more rust-std targets (the
+# userland build needs them; the kernel builds its own core)
 #   SHA256SUMS
 . "$(cd "$(dirname "$0")" && pwd)/../lib/clonecp.sh"
 set -euo pipefail
@@ -33,6 +36,7 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else sh
 # ── 1. the toolchain, verified against the channel manifest ─────────────────
 [[ -s "$CACHE/channel-rust-nightly.toml" ]] || curl -fsSL -o "$CACHE/channel-rust-nightly.toml" "$DIST/channel-rust-nightly.toml"
 COMPONENTS=("rustc:$HOST_TRIPLE" "cargo:$HOST_TRIPLE" "rust-std:$HOST_TRIPLE" "rust-src:*")
+for t in ${LEANDROS_SELFHOST_STDS:-}; do COMPONENTS+=("rust-std:$t"); done
 for c in "${COMPONENTS[@]}"; do
     pkg=${c%%:*} tgt=${c#*:}
     read -r url hash < <(python3 -I - "$CACHE/channel-rust-nightly.toml" "$pkg" "$tgt" <<'EOF'
