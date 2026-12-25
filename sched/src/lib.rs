@@ -2987,6 +2987,23 @@ fn begin_fatal(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool
     matches!(claim_group_exit_locked(rq, taker, Some((128 + signo as i32, signo))), GroupExitClaim::Owner { .. })
 }
 
+/// [`begin_fatal`] and the wake of the threads ([`wake_group`]) in one hold of RUN_QUEUE, for a sender that cannot give it up in
+/// between: an interrupt, or a walk over the table. `woke`: a thread was made ready; the caller wakes a CPU after the hold.
+fn begin_fatal_held(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool) -> bool {
+    let mut woke = signo == signal::SIGKILL && coredump::wake_dumper(rq, pid);
+    if !begin_fatal(rq, pid, signo, directed) { return woke; }
+    let tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
+    let mut n = 0;
+    for i in rq.thread_slots(tgid) {
+        // Also the current task: an interrupt can find it marked Blocked and still on its way off the CPU.
+        let Some(t) = rq.get_mut(i) else { continue };
+        if t.tgid != tgid { continue; }
+        match wake_dying(t, i) { Some(DyingWake::Ready) => n += 1, Some(DyingWake::Kick(c)) => trigger_preempt(c), _ => {} }
+    }
+    if n > 0 { killunwind::note_woken(n); woke = true; }
+    woke
+}
+
 /// What a signal posted to thread group `tgid` wakes on the poll channel: the
 /// group's signalfd tag (`poll_tag(SIGNALFD, tgid)`, what a signalfd probe
 /// reports and what `sigsuspend`/`sigtimedwait` park with). The thread a
@@ -3033,7 +3050,8 @@ pub fn try_deliver_signal(tgid: Pid, pid: Pid, start_ns: u64, signo: u32, info: 
     } else {
         rq.find_pid(pid).map_or(false, |t| t.signal_pending & bit != 0)
     };
-    let (ret, woke, _) = post_signal_thread(&mut rq, pid, signo, info);
+    let (ret, mut woke, _) = post_signal_thread(&mut rq, pid, signo, info);
+    if ret == 0 { woke |= begin_fatal_held(&mut rq, pid, signo, true); }
     let ret = if ret == 0 && already { 1 } else { ret };
     let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_edge_key(tgid));
     drop(rq);
@@ -3525,7 +3543,8 @@ pub fn try_deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) ->
         rq.thread_slots(tgid).any(|i| rq.get(i).map_or(false, |t|
             t.tgid == tgid && (t.signal_pending | t.shared_signal_pending) & bit != 0))
     };
-    let (ret, woke, _) = post_signal_process(&mut rq, tgid, signo, info);
+    let (ret, mut woke, _) = post_signal_process(&mut rq, tgid, signo, info);
+    if ret == 0 { woke |= begin_fatal_held(&mut rq, tgid, signo, false); }
     let ret = if ret == 0 && already { 1 } else { ret };
     let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_edge_key(tgid));
     drop(rq);
@@ -11109,6 +11128,28 @@ enum Wake {
     Exec,
 }
 
+/// What became of a thread that is to leave the kernel. `Nothing`: it runs already, or its tracer looks at its end.
+enum DyingWake { Nothing, Ready, Kick(usize) }
+
+/// Thread `t` of a dying process, in slot `i`: once for each, whoever calls and however often; None: it was done before, or is
+/// in `exit()`. Under RUN_QUEUE.
+fn wake_dying(t: &mut Task, i: usize) -> Option<DyingWake> {
+    if t.exiting || t.state == TaskState::Zombie || slot::slot(i).kill_woken.swap(true, Ordering::Relaxed) { return None; }
+    Some(if ptrace::in_dying_stop(t) { DyingWake::Nothing } else { wake_off(t) })
+}
+
+/// A stop or a freeze does not hold a dying thread (Linux: SIGKILL wakes both).
+fn wake_off(t: &mut Task) -> DyingWake {
+    ptrace::kill_stop(t);
+    t.stop_pending = false;
+    t.frozen = false;
+    match t.state {
+        TaskState::Stopped => { t.set_state(TaskState::Ready); signal::clear_block_fields(t); DyingWake::Ready }
+        TaskState::Blocked => { t.set_state(TaskState::Ready); DyingWake::Ready }
+        _ => t.on_cpu().filter(|&c| c < MAX_CPUS).map_or(DyingWake::Nothing, DyingWake::Kick),
+    }
+}
+
 /// Make the other threads of `tgid` run, so that they leave their system calls (`killunwind`): a sleeping or stopped one is made
 /// ready, the CPU of a running one is kicked (it may be in user mode or in a KVM guest). `WAKE_SLICE` of them in one hold.
 fn wake_group(tgid: Pid, who: Wake) {
@@ -11132,23 +11173,16 @@ fn wake_group(tgid: Pid, who: Wake) {
                 let Some(t) = rq.get_mut(i) else { continue };
                 if seen == WAKE_SLICE { more = true; from = Some((i, t.pid)); break; }
                 if t.pid == me || t.state == TaskState::Zombie { continue; }
-                if who == Wake::Exec {
+                let wake = if who == Wake::Exec {
                     seen += 1;
                     if !killunwind::must_unwind(t) { continue; }
+                    wake_off(t)
                 } else {
-                    // Once for each thread of a dying process, whoever calls and however often.
-                    if t.exiting || slot::slot(i).kill_woken.swap(true, Ordering::Relaxed) { continue; }
+                    let Some(w) = wake_dying(t, i) else { continue };
                     seen += 1;
-                }
-                // A stop or a freeze does not hold a dying thread (Linux: SIGKILL wakes both).
-                ptrace::kill_stop(t);
-                t.stop_pending = false;
-                t.frozen = false;
-                match t.state {
-                    TaskState::Stopped => { t.set_state(TaskState::Ready); signal::clear_block_fields(t); woken += 1; }
-                    TaskState::Blocked => { t.set_state(TaskState::Ready); woken += 1; }
-                    _ => if let Some(c) = t.on_cpu() { if c < MAX_CPUS { kick[c] = true; } }
-                }
+                    w
+                };
+                match wake { DyingWake::Ready => woken += 1, DyingWake::Kick(c) => kick[c] = true, DyingWake::Nothing => {} }
             }
         }
         if woken > 0 { killunwind::note_woken(woken); wake_up_an_idle_cpu(); }
@@ -11696,6 +11730,9 @@ pub fn exit(code: i32) -> ! {
         hook();
     }
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
+    // The init of a pid namespace is the last to leave it (Linux: `zap_pid_ns_processes`). Its files are closed and its tracees
+    // let go: the others wait for nothing of it.
+    if last && pidns::USED.load(Ordering::Relaxed) { pidns::wait_empty(tgid); }
 
     // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
     let end_comm = last.then(|| { let mut b = [0u8; 15]; let n = comm_of(tgid, &mut b) as u8; (b, n) });

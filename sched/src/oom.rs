@@ -38,6 +38,11 @@ fn is_victim(pid: Pid) -> bool {
     VICTIMS.iter().any(|v| v.load(Ordering::Relaxed) == pid as u32)
 }
 
+/// Was process `tgid` ended for its memory, by the machine's or a cgroup's limit?
+pub(crate) fn chosen(tgid: Pid) -> bool {
+    is_victim(tgid) || CG_VICTIM.iter().any(|v| v.load(Ordering::Relaxed) == tgid as u32)
+}
+
 struct Pick { pid: Pid, start: u64, score: i64, anon: usize, file: usize, shmem: usize, tables: usize, adj: i32, vm: usize }
 
 /// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a

@@ -112,6 +112,8 @@ pub struct Link {
     cred: Option<TracerCred>,
     /// In a trace stop. Cleared by whoever ends it, together with the state change.
     stopped: bool,
+    /// That stop is the last word of a thread whose process ends ([`dying_event`]).
+    dying: bool,
     /// The stop was ended by a kill.
     killed: bool,
     /// The tracer has been told of this stop by wait.
@@ -148,7 +150,7 @@ impl Link {
         let mut v = alloc::vec::Vec::new();
         v.try_reserve_exact(1).ok()?;
         v.push(Link {
-            tracer: 0, seized: false, options: 0, cred: None, stopped: false, killed: false, reported: false, listening: false,
+            tracer: 0, seized: false, options: 0, cred: None, stopped: false, dying: false, killed: false, reported: false, listening: false,
             trap: false, code: 0, msg: 0, info: None, phase: Phase::None, nr: NO_CALL, ret: 0, frame: 0,
             step: false, step_sig: false, resume_sig: 0, exec: (0, 0),
             dead: (0, 0, super::ExitStatus { code: 0, term_signal: 0 }), next: None,
@@ -176,6 +178,10 @@ pub(crate) fn linked(t: &Task) -> bool { t.ptrace.as_ref().map_or(false, |l| l.t
 /// Is `t` in a trace stop?
 #[inline]
 pub(crate) fn trapped(t: &Task) -> bool { t.ptrace.as_ref().map_or(false, |l| l.stopped) }
+
+/// Is `t` in the stop of [`dying_event`]? What ends its process leaves it there, only its tracer or a new SIGKILL lets it go.
+#[inline]
+pub(crate) fn in_dying_stop(t: &Task) -> bool { t.ptrace.as_ref().map_or(false, |l| l.stopped && l.dying) }
 
 /// Must `t` go to the return to user mode to trap there?
 #[inline]
@@ -333,6 +339,7 @@ fn tracer_gone(rq: &mut RunQueue, tracer: Pid) {
         unlink(rq, i, 0);
         if kill {
             let _ = super::post_signal_process(rq, tgid, SIGKILL, SigInfo::KERNEL);
+            super::begin_fatal_held(rq, tgid, SIGKILL, false);
         }
     }
 }
@@ -377,7 +384,8 @@ pub(crate) fn before_takeover(rq: &mut RunQueue, old: Pid, tgid: Pid) {
 
 // ── The tracee's side: stops ─────────────────────────────────────────────────
 
-struct Stop { code: u32, msg: u64, info: Option<(u32, SigInfo)>, phase: Phase, nr: u64, frame: usize }
+/// `dying`: the end of the process does not refuse the stop, it is the reason for it.
+struct Stop { dying: bool, code: u32, msg: u64, info: Option<(u32, SigInfo)>, phase: Phase, nr: u64, frame: usize }
 
 /// How a stop ended, and what the tracer left behind.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -410,7 +418,7 @@ fn stop(s: Stop) -> Left {
         let mut rq = RUN_QUEUE.lock();
         let Some(tgid) = rq.find_pid(me).filter(|t| linked(t)).map(|t| t.tgid) else { return none(End::Untraced) };
         // Decided in the hold that parks: a kill from now on finds the stop and ends it.
-        let no = if kill_pending(&rq, tgid) || rq.group_dying(tgid) { Some(End::Killed) }
+        let no = if s.dying { None } else if kill_pending(&rq, tgid) || rq.group_dying(tgid) { Some(End::Killed) }
             else if super::group_exiting_locked(&rq, me) { Some(End::Leaving) } else { None };
         let Some(t) = rq.find_pid_mut(me) else { return none(End::Killed) };
         let uid = t.uid;
@@ -433,7 +441,10 @@ fn stop(s: Stop) -> Left {
         l.killed = false;
         l.resume_sig = 0;
         l.stopped = true;
+        l.dying = s.dying;
         let tracer = l.tracer;
+        // A freeze would hold it after its tracer has let it go.
+        if s.dying { t.frozen = false; t.stop_pending = false; }
         t.set_state(TaskState::Stopped);
         crate::signal::clear_block_fields(t);
         (tracer, uid)
@@ -535,7 +546,7 @@ pub(crate) fn trap(frame: usize, restart: &mut Option<(u64, u64)>) {
         if l.seized { (sig | EV_STOP << 8, sig) } else if group != 0 { (sig, 0) } else { return }
     };
     let info = (sig != 0).then(|| (sig, SigInfo { si_code: code as i32, ..own_info() }));
-    stop_outside(Stop { code, msg: 0, info, phase: Phase::None, nr: NO_CALL, frame }, restart);
+    stop_outside(Stop { dying: false, code, msg: 0, info, phase: Phase::None, nr: NO_CALL, frame }, restart);
 }
 
 fn own_info() -> SigInfo { SigInfo::user(super::current_pid(), super::current_uid()) }
@@ -543,7 +554,7 @@ fn own_info() -> SigInfo { SigInfo::user(super::current_pid(), super::current_ui
 /// `sig` has been dequeued and is about to act: the tracer may take it, change it or let it through. Returns the signal that
 /// acts (0 = none), `info` then belongs to it. `step`: it reports a step ([`take_step_signal`]), and without a tracer nothing acts.
 pub(crate) fn signal_stop(frame: usize, sig: u32, step: bool, info: &mut SigInfo, restart: &mut Option<(u64, u64)>) -> u32 {
-    let left = stop_outside(Stop { code: sig, msg: 0, info: Some((sig, *info)), phase: Phase::None, nr: NO_CALL, frame }, restart);
+    let left = stop_outside(Stop { dying: false, code: sig, msg: 0, info: Some((sig, *info)), phase: Phase::None, nr: NO_CALL, frame }, restart);
     match left.end {
         // Leaving: a signal that ends the process still has to be handed to the thread that owns its end.
         End::Untraced | End::Leaving => if step { 0 } else { sig },
@@ -583,7 +594,7 @@ fn syscall_stop(frame: usize, nr: u64, phase: Phase) -> Left {
     let code = SIGTRAP | good;
     let info = Some((SIGTRAP, SigInfo { si_code: code as i32, ..own_info() }));
     let msg = if phase == Phase::Entry { 1 } else { 2 };
-    let left = stop(Stop { code, msg, info, phase, nr, frame });
+    let left = stop(Stop { dying: false, code, msg, info, phase, nr, frame });
     if let End::Go(sig @ 1..) = left.end { let _ = super::deliver_signal(me, sig, SigInfo::KERNEL); }
     left
 }
@@ -655,21 +666,45 @@ fn step_call_info(frame: usize) -> SigInfo { SigInfo::fault(super::TRAP_BRKPT, c
 #[cfg(target_arch = "aarch64")]
 fn step_call_info(_frame: usize) -> SigInfo { SigInfo { si_code: super::SI_USER, ..SigInfo::NONE } }
 
-fn event(frame: usize, ev: u32, msg: u64) { event_at(frame, ev, msg, Phase::Inside, last_call()); }
+fn event(frame: usize, ev: u32, msg: u64) { event_at(frame, ev, msg, Phase::Inside, last_call(), false); }
 
-fn event_at(frame: usize, ev: u32, msg: u64, phase: Phase, nr: u64) {
+fn event_at(frame: usize, ev: u32, msg: u64, phase: Phase, nr: u64, dying: bool) {
     let me = super::current_pid();
     let wanted = RUN_QUEUE.lock().find_pid(me).and_then(|t| t.ptrace.as_ref()).map_or(false, |l| l.tracer != 0 && l.options >> ev & 1 != 0);
     if !wanted { return; }
     let code = SIGTRAP | ev << 8;
     let info = Some((SIGTRAP, SigInfo { si_code: code as i32, ..own_info() }));
-    stop(Stop { code, msg, info, phase, nr, frame });
+    stop(Stop { dying, code, msg, info, phase, nr, frame });
 }
 
-/// The calling thread is about to end by itself; `status` as wait will report it. A thread that others end tells nothing.
+/// The calling thread is about to end by itself; `status` as wait will report it.
 pub fn exit_event(frame: usize, status: u64) {
     // By a signal: not inside a system call.
-    if status & 0x7f != 0 { event_at(frame, EV_EXIT, status, Phase::None, NO_CALL); } else { event(frame, EV_EXIT, status); }
+    if status & 0x7f != 0 { event_at(frame, EV_EXIT, status, Phase::None, NO_CALL, false); } else { event(frame, EV_EXIT, status); }
+}
+
+/// The calling thread, on its way to user mode, is about to end because its process does (`killunwind`): its tracer hears of it
+/// as of an end by itself. An `execve` ends its siblings without this: it would wait for a tracer that may be waiting for it.
+pub(crate) fn dying_event(frame: usize) {
+    if !enabled() || !current_traced() { return; }
+    let me = super::current_pid();
+    let status = loop {
+        let rq = RUN_QUEUE.lock();
+        let Some(t) = rq.find_pid(me) else { return };
+        if !t.ptrace.as_ref().map_or(false, |l| l.tracer != 0 && l.options & O_TRACEEXIT != 0) { return; }
+        let tgid = t.tgid;
+        // Memory is short and this process was to give its own back: not to wait for a debugger.
+        if super::oom::chosen(tgid) { return; }
+        // The core file first: its writer waits until the others stand still, its tracer perhaps for the writer.
+        if crate::coredump::holds(&rq, tgid, me) {
+            drop(rq);
+            crate::coredump::wait_while_held(tgid);
+            continue;
+        }
+        break if t.term_signal != 0 { t.term_signal as u64 }
+            else { rq.find_pid(tgid).map_or(0, |l| (l.group_exit_code as u64 & 0xff) << 8) };
+    };
+    event_at(frame, EV_EXIT, status, Phase::None, NO_CALL, true);
 }
 
 // ── Single step ──────────────────────────────────────────────────────────────
@@ -789,7 +824,7 @@ pub(crate) fn step_into_handler(frame: usize) -> bool {
 /// Stop at the first instruction of the handler.
 pub(crate) fn step_stop(frame: usize) {
     let info = Some((SIGTRAP, SigInfo { si_code: SIGTRAP as i32, ..own_info() }));
-    stop(Stop { code: SIGTRAP, msg: 0, info, phase: Phase::None, nr: NO_CALL, frame });
+    stop(Stop { dying: false, code: SIGTRAP, msg: 0, info, phase: Phase::None, nr: NO_CALL, frame });
 }
 
 // ── fork, vfork, clone ───────────────────────────────────────────────────────
