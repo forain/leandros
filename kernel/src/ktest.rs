@@ -1215,6 +1215,53 @@ fn work_seeing_pauses(n: u32, pauses: &mut Vec<Span>) {
     }
 }
 
+/// For the report of a long wait: who has the lock while nobody gets on with it, and what the CPUs do meanwhile. An owner that is
+/// Ready while a CPU is idle is this kernel's fault; one that is Running while the clock goes on is the host's.
+#[derive(Clone, Copy)]
+struct Standstill {
+    at: u64,
+    /// How long the lock had not been taken by then.
+    lasted: u64,
+    owner: u32,
+    waiters: usize,
+    /// `slot::state_code`, CPU + 1 it runs on, CPU + 1 whose queue it is on, ns since it became ready.
+    place: Option<(u8, u32, u32, u64)>,
+    /// Of cpu0-3: the task there (0: none), how many wait in its queue, ns idle since boot.
+    cpus: [(u32, u32, u64); 4],
+    /// `sched::kwake_stats`: wake-ups put off to the next tick, and those of them that woke a task.
+    put_off: (u64, u64),
+}
+
+impl Standstill {
+    fn of(m: &sched::iolock::IoMutex<u64>, lasted: u64) -> Self {
+        use sched::{cpuq, slot::SCHED};
+        let r = Ordering::Relaxed;
+        let (at, owner, k) = (now(), m.owner_pid(), sched::kwake_stats());
+        Standstill {
+            at, lasted, owner, waiters: m.waiters().0,
+            place: (0..mm::tasktab::cap()).map(|i| &SCHED[i]).find(|s| owner != 0 && s.m_pid.load(r) == owner && s.state.load(r) != 0).map(|s| {
+                let since = s.ready_since.load(r);
+                (s.state.load(r), s.on_cpu.load(r), s.on_rq.load(r), if since == 0 { 0 } else { at.saturating_sub(since) })
+            }),
+            cpus: core::array::from_fn(|c| {
+                let on = cpuq::CURR[c].load(r) as usize;
+                (if on == 0 { 0 } else { SCHED[on - 1].m_pid.load(r) }, cpuq::NR_QUEUED[c].load(r), sched::cpu_idle_ns(c))
+            }),
+            put_off: (k.2, k.3),
+        }
+    }
+
+    fn text(&self) -> String {
+        let place = match self.place {
+            Some((state, on, queue, since)) => format!("{}, on cpu {}, in the queue of cpu {}, ready for {} us",
+                ["?", "Ready", "Running", "Blocked", "Stopped", "Zombie"].get(state as usize).unwrap_or(&"?"), on as i32 - 1, queue as i32 - 1, since / 1000),
+            None => String::from("no task"),
+        };
+        format!("[not taken for {} us: owner {} ({}), {} waiters; cpu0-3 (task, queued, idle us) {:?}; wake-ups put off {}, paid {}]",
+            self.lasted / 1000, self.owner, place, self.waiters, self.cpus.map(|c| (c.0, c.1, c.2 / 1000)), self.put_off.0, self.put_off.1)
+    }
+}
+
 struct SyncState {
     m: KMutex<u64>,
     inside: AtomicU32,
@@ -1356,14 +1403,26 @@ fn t_sync() -> T {
         }
         static LOOKS: KMutex<Vec<Look>> = KMutex::new(Vec::new());
         LOOKS.lock().clear();
+        static STILL: KMutex<Vec<Standstill>> = KMutex::new(Vec::new());
+        STILL.lock().clear();
         static TICKS: AtomicU32 = AtomicU32::new(0);
         TICKS.store(0, Ordering::Release);
         let watch = kthread::spawn("ktest-pause", move || {
             let (mut pauses, mut looks) = (Vec::with_capacity(2048), Vec::with_capacity(4096));
             let mut ticked = (usize::MAX, 0);
+            // When the lock was last seen to be taken, and how long a standstill must be for the next note of it.
+            let (mut still, mut moved, mut due) = (Vec::with_capacity(64), (0, now()), 20_000_000);
             let look = || Look { at: now(), took: CNT.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum(), withheld: core::array::from_fn(sched::cpu_steal_ns) };
             while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 {
-                if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() { looks.push(look()); }
+                if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() {
+                    let l = look();
+                    looks.push(l);
+                    if l.took != moved.0 { (moved, due) = ((l.took, l.at), 20_000_000); }
+                    if l.at - moved.1 >= due && still.len() < still.capacity() {
+                        still.push(Standstill::of(&IOM2, l.at - moved.1));
+                        due = (l.at - moved.1) * 2;
+                    }
+                }
                 work_seeing_pauses(40_000, &mut pauses);
                 // A kernel thread starts with interrupts masked: without this its CPU takes no tick, and no sleeper that
                 // waits for that CPU wakes up, until the thread ends.
@@ -1375,6 +1434,7 @@ fn t_sync() -> T {
             looks.push(look());
             SPANS.lock().1.append(&mut pauses);
             LOOKS.lock().append(&mut looks);
+            STILL.lock().append(&mut still);
         });
         let t1 = now();
         while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
@@ -1401,11 +1461,16 @@ fn t_sync() -> T {
             Some((Some((took, cpus)), looks, gap)) => format!("the others took it {} times during the longest wait, and the host kept cpu0-3 from running for {:?} us; the observer looked {} times in it, {} us apart at most", took, cpus.map(|n| n / 1000), looks, gap / 1000),
             _ => String::from("no wait of 10 ms was seen to its end"),
         };
+        let still = match waits.iter().max_by_key(|w| w.1 - w.0) {
+            Some(w) => STILL.lock().iter().filter(|s| s.at > w.0 && s.at < w.1).fold(String::new(), |t, s| t + " " + &s.text()),
+            None => String::new(),
+        };
         t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
-            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during));
+            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}{}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during, still));
 
         // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
         let mut own = 0;
+        let mut seen = None;
         for _ in 0..3 {
             let held = Arc::new(AtomicBool::new(false));
             let h = held.clone();
@@ -1416,18 +1481,30 @@ fn t_sync() -> T {
             let d = done.clone();
             let watch = kthread::spawn("ktest-pause", move || {
                 let mut pauses = Vec::with_capacity(2048);
-                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); kthread::cond_resched(); }
+                let mut still = None;
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 {
+                    if still.is_none() && IOM2.waiters().0 != 0 { still = Some(Standstill::of(&IOM2, 0)); }
+                    work_seeing_pauses(40_000, &mut pauses);
+                    kthread::cond_resched();
+                }
                 SPANS.lock().1.append(&mut pauses);
+                STILL.lock().extend(still);
             });
+            STILL.lock().clear();
+            let sleeper = IOM2.owner_pid();
             let a = now();
             drop(IOM2.lock());
             let wait = (a, now());
             done.store(true, Ordering::Release);
             for th in [holder, watch].into_iter().flatten() { th.join(); }
             own = pauses::longest(&[wait], core::mem::take(&mut *SPANS.lock()).1);
+            seen = STILL.lock().pop().map(|s| (s, sleeper));
             if own >= 100_000_000 { break; }
         }
         t.check(own >= 100_000_000, &format!("iolock: a wait of {} us for a sleeping holder is over the limit", own / 1000));
+        let blocked = sched::slot::state_code(sched::task::TaskState::Blocked);
+        t.check(seen.is_some_and(|(s, pid)| pid != 0 && s.owner == pid && s.place.is_some_and(|p| p.0 == blocked && p.1 == 0 && p.2 == 0)),
+            &format!("iolock: the report of a wait names the sleeping holder {}", seen.map_or(String::new(), |(s, _)| s.text())));
     }
 
     // RwLock: 3 concurrent readers, then a writer that must see none.
