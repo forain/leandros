@@ -20,9 +20,13 @@
 //! DELETE_SELF + IGNORED for a removed watched directory, IGNORED on rm_watch.
 //! Watches on other filesystems are accepted and never fire.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use fscore::room::{self, Long};
+use fscore::stock::{claim, map, Map, Need};
+use mm::hmap::{HMap, Key, Node};
 use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use spin::{Mutex, MutexGuard};
 
@@ -150,21 +154,30 @@ struct Ev { gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, nam
 struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
 /// `over`: an overflow event is in the queue (Linux keeps one). `heads`: how often the head of the queue went.
 struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
+/// Where a watch is found: by the hash of its path or of its inode, then by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct At { hash: u64, inst: u32, wd: i32 }
+impl Key for At { fn bits(self) -> usize { self.hash as usize } }
+type Spot = Box<Node<At, ()>>;
+/// The indexes of the watches. An entry is made before the lock, and a rename moves it to its new place.
+struct Index { by_path: HMap<At, (), CHAINS>, by_ino: HMap<At, (), CHAINS> }
+const CHAINS: usize = 2048;
+/// Everything below is changed under one spin lock, where the heap cannot wait for memory: what is needed is taken before.
 struct State {
-    insts: BTreeMap<u32, Instance>,
+    insts: Map<u32, Instance>,
     /// Open file description -> its instance.
-    by_ofd: BTreeMap<u32, u32>,
+    by_ofd: Map<u32, u32>,
     /// The number given out last.
     last: u32,
-    by_path: BTreeMap<u64, Vec<(u32, i32)>>,
-    by_ino: BTreeMap<Id, Vec<(u32, i32)>>,
+    ix: Index,
     nwatches: usize,
     /// (instances, watches) charged per ucounts key.
-    uc: BTreeMap<UKey, (usize, usize)>,
+    uc: Map<UKey, (usize, usize)>,
 }
-static STATE: Mutex<State> = Mutex::new(State { insts: BTreeMap::new(), by_ofd: BTreeMap::new(), last: 0, by_path: BTreeMap::new(), by_ino: BTreeMap::new(), nwatches: 0, uc: BTreeMap::new() });
+static STATE: Mutex<State> = Mutex::new(State { insts: map(), by_ofd: map(), last: 0, ix: Index { by_path: HMap::new(), by_ino: HMap::new() }, nwatches: 0, uc: map() });
 
-fn uc_adj(uc: &mut BTreeMap<UKey, (usize, usize)>, chain: &[UKey], inst: isize, watch: isize) {
+/// Only a new instance can bring a new key.
+fn uc_adj(uc: &mut Map<UKey, (usize, usize)>, chain: &[UKey], inst: isize, watch: isize) {
     for k in chain {
         let e = uc.entry(*k).or_insert((0, 0));
         e.0 = (e.0 as isize + inst).max(0) as usize;
@@ -210,26 +223,46 @@ fn fnv(p: &[u8]) -> u64 {
 fn bloom_add(h: u64) { DIR_BLOOM[(h as usize) % BLOOM].fetch_add(1, Relaxed); }
 fn bloom_del(h: u64) { DIR_BLOOM[(h as usize) % BLOOM].fetch_sub(1, Relaxed); }
 
-fn index_add(st: &mut State, inst: u32, wd: i32, k: Wk) {
-    st.by_path.entry(k.hash).or_default().push((inst, wd));
+fn ino_hash(id: Id) -> u64 { (id.0.rotate_left(32) ^ id.1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16 }
+/// Memory for the index entries of a new watch.
+fn spots() -> Result<(Spot, Spot), i32> {
+    let one = || Node::try_new(At { hash: 0, inst: 0, wd: 0 }, ()).ok_or(-12);
+    Ok((one()?, one()?))
+}
+fn index_add(ix: &mut Index, (mut p, mut n): (Spot, Spot), inst: u32, wd: i32, k: Wk) {
+    p.key = At { hash: k.hash, inst, wd };
+    ix.by_path.insert(p);
     bloom_add(k.hash);
-    if k.ino != (0, 0) { st.by_ino.entry(k.ino).or_default().push((inst, wd)); }
+    if k.ino != (0, 0) { n.key = At { hash: ino_hash(k.ino), inst, wd }; ix.by_ino.insert(n); }
     if k.multi { MULTI.fetch_add(1, Relaxed); }
     if k.mount { FANM.fetch_add(1, Relaxed); }
 }
-fn index_del(st: &mut State, inst: u32, wd: i32, k: Wk) {
-    if let Some(v) = st.by_path.get_mut(&k.hash) {
-        if let Some(p) = v.iter().position(|&e| e == (inst, wd)) { v.swap_remove(p); bloom_del(k.hash); }
-        if v.is_empty() { st.by_path.remove(&k.hash); }
-    }
-    if k.ino != (0, 0) {
-        if let Some(v) = st.by_ino.get_mut(&k.ino) {
-            if let Some(p) = v.iter().position(|&e| e == (inst, wd)) { v.swap_remove(p); }
-            if v.is_empty() { st.by_ino.remove(&k.ino); }
-        }
-    }
+fn index_del(ix: &mut Index, inst: u32, wd: i32, k: Wk) {
+    if ix.by_path.take(At { hash: k.hash, inst, wd }).is_some() { bloom_del(k.hash); }
+    if k.ino != (0, 0) { ix.by_ino.take(At { hash: ino_hash(k.ino), inst, wd }); }
     if k.multi { MULTI.fetch_sub(1, Relaxed); }
     if k.mount { FANM.fetch_sub(1, Relaxed); }
+}
+/// The path of a watch has another hash.
+fn index_move(ix: &mut Index, inst: u32, wd: i32, old: u64, new: u64) {
+    let Some(mut n) = ix.by_path.take(At { hash: old, inst, wd }) else { return };
+    n.key.hash = new;
+    ix.by_path.insert(n);
+    bloom_del(old);
+    bloom_add(new);
+}
+
+/// What a new watch on `path` needs, and `STATE` locked with room for it in the list of `inst`.
+fn watch_room(inst: u32, path: &[u8]) -> Result<(MutexGuard<'static, State>, Vec<u8>, (Spot, Spot)), i32> {
+    let (path, spots, mut spare) = (room::copy(path)?, spots()?, Vec::new());
+    loop {
+        let mut st = STATE.lock();
+        let i = st.insts.get_mut(&inst).ok_or(-22)?;
+        if room::fits(&mut i.watches, &mut spare, 1) { return Ok((st, path, spots)); }
+        let want = i.watches.len() + 1;
+        drop(st);
+        spare = room::grown(want)?;
+    }
 }
 
 fn wake(keys: &[u64]) {
@@ -314,11 +347,15 @@ pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
     // Room for an event and an overflow event from the start.
     let mut queue = VecDeque::new();
     queue.try_reserve(2).map_err(|_| -12)?;
-    let charge = chain.to_vec();
+    let mut charge = Vec::new();
+    charge.try_reserve_exact(chain.len()).map_err(|_| -12)?;
+    charge.extend_from_slice(chain);
     let mut st = STATE.lock();
     if st.insts.len() >= MAX_INSTANCES { return Err(-24); }
     let max = MAX_USER_INST.load(Relaxed);
     if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
+    let need = Need::default().insert::<u32, u32>(st.by_ofd.len()).insert::<u32, Instance>(st.insts.len());
+    let _c = claim((0..chain.len()).fold(need, |n, k| n.insert::<UKey, (usize, usize)>(st.uc.len() + k))).ok_or(-12)?;
     uc_adj(&mut st.uc, chain, 1, 0);
     let inst = next_number(st.last, |n| st.insts.contains_key(&n));
     st.last = inst;
@@ -331,11 +368,12 @@ pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
 pub fn released(ofd: u32) {
     if files_watched() || !NOTES.lock().is_empty() { note_closed(ofd); }
     let mut st = STATE.lock();
+    let st = &mut *st;
     let Some(inst) = st.by_ofd.remove(&ofd) else { return };
     if let Some(i) = st.insts.remove(&inst) {
         if i.perm { PERMG.fetch_sub(1, Relaxed); sched::wake_poll_key(pkey(inst)); }
         let n = i.watches.len();
-        for w in &i.watches { track(w.mask, 0); index_del(&mut st, inst, w.wd, w.k()); }
+        for w in &i.watches { track(w.mask, 0); index_del(&mut st.ix, inst, w.wd, w.k()); }
         st.nwatches -= n;
         ARMED.fetch_sub(n as u32, Relaxed);
         uc_adj(&mut st.uc, &i.charge, -1, -(n as isize));
@@ -356,7 +394,7 @@ pub fn exists(inst: u32) -> bool { STATE.lock().insts.contains_key(&inst) }
 pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -> Result<i32, i32> {
     let path = &*crate::own_path(path);
     let ev_mask = (mask & IN_ALL_EVENTS) | (mask & IN_ONESHOT);
-    let mut st = STATE.lock();
+    let (mut st, own, spots) = watch_room(inst, path)?;
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) => i, None => return Err(-22) };
     if let Some(w) = i.watches.iter_mut().find(|w| !w.mount && if id != (0, 0) && w.ino != (0, 0) { w.ino == id } else { w.path == path }) {
@@ -374,13 +412,13 @@ pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
     let h = fnv(path);
-    let w = Watch { gen: 0, wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: path.to_vec(), hash: h };
+    let w = Watch { gen: 0, wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: own, hash: h };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
     ARMED.fetch_add(1, Relaxed);
     track(0, ev_mask);
-    index_add(st, inst, wd, k);
+    index_add(&mut st.ix, spots, inst, wd, k);
     Ok(wd)
 }
 
@@ -405,11 +443,25 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
     let i = st.insts.get_mut(&inst).unwrap();
     let w = i.watches.remove(p);
     track(w.mask, 0);
-    let ch = i.charge.clone();
-    index_del(st, inst, w.wd, w.k());
+    index_del(&mut st.ix, inst, w.wd, w.k());
     st.nwatches -= 1;
     ARMED.fetch_sub(1, Relaxed);
-    uc_adj(&mut st.uc, &ch, 0, -1);
+    uc_adj(&mut st.uc, &i.charge, 0, -1);
+}
+
+/// Is `w` the mark on the inode `id`, or on the mount or file system `dev`?
+fn is_mark(w: &Watch, id: Id, mount: bool, fs: bool, dev: u64) -> bool {
+    w.mount == mount && if mount { w.fs == fs && w.dev == dev } else { w.ino == id && id != (0, 0) }
+}
+/// FAN_MARK_REMOVE: needs no memory.
+fn fan_unmark(inst: u32, mask: u32, id: Id, mount: bool, fs: bool, dev: u64, ignore: bool) -> Result<(), i32> {
+    let mut st = STATE.lock();
+    let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
+    let p = i.watches.iter().position(|w| is_mark(w, id, mount, fs, dev)).ok_or(-2)?;
+    let w = &mut i.watches[p];
+    if ignore { w.ignore &= !mask; } else { let nm = w.mask & !mask; track(w.mask, nm); w.mask = nm; }
+    if w.mask & FAN_ALLMARK == 0 && w.ignore == 0 { wdrop(&mut st, inst, p); }
+    Ok(())
 }
 
 /// fanotify_mark ADD/REMOVE on an inode (`mount == false`) or on the mount
@@ -417,17 +469,11 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
 /// `gen` the generation of an inode mark's inode, for the handles in its events.
 pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u32, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
     let path = &*crate::own_path(path);
-    let mut st = STATE.lock();
+    if remove { return fan_unmark(inst, mask, id, mount, fs, dev, ignore); }
+    let (mut st, own, spots) = watch_room(inst, path)?;
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
-    let found = i.watches.iter().position(|w| w.mount == mount && if mount { w.fs == fs && w.dev == dev } else { w.ino == id && id != (0, 0) });
-    if remove {
-        let p = found.ok_or(-2)?;
-        let w = &mut i.watches[p];
-        if ignore { w.ignore &= !mask; } else { let nm = w.mask & !mask; track(w.mask, nm); w.mask = nm; }
-        if w.mask & FAN_ALLMARK == 0 && w.ignore == 0 { wdrop(st, inst, p); }
-        return Ok(());
-    }
+    let found = i.watches.iter().position(|w| is_mark(w, id, mount, fs, dev));
     if let Some(p) = found {
         let w = &mut i.watches[p];
         if ignore {
@@ -447,13 +493,13 @@ pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u3
     let mut wd = i.next_wd;
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
-    let w = Watch { gen, wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: path.to_vec(), hash: fnv(path) };
+    let w = Watch { gen, wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: own, hash: fnv(path) };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
     ARMED.fetch_add(1, Relaxed);
     track(0, if ignore { 0 } else { mask });
-    index_add(st, inst, wd, k);
+    index_add(&mut st.ix, spots, inst, wd, k);
     Ok(())
 }
 
@@ -556,9 +602,8 @@ pub fn promote(id: Id, path: &[u8]) {
     {
         let mut st = STATE.lock();
         let st = &mut *st;
-        let list = st.by_ino.get(&id).cloned().unwrap_or_default();
-        for (inst, wd) in list {
-            if let Some(w) = st.insts.get_mut(&inst).and_then(|i| i.watches.iter_mut().find(|w| w.wd == wd)) {
+        for (At { inst, wd, .. }, _) in st.ix.by_ino.like(At { hash: ino_hash(id), inst: 0, wd: 0 }) {
+            if let Some(w) = st.insts.get_mut(&inst).and_then(|i| i.watches.iter_mut().find(|w| w.wd == wd && w.ino == id)) {
                 if !w.multi && !w.isdir { w.multi = true; MULTI.fetch_add(1, Relaxed); }
             }
         }
@@ -577,11 +622,10 @@ pub fn rm(inst: u32, wd: i32) -> Result<(), i32> {
         let w = i.watches.remove(p);
         track(w.mask, 0);
         push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-        let ch = i.charge.clone();
-        index_del(st, inst, wd, w.k());
+        index_del(&mut st.ix, inst, wd, w.k());
         st.nwatches -= 1;
         ARMED.fetch_sub(1, Relaxed);
-        uc_adj(&mut st.uc, &ch, 0, -1);
+        uc_adj(&mut st.uc, &i.charge, 0, -1);
         k = key(inst);
     }
     wake(&[k]);
@@ -644,12 +688,14 @@ fn candidates(h: u64, id: Option<Id>) -> Option<(MutexGuard<'static, State>, Vec
     let (mut list, mut keys) = (Vec::new(), Vec::new());
     loop {
         let st = STATE.lock();
-        let (a, b): (&[_], &[_]) = (st.by_path.get(&h).map_or(&[], |v| v), id.and_then(|id| st.by_ino.get(&id)).map_or(&[], |v| v));
-        let n = a.len() + b.len();
+        let found = || {
+            let by_i = id.into_iter().flat_map(|id| st.ix.by_ino.like(At { hash: ino_hash(id), inst: 0, wd: 0 }));
+            st.ix.by_path.like(At { hash: h, inst: 0, wd: 0 }).chain(by_i).map(|(a, _)| (a.inst, a.wd))
+        };
+        let n = found().count();
         if n == 0 { return None; }
         if list.capacity() >= n && keys.capacity() >= n {
-            list.extend_from_slice(a);
-            list.extend_from_slice(b);
+            list.extend(found());
             list.sort_unstable();
             list.dedup();
             return Some((st, list, keys));
@@ -710,7 +756,7 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
                 i.watches.retain(|w| w.wd != wd);
                 push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 uc_adj(&mut st.uc, &i.charge, 0, -1);
-                index_del(st, inst, wd, wk);
+                index_del(&mut st.ix, inst, wd, wk);
                 st.nwatches -= 1;
                 ARMED.fetch_sub(1, Relaxed);
             }
@@ -747,7 +793,7 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             uc_adj(&mut st.uc, &i.charge, 0, -1);
-            index_del(st, inst, wd, w.k());
+            index_del(&mut st.ix, inst, wd, w.k());
             st.nwatches -= 1;
             ARMED.fetch_sub(1, Relaxed);
         }
@@ -756,13 +802,49 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     wake(&keys);
 }
 
-/// Where `p` is after `old` was renamed to `new` (`exchange`: and `new` to `old`); None when it did not move.
-fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8>> {
-    let to = |from: &[u8], to: &[u8]| {
-        let rest = p.strip_prefix(from)?;
-        (rest.is_empty() || rest[0] == b'/').then(|| [to, rest].concat())
-    };
-    to(old, new).or_else(|| if exchange { to(new, old) } else { None })
+/// A rename of `old` to `new` (`exchange`: and of `new` to `old`).
+#[derive(Clone, Copy)]
+struct Move<'a> { old: &'a [u8], new: &'a [u8], exchange: bool }
+impl<'a> Move<'a> {
+    /// The two parts of the path that `p` has then; None when it does not move.
+    fn of<'p>(&self, p: &'p [u8]) -> Option<(&'a [u8], &'p [u8])> {
+        let to = |from: &[u8], to: &'a [u8]| p.strip_prefix(from).filter(|r| r.is_empty() || r[0] == b'/').map(|r| (to, r));
+        to(self.old, self.new).or_else(|| if self.exchange { to(self.new, self.old) } else { None })
+    }
+    /// Move all paths of a table in one hold of its lock. `walk` calls its argument for each path, always in the same order; what
+    /// comes back takes its place. `make(n)`, called without the lock, makes an empty path with room for `n` bytes.
+    fn all<G, T>(&self, lock: impl Fn() -> G, walk: impl Fn(&mut G, &mut dyn FnMut(&[u8]) -> Option<T>), make: impl Fn(usize) -> T, text: impl Fn(&mut T) -> &mut Vec<u8>) {
+        let len = |p: &[u8]| self.of(p).map(|(a, b)| a.len() + b.len());
+        let mut made: Long<T> = Long::with_room(0);
+        loop {
+            let mut g = lock();
+            // Does what was made still fit?
+            let (mut n, mut fits) = (0, true);
+            {
+                let mut have = made.iter_mut();
+                walk(&mut g, &mut |p| { if let Some(l) = len(p) { n += 1; fits &= have.next().is_some_and(|v| text(v).capacity() >= l); } None });
+            }
+            if n == 0 { return; }
+            if fits {
+                let mut have = made.into_iter();
+                walk(&mut g, &mut |p| {
+                    let (a, b) = self.of(p)?;
+                    let mut t = have.next()?;
+                    let v = text(&mut t);
+                    v.extend_from_slice(a);
+                    v.extend_from_slice(b);
+                    Some(t)
+                });
+                return;
+            }
+            drop(g);
+            let lens = room::gather(
+                || core::cell::RefCell::new(lock()),
+                |g| { let mut n = 0; walk(&mut g.borrow_mut(), &mut |p| { n += len(p).is_some() as usize; None }); n },
+                |g, l| walk(g.get_mut(), &mut |p| { if let Some(n) = len(p) { l.push(n); } None }));
+            made = lens.iter().map(|&n| make(n)).collect();
+        }
+    }
 }
 
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
@@ -772,21 +854,18 @@ pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
     let (old, new) = (&*crate::own_path(old), &*crate::own_path(new));
     notes_renamed(old, new, exchange);
     if !armed() { return; }
-    let mut st = STATE.lock();
-    let st = &mut *st;
-    let mut moves: Vec<(u32, i32, Wk, Wk)> = Vec::new();
-    for (&inst, i) in st.insts.iter_mut() {
-        for w in i.watches.iter_mut() {
-            let Some(np) = moved_path(&w.path, old, new, exchange) else { continue };
-            let nh = fnv(&np);
-            let ok = w.k();
-            w.path = np;
-            w.hash = nh;
-            moves.push((inst, w.wd, ok, w.k()));
+    let watches = |st: &mut MutexGuard<'static, State>, f: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>| {
+        let st = &mut **st;
+        for (&inst, i) in st.insts.iter_mut() {
+            for w in i.watches.iter_mut() {
+                let Some(p) = f(&w.path) else { continue };
+                let h = fnv(&p);
+                index_move(&mut st.ix, inst, w.wd, w.hash, h);
+                (w.path, w.hash) = (p, h);
+            }
         }
-    }
-    // The MULTI/FANM counters balance across the del/add pair.
-    for (inst, wd, oh, nh) in moves { index_del(st, inst, wd, oh); index_add(st, inst, wd, nh); }
+    };
+    Move { old, new, exchange }.all(|| STATE.lock(), watches, Vec::with_capacity, |v| v); // bounded: PATH_MAX
 }
 
 
@@ -830,30 +909,29 @@ pub fn inode_id(path: &[u8], id: Option<Id>, mask: u32) {
 /// IGNORED for every watch on or below it, and those watches die.
 pub fn unmounted(prefix: &[u8]) {
     if !armed() { return; }
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        let st = &mut *st;
-        let mut dead: Vec<(u32, i32, Wk)> = Vec::new();
-        for (&inst, i) in st.insts.iter_mut() {
-            let mut k = 0;
-            while k < i.watches.len() {
-                let w = &i.watches[k];
-                let hit = w.path == prefix || (w.path.len() > prefix.len() && w.path.starts_with(prefix) && w.path[prefix.len()] == b'/');
-                if !hit { k += 1; continue; }
-                let w = i.watches.remove(k);
-                track(w.mask, 0);
-                push(i, Ev { gen: 0, wd: w.wd, mask: IN_UNMOUNT, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-                push(i, Ev { gen: 0, wd: w.wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-                dead.push((inst, w.wd, w.k()));
-                let ch = i.charge.clone();
-                uc_adj(&mut st.uc, &ch, 0, -1);
-                if !keys.contains(&key(inst)) { keys.push(key(inst)); }
-            }
-        }
-        for (inst, wd, h) in dead { index_del(st, inst, wd, h); st.nwatches -= 1; ARMED.fetch_sub(1, Relaxed); }
+    let below = |w: &Watch| w.path.strip_prefix(prefix).is_some_and(|r| r.is_empty() || r[0] == b'/');
+    // One instance at a time, so that no list of them is needed.
+    let mut last = 0;
+    while let Some(inst) = unmounted_next(last, &below) {
+        wake(&[key(inst)]);
+        last = inst;
     }
-    wake(&keys);
+}
+/// [`unmounted`] for the first instance after `last` that has such a watch; its number.
+fn unmounted_next(last: u32, below: &impl Fn(&Watch) -> bool) -> Option<u32> {
+    let mut st = STATE.lock();
+    let st = &mut *st;
+    let (&inst, i) = st.insts.range_mut(last + 1..).find(|(_, i)| i.watches.iter().any(below))?;
+    while let Some(p) = i.watches.iter().position(below) {
+        let w = i.watches.remove(p);
+        track(w.mask, 0);
+        for mask in [IN_UNMOUNT, IN_IGNORED] { push(i, Ev { gen: 0, wd: w.wd, mask, cookie: 0, name: Vec::new(), ino: (0, 0), named: false }); }
+        uc_adj(&mut st.uc, &i.charge, 0, -1);
+        index_del(&mut st.ix, inst, w.wd, w.k());
+        st.nwatches -= 1;
+        ARMED.fetch_sub(1, Relaxed);
+    }
+    Some(inst)
 }
 
 // ── open-file notes (design §2.3, path-keyed) ────────────────────────────────
@@ -901,12 +979,14 @@ pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
 }
 
 fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
-    NOTES.lock().each_mut(|_, n| {
-        let Some(np) = moved_path(&n.path, old, new, exchange) else { return };
-        n.hash = fnv(&np);
-        n.phash = split(&np).map_or(0, |(p, _)| fnv(p));
-        n.path = Arc::new(np);
+    let notes = |ns: &mut MutexGuard<'static, HMap<u32, Note, 256>>, f: &mut dyn FnMut(&[u8]) -> Option<Arc<Vec<u8>>>| ns.each_mut(|_, n| {
+        let Some(p) = f(&n.path) else { return };
+        n.hash = fnv(&p);
+        n.phash = split(&p).map_or(0, |(p, _)| fnv(p));
+        n.path = p;
     });
+    // Nobody else has a path that was just made.
+    Move { old, new, exchange }.all(|| NOTES.lock(), notes, |n| Arc::new(Vec::with_capacity(n)), |p| Arc::get_mut(p).unwrap()); // bounded: PATH_MAX
 }
 
 /// Last reference to description `ofd` is gone: CLOSE event, and DELETE_SELF
@@ -945,9 +1025,7 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let (root, dev) = crate::fan_mount_of(path);
     let own = crate::own_path(path);
     let parent = split(&own).map(|(p, _)| p);
-    let mut ask: Vec<u32> = Vec::new();
-    {
-        let st = STATE.lock();
+    let ask = room::gather(|| STATE.lock(), |st| st.insts.len(), |st, ask| {
         for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
             if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
@@ -959,8 +1037,8 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
             });
             if hit { ask.push(inst); }
         }
-    }
-    let mut waits: Vec<(u32, u32)> = Vec::with_capacity(ask.len());
+    });
+    let mut waits: Vec<(u32, u32)> = Vec::with_capacity(ask.iter().count()); // bounded: the groups
     for inst in ask {
         match perm_queue(inst, path, (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, pid) {
             Ok(Some(id)) => waits.push((inst, id)),
@@ -1136,6 +1214,35 @@ mod tests {
         let mut i = Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::with_capacity(2), bytes: 0, seq: 0, watches: Vec::new(), charge: Vec::new() };
         assert!(overflow(&mut i) && !overflow(&mut i));
         assert_eq!((i.queue.len(), i.queue[0].mask, i.queue[0].wd), (1, IN_Q_OVERFLOW, -1));
+    }
+
+    /// Renames move the paths that lie below, both ways in an exchange, and ask for memory only without the lock.
+    #[test]
+    fn moves() {
+        use super::*;
+        let t: Mutex<Vec<Vec<u8>>> = Mutex::new([&b"/a"[..], b"/a/x", b"/ab", b"/b/y", b"/c"].iter().map(|p| p.to_vec()).collect());
+        let mv = |old: &[u8], new: &[u8], exchange: bool| {
+            let walk = |g: &mut MutexGuard<'_, Vec<Vec<u8>>>, f: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>| for p in g.iter_mut() { if let Some(n) = f(p) { *p = n; } };
+            Move { old, new, exchange }.all(|| t.lock(), walk, |n| { assert!(t.try_lock().is_some()); Vec::with_capacity(n) }, |v| v);
+            t.lock().iter().map(|p| core::str::from_utf8(p).unwrap().into()).collect::<Vec<alloc::string::String>>()
+        };
+        assert_eq!(mv(b"/a", b"/longer", false), ["/longer", "/longer/x", "/ab", "/b/y", "/c"]);
+        assert_eq!(mv(b"/longer", b"/b", true), ["/b", "/b/x", "/ab", "/longer/y", "/c"]);
+        assert_eq!(mv(b"/none", b"/z", false), ["/b", "/b/x", "/ab", "/longer/y", "/c"]);
+    }
+
+    /// The index entry of a watch goes along, and the hash of an inode finds its watches.
+    #[test]
+    fn index() {
+        use super::*;
+        let mut ix = Index { by_path: HMap::new(), by_ino: HMap::new() };
+        let k = |hash| Wk { hash, ino: (3, 4), multi: false, mount: false };
+        for wd in 1..4 { index_add(&mut ix, spots().unwrap(), 9, wd, k(5)); }
+        index_move(&mut ix, 9, 2, 5, 6);
+        let at = |hash| At { hash, inst: 0, wd: 0 };
+        assert_eq!((ix.by_path.like(at(5)).count(), ix.by_path.like(at(6)).count(), ix.by_ino.like(at(ino_hash((3, 4)))).count()), (2, 1, 3));
+        for (wd, h) in [(1, 5), (2, 6), (3, 5)] { index_del(&mut ix, 9, wd, k(h)); }
+        assert!(ix.by_path.is_empty() && ix.by_ino.is_empty());
     }
 
     #[test]
