@@ -127,7 +127,8 @@ QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
 # What the lock checker (lockdep=1) printed on the console of the VMs a test started and stopped itself: only while
 # LEANDROS_LOCKDEP_GUARD is set (by runtests, to the time the test began), one text per line, read back by runtests after the test.
-LOCKDEP_NOTE = f"/tmp/leandros{_TAG}-lockdep.txt"
+# runtests names the file: most such tests give their VMs a LEANDROS_RUN_ID of their own.
+LOCKDEP_NOTE = os.environ.get("LEANDROS_LOCKDEP_NOTE") or f"/tmp/leandros{_TAG}-lockdep.txt"
 LOCKDEP_FINDING = re.compile(rb"\[LOCKDEP\] (?!on \(|held at |strict:| )([^\r\n]+)")
 
 

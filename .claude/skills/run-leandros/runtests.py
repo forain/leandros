@@ -2140,6 +2140,7 @@ def host_run(c, timeout, arch=None, scale=1.0):
     guard = own and LOCKDEP_ASKED and script not in LOCKDEP_PLANTS
     if guard:
         env["LEANDROS_LOCKDEP_GUARD"] = repr(time.time())
+        env["LEANDROS_LOCKDEP_NOTE"] = driver.LOCKDEP_NOTE
         with contextlib.suppress(OSError):
             os.unlink(driver.LOCKDEP_NOTE)
     # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
