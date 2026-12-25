@@ -16790,7 +16790,9 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
 fn sys_flock(fd: usize, op: usize) -> isize {
     let pid = current_pid();
     if is_sock_handle(fd) { return vfs::flock_sock(pid, net_server::fd_ofd(sched::tgid_of(pid), fd), op as u32); }
-    if is_epoll_handle(fd) { return -37; } // ENOLCK: it has no description that could own one
+    if is_epoll_handle(fd) {
+        return match epoll_lock_ofd(fd) { Some(0) => -37 /* ENOLCK */, ofd => vfs::flock_epoll(pid, ofd, op as u32) };
+    }
     if vfs::fd_ref(pid, fd).path_only() { return -9; } // EBADF
     let msg = make_vfs_msg(vfs::VFS_FLOCK, &[fd as u64, op as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
@@ -21321,6 +21323,8 @@ struct EpollInstance {
     payer:     u32,
     /// A slot below `interests.len()` may be free. False: an ADD needs no search for one.
     holes:     bool,
+    /// The open file description that owns its flock(2) locks, made by the first flock ([`epoll_lock_ofd`]). 0: none.
+    lock_ofd:  u32,
 }
 
 /// Registration slots of all instances by user (`/proc/sys/fs/epoll/max_user_watches`). A slot counts from the ADD that
@@ -21333,7 +21337,7 @@ impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, waits: 0, hi: 0, id: 0, payer: 0, holes: false }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0, payer: 0, holes: false, lock_ofd: 0 }
     }
 
     /// A slot for a new registration. ENOSPC: the user has max_user_watches of them, or the instance is full; ENOMEM.
@@ -21874,6 +21878,15 @@ fn sys_epoll_close(epfd: usize) -> isize {
 /// the locks, see `epoll_rekey_if`); the instance goes with the
 /// last reference to it (every number aliasing it, in every process).
 fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
+    let mut locks = 0;
+    let r = epoll_fd_drop_at(i, key, &mut locks);
+    // Its flock locks go, with no epoll lock held.
+    if locks != 0 { vfs::ofd::put(locks); }
+    r
+}
+
+/// `locks`: gets the instance's `lock_ofd` when this was the last reference.
+fn epoll_fd_drop_at(i: usize, key: impl FnOnce() -> u32, locks: &mut u32) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
     let tgid = key();
@@ -21886,12 +21899,29 @@ fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
         }
         Some((slot, nested)) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
-            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
+            if ep[slot].refs == 0 { *locks = core::mem::take(&mut ep[slot].lock_ofd); if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             if nested { epoll_renest(&mut ep[..], &mut t, EPOLL_FD_BASE + i, slot); }
             0
         }
     }
+}
+
+/// The description that owns the flock(2) locks of the epoll descriptor `epfd` of the caller: one for the instance, as a dup
+/// and a child's copy are the same open file. Some(0): no memory for one; None: not open.
+fn epoll_lock_ofd(epfd: usize) -> Option<u32> {
+    let id = epoll_inst_for(epfd, current_pid())?;
+    let have = |new: u32| {
+        let mut ep = EPOLL_INSTANCES.lock();
+        let e = ep_at_mut(&mut ep, id).filter(|e| e.refs != 0)?;
+        if e.lock_ofd == 0 { e.lock_ofd = new; }
+        Some(e.lock_ofd)
+    };
+    match have(0) { Some(0) => {} r => return r }
+    let new = vfs::ofd::alloc();
+    let r = have(new);
+    if new != 0 && r != Some(new) { vfs::ofd::put(new); }
+    r
 }
 
 /// Epoll number `h` (on instance `slot`) is gone. Registrations of it in other

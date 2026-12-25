@@ -416,7 +416,7 @@ pub fn posix_close(o: &mut Out, dir: &str) {
 
 /// flock on what is no regular file: a directory, pipes, sockets, devices, terminals.
 pub fn any(o: &mut Out, dir: &str) {
-    extern "C" { fn eventfd(v: u32, flags: i32) -> i32; }
+    extern "C" { fn eventfd(v: u32, flags: i32) -> i32; fn epoll_create1(flags: i32) -> i32; }
     let mut say = |r: i32, want: i32, m: &str| o.say(r == want, "flockany", "", format!("{m}: {r}"));
     let ex = |fd: i32| lk(fd, "flock", true, false);
     let pair = || { let mut f = [0i32; 2]; unsafe { pipe(f.as_mut_ptr()); } f };
@@ -438,6 +438,19 @@ pub fn any(o: &mut Out, dir: &str) {
     say(ex(zero), 0, "/dev/zero is another file");
     let (a, b) = unsafe { (eventfd(0, 0), eventfd(0, 0)) };
     say(two(a, b), 1, "two eventfds conflict, as on Linux");
+    unsafe { flock(a, 8); flock(b, 8); }
+    let (p, q) = unsafe { (epoll_create1(0), epoll_create1(0)) };
+    say(two(p, q), 1, "two epoll descriptors conflict, as on Linux");
+    say(ex(a), -EAGAIN, "and with an eventfd, which has the same inode");
+    let c = unsafe { dup(q) };
+    say(ex(c), 0, "a dup of an epoll descriptor has the same lock");
+    unsafe { close(q); }
+    say(ex(p), -EAGAIN, "which stays after the first close");
+    unsafe { close(c); }
+    say(ex(p), 0, "and goes with the last");
+    say(child(|| -lk(p, "flock", false, false)), 0, "a child can release it");
+    say(ex(a), 0, "then it is free");
+    unsafe { close(p); }
     let path = opn(dir, 0o10000000);
     say(ex(path), -EBADF, "O_PATH");
     say(if unsafe { flock(d, 3) } < 0 { -errno() } else { 0 }, -EINVAL, "LOCK_SH | LOCK_EX");

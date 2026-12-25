@@ -16579,7 +16579,7 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
         VnodeKind::Pty { .. } | VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. } | VnodeKind::DevNull | VnodeKind::DevZero
         | VnodeKind::DevFull | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } =>
             LockKey::Other(DEV, char_dev_rdev(kind)),
-        VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
+        VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. } | VnodeKind::EpollFd { .. }
         | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } => LockKey::Other(ANON, 0),
         // The start time too: a later process with the same number is another file.
         VnodeKind::PidFd { pid, start } => LockKey::Other(ANON, 1 << 63 | start ^ (pid as u64) << 40),
@@ -16926,6 +16926,12 @@ pub fn lock_waiter_gone(tid: u32) {
 /// flock(2) on a socket, whose description `ofd` the net server keeps (None: not open).
 pub fn flock_sock(pid: u32, ofd: Option<u32>, op: u32) -> isize {
     let e = ofd.map(|ofd| FdEntry { kind: VnodeKind::SockAlias { sock: 0 }, flags: 2, in_use: true, ofd });
+    reply_val(&flock_on(pid, e, FileRef::none(), op)) as isize
+}
+
+/// flock(2) on an epoll descriptor; `ofd` is kept by its instance (None: not open).
+pub fn flock_epoll(pid: u32, ofd: Option<u32>, op: u32) -> isize {
+    let e = ofd.map(|ofd| FdEntry { kind: VnodeKind::EpollFd { h: 0 }, flags: 2, in_use: true, ofd });
     reply_val(&flock_on(pid, e, FileRef::none(), op)) as isize
 }
 
