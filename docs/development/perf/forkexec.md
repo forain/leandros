@@ -11,6 +11,19 @@ per cell (5 chunks, median chunk). Phase stamps: `scripts/forkexec/stampdiff.py`
 Variants: static = 39 KiB musl static, dyn = 5 KiB dynamic (ld-musl from f2fs root), big = 2 MiB static whose `nop`
 touches every page of its rodata, ec2bench = the 1.7 MiB static perfab binary (`nop`). tmpfs = /tmp, f2fs = /root.
 
+## Still to measure (since 2026-12-25)
+
+On a quiet x86_64 machine and a quiet Pi 5, from the current main, about one hour each:
+
+* process start against Linux: `scripts/perfab/perfab.sh --groups micro --cases "fork forkx futex ctxsw" --reps 5 all`
+  (`fork_exit_wait`, `fork_exec_wait`, `futex_pingpong`), and the table below with `scripts/forkexec/run-guest.sh`;
+* waking a thread through a pipe: `/bin/wakelat` on LeandrOS, five boots (rows `pipe*`, the `_pinned` ones apart; aim: a round
+  trip under 20 us);
+* CPUs that share no L2/L3: the same perfab line with `PERFAB_CPUS` naming two cores of one cache and then two of different
+  caches. A Pi 5 has a private L2 for each core and one L3, so there the first and only pair is the answer.
+
+A row needs work if it is slower than Linux on the same machine by more than the spread of its five runs.
+
 ## Before / after (us per operation, median of 3 boots, quiet host)
 
 | case | before (main 47ab90da) | after (forkperf + lazy tmpfs exec) |
