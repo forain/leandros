@@ -35,7 +35,37 @@ pub(super) fn run() {
         if in_child(|| { unknown_commit(opts); 0 }) != 0 { bad.push(format!("unknown commit, \"{opts}\"")); }
         for at in [0, 3] { if in_child(|| { unmount_waits(opts, at); 0 }) != 0 { bad.push(format!("unmount at write {at}, \"{opts}\"")); } }
     }
+    if in_child(|| { few_reads(); 0 }) != 0 { bad.push("SIT reads".into()); }
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// A checkpoint on a volume whose SIT is not in the cache reads only the blocks of it that it needs, not all of them as a scan does.
+fn few_reads() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let tmp = Tmp::new();
+    let (_disk, f, port) = mount_opts(tmp.mkfs_size("1G"), "");
+    let mut sit_reads = |v: u8, scan: bool| {
+        change(&f, v);
+        let (sit, all) = {
+            let mut m = lock_vol(port).unwrap();
+            m.cache.drop_clean();
+            (m.sb.sit_blkaddr as usize..m.sb.nat_blkaddr as usize, (m.sb.seg_cnt_main as usize).div_ceil(crate::SIT_PER_BLK))
+        };
+        SCAN_SIT.store(scan, Relaxed);
+        *READS.lock().unwrap() = Some(Vec::new());
+        assert!(unlocked(port));
+        let r = READS.lock().unwrap().take().unwrap();
+        SCAN_SIT.store(true, Relaxed);
+        let n = r.iter().filter(|b| sit.contains(b)).count();
+        std::eprintln!("checkpoint, scan {scan}: {} blocks read, {n} of them in the SIT, which has {all}", r.len());
+        (n, all)
+    };
+    sit_reads(1, true);
+    // (dirty SIT blocks stay in the cache)
+    let (scan, _) = sit_reads(2, true);
+    let (kept, all) = sit_reads(3, false);
+    assert!(kept < all / 2 && kept < scan);
+    assert!(SCANS.load(Relaxed) >= 2);
 }
 
 /// The commit of an unlocked checkpoint lands but is reported as failed, and before that checkpoint has the lock again a synchronous

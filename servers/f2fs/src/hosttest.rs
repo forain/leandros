@@ -54,6 +54,11 @@ static HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 static STOPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Compare the kept count of free segments with a scan of the SIT at each checkpoint, and how often that was done.
+pub(crate) static SCAN_SIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub(crate) static SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The blocks read, if someone wants to know.
+static READS: Lock<Option<Vec<usize>>> = Lock::new(None);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
 impl Disk {
     fn new(img: Vec<u8>) -> &'static Disk {
@@ -70,6 +75,7 @@ impl BlockDevice for Disk {
     fn capacity_sectors(&self) -> u64 { self.data.lock().unwrap().len() as u64 / 4096 }
     fn read_sectors(&self, lba: u64, b: &mut [u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        if let Some(r) = &mut *READS.lock().unwrap() { r.extend(lba as usize..lba as usize + b.len() / 4096); }
         if (lba as usize..lba as usize + b.len() / 4096).contains(&UNREADABLE.load(core::sync::atomic::Ordering::Relaxed)) { return Err(BlkErr::Io); }
         b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
         let first = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -132,9 +138,10 @@ struct Tmp(PathBuf);
 impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 impl Tmp {
     fn new() -> Tmp { let d = std::env::temp_dir().join(format!("f2fs-hosttest-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); Tmp(d) }
-    fn mkfs(&self) -> Vec<u8> {
+    fn mkfs(&self) -> Vec<u8> { self.mkfs_size("64M") }
+    fn mkfs_size(&self, size: &str) -> Vec<u8> {
         let p = self.0.join("new");
-        let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", "64M"]).output().unwrap();
+        let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", size]).output().unwrap();
         assert!(o.status.success(), "{o:?}");
         std::fs::read(p).unwrap()
     }

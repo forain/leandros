@@ -2035,6 +2035,8 @@ struct MountState {
     valid_nodes: u64,
     /// Segments of a node type with a valid block: the free blocks in them are for nodes only (`data_room`).
     node_segs: u64,
+    /// Segments with a valid block. Kept with the SIT entries, so that a checkpoint need not read all of them (`lx_cp_prep`).
+    used_segs: u64,
     /// Open-file slots; `file_id` indexes it. Grows (never shrinks) in
     /// `OF_CHUNK` steps, each backed by a `SLOT_FAST` chunk.
     open_files:   alloc::vec::Vec<OpenFile>,
@@ -2364,6 +2366,7 @@ struct ProbeSnap {
     reserved_blocks: u64,
     valid_nodes: u64,
     node_segs: u64,
+    used_segs: u64,
     walk_err: i32,
     /// `Durable::ext_free` and `Durable::room`.
     room: (u32, [u32; 2]),
@@ -2377,7 +2380,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
     ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
-        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, node_segs: ms.node_segs, walk_err: ms.walk_err,
+        valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, node_segs: ms.node_segs, used_segs: ms.used_segs, walk_err: ms.walk_err,
         room: (ms.dur.ext_free, ms.dur.room),
     }
 }
@@ -2431,6 +2434,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.reserved_blocks = snap.reserved_blocks;
         ms.valid_nodes = snap.valid_nodes;
         ms.node_segs = snap.node_segs;
+        ms.used_segs = snap.used_segs;
         ms.walk_err = snap.walk_err;
         (ms.dur.ext_free, ms.dur.room) = snap.room;
     }
@@ -4193,6 +4197,7 @@ fn sit_mark_block_used(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
     // so `valid_blocks` always equals a full SIT sum.
     ms.valid_blocks = (ms.valid_blocks + (new_v & SIT_VBLOCKS_MASK) as u64)
         .wrapping_sub(old_cnt as u64);
+    ms.used_segs = (ms.used_segs + (new_v & SIT_VBLOCKS_MASK != 0) as u64).wrapping_sub((old_cnt != 0) as u64);
     if sit_is_node(v) {
         ms.valid_nodes = (ms.valid_nodes + (new_v & SIT_VBLOCKS_MASK) as u64).wrapping_sub(old_cnt as u64);
         if old_cnt == 0 { ms.node_segs += 1; }
@@ -4241,6 +4246,7 @@ fn sit_mark_block_free(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
     let cnt = old_cnt.saturating_sub(1);
     w16(blk, entry_off, (v & !SIT_VBLOCKS_MASK) | cnt);
     ms.valid_blocks = (ms.valid_blocks + cnt as u64).wrapping_sub(old_cnt as u64);
+    if old_cnt == 1 { ms.used_segs = ms.used_segs.wrapping_sub(1); }
     if sit_is_node(v) {
         ms.valid_nodes = (ms.valid_nodes + cnt as u64).wrapping_sub(old_cnt as u64);
         if old_cnt == 1 { ms.node_segs = ms.node_segs.wrapping_sub(1); }
@@ -5259,6 +5265,7 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
     let mut valid = 0u64;
     let mut nodes = 0u64;
     let mut node_segs = 0u64;
+    let mut used_segs = 0u64;
     let mut fixed = 0u32;
     for seg in 0..ms.sb.seg_cnt_main {
         let (blkno, off) = sit_entry_loc(ms, seg);
@@ -5269,6 +5276,8 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
         };
         valid += pop as u64;
         if sit_is_node(v) { nodes += pop as u64; node_segs += (pop != 0) as u64; }
+        // (what the entry says from here on: a read-only mount does not repair it)
+        used_segs += (if ms.read_only { v & SIT_VBLOCKS_MASK } else { pop } != 0) as u64;
         if v & SIT_VBLOCKS_MASK != pop {
             fixed += 1;
             if !ms.read_only {
@@ -5284,6 +5293,7 @@ fn sit_repair(ms: &mut MountState) -> (u64, bool) {
     }
     ms.valid_nodes = nodes;
     ms.node_segs = node_segs;
+    ms.used_segs = used_segs;
     (valid, fixed > 0)
 }
 
@@ -5516,7 +5526,9 @@ fn lx_ssr_head(ms: &mut MountState, logs: &LinuxLogs, t: usize, avoid: &[u32]) -
 
 /// lx, at the start of a checkpoint (before its dirty set is collected, so
 /// the SIT type changes ride in it): pick and type the six log heads and
-/// recount free_segment_count (segments with no valid block, not a head).
+/// set free_segment_count (segments with no valid block, not a head). Only the
+/// entries of the heads are read: a scan of the whole SIT here cost a read from
+/// the disk for each of its blocks that had left the cache, under the volume lock.
 pub(crate) fn lx_cp_prep(ms: &mut MountState) {
     if ms.cache.icsum.is_some() {
         for i in 0..ms.cache.meta.len() {
@@ -5524,11 +5536,22 @@ pub(crate) fn lx_cp_prep(ms: &mut MountState) {
         }
     }
     let logs = linux_logs(ms, &[]);
-    let mut free = 0u32;
-    for seg in 0..ms.sb.seg_cnt_main {
-        if logs.iter().any(|l| l.0 == seg) { continue; }
-        let (blkno, off) = sit_entry_loc(ms, seg);
-        if r16(ms.cache.read(ms.dev, blkno), off) & SIT_VBLOCKS_MASK == 0 { free += 1; }
+    let mut free = (ms.sb.seg_cnt_main as u64).saturating_sub(ms.used_segs) as u32;
+    for (i, l) in logs.iter().enumerate() {
+        if l.0 >= ms.sb.seg_cnt_main || logs[..i].iter().any(|o| o.0 == l.0) { continue; }
+        let (blkno, off) = sit_entry_loc(ms, l.0);
+        if r16(ms.cache.read(ms.dev, blkno), off) & SIT_VBLOCKS_MASK == 0 { free = free.saturating_sub(1); }
+    }
+    #[cfg(test)]
+    if hosttest::SCAN_SIT.load(atomic::Ordering::Relaxed) && !io_err(ms.dev) {
+        let mut scan = 0u32;
+        for seg in 0..ms.sb.seg_cnt_main {
+            if logs.iter().any(|l| l.0 == seg) { continue; }
+            let (blkno, off) = sit_entry_loc(ms, seg);
+            if r16(ms.cache.read(ms.dev, blkno), off) & SIT_VBLOCKS_MASK == 0 { scan += 1; }
+        }
+        // (a read that failed gives zeros)
+        if !io_err(ms.dev) { assert_eq!(free, scan, "free segments: kept, and in the SIT"); hosttest::SCANS.fetch_add(1, atomic::Ordering::Relaxed); }
     }
     ms.cp.free_seg_cnt = free;
 }
@@ -10049,6 +10072,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).node_segs).write(0);
+        core::ptr::addr_of_mut!((*p).used_segs).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
         core::ptr::addr_of_mut!((*p).walk_err).write(0);
         core::ptr::addr_of_mut!((*p).read_only).write(read_only);
