@@ -206,7 +206,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_tmpfs_image() { failures += 1; }
     if !test_fifo_eacces() { failures += 1; }
     if !test_setuid_unexec_eacces() { failures += 1; }
-    for (i, p) in [b"/tmp/.exectest-suidtmp\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
+    for (i, p) in [b"/.exectest-suidroot\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
         if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false, 0o4755) { failures += 1; }
         // Execute-only set-id (04711, caller cannot read it): still runs as the owner, as on Linux.
         if !test_setuid_runs(p, b"setuid_execonly_euid0\0", i as i32 + 1, false, 0o4711) { failures += 1; }

@@ -249,21 +249,21 @@ static int t_leak(void)
 static int print_euid(void) { printf("  euid=%d\n", geteuid()); return (geteuid() == 1000 || geteuid() == 65534) ? 0 : 7; }
 static int exec_suid(void)
 {
-    execl("/tmp/nstest-suid", "nstest-suid", "--euid", (char *)0);
+    execl("/nstest-suid", "nstest-suid", "--euid", (char *)0);
     return 9;
 }
 static int t_suid_ignored(void)
 {
-    int in = open("/proc/self/exe", O_RDONLY), out = open("/tmp/nstest-suid", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int in = open("/proc/self/exe", O_RDONLY), out = open("/nstest-suid", O_WRONLY | O_CREAT | O_TRUNC, 0755);
     char b[4096]; int n;
     CHECK(in >= 0 && out >= 0);
     while ((n = read(in, b, sizeof b)) > 0) CHECK(write(out, b, n) == n);
     close(out); close(in);
-    CHECK(chmod("/tmp/nstest-suid", 04755) == 0);
+    CHECK(chmod("/nstest-suid", 04755) == 0);
     CHECK(drop_to(1000) == 0);
     /* control: outside a userns the set-id bit is honoured (euid 0) */
     pid_t c = fork();
-    if (c == 0) { execl("/tmp/nstest-suid", "nstest-suid", "--euid", (char *)0); _exit(9); }
+    if (c == 0) { execl("/nstest-suid", "nstest-suid", "--euid", (char *)0); _exit(9); }
     int st = 0; waitpid(c, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 7);
     /* inside: ignored, euid stays 1000 */

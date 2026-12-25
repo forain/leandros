@@ -13166,6 +13166,8 @@ fn do_mount(
         // Another file system may be mounted on the alias or bind mount: then that one is meant everywhere below.
         let (target_path, own, over) = match remount_place(target_m) { Ok(x) => x, Err(e) => return e };
         let alias = own.is_some();
+        // (`own` is none when another file system is mounted on it.)
+        let flags = if own.is_some_and(vfs::alias::always_nosuid) { flags | 2 } else { flags };
         let t = match core::str::from_utf8(target_path.bytes()) { Ok(s) => s, Err(_) => return -22 };
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
@@ -13174,7 +13176,7 @@ fn do_mount(
             let n = target_path.ns_bytes();
             if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
         };
-        // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
+        // A tmpfs root (/tmp, /dev/shm, /run/user): nodev/noexec; nosuid stays.
         if !alias && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         if let (true, Some(id)) = (flags & 4096 != 0, own) {
             let fl = ns0_remount_flags(id, flags);
@@ -13466,7 +13468,7 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
         let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
         let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
         vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
-        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(0)) == 0
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(2)) == 0 // MS_NOSUID
             && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
         { done.push((mp, sb)); }
         vfs::mnt::sb_put(sb);
@@ -13477,10 +13479,11 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
     n
 }
 
-/// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
-/// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
+/// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nodev/noexec
+/// flags (its contents stay, and it stays nosuid). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     let (target_path, flags, data_m, ex) = (c.target, c.flags, c.data, c.ex);
+    let flags = if [target_path.ns_bytes(), target_path.bytes()].into_iter().any(vfs::tmpfs_always_nosuid) { flags | 2 } else { flags }; // MS_NOSUID
     // (Not where one is bound.)
     if target_path.ns_bytes() == target_path.bytes() && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
     // Anywhere else: a fresh instance, exposed as an alias mount. The
@@ -15219,6 +15222,8 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         }
         _ => return -22, // EINVAL
     }
+    // The mount itself: `add_mount`.
+    let flags = if vfs::tmpfs_always_nosuid(&tns) { flags | 2 } else { flags }; // MS_NOSUID
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach

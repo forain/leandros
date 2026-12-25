@@ -4202,7 +4202,7 @@ out:
 static void cred_dirfd_exec(void) {
     const char *n = "cred_dirfd_exec";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
-    const char *su = "/tmp/credgen-su";
+    const char *su = "/credgen-su";
     int in = open("/proc/self/exe", O_RDONLY), out = open(su, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (in < 0 || out < 0) { fail(n, "copy: %s", strerror(errno)); return; }
     char buf[8192]; ssize_t r;

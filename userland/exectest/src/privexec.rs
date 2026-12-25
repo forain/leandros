@@ -15,6 +15,7 @@
 //!  g. errno: exec of a directory is EACCES, of a symlink loop ELOOP, of a file open for writing ETXTBSY.
 //!  j. a running program cannot be opened for writing or truncated: on an overlay, from its upper and its lower layer, and
 //!     the program of process 1, which may be one from the initrd.
+//!  k. /tmp, /dev/shm, /run/user and /run/user/<uid> are nosuid from the start and stay so, also in a new mount namespace.
 //!  i. a link leads into a tmpfs instance, also a relative one to a mount beside it, and through a read-only bind mount, and their noexec / read-only flags hold.
 
 use super::*;
@@ -245,7 +246,7 @@ unsafe fn test_execonly(base: &[u8], tag: u8) -> c_int {
 
 unsafe fn test_secure() -> c_int {
     let mut f = 0;
-    let p = b"/tmp/.privexec-sec\0";
+    let p = b"/home/.privexec-sec\0";
     if !stage_copy(p, 0o4755, false) { return 1; }
     if !expect(b"setuid_at_secure\0", run_as_user(p, b"--secure\0", nothing), 1) { f += 1; }
     if !stage_copy(p, 0o711, false) { return f + 1; }
@@ -309,7 +310,7 @@ unsafe fn test_mount_flags_via_links() -> c_int {
         }
         if tmpfs {
             unlink(bin.as_ptr());
-            // The flags only: back to none on the built-in root.
+            // The flags only: noexec off again.
             mount(b"tmpfs\0".as_ptr(), mnt.as_ptr(), b"tmpfs\0".as_ptr(), 0, core::ptr::null());
         } else { umount(mnt.as_ptr()); }
     }
@@ -330,11 +331,11 @@ unsafe fn test_fd_noleak() -> c_int {
 // ── e. symlink flip plain <-> set-uid ───────────────────────────────────────
 
 unsafe fn test_flip_race() -> c_int {
-    let plain = b"/tmp/.privexec-plain\0";
-    let suid = b"/tmp/.privexec-suidf\0";
-    let link = b"/tmp/.privexec-flip\0";
-    let la = b"/tmp/.privexec-flipa\0";
-    let lb = b"/tmp/.privexec-flipb\0";
+    let plain = b"/home/.privexec-plain\0";
+    let suid = b"/home/.privexec-suidf\0";
+    let link = b"/home/.privexec-flip\0";
+    let la = b"/home/.privexec-flipa\0";
+    let lb = b"/home/.privexec-flipb\0";
     if !stage_copy(plain, 0o755, true) || !stage_copy(suid, 0o4755, false) { return 1; }
     unlink(link.as_ptr());
     symlink(plain.as_ptr(), link.as_ptr());
@@ -372,7 +373,7 @@ extern "C" fn dup_spinner(_: *mut c_void) -> *mut c_void {
 }
 unsafe fn dup_race_pre() {
     // Readable, set-uid root, NOT executable by uid 1000.
-    DUP_SRC = open(b"/tmp/.privexec-nx\0".as_ptr(), O_RDONLY);
+    DUP_SRC = open(b"/home/.privexec-nx\0".as_ptr(), O_RDONLY);
     if DUP_SRC < 0 { _exit(249); }
     for fd in 3..64 { if fd != DUP_SRC { close(fd); } }
     // The slot an open would take: the exec's own open once did.
@@ -383,8 +384,8 @@ unsafe fn dup_race_pre() {
 }
 
 unsafe fn test_dup2_race() -> c_int {
-    let nx = b"/tmp/.privexec-nx\0";
-    let ok = b"/tmp/.privexec-ok\0";
+    let nx = b"/home/.privexec-nx\0";
+    let ok = b"/home/.privexec-ok\0";
     // 04754: others read, never execute.
     if !stage_copy(nx, 0o4754, true) || !stage_copy(ok, 0o755, false) { return 1; }
     let (mut bad, mut runs, mut root) = (0u32, 0u32, 0u32);
@@ -434,7 +435,7 @@ unsafe fn thread_pre() {
 
 unsafe fn test_shared_fs() -> c_int {
     let mut f = 0;
-    let p = b"/tmp/.privexec-share\0";
+    let p = b"/home/.privexec-share\0";
     if !stage_copy(p, 0o4755, false) { return 1; }
     if !expect(b"setuid_grants_alone\0", run_as_user(p, b"--mark\0", nothing), 101) { f += 1; }
     if !expect(b"setuid_shared_fs_refused\0", run_as_user(p, b"--mark\0", share_pre), 100) { f += 1; }
@@ -710,6 +711,113 @@ unsafe fn test_links_into_mounts() -> c_int {
     f
 }
 
+// ── k. the tmpfs folders every user writes to ────────────────────────────────
+
+/// Does /proc/self/mountinfo list a mount at `mp`, and each one there as nosuid?
+unsafe fn listed_nosuid(mp: &[u8]) -> bool {
+    let fd = open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY);
+    if fd < 0 { return false; }
+    let mut line = [0u8; 1024];
+    let (mut n, mut seen, mut all) = (0, false, true);
+    let mut buf = [0u8; 4096];
+    loop {
+        let r = read(fd, buf.as_mut_ptr(), buf.len());
+        if r <= 0 { break; }
+        for &b in &buf[..r as usize] {
+            if b != b'\n' { if n < line.len() { line[n] = b; n += 1; } continue; }
+            // id parent major:minor root mountpoint options ...
+            let mut w = line[..n].split(|&c| c == b' ');
+            if w.nth(4) == Some(mp) {
+                seen = true;
+                all &= w.next().is_some_and(|o| o.split(|&c| c == b',').any(|x| x == b"nosuid"));
+            }
+            n = 0;
+        }
+    }
+    close(fd);
+    seen && all
+}
+
+const UID_DIR: &[u8] = b"/run/user/7777\0";
+/// The folders with a set-uid program in each, and that file.
+const SHARED: [(&[u8], &[u8]); 4] = [(b"/tmp\0", b"/tmp/.privexec-su\0"), (b"/dev/shm\0", b"/dev/shm/.privexec-su\0"),
+    (b"/run/user\0", b"/run/user/.privexec-su\0"), (UID_DIR, b"/run/user/7777/.privexec-su\0")];
+
+/// A set-uid copy in each folder runs with the caller's ids, and mountinfo says nosuid. `uid_mount`: UID_DIR is a mount.
+unsafe fn shared_ignored(name: &[u8], uid_mount: bool) -> c_int {
+    let mut f = 0;
+    for (dir, bin) in SHARED {
+        let ran = if stage_copy(bin, 0o4755, false) { run_as_user(bin, b"--euid0\0", nothing) } else { None };
+        unlink(bin.as_ptr());
+        let listed = (dir == UID_DIR && !uid_mount) || listed_nosuid(&dir[..dir.len() - 1]);
+        if ran != Some(1) || !listed {
+            write(1, b"  at \0".as_ptr(), 5);
+            puts(dir.as_ptr());
+            if !listed { puts(b"  not listed as nosuid\0".as_ptr()); }
+            expect(name, ran, 1);
+            f += 1;
+        }
+    }
+    if f == 0 { report(name, true); }
+    f
+}
+unsafe fn remount_all(flags: u64) -> bool {
+    [b"/tmp\0".as_slice(), b"/dev/shm\0", b"/run/user\0"].iter()
+        .all(|d| mount(core::ptr::null(), d.as_ptr(), core::ptr::null(), MS_REMOUNT | flags, core::ptr::null()) == 0)
+}
+unsafe fn fresh_tmpfs(d: &[u8]) -> bool {
+    mount(b"tmpfs\0".as_ptr(), d.as_ptr(), b"tmpfs\0".as_ptr(), 0, b"mode=755\0".as_ptr()) == 0
+}
+/// A bind mount of /tmp elsewhere, remounted without nosuid: the program in it gets nothing either.
+unsafe fn shared_bind(name: &[u8]) -> c_int {
+    let m = b"/mnt/.privexec-sb\0";
+    mkdir(m.as_ptr(), 0o755);
+    let ok = stage_copy(SHARED[0].1, 0o4755, false)
+        && mount(SHARED[0].0.as_ptr(), m.as_ptr(), core::ptr::null(), MS_BIND, core::ptr::null()) == 0
+        && mount(core::ptr::null(), m.as_ptr(), core::ptr::null(), MS_BIND | MS_REMOUNT, core::ptr::null()) == 0;
+    let ran = if ok { run_as_user(b"/mnt/.privexec-sb/.privexec-su\0", b"--euid0\0", nothing) } else { None };
+    umount(m.as_ptr());
+    rmdir(m.as_ptr());
+    unlink(SHARED[0].1.as_ptr());
+    (!expect(name, ran, 1)) as c_int
+}
+
+/// /tmp, /dev/shm, /run/user and /run/user/<uid> are nosuid from the start, whatever a mount or remount says, in namespace 0
+/// and in another one.
+unsafe fn test_shared_folders() -> c_int {
+    const CLONE_NEWNS: c_long = 0x20000;
+    mkdir(UID_DIR.as_ptr(), 0o755);
+    let mut f = shared_ignored(b"shared_folders_nosuid\0", false);
+    f += if remount_all(0) { shared_ignored(b"shared_folders_remounted\0", false) } else { fail_at(b"shared_folders_remounted\0", 1); 1 };
+    f += shared_bind(b"shared_folder_bind\0");
+    if fresh_tmpfs(UID_DIR) {
+        f += shared_ignored(b"shared_folders_uid_mount\0", true);
+        let r = mount(core::ptr::null(), UID_DIR.as_ptr(), core::ptr::null(), MS_REMOUNT, core::ptr::null()) == 0;
+        f += if r { shared_ignored(b"shared_folders_uid_remounted\0", true) } else { fail_at(b"shared_folders_uid_remounted\0", 1); 1 };
+        umount(UID_DIR.as_ptr());
+    } else { fail_at(b"shared_folders_uid_mount\0", 1); f += 1; }
+    let c = fork();
+    if c == 0 {
+        if syscall(NR_UNSHARE, CLONE_NEWNS) != 0 { fail_at(b"shared_folders_ns\0", 1); _exit(1); }
+        let mut f = shared_ignored(b"shared_folders_ns\0", false);
+        f += if remount_all(0) && remount_all(MS_BIND) { shared_ignored(b"shared_folders_ns_remounted\0", false) }
+             else { fail_at(b"shared_folders_ns_remounted\0", 1); 1 };
+        f += shared_bind(b"shared_folder_ns_bind\0");
+        // A tmpfs of its own on each.
+        let made = fresh_tmpfs(b"/tmp\0") && fresh_tmpfs(b"/dev/shm\0") && fresh_tmpfs(b"/run/user\0")
+            && mkdir(UID_DIR.as_ptr(), 0o755) == 0 && fresh_tmpfs(UID_DIR);
+        f += if made { shared_ignored(b"shared_folders_ns_mounted\0", true) } else { fail_at(b"shared_folders_ns_mounted\0", 1); 1 };
+        f += if remount_all(0) && remount_all(MS_BIND) { shared_ignored(b"shared_folders_ns_mounted_remounted\0", true) }
+             else { fail_at(b"shared_folders_ns_mounted_remounted\0", 1); 1 };
+        f += shared_bind(b"shared_folder_ns_mounted_bind\0");
+        _exit(f);
+    }
+    let mut st: c_int = 0;
+    if c < 0 || waitpid(c, &mut st, 0) != c || !wifexited(st) { fail_at(b"shared_folders_ns\0", 2); f += 1; } else { f += wexitstatus(st); }
+    rmdir(UID_DIR.as_ptr());
+    f
+}
+
 pub unsafe fn run_all() -> c_int {
     if open(b"/bin/exectest\0".as_ptr(), O_RDONLY) < 0 { puts(b"privexec: SKIP (no /bin/exectest)\0".as_ptr()); return 0; }
     let _ = getpid();
@@ -726,5 +834,6 @@ pub unsafe fn run_all() -> c_int {
     f += test_overlay_running();
     f += test_init_running();
     f += test_links_into_mounts();
+    f += test_shared_folders();
     f
 }

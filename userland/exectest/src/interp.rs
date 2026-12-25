@@ -20,6 +20,8 @@ use super::privexec::{expect, run_as_user};
 
 /// What a loader does: exits with this code, plus 1 when its effective uid is 0.
 const GOOD: u8 = 10;
+/// What a set-uid program below `dir` adds to its exit code: nothing on the built-in tmpfs roots, which are nosuid.
+fn suid_adds(dir: &[u8]) -> c_int { !(dir.starts_with(b"/tmp") || dir.starts_with(b"/dev/shm") || dir.starts_with(b"/run")) as c_int }
 const EVIL: u8 = 20;
 const OTHER: u8 = 40;
 /// The program itself was entered: its loader was ignored.
@@ -156,7 +158,7 @@ unsafe fn test_rules(dir: &[u8], root: bool) -> c_int {
         if !write_elf(ld.s(), 0o644, GOOD, false, None) { return f + 1; }
         check(b"setuid_interp_no_x_eacces\0", EACCES);
         chmod(ld.s().as_ptr(), 0o755);
-        check(b"setuid_interp_runs\0", GOOD as c_int + 1);
+        check(b"setuid_interp_runs\0", GOOD as c_int + suid_adds(dir));
         // The effective ids decide, not the real ones.
         chmod(prog.s().as_ptr(), 0o700);
         let mut bad = 0;
@@ -470,7 +472,7 @@ unsafe fn test_nosuid(dir: &[u8]) -> c_int {
     } else {
         let link = b"/proc/self/fd/9\0".as_slice();
         for (p, x, d, want, names) in [
-            (prog.s(), copy.s(), sub.s(), GOOD as c_int + 1, [b"setuid_by_path\0".as_slice(), b"setuid_by_execveat\0", b"setuid_by_execveat_opath\0", b"setuid_by_proc_fd\0", b"setuid_by_proc_exe\0", b"setuid_below_proc_fd\0", b"setuid_reopened\0", b"setuid_reopened_below\0", b"setuid_by_dirfd\0"]),
+            (prog.s(), copy.s(), sub.s(), GOOD as c_int + suid_adds(dir), [b"setuid_by_path\0".as_slice(), b"setuid_by_execveat\0", b"setuid_by_execveat_opath\0", b"setuid_by_proc_fd\0", b"setuid_by_proc_exe\0", b"setuid_below_proc_fd\0", b"setuid_reopened\0", b"setuid_reopened_below\0", b"setuid_by_dirfd\0"]),
             (b"/mnt/.interp-b/p\0", b"/mnt/.interp-b/x\0", m, GOOD as c_int, [b"nosuid_by_path\0".as_slice(), b"nosuid_by_execveat\0", b"nosuid_by_execveat_opath\0", b"nosuid_by_proc_fd\0", b"nosuid_by_proc_exe\0", b"nosuid_below_proc_fd\0", b"nosuid_reopened\0", b"nosuid_reopened_below\0", b"nosuid_by_dirfd\0"]),
         ] {
             OPEN_PATH = p.as_ptr();
@@ -556,8 +558,8 @@ unsafe fn test_race(dir: &[u8], root: bool) -> c_int {
     f += race(b"interp_swap_never_runs\0", prog.s(), user);
     if root {
         chmod(prog.s().as_ptr(), 0o4755);
-        f += race(b"interp_swap_never_runs_setuid\0", prog.s(), GOOD as c_int + 1);
-        f += race(b"interp_swap_never_runs_setuid_script\0", script.s(), GOOD as c_int + 1);
+        f += race(b"interp_swap_never_runs_setuid\0", prog.s(), GOOD as c_int + suid_adds(dir));
+        f += race(b"interp_swap_never_runs_setuid_script\0", script.s(), GOOD as c_int + suid_adds(dir));
     } else {
         f += race(b"interp_swap_never_runs_script\0", script.s(), user);
     }
