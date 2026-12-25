@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
@@ -110,6 +111,8 @@ static void killed(const char *n, childfn fn, int sig) {
     else fail(n, "status 0x%x, want signal %d", st, sig);
 }
 static int nnp(void) { return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); }
+/* Not LeandrOS: some numbers and one check are this kernel's own. */
+static int on_linux(void) { struct utsname u; return uname(&u) == 0 && strcmp(u.sysname, "Linux") == 0; }
 #define PPID_IS(e) (syscall(SYS_getppid) == -1 && errno == (e))
 
 static int c_errno(void) {
@@ -212,7 +215,7 @@ static int c_verifier(void) {
 static int c_strict_ok(void) {
     if (prctl(PR_SET_SECCOMP, 1, 0, 0, 0) != 0) return 1;
     if (write(1, "", 0) != 0) return 2;
-    syscall(SYS_exit_group, 0);
+    syscall(SYS_exit, 0);   /* Linux kills for exit_group(), LeandrOS lets it pass */
     return 3;
 }
 static int c_strict_kill(void) {
@@ -409,7 +412,8 @@ static int c_esrch_alone(void) {
     nnp();
     errno = 0;
     long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, F_TSYNC_ESRCH, &prog);
-    return (r == -1 && errno == EINVAL) ? 0 : 1;
+    /* Linux takes the flag without TSYNC and gives it no meaning. */
+    return on_linux() ? r != 0 : !(r == -1 && errno == EINVAL);
 }
 
 
@@ -446,9 +450,10 @@ static int c_proc_strict(void) {
     if (c == 0) {
         char x;
         if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, 0) != 0) _exit(2);
-        if (write(up[1], "r", 1) != 1) _exit(3);
-        if (read(dn[0], &x, 1) != 1) _exit(4);
-        _exit(0);
+        /* Not _exit(): that is exit_group(), for which Linux kills. */
+        if (write(up[1], "r", 1) != 1) syscall(SYS_exit, 3);
+        if (read(dn[0], &x, 1) != 1) syscall(SYS_exit, 4);
+        syscall(SYS_exit, 0);
     }
     if (c < 0) return 5;
     char x, p[64]; int ok = 0, st = 0;
@@ -508,8 +513,8 @@ static int c_big_filter(void) {
     /* Deterministic probe: the kernel counts IRQ windows opened inside filter
      * evaluation (one per 256 insns + one per filter). A 4096-insn filter run
      * is only tens of microseconds, so latency cannot show a regression; the
-     * counter does (the pre-secirq code opened none inside a filter). */
-    {
+     * counter does (the pre-secirq code opened none inside a filter). Linux has no such counter. */
+    if (!on_linux()) {
         long w0 = pstat("Seccomp_irq_windows");
         for (int i = 0; i < 100; i++) syscall(SYS_getpid);
         long dw = pstat("Seccomp_irq_windows") - w0;
@@ -519,12 +524,13 @@ static int c_big_filter(void) {
     if (syscall(SYS_getpid) != big_pid) return 5;
     return maxgap > 1000 ? 6 : 0;
 }
-/* The longest filter chain: 32768 instructions, each filter counts 4 more. A child shares it and ends first. */
+/* The longest filter chain: 32768 instructions, each filter counts 4 more. Linux counts the instructions of its translation
+ * (5 for this filter), so its chain is shorter. A child shares it and ends first. */
 static int c_full_chain(void) {
     int n = 0, st = -1;
     nnp();
     while (n < 7000 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0) n++;
-    if (errno != ENOMEM || n != 32768 / 5) return 1;
+    if (errno != ENOMEM || (on_linux() ? n < 1000 || n > 32768 / 5 : n != 32768 / 5)) return 1;
     pid_t p = fork();
     if (p == 0) _exit(0);
     if (p < 0 || waitpid(p, &st, 0) != p || st != 0) return 2;
