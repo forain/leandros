@@ -341,8 +341,8 @@ static void t_race(void) {
 }
 
 /*
- * Two sandboxes that know nothing of each other. One exchanges <by>/x, a directory, with <by>/l, a link to "no"; the other works
- * below <dir>/x, the same directory, and must never touch or read anything in "no". <dir> and <by> differ for a bind mount.
+ * Two sandboxes that know nothing of each other. One exchanges <by>/x, a directory, with <by>/l, a link to <away>; the other works
+ * below <dir>/x, the same directory, and must never touch or read anything in <away>. <dir> and <by> differ for a bind mount.
  */
 static int exchange(const char *dir) {
     char a[400], b[400];
@@ -351,6 +351,7 @@ static int exchange(const char *dir) {
     return syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 2 /* EXCHANGE */);
 }
 static int odd_error;
+static int link_secs = 4;
 static int race_try(int r) {
     /* ("sub" is a link or a directory, whichever the last round could not remove. EXDEV: "x" changed between the two names of a call.) */
     if (r < 0 && errno != EACCES && errno != ENOENT && errno != EEXIST && errno != ENOTDIR && errno != EISDIR && errno != EXDEV) odd_error = errno;
@@ -360,25 +361,25 @@ static void race_work(const char *dir) {
     char x[300], f[320], g[320], h[320], made[320], sub[320], sock[320];
     snprintf(x, sizeof x, "%s/%s/x", root, dir);
     snprintf(f, sizeof f, "%s/f", x);
-    snprintf(g, sizeof g, "%s/g", x);        /* only "no" has this one */
+    snprintf(g, sizeof g, "%s/g", x);        /* only <away> has this one */
     snprintf(h, sizeof h, "%s/h", x);
     snprintf(made, sizeof made, "%s/made", x);
     snprintf(sub, sizeof sub, "%s/sub", x);
     snprintf(sock, sizeof sock, "%s/sock", x);
-    int leaked = 0, good = 0;
+    int reads = 0, truncs = 0, renames = 0, unlinks = 0, links = 0, good = 0;
     time_t end = time(NULL) + 20;
     for (int i = 0; i < 1000 && time(NULL) < end; i++) {
         char c = 0;
         int fd = race_try(open(f, O_RDONLY));
-        if (fd >= 0) { if (read(fd, &c, 1) == 1 && c == 'X') good++; else leaked++; close(fd); }
+        if (fd >= 0) { if (read(fd, &c, 1) == 1 && c == 'X') good++; else reads++; close(fd); }
         fd = race_try(open(g, O_WRONLY | O_TRUNC));
-        if (fd >= 0) { leaked++; close(fd); }
+        if (fd >= 0) { truncs++; close(fd); }
         fd = race_try(open(made, O_CREAT | O_EXCL | O_WRONLY, 0600));
         if (fd >= 0) close(fd);
         race_try(unlink(made));
-        if (race_try(rename(g, h)) == 0) leaked++;
-        if (race_try(unlink(g)) == 0) leaked++;
-        if (race_try(link(g, h)) == 0) leaked++;
+        if (race_try(rename(g, h)) == 0) renames++;
+        if (race_try(unlink(g)) == 0) unlinks++;
+        if (race_try(link(g, h)) == 0) links++;
         race_try(symlink("f", sub));
         race_try(unlink(sub));
         race_try(mkdir(sub, 0700));
@@ -392,16 +393,32 @@ static void race_work(const char *dir) {
             race_try(unlink(sock));
         }
     }
-    want("two_leaks", leaked, 0);
+    want("two_read", reads, 0);
+    want("two_open_trunc", truncs, 0);
+    want("two_rename", renames, 0);
+    want("two_unlink", unlinks, 0);
+    want("two_link", links, 0);
+    /* The same for link alone, whose two names are looked up one after the other. */
+    links = 0;
+    for (int i = 0; i < 1000; i++) unlink(h);  /* (ENOENT also says that "x" was the link just then) */
+    end = time(NULL) + link_secs;
+    while (time(NULL) < end) {
+        for (int i = 0; i < 100; i++) if (race_try(link(g, h)) == 0) { links++; for (int n = 0; n < 1000 && unlink(h); n++) {} }
+    }
+    want("two_links", links, 0);
     want("two_errors", odd_error, 0);
     want("two_reads", good > 0 ? 0 : 1, 0);
 }
-static void race_two(const char *dir, const char *by) {
+static void *exchange_more(void *by) { for (;;) exchange(by); return NULL; }
+static void race_two(const char *dir, const char *by, const char *away) {
     int st = 0;
     fflush(stdout);
     pid_t swapper = fork();
     if (swapper == 0) {
         confine(path(by), ALL);
+        /* More than one: the name changes more often within one call. */
+        pthread_t t;
+        for (int i = 0; i < 2; i++) pthread_create(&t, NULL, exchange_more, (void *)by);
         while (exchange(by) == 0) {}
         _exit(errno);
     }
@@ -412,18 +429,25 @@ static void race_two(const char *dir, const char *by) {
     kill(swapper, SIGKILL);
     waitpid(swapper, &st, 0);
     want("two_swapper", WIFEXITED(st) ? WEXITSTATUS(st) : 0, 0);
-    /* Nothing came to "no", nothing went, and what is there is whole. */
+    /* Nothing came to <away>, nothing went, and what is there is whole. */
     struct stat s;
-    const char *none[] = { "no/h", "no/made", "no/sub", "no/sock" };
-    for (int i = 0; i < 4; i++) want("two_outside", err(lstat(path(none[i]), &s)), ENOENT);
-    want("two_outside_kept", stat(path("no/g"), &s) ? errno : s.st_size == 6 && s.st_nlink == 1 ? 0 : 1, 0);
+    const char *none[] = { "h", "made", "sub", "sock" };
     char p[320];
+    for (int i = 0; i < 4; i++) { snprintf(p, sizeof p, "%s/%s", away, none[i]); want("two_outside", err(lstat(path(p), &s)), ENOENT); }
+    snprintf(p, sizeof p, "%s/g", away);
+    want("two_outside_kept", stat(path(p), &s) ? errno : s.st_size == 6 && s.st_nlink == 1 ? 0 : 1, 0);
     snprintf(p, sizeof p, "%s/x", by);
     if (lstat(path(p), &s) == 0 && S_ISLNK(s.st_mode)) want("two_back", err(exchange(by)), 0);
-    const char *left[] = { "made", "sub", "sock" };
-    for (int i = 0; i < 3; i++) { snprintf(p, sizeof p, "%s/x/%s", by, left[i]); if (unlink(path(p))) rmdir(path(p)); }
+    const char *left[] = { "made", "sub", "sock", "h" };
+    for (int i = 0; i < 4; i++) { snprintf(p, sizeof p, "%s/x/%s", by, left[i]); if (unlink(path(p))) rmdir(path(p)); }
 }
-static void t_race_two(void) { race_two("ok/swap", "ok/swap"); }
+static void t_race_two(void) { race_two("ok/swap", "ok/swap", "no"); }
+
+static void put(const char *name, const char *text, int mode) {
+    int fd = open(path(name), O_CREAT | O_TRUNC | O_WRONLY, mode);
+    if (fd < 0 || write(fd, text, strlen(text)) < 0 || fchmod(fd, mode)) { printf("setup %s: FAIL %s\n", name, strerror(errno)); bad++; }
+    close(fd);
+}
 
 /* "no/src" is mounted on "ok/mnt": a file counts with what is above the way it is reached by. */
 static void bound_rules(void) {
@@ -440,12 +464,23 @@ static void bound_source(void) {
     want("bind_rule_on_source_there", opens(path("no/src/x/f"), O_RDONLY), 0);
     want("bind_rule_on_source_beside", opens(path("ok/mnt/f"), O_RDONLY), EACCES);
 }
-static void bound_race(void) { race_two("ok/mnt", "no/src"); }
+static void bound_race(void) { race_two("ok/mnt", "no/src", "no"); }
+static void bound_race_top(void) { race_two("ok/mnt", "no/src", "no/top"); }
 static void bound(void) {
     if (mount(path("no/src"), path("ok/mnt"), NULL, MS_BIND, NULL)) { printf("bind_mount: SKIP %s\n", strerror(errno)); return; }
     group("bind_rules", bound_rules);
     group("bind_source", bound_source);
     group("bind_race", bound_race);
+    /* The same with a link to the root of another file system. */
+    if (mount("none", path("no/top"), "tmpfs", 0, NULL)) printf("bind_race_top: SKIP %s\n", strerror(errno));
+    else {
+        put("no/top/f", "secret", 0644);
+        put("no/top/g", "secret", 0644);
+        want("top_link", err(unlink(path("no/src/l")) ? -1 : symlink("../../no/top", path("no/src/l"))), 0);
+        group("bind_race_top", bound_race_top);
+        want("top_link_back", err(unlink(path("no/src/l")) ? -1 : symlink("../../no", path("no/src/l"))), 0);
+        want("top_umount", err(umount2(path("no/top"), 0)), 0);
+    }
     want("bind_umount", err(umount2(path("ok/mnt"), 0)), 0);
 }
 static void t_bound_ns(void) {
@@ -453,11 +488,6 @@ static void t_bound_ns(void) {
     bound();
 }
 
-static void put(const char *name, const char *text, int mode) {
-    int fd = open(path(name), O_CREAT | O_TRUNC | O_WRONLY, mode);
-    if (fd < 0 || write(fd, text, strlen(text)) < 0 || fchmod(fd, mode)) { printf("setup %s: FAIL %s\n", name, strerror(errno)); bad++; }
-    close(fd);
-}
 static void copy_self(const char *name) {
     static char b[65536];
     int in = open("/proc/self/exe", O_RDONLY), out = open(path(name), O_CREAT | O_TRUNC | O_WRONLY, 0755);
@@ -480,12 +510,13 @@ int main(int argc, char **argv) {
         printf("LANDLOCKTEST: %s (off)\n", bad ? "FAIL" : "PASS");
         return bad != 0;
     }
+    if (argc > 3) link_secs = atoi(argv[3]);
     snprintf(root, sizeof root, "%s/landlock.XXXXXX", argc > 1 ? argv[1] : "/tmp");
     if (!mkdtemp(root) || chmod(root, 0755)) { perror("mkdtemp"); return 1; }
     char *real = realpath(root, NULL);
     if (real) { snprintf(root, sizeof root, "%s", real); free(real); }
     const char *dirs[] = { "ok", "ok/sub", "ok/empty", "ok/swap", "ok/swap/a", "ok/swap/b", "ok/swap/x", "ok/mnt",
-                           "no", "no/empty", "no/src", "no/src/x" };
+                           "no", "no/empty", "no/top", "no/src", "no/src/x" };
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) if (mkdir(path(dirs[i]), 0755)) { perror(dirs[i]); bad++; }
     put("ok/f", "f", 0644);
     put("ok/sub/f", "f", 0644);

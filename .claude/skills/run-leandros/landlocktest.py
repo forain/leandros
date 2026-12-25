@@ -19,8 +19,15 @@ def drv(*args, timeout=200, env=None):
     return p.returncode, p.stdout + p.stderr
 
 
+def lockdep_word(img):
+    """The lockdep= option the image was given: the command line set here replaces it."""
+    r = subprocess.run(["mtype", "-i", f"{img}@@{2048 * 512}", "::/limine.conf"], capture_output=True, text=True, errors="replace")
+    return next((w for w in r.stdout.split() if w.startswith("lockdep=")), "")
+
+
 def one(arch, img):
-    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, "landlock=on"],
+    lockdep = lockdep_word(img)
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, f"landlock=on {lockdep}".strip()],
                    check=True, stdout=subprocess.DEVNULL)
     env = dict(os.environ, LEANDROS_DISK_IMAGE=img)
     drv("stop", timeout=120)
@@ -37,6 +44,10 @@ def one(arch, img):
             print(f"{where}:\n" + "\n".join(l for l in o.splitlines() if "FAIL" in l or "SKIP" in l or l.startswith("LANDLOCKTEST")))
             if not passed: print(o[-800:])
             ok = ok and passed
+        if lockdep:
+            o = drv("run", "grep -E '^lockdep ' /proc/lockdep", "60", arch, env=env, timeout=120)[1]
+            print("\n".join(l for l in o.splitlines() if l.startswith("lockdep ")) or "FAIL: no summary in /proc/lockdep")
+            ok = ok and any(l.startswith("lockdep ") and not l.startswith("lockdep off") and l.rstrip().endswith("reports 0") for l in o.splitlines())
         return ok
     finally:
         drv("stop", timeout=60)
