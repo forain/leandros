@@ -5202,10 +5202,11 @@ pub fn own_path(path: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
     if reg().route(&own).is_none_or(|o| o.port != r.port) { return Cow::Owned([alloc::format!("{}{}-", mnt::DOORS, r.port).as_bytes(), rest].concat()); }
     Cow::Owned(own)
 }
-/// Where user space sees the mount `m`; None for a hidden one.
+/// Where user space sees the mount `m`; None for a hidden one. (One on a directory of a tmpfs or overlay with a hidden root is seen
+/// below the mount that shows this.)
 fn shown_at(m: &MountEntry) -> Option<Vec<u8>> {
     let p = m.prefix.as_bytes();
-    if mnt::is_door_path(p) { alias::reverse(p, None) } else if mnt::is_sb_path(p) { None } else { Some(p.to_vec()) } // bounded: PATH_MAX
+    if mnt::is_door_path(p) { alias::reverse(p, None) } else if mnt::is_sb_path(p) { alias::shown_below(p, m.way) } else { Some(p.to_vec()) } // bounded: PATH_MAX
 }
 
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
@@ -10830,7 +10831,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         mnt::push_esc(w, &at);
         w.extend_from_slice(b" ");
         write_mnt_opts(w, mount_flags(&m), true);
-        write_prop_fields(w, m.prefix.as_bytes());
+        write_prop_fields(w, &at);
         w.extend_from_slice(b" - ");
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");

@@ -2749,6 +2749,15 @@ pub fn reverse(path: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
         .map(|a| rebase(path, &a.source, &a.mountpoint))
 }
 
+/// The name of the hidden path `path` below the mount of a superblock that shows it, the mount `id` if that one does. None for the root
+/// of a superblock: its mounts are listed themselves.
+pub fn shown_below(path: &[u8], id: u32) -> Option<Vec<u8>> {
+    let t = ALIASES.lock();
+    t.iter().filter(|a| crate::mnt::is_sb_path(&a.source) && path.len() > a.source.len() && under(path, &a.source))
+        .max_by_key(|a| (a.gen == id, a.source.len()))
+        .map(|a| rebase(path, &a.source, &a.mountpoint))
+}
+
 /// Does namespace path `path` lie under some alias mount point, or a self bind made nosuid? Every alias
 /// mount is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
 /// bind-mounted host directories (/tmp, /home) into chroot jails, and no
