@@ -293,6 +293,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Descriptor behind an open file (appended after `late_error`).** `backing_fd(sb, fh, pid out, fd out) -> 1 | 0` is `FileOps::backing_fd`: the layer's descriptor that an open file of a stacking file system stands for, for mapping files of the built-in /tmp and for ETXTBSY. Memory only. An empty slot has none: a shared mapping of such a file is ENODEV.
 
+**O_DIRECT (appended after `backing_fd`).** `read_file_odirect` and `write_file_odirect`, with the arguments of `read_file` and `write_file`, are the `FileOps` methods of the same names: I/O of an open file with O_DIRECT, past the page cache of the file system. Empty slots: `read_file` and `write_file`, through that cache.
+
 ## ABI v6 (lane fsabi6)
 
 Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

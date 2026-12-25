@@ -1,4 +1,4 @@
-abi 1.74
+abi 1.76
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -80,7 +80,9 @@ slot 70 map_direct fn(usize, u64) offset 568
 slot 71 late_sample fn(usize, u64) -> u32 offset 576
 slot 72 late_error fn(usize, u64, *mut u32) -> i32 offset 584
 slot 73 backing_fd fn(usize, u64, *mut u32, *mut u64) -> i32 offset 592
-KFsOps size 600
+slot 74 read_file_odirect fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64 offset 600
+slot 75 write_file_odirect fn(usize, u64, u64, u64, *const u8, usize, *const Cx) -> i64 offset 608
+KFsOps size 616
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120

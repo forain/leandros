@@ -487,6 +487,18 @@ impl FileOps for ModFs {
         let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
     }
+    fn read_file_odirect(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        match self.ops.read_file_odirect {
+            None => self.read_file(ino, fh, off, dst, len, cx),
+            Some(f) => match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
+        }
+    }
+    fn write_file_odirect(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        match self.ops.write_file_odirect {
+            None => self.write_file(ino, fh, off, src, len, cx),
+            Some(f) => match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
+        }
+    }
     fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         match self.ops.read_fault {
             None => self.read_file(ino, fh, off, dst, len, cx),

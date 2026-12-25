@@ -446,9 +446,11 @@ impl ServeFast {
     /// pread(2) on a REMOTE file system: `read_file` (its own page cache and readahead) on the open handle.
     fn remote_pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
-        let Some((ino, dir, fh, ..)) = sv.file_info(file_id) else { return -9 };
+        let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
         if dir { return -21; }
-        match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+        let r = if flags & 0o40000 != 0 { sv.fs.read_file_odirect(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) }
+                else { sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) };
+        match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
 
     /// pwrite(2) on a REMOTE file system: set-id bits dropped first, O_APPEND through `append_write`, then `write_file`.
@@ -463,6 +465,7 @@ impl ServeFast {
             if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
         }
         let r = if append { sv.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
+                else if flags & 0o40000 != 0 { sv.fs.write_file_odirect(fscore::Ino(ino), fh, pos, src, len, &cx) }
                 else { sv.fs.write_file(fscore::Ino(ino), fh, pos, src, len, &cx) };
         sv.drop_inode(ino);
         match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }

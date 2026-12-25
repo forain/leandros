@@ -159,6 +159,12 @@ extern "C" fn t_read_fault(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8,
 extern "C" fn t_write_file(sb: usize, ino: u64, fh: u64, off: u64, src: *const u8, len: usize, cx: *const Cx) -> i64 {
     match fs(sb).write_file(Ino(ino), Fh(fh), off, src, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
+extern "C" fn t_read_file_odirect(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, len: usize, cx: *const Cx) -> i64 {
+    match fs(sb).read_file_odirect(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+extern "C" fn t_write_file_odirect(sb: usize, ino: u64, fh: u64, off: u64, src: *const u8, len: usize, cx: *const Cx) -> i64 {
+    match fs(sb).write_file_odirect(Ino(ino), Fh(fh), off, src, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
 extern "C" fn t_write_append(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, off: *mut u64) -> i64 {
     match fs(sb).write_append(Ino(ino), Fh(fh), src, len, unsafe { &*cx }) { Ok((n, o)) => { unsafe { *off = o; } n as i64 } Err(e) => -(e.0 as i64) }
 }
@@ -316,6 +322,7 @@ pub static OPS: KFsOps = KFsOps {
     pin_inode: Some(t_pin_inode), unpin_inode: Some(t_unpin_inode),
     xattr_change: Some(t_xattr_change), map_direct: Some(t_map_direct), late_sample: Some(t_late_sample), late_error: Some(t_late_error),
     backing_fd: Some(t_backing_fd),
+    read_file_odirect: Some(t_read_file_odirect), write_file_odirect: Some(t_write_file_odirect),
     ..KFsOps::EMPTY
 };
 
