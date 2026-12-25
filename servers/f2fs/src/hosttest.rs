@@ -209,6 +209,7 @@ fn on_the_host() {
     wrong_owners();
     volumes_do_not_wait();
     reads_keep_their_place();
+    write_from_own_mapping();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
     extra_area();
@@ -253,6 +254,46 @@ fn journal_keeps_later_fsync(evict: bool) {
     assert!(!listed(), "the fsync left the journal in force");
     let r = after_crash(&disk.image(), |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32);
     assert_eq!(r as u8 as char, 'C', "fsynced data went back to an older state");
+}
+
+/// write() from a shared mapping of the same file, some pages further on: the cached pages and the blocks end up the same, so the
+/// file does not change when its pages leave the cache.
+fn write_from_own_mapping() {
+    const N: usize = 64;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "own", false);
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    // The file's cached pages, one behind the other in memory, as the mapping shows them. (The direct map starts at 0 here.)
+    let mem: &'static mut [u8] = Box::leak(vec![0u8; (N + 1) * BLOCK_SIZE].into_boxed_slice());
+    let at = mem.as_ptr().align_offset(BLOCK_SIZE);
+    let map = mem[at..].as_mut_ptr();
+    for p in 0..N { unsafe { map.add(p * BLOCK_SIZE).write_bytes(p as u8 + 1, BLOCK_SIZE) }; }
+    let cached = || unsafe { core::slice::from_raw_parts(map, N * BLOCK_SIZE) }.to_vec();
+    assert_eq!(f.write_file(i, h, 0, map, N * BLOCK_SIZE, &cx()), Ok(N * BLOCK_SIZE));
+    let key = crate::page_cache_key(port, i.0 as u32);
+    mm::pagecache::key_get(key);
+    mm::pagecache::set_size(key, (N * BLOCK_SIZE) as u64);
+    let frames: Vec<usize> = (0..N).map(|p| map as usize + p * BLOCK_SIZE - mm::phys_to_virt(0)).collect();
+    // (a reference of our own: the cache never frees them)
+    mm::pageref::inc_many(&frames);
+    let (token, n) = mm::pagecache::begin_fill(key, 0, N).unwrap();
+    assert_eq!((n, mm::pagecache::end_fill(key, token, 0, &frames, N * BLOCK_SIZE)), (N, N));
+    // From page, to byte, bytes: whole pages up and down, and parts of pages.
+    for (from, to, len) in [(0, 4 * BLOCK_SIZE, 40 * BLOCK_SIZE), (9, 2 * BLOCK_SIZE, 30 * BLOCK_SIZE), (1, 3 * BLOCK_SIZE + 700, 20 * BLOCK_SIZE + 99)] {
+        let mut want = cached();
+        want.copy_within(from * BLOCK_SIZE..from * BLOCK_SIZE + len, to);
+        assert_eq!(f.write_file(i, h, to as u64, unsafe { map.add(from * BLOCK_SIZE) }, len, &cx()), Ok(len));
+        f.sync_fs(true).unwrap();
+        let (img, cache) = (disk.image(), cached());
+        let bad = (0..N).filter(|&p| {
+            let b = with_mount(port, |ms| crate::inode_logical_to_phys(ms, i.0 as u32, p as u64)).unwrap() as usize;
+            img[b * BLOCK_SIZE..][..BLOCK_SIZE] != cache[p * BLOCK_SIZE..][..BLOCK_SIZE]
+        }).count();
+        assert_eq!(bad, 0, "pages {from}.. to byte {to}: cached pages that are not what the disk has");
+        assert!(cache == want, "pages {from}.. to byte {to}: not what the pages had before the call");
+    }
+    mm::pagecache::drop_file(key);
 }
 
 /// `user_block_count` of the newest finished checkpoint.

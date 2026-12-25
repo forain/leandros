@@ -3474,22 +3474,16 @@ fn fd_atime(port: u32, slot: usize, ino: u32) {
     pc_atime(port, ino);
 }
 
-/// End of a write of `done` bytes at `pos` from `src` (final round, lock
-/// held): the cached pages of the range get the new bytes, the gap a write
-/// past EOF leaves in the old last page is zeroed, the size follows.
-fn pc_write_through(port: u32, ino: u32, pos: u64, src: *const u8, done: usize,
-                    old_size: u64, new_size: u64) {
+/// End of a write of `done` bytes at `pos` (final round, lock held): the
+/// cached pages of the range get the new bytes from `copy` (as
+/// `pagecache::wt_update`), the gap a write past EOF leaves in the old last
+/// page is zeroed, the size follows.
+fn pc_write_through(port: u32, ino: u32, pos: u64, done: usize, old_size: u64, new_size: u64,
+                    copy: impl FnMut(usize, *mut u8, usize)) {
     if done == 0 { return; }
     let key = page_cache_key(port, ino);
     if pos > old_size { mm::pagecache::extend(key, old_size, pos); }
-    mm::pagecache::wt_update(key, pos, done, |at, d, n| {
-        let s = unsafe { src.add(at) };
-        // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
-        if s as usize == d as usize { return; }
-        // The filesystem copied the same bytes from `src` a moment ago; a
-        // fault now leaves the page as it was (the caller gets its count).
-        let _ = unsafe { sched::uaccess::copy_raw(d, s, n) };
-    });
+    mm::pagecache::wt_update(key, pos, done, copy);
     if new_size != old_size { mm::pagecache::note_size(key, new_size); }
 }
 
@@ -7489,6 +7483,10 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
     };
     let old_size = inode_size(&iblk_copy);
 
+    // Where each block of a `WRITE_CHUNK` is, for the cached pages below. Filled as far as `done` gets.
+    let mut at = [const { core::mem::MaybeUninit::<u32>::uninit() }; WRITE_CHUNK / BLOCK_SIZE + 1];
+    let first = pos / BLOCK_SIZE as u64;
+    let count = count.min(WRITE_CHUNK);
     let mut done = 0usize;
     let mut err = 0;
     while done < count {
@@ -7499,6 +7497,8 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
 
         let phys = inode_logical_to_phys_for_write(ms, &mut iblk_copy, ino, iblkaddr, blk_idx);
         if phys == 0 { err = if blk_idx >= max_file_blocks(&iblk_copy) { -27 } else { -28 }; break; } // EFBIG, ENOSPC
+
+        at[(blk_idx - first) as usize].write(phys);
 
         // File data, tagged with its inode (lane f2fsync): written in place
         // by a checkpoint (not journaled), and by this file's fsync.
@@ -7541,9 +7541,25 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
 
     maybe_flush(ms);
     // The kernel page cache gets the same bytes, from the round that
-    // completes (still under the lock, so writes reach it in order).
+    // completes (still under the lock, so writes reach it in order). They
+    // come from the blocks, not from `src` again: that can be a mapping of
+    // these very pages, or change, or be gone by now, and then the pages
+    // would differ from the file until they leave the cache.
     if !ms.cache.poisoned() {
-        pc_write_through(ms.port, ino, pos, src, done, old_size, new_size);
+        pc_write_through(ms.port, ino, pos, done, old_size, new_size, |off, d, n| {
+            let s = unsafe { src.add(off) };
+            // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
+            if s as usize == d as usize { return; }
+            let p = pos + off as u64;
+            // SAFETY: `off < done`, so the loop has been at this block.
+            let blk = unsafe { at[(p / BLOCK_SIZE as u64 - first) as usize].assume_init() };
+            match ms.cache.load(ms.dev, blk as u64) {
+                // SAFETY: the bytes are of one page, so of one block; `d` is a pinned frame.
+                Some(i) => unsafe { core::ptr::copy_nonoverlapping(ms.cache.data(i)[(p % BLOCK_SIZE as u64) as usize..][..n].as_ptr(), d, n) },
+                // Evicted (the backstop) and unreadable now.
+                None => { let _ = unsafe { sched::uaccess::copy_raw(d, s, n) }; }
+            }
+        });
     }
     (done, err)
 }
@@ -8742,12 +8758,11 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         if last_full > first_full {
             mm::pagecache::invalidate_range(key, first_full, last_full - 1);
         }
-        let zeros = [0u8; BLOCK_SIZE];
         for &(a, b) in edges.iter() {
             let b = b.min(old_size);
             if b <= a { continue; }
             // The cached bytes of the edge pages (`wt_update` skips pages not cached).
-            pc_write_through(ms.port, ino, a, zeros.as_ptr(), (b - a) as usize, old_size, old_size);
+            pc_write_through(ms.port, ino, a, (b - a) as usize, old_size, old_size, |_, d, n| unsafe { d.write_bytes(0, n) });
         }
         if new_size != old_size {
             mm::pagecache::extend(key, old_size, new_size);

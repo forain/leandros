@@ -2,7 +2,7 @@
 //!
 //! Aligned read/write round trip, misaligned EINVAL (offset, length, buffer), hole reads as zeros,
 //! write into a hole, short read at EOF, O_APPEND, buffered/direct coherency both ways, direct write
-//! then mmap read, a PROT_READ buffer is EFAULT, concurrent fork + direct read of a buffer both
+//! then mmap read, a write from a mapping of the same file, a PROT_READ buffer is EFAULT, concurrent fork + direct read of a buffer both
 //! processes touch, a truncate racing direct reads, a large (zero-copy size) direct read, statx STATX_DIOALIGN.
 
 use leandros_libc::*;
@@ -155,6 +155,24 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
         for i in 0..P { if *r.add(i) != (i as u8).wrapping_add(5) { g = false; break; } }
         if !g { ok &= fail(b"direct read sees dirty mmap", n); }
         munmap(m, P);
+    }
+
+    // 6b. buffered write from a mapping of the file itself, 4 pages further on: what the cache has is on the disk.
+    const OWN: usize = 36 * P;
+    for i in 0..OWN { *w.add(i) = (i / P) as u8 + 1; }
+    let n = pwrite(bfd, w, OWN, 0);
+    if n != OWN as isize { ok &= fail(b"numbered pages", n); }
+    let m = mmap(core::ptr::null_mut(), OWN, 1, 1, bfd, 0);
+    if m as isize == -1 { ok &= fail(b"mmap own", -1); } else {
+        let mut touched = 0u64;
+        for i in 0..36 { touched += core::ptr::read_volatile(m.add(i * P)) as u64; }
+        let n = pwrite(bfd, m, 32 * P, 4 * P as u64);
+        if n != (32 * P) as isize || touched != 666 { ok &= fail(b"write from own mapping", n); }
+        let n = pread(fd, r, OWN, 0);
+        let mut differ = 0;
+        for i in 0..36 { if *r.add(i * P) != *m.add(i * P) { differ += 1; } }
+        if n != OWN as isize || differ != 0 { ok &= fail(b"write from own mapping: pages where cache and disk differ", differ); }
+        munmap(m, OWN);
     }
 
     // 7. PROT_READ destination buffer: EFAULT.
