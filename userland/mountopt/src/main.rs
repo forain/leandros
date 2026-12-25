@@ -403,7 +403,13 @@ fn copied_with_below(t: &mut T) {
             let r = in_child(|| {
                 if !own() { return 1; }
                 if !same("T2", "L2") { return 2; }
-                if um_err(&sub) != 0 || fs::metadata(&low).is_ok() || !fs::metadata(&top).is_ok() { return 3; }
+                let e = um_err(&sub);
+                if e != 0 { println!("{name}: umount of the copy: {e}"); return 3; }
+                if !fs::metadata(&top).is_ok() { return 5; }
+                if fs::metadata(&low).is_ok() {
+                    println!("{name}: still seen after umount, in mountinfo: {}", info(&sub).is_some());
+                    return 6;
+                }
                 if um_err(&m) != 0 || fs::metadata(&top).is_ok() { return 4; }
                 0
             });
