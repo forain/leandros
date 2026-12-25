@@ -483,6 +483,13 @@ scan-line histograms are marked UNVERIFIED in the output: the STATUS bit layout 
 functions have host tests with a simulated latch (`drivers/v3d-tests`). One flip event of 8 ms or more
 still shows after hvsphase, probably the takeover flip.
 
+**`/proc/leandros_v3d`** (root only) shows where the GPU's time goes. First line: the V3D clock as the firmware has it
+now (`set`, `measured`, `max`, Hz) and its throttle bits. Then, from boot on: count and `busy_us` of the bin, render, TFU
+and CSD halves, `gap_us` (nothing on the GPU although the next job was queued: interrupt work, cache clean, page-table
+switch, a dependency), `idle_us` (nothing queued), `queue_wait_us`, jobs and GPU time per process, and the last 96 jobs
+one by one. Read it twice and subtract. `left_events` counts interrupts that found the queue lock held by a caller that
+does not service the queue; they are handled when that caller is done instead of at the next tick.
+
 **On a real monitor (2026-11-25).** M3 (frame copy), M4 (HVS zero-copy, 59-60 fps) and M5 (COSMIC on v3d)
 passed on the first Pi: cubes and the desktop were seen. The monitor must be attached before power-on, because the
 firmware sets up HDMI then. `ports/greetd/data/gpu-env` selects the v3d path when `/bin/gpuprobe gl` renders on

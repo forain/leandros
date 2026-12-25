@@ -39,6 +39,7 @@
 //!   ready. One at a time: it keeps the overflow chunks its bin half was given.
 use super::ctx::CtxRef;
 use super::regs::*;
+use super::timing::{JobTimes, Timing};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -172,6 +173,9 @@ pub struct ClJob {
     pub wait_since: u64,
     /// When the queue first saw the job (0 = not yet).
     pub queued_at: u64,
+    /// The submitting process and when the halves ran (`/proc/leandros_v3d`).
+    pub client: u32,
+    pub times: JobTimes,
 }
 
 impl ClJob {
@@ -229,6 +233,7 @@ pub struct ClQueue {
     retired: VecDeque<ClJob>,
     chunks: Vec<u32>,
     pub stats: Stats,
+    pub timing: Timing,
     /// Registers sampled at the last hang, before the reset: CT0CS, CT0CA, CT0RA, CT1CA, CT1RA,
     /// core INT_STS, hub INT_MSK_STS, MMU_CTL, MMU_VIO_ID, MMU_VIO_ADDR (diagnostics only).
     pub hang_regs: [u32; 12],
@@ -305,7 +310,7 @@ impl ClQueue {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
             timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0,
             dep_timeouts: 0, dropped: 0, overtakes: 0 },
-            cur_pt: 0, live: JobSet::EMPTY }
+            timing: Timing::new(), cur_pt: 0, live: JobSet::EMPTY }
     }
 
     pub fn cur_pt(&self) -> u64 { self.cur_pt }
@@ -360,7 +365,7 @@ impl ClQueue {
         job.id = id;
         job.after = JobSet::EMPTY;
         for j in self.unfinished().filter(|j| j.ctx == job.ctx || intersect(&j.keys, &job.keys)) { job.after.insert(j.id); }
-        (job.bin_done, job.wait_since, job.queued_at) = (false, 0, 0);
+        (job.bin_done, job.wait_since, job.queued_at, job.times) = (false, 0, 0, JobTimes::default());
         self.live.insert(id);
         self.pending.push_back(job);
         self.stats.submitted += 1;
@@ -375,7 +380,10 @@ impl ClQueue {
         if bits & INT_OUTOMEM != 0 { self.on_outomem(regs); }
         if bits & INT_FLDONE != 0 {
             match self.run.as_mut() {
-                Some(r) if r.phase == Phase::Bin => { r.phase = Phase::WaitRender; r.job.bin_done = true; self.stats.bin_done += 1; }
+                Some(r) if r.phase == Phase::Bin => {
+                    self.timing.ended(&mut r.job, Phase::Bin, env.now_ns());
+                    r.phase = Phase::WaitRender; r.job.bin_done = true; self.stats.bin_done += 1;
+                }
                 _ => self.stats.stray_irq += 1,
             }
         }
@@ -569,7 +577,9 @@ impl ClQueue {
             regs.core_w(CLE_CT1QEA, j.rcl_end);
         }
         r.phase = phase;
-        r.deadline = env.now_ns() + HANG_TIMEOUT_NS;
+        let now = env.now_ns();
+        r.deadline = now + HANG_TIMEOUT_NS;
+        self.timing.started(&mut r.job, phase, now);
         r.ca = 0;
         r.ra = 0;
     }
@@ -671,7 +681,10 @@ impl ClQueue {
     }
 
     fn finish(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, ok: bool) {
-        if let Some(r) = self.run.take() { self.finish_job(regs, env, r.job, ok); }
+        let Some(mut r) = self.run.take() else { return };
+        // An empty dispatch has no start.
+        if r.deadline != 0 { self.timing.ended(&mut r.job, r.phase, env.now_ns()); }
+        self.finish_job(regs, env, r.job, ok);
     }
 
     /// The job is over (`ok` false: failed): whoever waited for it may go, its fence signals.
@@ -685,11 +698,17 @@ impl ClQueue {
     fn retire(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, mut job: ClJob, ok: bool) {
         // Clean after every CSD job (Linux queues a CACHE_CLEAN job behind each one).
         let clean = job.flush_cache || matches!(job.kind, JobKind::Csd(_));
-        if ok && clean && !clean_caches(regs, env) {
-            self.stats.clean_fail += 1;
-            job.ok = false;
+        let mut clean_ns = 0;
+        if ok && clean {
+            let t0 = env.now_ns();
+            if !clean_caches(regs, env) {
+                self.stats.clean_fail += 1;
+                job.ok = false;
+            }
+            clean_ns = env.now_ns().saturating_sub(t0);
         }
         if !ok { job.ok = false; }
+        self.timing.retired(&job, clean_ns);
         // Overflow chunks go back to the pool (capacity reserved: no allocation).
         while let Some(va) = job.overflow.pop() {
             if self.chunks.len() < self.chunks.capacity() { self.chunks.push(va); }

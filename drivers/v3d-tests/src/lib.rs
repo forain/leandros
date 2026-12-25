@@ -11,6 +11,8 @@ pub mod ctx;
 pub mod mmu;
 #[path = "../../src/v3d/irq.rs"]
 pub mod irq;
+#[path = "../../src/v3d/timing.rs"]
+pub mod timing;
 #[path = "../../src/v3d/queue.rs"]
 pub mod queue;
 #[path = "../../src/v3d/submit.rs"]
@@ -28,7 +30,7 @@ pub mod hvs_plane;
 
 /// Same paths as in the kernel (`crate::v3d::mmu`, ...).
 pub mod v3d {
-    pub use super::{ctx, irq, mmu, queue, regs, selftest_cl, submit};
+    pub use super::{ctx, irq, mmu, queue, regs, selftest_cl, submit, timing};
 }
 
 #[cfg(test)]

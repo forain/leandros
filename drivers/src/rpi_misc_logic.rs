@@ -175,11 +175,15 @@ pub mod fw {
     pub const GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
     pub const GET_MIN_CLOCK_RATE: u32 = 0x0003_0007;
     pub const SET_CLOCK_RATE: u32 = 0x0003_8002;
+    pub const GET_THROTTLED: u32 = 0x0003_0046;
+    /// The rate the firmware measures, not the one asked for.
+    pub const GET_CLOCK_MEASURED: u32 = 0x0003_0047;
     pub const GET_TEMPERATURE: u32 = 0x0003_0006;
     pub const GET_RTC_REG: u32 = 0x0003_0087;
     pub const SET_RTC_REG: u32 = 0x0003_8087;
 
     pub const CLK_ARM: u32 = 3;
+    pub const CLK_V3D: u32 = 5;
     pub const RTC_TIME: u32 = 0;
 
     pub const RESP_OK: u32 = 0x8000_0000;

@@ -214,6 +214,16 @@ pub extern "C" fn kernel_hvs_stats(buf: *mut u8, cap: usize) -> usize {
     n
 }
 
+/// `/proc/leandros_v3d`: Pi 5 GPU clock and job times. Returns the bytes written. Called by servers/vfs.
+#[no_mangle]
+pub extern "C" fn kernel_v3d_stats(buf: *mut u8, cap: usize) -> usize {
+    let mut s = alloc::string::String::new();
+    drivers::v3d_stats_text(&mut s);
+    let n = s.len().min(cap);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
+    n
+}
+
 /// `/proc/leandros_hvs` write `reset`: zero the counters.
 #[no_mangle]
 pub extern "C" fn kernel_hvs_stats_reset() {
