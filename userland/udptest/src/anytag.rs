@@ -21,6 +21,9 @@ use std::sync::Arc;
 #[derive(Default)]
 struct Sysw { found: bool, state: u8, mask: u64, pwakes: u64 }
 
+/// The kernel writes these with 0x.
+fn hex(s: &str) -> Result<u64, std::num::ParseIntError> { u64::from_str_radix(s.trim_start_matches("0x"), 16) }
+
 /// The `w` line of task `tid`: `w tid tgid state sc port listen poll_mask in_sc_ns pwakes`.
 fn sysstat_w(tid: i64) -> Sysw {
     // /proc/sysstat passes 256 KiB on a long-lived system
@@ -34,7 +37,7 @@ fn sysstat_w(tid: i64) -> Sysw {
         if f.len() < 10 { continue; }
         let (Ok(t), Ok(_tg), Some(st), Ok(_sc), Ok(_port), Ok(_lis), Ok(mask), Ok(_insc), Ok(pw)) = (
             f[1].parse::<i64>(), f[2].parse::<i64>(), f[3].bytes().next(), f[4].parse::<i64>(),
-            u64::from_str_radix(f[5], 16), f[6].parse::<i64>(), u64::from_str_radix(f[7], 16),
+            hex(f[5]), f[6].parse::<i64>(), hex(f[7]),
             f[8].parse::<u64>(), f[9].parse::<u64>()) else { continue };
         if t == tid { return Sysw { found: true, state: st, mask, pwakes: pw }; }
     }
