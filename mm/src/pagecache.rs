@@ -965,6 +965,7 @@ pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
         let i = (pg - pgoff) as usize;
         if may >> i & 1 == 0 || p.state != ST_UPTODATE || p.phys != frames[i] { continue; }
         p.seq = p.seq.wrapping_add(1);
+        p.flags &= !F_ICLEAN;
         if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
         done |= 1 << i;
     }
