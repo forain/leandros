@@ -513,7 +513,7 @@ fn modprobe(args: &[String], env: *const *const u8) -> i32 {
     if names.is_empty() { err(USAGE_PROBE); return 2; }
     let many = o.all || o.remove;
     let targets: Vec<&str> = if many { names.clone() } else { names[..1].to_vec() };
-    let params = if many { String::new() } else { names[1..].join(" ") };
+    let params = if many { String::new() } else { names[1..].iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ") };
     let mut rc = 0;
     for t in targets {
         // path
@@ -616,6 +616,14 @@ fn rmmod(args: &[String]) -> i32 {
         }
     }
     rc
+}
+
+/// An argument as one word of the parameter string: a value with white space goes in quotes, as Linux' modprobe does it.
+fn quoted(arg: &str) -> String {
+    match arg.split_once('=') {
+        Some((k, v)) if v.contains(|c: char| c.is_ascii_whitespace()) && !v.contains('"') => format!("{}=\"{}\"", k, v),
+        _ => arg.into(),
+    }
 }
 
 fn insmod(args: &[String]) -> i32 {
