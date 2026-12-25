@@ -327,6 +327,12 @@ def main():
         o = run("modprobe -r virtio_net; modprobe -r nvme; rm /tmp/mpd/b.conf; echo 'softdep nvme pre: virtio_net' > /tmp/mpd/s.conf; modprobe -C /tmp/mpd nvme; grep -c '^virtio_net ' /proc/modules; "
                 "modprobe -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
         check("modprobe -r removes the unused soft dependency", re.search(r"^1\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
+        # Parameters reach the module (nvme with disable=1 takes no device) and sysfs shows them, from options lines and arguments.
+        o = run("modprobe -r nvme; modprobe -r virtio_net; mkdir -p /tmp/mpp; echo 'options virtio_net first=5 second=6' > /tmp/mpp/a.conf; modprobe nvme disable=1; echo PD_RC=$?; "
+                "modprobe nvme; echo PN_RC=$?; modprobe -r nvme; modprobe -C /tmp/mpp virtio_net second=7; echo PO_RC=$?; cd /sys/module/virtio_net/parameters; echo P=$(cat first)-$(cat second); cd /; "
+                "modprobe -r virtio_net; rm -r /tmp/mpp; insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1) third=8; echo P3=$(cat /sys/module/virtio_net/parameters/third); "
+                "modprobe -r virtio_net; modprobe virtio_net 'bad=a b'; echo PB_RC=$?; modprobe virtio_net; echo PG=$(ls /sys/module/virtio_net/parameters 2>/dev/null | grep -c third); echo MT13_END")
+        check("module parameters reach the module and /sys/module, for this load only", all(x in o for x in ("PD_RC=1", "No such device", "PN_RC=0", "PO_RC=0", "P=5-7", "P3=8", "PB_RC=1", "PG=0")), o.strip()[-400:])
         o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; exec 3<&-; echo MT9_END")
         check("modprobe -r of a busy module fails (EBUSY)", "BUSY_RC=1" in o, o.strip()[-250:])
         if arch == "aarch64":

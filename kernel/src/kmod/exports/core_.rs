@@ -47,9 +47,9 @@ pub extern "C" fn kapi_realloc(ptr: *mut u8, size: usize, align: usize, new_size
 
 #[no_mangle]
 pub extern "C" fn kapi_cmdline(len_out: *mut usize) -> *const u8 {
-    let c = crate::boot_cmdline().unwrap_or("");
-    if !len_out.is_null() { unsafe { len_out.write(c.len()); } }
-    c.as_ptr()
+    let (p, n) = crate::kmod::gate::cmdline_of(crate::kmod::gate::running_owner());
+    if !len_out.is_null() { unsafe { len_out.write(n); } }
+    p
 }
 
 #[no_mangle]

@@ -68,7 +68,7 @@ pub struct KmodCtx {
     pub _pad2: u32,       // 12
     pub cmdline: *const u8, // 16
     pub cmdline_len: usize, // 24
-    pub params: *const u8,  // 32, init_module params (ignored in v1)
+    pub params: *const u8,  // 32, parameters of this load (`name=value ...`), null without; they are in `cmdline` too
     pub params_len: usize,  // 40
 }
 
@@ -475,6 +475,7 @@ pub const BUS_CHAR: u16 = 7;
 pub const BUS_DEVNODE: u16 = 8;
 
 pub mod alias;
+pub mod params;
 pub mod blk;
 pub mod kvm;
 pub mod input;

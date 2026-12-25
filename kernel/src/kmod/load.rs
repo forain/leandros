@@ -2,6 +2,7 @@
 //! allocated frames, then each page is mapped once with its FINAL permission:
 //! a page is never writable and executable, and never changes permission.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use kmod_abi::{KmodCtx, KmodId, KMOD_ABI_VERSION};
 use kmod_elf::{ElfErr, Expect};
@@ -73,10 +74,26 @@ fn publish_code(pages: &[(usize, usize, Perm)]) {
     let _ = pages;
 }
 
+/// What the module gets of its parameters. A secret is not among them: command lines are shown to users.
+fn with_params(module: &str, mut list: Vec<(String, String)>) -> super::gate::Params {
+    list.retain(|(n, _)| {
+        let secret = vfs_server::cmdline_redact::is_secret_key(n);
+        if secret { log(&alloc::format!("[kmod] {}: parameter {} is a secret and is ignored\n", module, n)); }
+        !secret
+    });
+    let mut text = String::new();
+    for (n, v) in &list { text.push_str(&alloc::format!("{}{}={}", if text.is_empty() { "" } else { " " }, n, v)); }
+    let cmdline = kmod_abi::params::command_line(module, crate::boot_cmdline().unwrap_or(""), &list);
+    super::gate::Params { cmdline, list, text }
+}
+
 fn frames_of(pages: &[(usize, usize, Perm)]) -> Vec<usize> { pages.iter().map(|&(_, p, _)| p).collect() }
 fn free_all(pages: &[(usize, usize, Perm)]) { for &(_, p, _) in pages { mm::buddy::free(p, 0); } }
 
-pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
+pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> { load_image_with(img, src, "") }
+
+/// Load a module with parameters (`kmod_abi::params`).
+pub fn load_image_with(img: &[u8], src: Source, args: &str) -> Result<KmodId, KmodErr> {
     if super::disabled() { return Err(KmodErr::Disabled); }
     let ex = Expect { machine: MACHINE, build_id: super::buildid::build_id(),
                       window_base: mm::kmodwin::BASE as u64, window_size: mm::kmodwin::SIZE as u64 };
@@ -85,6 +102,10 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
         Err(e) => { log(&alloc::format!("[kmod] {:?} image refused: {:?}\n", src, e)); return Err(KmodErr::Elf(e)); }
     };
     let hdr = plan.hdr;
+    let Some(params) = kmod_abi::params::parse(args) else {
+        log(&alloc::format!("[kmod] {} refused: malformed parameters\n", super::name_str(&hdr.name)));
+        return Err(KmodErr::Init(-22));
+    };
     // modules.blacklist stops boot-time and alias loads only; an explicit finit_module/init_module
     // from root (kmodctl load) is deliberate and goes through, as with modprobe's blacklist.
     if !matches!(src, Source::Syscall) && super::autoload::blacklisted(super::name_str(&hdr.name)) {
@@ -148,13 +169,16 @@ pub fn load_image(img: &[u8], src: Source) -> Result<KmodId, KmodErr> {
             return Err(KmodErr::Exists);
         }
     };
-    let cl = crate::boot_cmdline().unwrap_or("");
+    let gate = super::gate::create(id);
+    if !params.is_empty() { gate.set_params(with_params(super::name_str(&hdr.name), params)); }
+    let (cmdline, cmdline_len) = super::gate::cmdline_of(id);
+    let text = gate.params().map(|p| p.text.as_str());
     let ctx = KmodCtx {
         ctx_size: core::mem::size_of::<KmodCtx>() as u32, abi_version: KMOD_ABI_VERSION, owner: id,
-        _pad: 0, _pad2: 0, cmdline: cl.as_ptr(), cmdline_len: cl.len(), params: core::ptr::null(), params_len: 0,
+        _pad: 0, _pad2: 0, cmdline, cmdline_len,
+        params: text.map_or(core::ptr::null(), |t| t.as_ptr()), params_len: text.map_or(0, |t| t.len()),
     };
     let init: extern "C" fn(*const KmodCtx) -> i32 = unsafe { core::mem::transmute(hdr.init as usize) };
-    let _gate = super::gate::create(id);
     let prev_gen = sched::kmodgen::get();
     sched::kmodgen::set(id.0);
     let rc = init(&ctx);

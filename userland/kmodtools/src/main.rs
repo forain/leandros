@@ -15,8 +15,8 @@
 //! initrd copy init stages). `-` and `_` in names are equal. An argument that is not a module name is
 //! resolved through `modules.alias` as a Linux modalias (`pci:v...d...`, `usb:v...p...`, `of:N*T*C<compat>`,
 //! `fs-<type>`, `char-major-<M>-<m>`). Soft dependencies come from `modules.softdep`. modprobe reads the
-//! modprobe.d directories (`lib/modconf`): alias, options, install, remove, blacklist and softdep lines. Module parameters are
-//! not supported by the kernel and are ignored with a notice under -v.
+//! modprobe.d directories (`lib/modconf`): alias, options, install, remove, blacklist and softdep lines. Module parameters go to
+//! the kernel with the module (`/sys/module/<name>/parameters`).
 //! Exit status: 0 ok, 1 error, 2 usage.
 
 #![no_std]
@@ -82,9 +82,10 @@ fn read_text(path: &str) -> Option<String> {
     read_file(path, 4 << 20).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-fn finit(path: &str) -> Result<(), i32> {
+fn finit(path: &str, params: &str) -> Result<(), i32> {
+    let p = cstr(params);
     let fd = open_ro(path)?;
-    let r = unsafe { syscall3(SYS_FINIT_MODULE, fd, b"\0".as_ptr() as usize, 0) };
+    let r = unsafe { syscall3(SYS_FINIT_MODULE, fd, p.as_ptr() as usize, 0) };
     close(fd);
     if r < 0 { Err(-r as i32) } else { Ok(()) }
 }
@@ -397,8 +398,7 @@ fn insert(o: &Opts, name: &str, path: &str, args: &str, depth: usize, there: boo
     if path.is_empty() { return Err(ENOENT); }
     if o.verbose || o.dry { out(&format!("insmod {}{}{}\n", path, if opts.is_empty() { "" } else { " " }, opts)); }
     if o.dry { return Ok(()); }
-    if o.verbose && !opts.is_empty() { err("modprobe: module parameters are not supported and are ignored\n"); }
-    match finit(path) {
+    match finit(path, opts) {
         Ok(()) => Ok(()),
         Err(EEXIST) => Ok(()),
         Err(e) => {
@@ -618,16 +618,19 @@ fn rmmod(args: &[String]) -> i32 {
 
 fn insmod(args: &[String]) -> i32 {
     let mut path: Option<&str> = None;
+    let mut params = String::new();
     for a in args {
         match a.as_str() {
+            // what follows the file is for the module
+            s if path.is_some() => { if !params.is_empty() { params.push(' '); } params.push_str(s); }
             "-h" | "--help" => { out("Usage: insmod filename [args]\n"); return 0; }
             "-V" | "--version" => { out("kmod version 1 (LeandrOS)\n"); return 0; }
             "-f" | "--force" | "-s" | "--syslog" | "-v" | "--verbose" => {}
-            s => if path.is_none() { path = Some(s) },
+            s => path = Some(s),
         }
     }
     let Some(p) = path else { err("Usage: insmod filename [args]\n"); return 2 };
-    match finit(p) {
+    match finit(p, &params) {
         Ok(()) => 0,
         Err(e) => { err(&format!("insmod: ERROR: could not insert module {}: {}\n", p, strerror(e))); 1 }
     }

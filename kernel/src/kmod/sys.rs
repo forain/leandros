@@ -1,7 +1,7 @@
 //! init_module / finit_module / delete_module and `/proc/modules`.
 
 use alloc::vec::Vec;
-use super::load::{load_image, KmodErr, Source};
+use super::load::{load_image_with, KmodErr, Source};
 use super::registry::{self, State};
 
 const EPERM: isize = -1;
@@ -21,17 +21,31 @@ fn check() -> Option<isize> {
     if !sched::caps::host_capable(sched::caps::CAP_SYS_MODULE) || super::disabled() { Some(EPERM) } else { None }
 }
 
-pub fn sys_init_module(ptr: usize, len: usize, _params: usize) -> isize {
+/// The parameter string at `ptr`.
+fn user_params(ptr: usize) -> Result<alloc::string::String, isize> {
+    let mut v: Vec<u8> = Vec::new();
+    loop {
+        let mut b = 0u8;
+        // SAFETY: `b` is one writable byte.
+        if ptr.checked_add(v.len()).map_or(true, |p| unsafe { sched::uaccess::copy_from_user(&mut b as *mut u8, p, 1) } != 0) { return Err(EFAULT); }
+        if b == 0 { return alloc::string::String::from_utf8(v).map_err(|_| EINVAL); }
+        if v.len() == kmod_abi::params::MAX { return Err(EINVAL); }
+        v.push(b);
+    }
+}
+
+pub fn sys_init_module(ptr: usize, len: usize, params: usize) -> isize {
     if let Some(e) = check() { return e; }
     if len == 0 || len > MAX_IMAGE { return EINVAL; }
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(len).is_err() { return -12; }
     buf.resize(len, 0);
     if unsafe { sched::uaccess::copy_from_user(buf.as_mut_ptr(), ptr, len) } != 0 { return EFAULT; }
-    match load_image(&buf, Source::Syscall) { Ok(_) => 0, Err(e) => errno(e) }
+    let args = match user_params(params) { Ok(a) => a, Err(e) => return e };
+    match load_image_with(&buf, Source::Syscall, &args) { Ok(_) => 0, Err(e) => errno(e) }
 }
 
-pub fn sys_finit_module(fd: usize, _params: usize, flags: usize) -> isize {
+pub fn sys_finit_module(fd: usize, params: usize, flags: usize) -> isize {
     if let Some(e) = check() { return e; }
     if flags & 0xffff_ffff & !7 != 0 { return EINVAL; }
     let fd = fd as u32 as i32;
@@ -48,7 +62,8 @@ pub fn sys_finit_module(fd: usize, _params: usize, flags: usize) -> isize {
     let n = crate::syscall::read_fd_upto(fd, &mut buf);
     if n < 0 { return n; }
     if n as usize != size { return -5; }
-    match load_image(&buf, Source::Syscall) { Ok(_) => 0, Err(e) => errno(e) }
+    let args = match user_params(params) { Ok(a) => a, Err(e) => return e };
+    match load_image_with(&buf, Source::Syscall, &args) { Ok(_) => 0, Err(e) => errno(e) }
 }
 
 const ENOENT: isize = -2;
@@ -123,10 +138,10 @@ pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
     let rc = alloc::sync::Arc::new(AtomicI32::new(0));
     let (d2, r2, id, exit) = (done.clone(), rc.clone(), m.id, m.exit);
     let started = sched::kthread::spawn("kmod-exit", move || {
-        let cl = crate::boot_cmdline().unwrap_or("");
+        let (cmdline, cmdline_len) = super::gate::cmdline_of(id);
         let ctx = kmod_abi::KmodCtx {
             ctx_size: core::mem::size_of::<kmod_abi::KmodCtx>() as u32, abi_version: kmod_abi::KMOD_ABI_VERSION, owner: id,
-            _pad: 0, _pad2: 0, cmdline: cl.as_ptr(), cmdline_len: cl.len(), params: core::ptr::null(), params_len: 0,
+            _pad: 0, _pad2: 0, cmdline, cmdline_len, params: core::ptr::null(), params_len: 0,
         };
         let f: extern "C" fn(*const kmod_abi::KmodCtx) -> i32 = unsafe { core::mem::transmute(exit) };
         sched::kmodgen::set(id.0);
@@ -188,7 +203,7 @@ pub extern "C" fn arch_kmod_report(buf: *mut u8, cap: usize) -> usize {
 
 /// `/sys/module/<m>/parameters/<p>` source: one `<module>\t<param>\t<value>\n` line per `module.param=value` token of the
 /// kernel command line (what Linux shows for built-in modules and for a module's parameters given at boot; last one wins),
-/// plus the kernel's own built-in parameters. Read-only.
+/// those given when a module was loaded, plus the kernel's own built-in parameters. Read-only.
 #[no_mangle]
 pub extern "C" fn arch_kmod_params(buf: *mut u8, cap: usize) -> usize {
     if buf.is_null() || cap == 0 { return 0; }
@@ -204,6 +219,13 @@ pub extern "C" fn arch_kmod_params(buf: *mut u8, cap: usize) -> usize {
             None => rows.push((m, p.into(), v.into())),
         }
     }
+    super::gate::each_param(&mut |id, p, v| {
+        let m: alloc::string::String = super::name_str(&registry::name_of(id)).into();
+        match rows.iter_mut().find(|r| r.0 == m && kmod_abi::params::same(&r.1, p)) {
+            Some(r) => r.2 = v.into(),
+            None => rows.push((m, p.into(), v.into())),
+        }
+    });
     let mut s = alloc::string::String::new();
     for r in rows { s.push_str(&r.0); s.push('\t'); s.push_str(&r.1); s.push('\t'); s.push_str(&r.2); s.push('\n'); }
     let n = s.len().min(cap);

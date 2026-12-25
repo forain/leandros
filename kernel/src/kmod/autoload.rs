@@ -25,7 +25,12 @@ fn list_has(key: &str, name: &str) -> bool {
     opt(key).map_or(false, |l| l.split(',').any(|n| n == name))
 }
 
-pub fn blacklisted(name: &str) -> bool { list_has("modules.blacklist", name) }
+/// `modules.blacklist=`, and `modprobe.blacklist=` as on Linux (every occurrence, `-` and `_` are the same).
+pub fn blacklisted(name: &str) -> bool {
+    list_has("modules.blacklist", name)
+        || cmdline().split_ascii_whitespace().filter_map(|t| t.strip_prefix("modprobe.blacklist=")).flat_map(|l| l.split(','))
+            .any(|n| kmod_abi::params::same(n, name))
+}
 
 use kmod_abi::alias::valid_name;
 
