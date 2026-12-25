@@ -1086,6 +1086,33 @@ class Follow(Base):
         undo = [x for x in out.splitlines() if "git checkout" in x][0].split(" -- ")[1].split()
         self.assertEqual(sorted(os.path.basename(p) for p in undo), ["aarch64.lock", "x86_64.lock"])
 
+    def test_refresh_keep(self):
+        """refresh --keep: a new world package and its new dependency come in, what is locked stays, a named one moves."""
+        self.lock(self.LOCK)
+        self.write("world", "app\ntool\nnewsvc\n")
+        self.alpine([entry("app", "1.1", "libfoo"), entry("tool", "1.1"), entry("libfoo", "1.1"), entry("newdep", "1.0"),
+                     entry("newsvc", "1.0", "libfoo newdep")])
+        for n in ("app", "libfoo", "tool"):
+            self.info["%s-1.0.apk" % n] = {}
+            with open(lk.apk_path("x86_64", {"name": n, "ver": "1.0"}), "wb") as f:
+                f.write(apkbytes(n, "1.0"))
+        self.info["app-1.0.apk"] = {"depend": ["libfoo"]}
+        self.info["newsvc-1.0.apk"] = {"depend": ["libfoo", "newdep"]}
+        before = [l for l in self.read("x86_64.lock").splitlines() if l.startswith("pkg ")]
+
+        def refresh(names):
+            with contextlib.redirect_stdout(io.StringIO()):
+                lk.cmd_refresh("x86_64", False, False, names)
+        refresh([])
+        after = self.read("x86_64.lock").splitlines()
+        self.assertEqual(self.names(), {"app": "1.0", "libfoo": "1.0", "tool": "1.0", "newsvc": "1.0", "newdep": "1.0"})
+        self.assertEqual([l for l in before if l not in after], [])
+        self.assertFalse([l for l in after if l.startswith("generated ")])
+        refresh(["tool"])
+        self.assertEqual(self.names(), {"app": "1.0", "libfoo": "1.0", "tool": "1.1", "newsvc": "1.0", "newdep": "1.0"})
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            refresh(["nosuch"])
+
     def test_held_back_package(self):
         self.lock(self.LOCK)
         self.write("holdback", "# one package, a reason and a date\nlibfoo 2026-12-20 1.1 breaks the gpu probe\n")

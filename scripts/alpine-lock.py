@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pinned Alpine package set (latest-stable by default) for the LeandrOS image (stdlib only, no container).
 
-  alpine-lock.py refresh <arch> [--cached] [--generated] [--keep]   --keep: a package the lock has stays as it is, for a new line in world
+  alpine-lock.py refresh <arch> [--cached] [--generated] [--keep [name ...]]
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
   alpine-lock.py generated <arch>   make the generated tar of the current lock again (container) and record its hash
@@ -26,6 +26,9 @@ Alpine APKINDEX (main + community) and writes ports/alpine/<arch>.lock:
 
 The generated tar holds what the packages' install triggers write. It is made in a container without network from
 locked files only, so any machine gets the bytes the lock names; a build makes it when its cache does not have it.
+
+refresh --keep changes nothing that is locked already: packages new in world come with the dependencies the lock does not
+have yet, a package taken out of world goes; only the names after --keep move to what the index has.
 
 fetch (offline when the cache is warm) downloads cache misses (fetch_pinned: cache, then the package repository;
 scripts/alpine-pins.py check lists the pins Alpine no longer serves, follow moves every lock to what it serves), verifies the sha256 and the control checksum, and unpacks each .apk once into
@@ -648,7 +651,16 @@ def world_for(arch):
     return w
 
 
-def cmd_refresh(arch, cached, generated, keep_locked=False):
+def keep_locked(arch, idx, move):
+    """refresh --keep: the index with every locked package at its locked version, except the names in `move`."""
+    pkgs = read_lock(arch)[0]
+    unknown = [n for n in move if n not in pkgs and n not in idx]
+    if unknown:
+        die("--keep: unknown package %s" % " ".join(unknown))
+    return {**idx, **{n: index_entry(arch, p) for n, p in pkgs.items() if n not in move}}
+
+
+def cmd_refresh(arch, cached, generated, keep=None):
     global REL
     if not REL:
         old_rel = lock_release(arch)
@@ -657,8 +669,10 @@ def cmd_refresh(arch, cached, generated, keep_locked=False):
     world = world_for(arch)
     held = set(read_list(os.path.join(ADIR, "held")))
     idx = load_index(arch, cached)
-    if keep_locked:
-        idx.update({n: index_entry(arch, p) for n, p in read_lock(arch)[0].items()})
+    if keep is not None:
+        if lock_release(arch) != REL:
+            die("--keep: the lock is of release %s, not %s" % (lock_release(arch), REL))
+        idx = keep_locked(arch, idx, keep)
     chosen, heldrec = resolve(idx, world, held)
     _rel = REL
     old, _, gen = read_lock(arch) if os.path.exists(lock_path(arch)) else ({}, [], None)
@@ -667,6 +681,9 @@ def cmd_refresh(arch, cached, generated, keep_locked=False):
         refuse_downgrades([(n, old[n]["ver"], p["ver"], arch) for n, p in sorted(chosen.items()) if n in old])
     pkgs = {}
     for n, p in sorted(chosen.items()):
+        if p.get("kept"):
+            pkgs[n] = old[n]
+            continue
         e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
         f, e["scripts"] = fetch_listed(arch, e)
         e["sha256"] = sha256_file(f)
@@ -674,14 +691,14 @@ def cmd_refresh(arch, cached, generated, keep_locked=False):
     bad = policy_violations(pkgs)
     if bad:
         die("maintainer scripts not allowed (ports/alpine/scriptallow): " + "; ".join(bad))
-    keep = gen if old_rel == _rel and pkgs == old and not generated else None
+    same = gen if old_rel == _rel and pkgs == old and not generated else None
     with locks_kept([lock_path(arch), genlock_path(arch)]):
-        write_lock(arch, pkgs, [(d, r) for d, r in heldrec], keep)
+        write_lock(arch, pkgs, [(d, r) for d, r in heldrec], same)
         print("%s: %d packages, %d held references" % (arch, len(pkgs), len(heldrec)))
         if generated:
             write_genlock(arch, gen_tools(arch, idx))
             cmd_generated(arch)
-        elif not keep:
+        elif not same:
             print("%s: the packages changed, so the lock names no generated tar now; run alpine-lock.py generated %s" % (arch, arch))
 
 
@@ -1452,10 +1469,11 @@ def main(argv):
     if c == "_tar":
         return _tar(argv[2], argv[3])
     if len(argv) < 3 or argv[2] not in ARCHS:
-        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|private|portlock|portpkgs|match|check|mirror <aarch64|x86_64> [--cached] [--generated] [--keep]")
+        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|private|portlock|portpkgs|match|check|mirror <aarch64|x86_64> [--cached] [--generated] [--keep [name ...]]")
     arch, flags = argv[2], argv[3:]
     if c == "refresh":
-        cmd_refresh(arch, "--cached" in flags, "--generated" in flags, "--keep" in flags)
+        keep = flags[flags.index("--keep") + 1:] if "--keep" in flags else None
+        cmd_refresh(arch, "--cached" in flags, "--generated" in flags, keep and [n for n in keep if not n.startswith("--")])
     elif c == "fetch":
         cmd_fetch(arch)
         private_files(arch)
