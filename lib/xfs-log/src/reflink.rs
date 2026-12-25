@@ -109,11 +109,13 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     }
 
     pub(crate) fn refc_get_block(&mut self, agno: u32) -> Result<u32> {
-        let req = Req { minlen: 1, maxlen: 1, near: None, exact: false, owner: Owner::None };
-        let e = self.alloc_in_ag(agno, &req)?.ok_or(LogError::NoSpace)?;
-        self.rmap_map(agno, e.agbno, 1, OWN_REFC, 0)?;
+        // (not `alloc_in_ag`: it gives up when the smallest free record is busy, and here there is no other AG to go to)
+        self.agfl_fix_soft(agno)?;
+        let (rec, b) = self.take_free_block(agno)?;
+        self.carve(agno, &rec, b, 1)?;
+        self.rmap_map(agno, b, 1, OWN_REFC, 0)?;
         self.agf_add(agno, AGF_REFCBLKS, 1)?;
-        Ok(e.agbno)
+        Ok(b)
     }
 
     pub(crate) fn refc_free_block(&mut self, agno: u32, agbno: u32) -> Result<()> {

@@ -457,7 +457,8 @@ fork are written too.
   (`servers/xfs/tests/data.rs`): a byte model, many threads, a full disk, unnamed files, holes under a mapping, a file that grows during syncs, and a power loss at random requests of a run,
   recovered on the disk. After it a synced file is as it was synced, and no file shows a byte that is not its own (every file writes
   its own values; the free space is filled with others beforehand). Data made visible too early and a block whose rest is not zeroed
-  are each caught.
+  are each caught. With `xfs.rw_reflink=1`: clones against the byte model, on a full disk, under a mapping and with a power loss; a write
+  that does not give the file its own block first is caught. Once files share blocks, the volume is refused read-write without the option.
 - `xfsrecover-test.sh [--linux] [SEEDS]`: recovery on the disk (`lib/xfs-log/src/recover.rs`, `xfs.rw_recover=1`), cut anywhere and
   repeated. `--linux` (root) also lets the running kernel recover volumes on which ours was cut.
 - `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000

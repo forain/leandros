@@ -70,6 +70,7 @@ pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
 pub use crate::file::DIFLAG_PREALLOC;
 pub const DIFLAG_APPEND: u16 = 1 << 4;
+pub const DIFLAG_REALTIME: u16 = 1;
 
 pub const FALLOC_KEEP_SIZE: u32 = 0x01;
 pub const FALLOC_PUNCH_HOLE: u32 = 0x02;

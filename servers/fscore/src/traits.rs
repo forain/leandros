@@ -347,6 +347,8 @@ pub trait RemapOps {
     /// `f` is a [`RemapFlags`] value (CLONE|DEDUPE).
     fn remap_range(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64, f: RemapFlags) -> R<u64>;
     fn copy_range(&self, _s: Ino, _so: u64, _d: Ino, _doff: u64, _len: u64) -> R<u64> { Err(EOPNOTSUPP) }
+    /// Would `remap_range` take this clone (alignment, sizes, overlap)? Asked before the call changes anything else of `_d`.
+    fn remap_check(&self, _s: Ino, _so: u64, _d: Ino, _doff: u64, _len: u64) -> R<()> { Ok(()) }
 }
 
 pub trait QuotaOps {
