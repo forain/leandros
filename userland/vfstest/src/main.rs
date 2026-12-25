@@ -1337,6 +1337,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_statx_mnt_id() { failures += 1; }
     if !test_stat_fstat_dev() { failures += 1; }
     if !test_fdinfo_shared_offset() { failures += 1; }
+    if !test_epoll_free_slots() { failures += 1; }
     if !test_statx_mnt_id_ns() { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends
@@ -4448,6 +4449,32 @@ unsafe fn test_fdinfo_shared_offset() -> bool {
     if a >= 0 { close(a); }
     unlink(p);
     report(name, ok)
+}
+
+/// Epoll instances closed in any order leave places that the next ones take: every instance is empty when made, and works.
+unsafe fn test_epoll_free_slots() -> bool {
+    #[cfg(target_arch = "aarch64")] const NR: [usize; 4] = [20, 21, 22, 19]; // create1, ctl, pwait, eventfd2
+    #[cfg(target_arch = "x86_64")]  const NR: [usize; 4] = [291, 233, 281, 290];
+    const N: usize = 24;
+    let ev = syscall2(NR[3], 1, 0); // readable for good
+    let mut ok = ev >= 0;
+    let mut ep = [-1isize; N];
+    // struct epoll_event is packed on x86-64; data is not looked at.
+    let reg = |e: isize| { let v = [1u32, 0, 0, 0]; syscall4(NR[1], e as usize, 1, ev as usize, v.as_ptr() as usize) as isize };
+    let ready = |e: isize| { let mut v = [0u32; 16]; syscall6(NR[2], e as usize, v.as_mut_ptr() as usize, 4, 0, 0, 8) as isize };
+    for e in ep.iter_mut() { *e = syscall1(NR[0], 0) as isize; ok &= *e >= 0 && reg(*e) == 0; }
+    // Three orders of closing: upwards by twos, downwards by threes, all.
+    for (step, down) in [(2, false), (3, true), (1, false)] {
+        for k in (0..N).step_by(step) { let k = if down { N - 1 - k } else { k }; ok &= close(ep[k] as i32) == 0; ep[k] = -1; }
+        for e in ep.iter_mut() {
+            if *e >= 0 { ok &= ready(*e) == 1; continue; } // the others are untouched
+            *e = syscall1(NR[0], 0) as isize;
+            ok &= *e >= 0 && ready(*e) == 0 && reg(*e) == 0 && ready(*e) == 1;
+        }
+    }
+    for e in ep { if e >= 0 { close(e as i32); } }
+    if ev >= 0 { close(ev as i32); }
+    report(b"epoll_free_slots\0", ok)
 }
 
 /// stat(path) and fstat(open(path)) report the same st_dev and st_ino for devices, a pty slave,

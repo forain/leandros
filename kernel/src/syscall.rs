@@ -21439,9 +21439,14 @@ impl EpollInstance {
 const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
 /// A new `EpollInstance::id` for slot `i`: the slot, and a count above it. Never 0.
 fn ep_id(i: usize) -> u64 {
+    // Only changed under EPOLL_INSTANCES, so it needs no locked addition.
     static COUNT: AtomicU64 = AtomicU64::new(1);
-    COUNT.fetch_add(1, Ordering::Relaxed) << EP_INDEX_BITS | i as u64
+    let n = COUNT.load(Ordering::Relaxed);
+    COUNT.store(n + 1, Ordering::Relaxed);
+    n << EP_INDEX_BITS | i as u64
 }
+/// No slot below this one is free: where the search for a free one starts. Only used under EPOLL_INSTANCES.
+static EP_FREE: AtomicUsize = AtomicUsize::new(0);
 /// The slot of instance `id`.
 fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
 /// Instance `id`, unless it is gone.
@@ -21472,10 +21477,17 @@ fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
     e.waits = e.waits.saturating_sub(1);
     if e.refs == 0 && e.waits == 0 { ep_free(e); }
 }
+/// Only under EPOLL_INSTANCES, so it needs no locked addition.
+fn ep_live_set(f: impl Fn(u64) -> u64) {
+    let n = &sched::wakestat::EP_LIVE;
+    n.store(f(n.load(Ordering::Relaxed)), Ordering::Relaxed);
+}
 fn ep_free(e: &mut EpollInstance) {
     if !e.interests.is_empty() { EP_SLOTS.lock().sub_n(e.payer, e.interests.len()); }
+    let i = ep_index(e.id);
+    if i < EP_FREE.load(Ordering::Relaxed) { EP_FREE.store(i, Ordering::Relaxed); }
     *e = EpollInstance::empty();
-    sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
+    ep_live_set(|n| n.wrapping_sub(1));
 }
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
@@ -21555,6 +21567,8 @@ struct EpollFdTable {
     /// simply not open.
     t: alloc::vec::Vec<EpollFdEntry>,
     extra: alloc::vec::Vec<EpollFdHold>,
+    /// No entry below this one is free.
+    free: usize,
 }
 
 impl EpollFdTable {
@@ -21581,8 +21595,8 @@ impl EpollFdTable {
     /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
     /// instance reference). EMFILE: the table is full; ENOMEM.
     fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Result<usize, isize> {
-        let i = match self.t.iter().position(|e| !e.in_use) {
-            Some(i) => i,
+        let i = match self.t.iter().skip(self.free).position(|e| !e.in_use) {
+            Some(i) => self.free + i,
             None => {
                 if self.t.len() >= MAX_EPOLL_FDS { return Err(-24); }
                 if self.t.len() == self.t.capacity()
@@ -21592,6 +21606,7 @@ impl EpollFdTable {
             }
         };
         self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0, nested: false };
+        self.free = i + 1;
         Ok(i)
     }
 
@@ -21612,6 +21627,7 @@ impl EpollFdTable {
             if self.t[i].extra == 0 {
                 let gone = (ep_index(self.t[i].inst), self.t[i].nested);
                 self.t[i] = EpollFdEntry::EMPTY;
+                self.free = self.free.min(i);
                 return Some(gone);
             }
             // Promote another holder to primary.
@@ -21666,7 +21682,7 @@ impl EpollFdTable {
 }
 
 static EPOLL_FDS: spin::Mutex<EpollFdTable> =
-    spin::Mutex::new(EpollFdTable { t: alloc::vec::Vec::new(), extra: alloc::vec::Vec::new() });
+    spin::Mutex::new(EpollFdTable { t: alloc::vec::Vec::new(), extra: alloc::vec::Vec::new(), free: 0 });
 
 fn epoll_fd_index(epfd: usize) -> Option<usize> {
     if (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&epfd) { Some(epfd - EPOLL_FD_BASE) } else { None }
@@ -22179,7 +22195,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
     const EPOLL_CLOEXEC: usize = 0x8_0000;
     {
         static HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-        if !HOOKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        if !HOOKED.load(core::sync::atomic::Ordering::Relaxed) && !HOOKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             sched::register_dump_hook(dump_epoll_census);
             vfs::ofd::set_release_hook(epoll_ofd_released);
         }
@@ -22190,8 +22206,9 @@ fn sys_epoll_create1(flags: usize) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
     let pid = ep_cur();
-    let i = match ep.iter().position(|e| !e.in_use) {
-        Some(i) => i,
+    let from = EP_FREE.load(Ordering::Relaxed);
+    let i = match ep.iter().skip(from).position(|e| !e.in_use) {
+        Some(i) => from + i,
         None if ep.len() < MAX_EPOLL_INSTANCES => {
             if ep.try_reserve(1).is_err() { return -12; }
             ep.push(EpollInstance::empty());
@@ -22202,14 +22219,16 @@ fn sys_epoll_create1(flags: usize) -> isize {
     let id = ep_id(i);
     match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
         Ok(fd_idx) => {
-            ep[i] = EpollInstance::empty();
-            ep[i].in_use    = true;
-            sched::wakestat::EP_LIVE.fetch_add(1, Ordering::Relaxed);
-            ep[i].owner_pid  = pid;
-            ep[i].owner_tgid = pid;
-            ep[i].refs      = 1;
-            ep[i].id        = id;
-            ep[i].payer     = payer;
+            EP_FREE.store(i + 1, Ordering::Relaxed);
+            ep_live_set(|n| n.wrapping_add(1));
+            // A free slot is empty (`ep_free`).
+            let e = &mut ep[i];
+            e.in_use     = true;
+            e.owner_pid  = pid;
+            e.owner_tgid = pid;
+            e.refs       = 1;
+            e.id         = id;
+            e.payer      = payer;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
