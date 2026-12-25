@@ -254,5 +254,7 @@ fn suspend_inner(core_only: bool) -> i32 {
         unsafe { asm!("cli", options(nomem, nostack)); arch_x86_64::power::restart(crate::power::acpi_power(), arch_x86_64::power::Method::Auto); }
     }
     say("S3: resume complete");
+    // Back to the state of any system call: interrupts masked. The lock hand-over (grant, then wake) relies on it.
+    unsafe { asm!("cli", options(nomem, nostack)); }
     0
 }
