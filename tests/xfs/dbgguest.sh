@@ -42,7 +42,7 @@ initrd() {
   : > "$r/etc/mtab"
   local tools=(bash mount umount cat ls mkdir rm sync sleep find dmesg stat poweroff timeout grep head xfs_scrub xfs_io)
   for t in "${tools[@]}"; do
-    p="$(command -v "$t")" || xfs_die "missing on this machine: $t"
+    p="$(PATH=/usr/bin:/bin:$PATH command -v "$t")" || xfs_die "missing on this machine: $t"
     cp -L "$p" "$r/bin/$t"
   done
   for t in fsstress fsx; do [ -x "$D/bin/$t" ] && cp -L "$D/bin/$t" "$r/bin/$t"; done
@@ -71,7 +71,7 @@ case "$mode" in
     for r in 1 2 3 4 5 6; do
       mkdir -p "/mnt/age$r"; stress "/mnt/age$r" "$((seed + r))" || { echo "ORACLE-FAIL fsstress round $r"; rc=1; }
       fsx -q -N 3000 -S "$((seed + r))" "/mnt/fsx$r" >/tmp/fsx.log 2>&1 || { echo "ORACLE-FAIL fsx round $r"; rc=1; }
-      [ $((r % 2)) = 0 ] && rm -rf "/mnt/age$((r - 1))"
+      [ $((r % 2)) = 0 ] && { rm -rf "/mnt/age$((r - 1))" || { echo "ORACLE-FAIL rm round $r"; rc=1; }; }
       sync
     done;;
   stress)
@@ -103,11 +103,11 @@ judge() {
 }
 
 guest() { # IMG LOG MODE [SEED OPS PROCS]
-  local img="$1" log="$2" mode="$3" pid t=0 lim="${GUEST_TIMEOUT:-1800}"
+  local img="$1" log="$2" mode="$3" pid b t=0 lim="${GUEST_TIMEOUT:-1800}"
   xfs_guard_image "$img"
   [ -f "$KIMG" ] || xfs_die "no guest kernel: run dbgguest.sh kernel SRC first"
   [ -w /dev/kvm ] || xfs_die "no access to /dev/kvm"
-  if [ "$mode" != check ]; then for t in fsstress fsx; do [ -x "$D/bin/$t" ] || xfs_die "no $t: run ageimg.sh tools first"; done; fi
+  if [ "$mode" != check ]; then for b in fsstress fsx; do [ -x "$D/bin/$b" ] || xfs_die "no $b: run ageimg.sh tools first"; done; fi
   initrd >/dev/null
   : > "$log"
   qemu-system-x86_64 -enable-kvm -cpu host -m "${GUEST_MEM:-2G}" -smp "${GUEST_CPUS:-4}" -nographic -no-reboot -nodefaults \
