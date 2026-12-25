@@ -97,3 +97,9 @@ gvfs
 libfprint-validity
 fprintd
 fprintd-pam
+
+# Network services of the farm machines, in every image and off: /etc/service/{dnsmasq,chronyd,tailscaled} have a `down` file
+# (docs/userland/programs.md, "Service supervision").
+chrony
+dnsmasq
+tailscale

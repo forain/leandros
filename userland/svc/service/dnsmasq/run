@@ -1,5 +1,5 @@
 #!/bin/sh
-# DHCP/DNS for the LAN. The program is not in the image: `apk add dnsmasq`.
+# DHCP/DNS for the LAN. In every image (ports/alpine/world), off.
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

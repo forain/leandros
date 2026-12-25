@@ -127,7 +127,7 @@ Options:
                              nichop   host:udppeertest.py --nichop alone (answers of a published port leave by the NIC they came in on)
                              udppeer  host:udppeertest.py alone (udptest peer vs a raw-frame host peer on a 2nd NIC)
                              v6inject host:v6injecttest.py alone (host-injected RA MTU option + DAD claims on a 2nd NIC)
-                             svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
+                             svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited; dnsmasq, chronyd and tailscaled are off after a boot and start and stop through sv
                              sysbus   system D-Bus (dbus-daemon under runit): dbus-send round-trips, activation as a non-root user, policy denials
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
@@ -360,6 +360,33 @@ SVC_CHECK = (
     "t flap_started 'test -s $D/svctest-flap/starts'; sleep 10; n=$(wc -l < $D/svctest-flap/starts 2>/dev/null); echo \"svc: crash loop: $n starts in ~10 s\"; "
     "t flap_restarted 'test ${n:-0} -ge 3'; t flap_rate_limited 'test ${n:-0} -le 14'; "
     "sv force-exit $D/svctest-flap >/dev/null 2>&1; rm -rf $D/svctest-flap $D/svctest-flap/starts; "
+    "test $__f = 0"
+)
+# dnsmasq, chrony and tailscale are in every image and off: after a boot no process, no port, nothing written, resolv.conf not
+# theirs. Then each starts and stops through sv, with a configuration that reaches nobody: chronyd without a time source (the
+# clock stays), dnsmasq on 127.0.0.1:5354, tailscaled without a login. Run it before anything else has started them.
+_NETSVC = (("chronyd", "chronyc -n tracking"),
+           ("dnsmasq", "grep -q ' 0100007F:14EA ' /proc/net/udp"),
+           ("tailscaled", "tailscale status --json | grep -q NeedsLogin"))
+NETSVC_CHECK = (
+    "__f=0; D=/etc/service; t() { eval \"$2\" >/dev/null 2>&1 && echo \"netsvc: $1: PASS\" || { echo \"netsvc: $1: FAIL\"; __f=1; }; }; "
+    "w() { __i=0; while [ $__i -lt 30 ]; do eval \"$1\" >/dev/null 2>&1 && return 0; sleep 1; __i=$((__i+1)); done; return 1; }; "
+    "on() { grep -qx $1 /proc/[0-9]*/comm; }; "
+    "t runsvdir \"w 'sv status $D/sshd | grep -q ^run:'\"; "
+    + "".join(f"t {s}_installed 'test -x /usr/sbin/{s}'; t {s}_down_file 'test -f $D/{s}/down'; "
+              f"t {s}_off 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, _ in _NETSVC) +
+    # 53, 67, 123 and 41641 in hex, as a local port
+    "t no_port '! grep -hE \"^ *[0-9]+: [0-9A-F]+:(0035|0043|007B|A0E9) \" /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6'; "
+    "t nothing_written 'test -z \"$(ls -A /var/lib/chrony /var/lib/tailscale | grep -v :)\" && ! test -e /run/tailscale && ! test -e /run/chrony'; "
+    "t resolv_not_theirs '! grep -qiE \"tailscale|resolvconf|dnsmasq|chrony\" /etc/resolv.conf'; "
+    "cp /etc/resolv.conf /tmp/netsvc.resolv; cp -p /etc/chrony/chrony.conf /tmp/netsvc.chrony; "
+    "printf 'port 0\\ncmdport 0\\ndriftfile /var/lib/chrony/chrony.drift\\n' > /etc/chrony/chrony.conf; "
+    "printf 'port=5354\\nlisten-address=127.0.0.1\\nbind-interfaces\\nno-resolv\\n' > /etc/dnsmasq.d/svctest.conf; "
+    + "".join(f"sv up $D/{s}; t {s}_starts \"w 'on {s}'\"; t {s}_answers {_shlex.quote('w ' + _shlex.quote(c))}; "
+              f"sv -w 30 down $D/{s}; t {s}_stops 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, c in _NETSVC) +
+    "t resolv_unchanged 'cmp /etc/resolv.conf /tmp/netsvc.resolv'; "
+    "cat /tmp/netsvc.chrony > /etc/chrony/chrony.conf; rm -rf /etc/dnsmasq.d/svctest.conf /tmp/netsvc.resolv /tmp/netsvc.chrony "
+    "/var/lib/tailscale/* /var/lib/chrony/* /run/tailscale /run/chrony; "
     "test $__f = 0"
 )
 
@@ -749,7 +776,7 @@ NIGHT_FIRST = [
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
-                FFREQ_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
+                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -815,7 +842,7 @@ SUITES = {
     "pinsserved": ["host:pinsservedtest.py"],
     "memfsalone": ["host:suitetest.py memfsall"],  # by itself it has only commands of regress, and looks covered
     "ffreq": [FFREQ_CHECK],
-    "svc": [SVC_CHECK],
+    "svc": [NETSVC_CHECK, SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],

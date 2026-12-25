@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tailscale, userspace networking first. The program is not in the image: `apk add tailscale`.
+# Tailscale, userspace networking first. In every image (ports/alpine/world), off.
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -8,4 +8,5 @@ if [ ! -x /usr/sbin/tailscaled ]; then
     sv once .
     exit 0
 fi
-exec /usr/sbin/tailscaled --tun=userspace-networking
+# Like Alpine's service: no logs to Tailscale Inc. A tailnet that requires logging needs the option removed.
+exec /usr/sbin/tailscaled --tun=userspace-networking --no-logs-no-support

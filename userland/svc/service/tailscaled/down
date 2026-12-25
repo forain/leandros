@@ -1,1 +1,1 @@
-# Tailscale, userspace networking first (lane netsvc)
+# Tailscale, userspace networking first: off in every image; remove this file to have it started at boot

@@ -223,7 +223,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). The help text 
 | `wakelat`, `starve`, `schedstress3`, `ksync` | wakeup latency limits, starvation diagnostics, scheduler stress, the kernel locking self-tests (including the spinning `IoMutex` contention case) |
 | `memtest5`, `memtest25`, `timertest5` | repeat suites for flaky-by-race cases |
 | `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmx86opt` (its options that are off by default, on), `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
-| `svc` | runit supervision of `/etc/service` (sshd under runit) |
+| `svc` | runit supervision of `/etc/service` (sshd under runit); dnsmasq, chronyd and tailscaled are off after a boot, and start and stop through `sv` |
 | `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress` |
 | `alonenight` | what is slow (crash, recovery, unmount, roaming, containers, kernels of their own), `regress2`, and what is fast but has not passed on both architectures yet. Several hours of machine time in all. Not in `regress`; the farm has to start it by itself once a night on `main` |
 | `kvm*`, `nfs`, `usbfs` | need a kernel with other settings: `--kconfig kvm`, `nfs`, `usbfsmod` (`fleet run --kcfg <name>`). On the standard kernel they can only fail |

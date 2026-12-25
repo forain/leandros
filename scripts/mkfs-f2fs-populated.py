@@ -691,6 +691,10 @@ def main():
         b"messagebus:x:106:106:messagebus:/dev/null:/sbin/nologin\n"
         # geoclue's pre-install (adduser -S -H -h /var/lib/geoclue) is not run at mkfs either
         b"geoclue:x:107:107:geoclue:/var/lib/geoclue:/sbin/nologin\n"
+        # Accounts of the network services that are off (chrony-common, dnsmasq, tailscale pre-install)
+        b"chrony:x:113:113:chrony:/dev/null:/sbin/nologin\n"
+        b"dnsmasq:x:114:114:dnsmasq:/dev/null:/sbin/nologin\n"
+        b"tailscale:x:115:115:tailscale:/var/lib/tailscale:/sbin/nologin\n"
     )
     etc_files.append(("passwd", passwd_bytes, 0o100644))
     # Subordinate id ranges for containers, read by newuidmap/newgidmap
@@ -746,6 +750,9 @@ def main():
         b"nogroup:x:65533:\n"
         b"messagebus:x:106:\n"
         b"geoclue:x:107:\n"
+        b"chrony:x:113:\n"
+        b"dnsmasq:x:114:\n"
+        b"tailscale:x:115:\n"
     ), 0o100644))
 
     # /etc/shadow — /bin/login's only source of password hashes. Salts are
@@ -763,6 +770,9 @@ def main():
         "nobody:!:20000:0:99999:7:::\n"
         "messagebus:!:20000:0:99999:7:::\n"
         "geoclue:!:20000:0:99999:7:::\n"
+        "chrony:!:20000:0:99999:7:::\n"
+        "dnsmasq:!:20000:0:99999:7:::\n"
+        "tailscale:!:20000:0:99999:7:::\n"
     )
     etc_files.append(("shadow", shadow_lines.encode('ascii'), 0o100600))
 
@@ -3266,6 +3276,10 @@ def main():
         _i = _path_to_ino.get(_p)
         if _i is not None and _i not in dir_owner and (_m & 0o7777) != 0o755:
             dir_owner[_i] = (0o040000 | (_m & 0o7777), 0, 0)
+    # The state directories belong to the service accounts, as `apk add` would leave them (the package names the owner).
+    for _p, _id in (("/var/lib/chrony", 113), ("/var/lib/tailscale", 115)):
+        if _p in _ap_dirmode:
+            dir_owner[_path_to_ino[_p]] = (0o040000 | (_ap_dirmode[_p] & 0o7777), _id, _id)
     # /etc/leandros/network: root:netdev 0770, slots root:netdev 0660.
     GID_NETDEV = 108
     dir_owner[_path_to_ino["/etc/leandros/network"]] = (0o040770, 0, GID_NETDEV)
