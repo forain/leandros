@@ -7,12 +7,15 @@
  * a disk that stalls keeps the holder from starting for longer than any fixed sleep.
  * fsmodhold free <device>: until no file system is mounted on the device any more, 120 s at most: after the last holder of a lazily
  * detached volume the unmount still writes, for as long as the disk needs. Asked with an O_EXCL open, which is EBUSY until then.
+ * fsmodhold fsopt <type> <dir> <key[=value]>...: mount through fsopen, fsconfig, fsmount and move_mount; prints "FSOPT ok", or the step
+ * that failed ("FSOPT <key>: <error>").
  * Used by fsmodtest (lane xfsmod): a file system module must survive an unmount under live holders. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -25,9 +28,29 @@ static volatile sig_atomic_t got;
 static void on_usr1(int s) { (void)s; got = 1; }
 static void on_bus(int s) { (void)s; static const char m[] = "SIGBUS\n"; write(1, m, sizeof m - 1); _exit(0); }
 
+/* The numbers are the same on every architecture. */
+enum { NR_move_mount = 429, NR_fsopen = 430, NR_fsconfig = 431, NR_fsmount = 432 };
+static void opt_fail(const char *what) { printf("FSOPT %s: %s\n", what, strerror(errno)); exit(1); }
+static int fsopt(int argc, char **argv)
+{
+	int fc = syscall(NR_fsopen, argv[2], 1), m;
+	if (fc < 0) opt_fail("fsopen");
+	for (int i = 4; i < argc; i++) {
+		char *v = strchr(argv[i], '=');
+		if (v) *v++ = 0;
+		if (syscall(NR_fsconfig, fc, v ? 1 : 0, argv[i], v, 0)) opt_fail(argv[i]);
+	}
+	if (syscall(NR_fsconfig, fc, 6, NULL, NULL, 0)) opt_fail("create");
+	if ((m = syscall(NR_fsmount, fc, 1, 0)) < 0) opt_fail("fsmount");
+	if (syscall(NR_move_mount, m, "", AT_FDCWD, argv[3], 4)) opt_fail("move_mount");
+	printf("FSOPT ok\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap|fdclose|umountl|wait|free <file|dir|device>\n"); return 2; }
+	if (argc > 3 && !strcmp(argv[1], "fsopt")) return fsopt(argc, argv);
+	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap|fdclose|umountl|wait|free <file|dir|device>, or fsopt <type> <dir> <key[=value]>...\n"); return 2; }
 	if (!strcmp(argv[1], "umountl")) { if (umount2(argv[2], MNT_DETACH)) { perror("umount2"); return 1; } return 0; }
 	if (!strcmp(argv[1], "wait")) {
 		struct stat st;
