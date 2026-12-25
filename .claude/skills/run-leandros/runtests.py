@@ -664,6 +664,7 @@ NIGHT_SLOW = [
                 "host:kexecstealtest.py",
                 "host:netroamtest.py",
                 "host:nvmeqtest.py queued serial polled nodbbuf timeout",
+                "host:nvmeqtest.py fewkick",
                 "host:nvmeqtest.py irqaff",  # by itself: a skip of its own where the guest has no MSI-X
                 "host:pagecache-crashtest.py",
                 "host:suitetest.py f2fslxcp",
