@@ -3916,7 +3916,10 @@ fn icmp_recv_locked(s: &mut NetStack, h: SocketHandle, cap: usize, peek: bool, r
         // IPv4 header smoltcp's ICMP socket consumed. smoltcp keeps no
         // TTL/TOS/id per datagram, so they read 64/0/0.
         let (d, _, from) = icmp_recv_locked(s, h, usize::MAX, peek, false)?;
-        let dst = s.interface.ipv4_addr().map(|a| a.0).unwrap_or([0; 4]);
+        let dst = match s.socket_set.get_mut::<icmp::Socket>(h).local() {
+            Some(IpAddress::Ipv4(a)) => a.0,
+            _ => s.interface.ipv4_addr().map(|a| a.0).unwrap_or([0; 4]),
+        };
         #[allow(unreachable_patterns)]
         let src = match from { IpAddress::Ipv4(a) => a.0, _ => [0; 4] };
         let total = (20 + d.len()).min(0xffff) as u16;
@@ -5835,6 +5838,10 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let sdom = sock_entry(pid, fd).map_or(AF_INET, |e| e.domain as usize);
             if !is_inet(sdom as u8) { return err_reply(-22); }
             let parsed = match any.map_or_else(|| sa::parse_for(sdom, addr_ptr, addrlen), Ok) { Ok(a) => a, Err(e) => return err_reply(e) };
+            // A ping or raw socket has no port: its "port" is an identifier, free for everyone.
+            if let Some(me) = sock_entry(pid, fd).filter(|e| matches!(e.state, SockState::IcmpUnbound | SockState::IcmpBound { .. })) {
+                return icmpconn::bind(pid, fd, &me, parsed, addrlen);
+            }
             bind_inet(pid, fd, slot, sdom, parsed)
         }
         _ => {
@@ -5974,10 +5981,6 @@ fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr
         SockState::InetConnected { socket_handle, sid, .. }
             if me.sock_type == SOCK_DGRAM as u8 && me.bound_port == 0
                 && !udpany::is_server(me.ofd) => released = Some((sid, socket_handle)),
-        // A ping socket: Linux records a source address; this server
-        // picks the stack at the first send, so nothing is kept. It
-        // used to turn the socket into a UDP one.
-        SockState::IcmpUnbound | SockState::IcmpBound { .. } => return ok_reply(),
         // Already bound (Linux inet_bind: EINVAL), or not AF_INET.
         // Going on replaced the state of a bound UDP socket and
         // leaked its smoltcp socket, port included.
@@ -7679,7 +7682,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // own ICMP header (bytes 4..6), rather than picking one ourselves and
             // having no way to tell the caller — see plan for why.
             // sendmsg hands the gathered datagram in as `kdata`.
-            let data = match kdata {
+            let mut data = match kdata {
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
@@ -7689,6 +7692,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 }
             };
             if !icmp_sendable(sock_domain, sock_is_raw, &data) { return err_reply(-22); }
+            // The identifier of a bind, else what the first message carries.
+            let bound = icmpconn::bound(ofd);
+            if let (false, Some(b)) = (sock_is_raw, bound) { data[4..6].copy_from_slice(&b.ident.to_be_bytes()); }
             let ident = u16::from_be_bytes([data[4], data[5]]);
             drop(tbls);
 
@@ -7708,7 +7714,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             if ttl != 0 { socket.set_hop_limit(Some(ttl)); }
             let raw6 = sock_is_raw;
             if socket.bind(if raw6 { icmp::Endpoint::Raw } else { icmp::Endpoint::Ident(ident) }).is_err() { return err_reply(-22); }
-            if raw6 { icmpconn::apply(ofd, &mut socket); }
+            icmpconn::apply(ofd, &mut socket);
             if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
             let socket_handle = s.socket_set.add(socket);
             let result = s.socket_set.get_mut::<icmp::Socket>(socket_handle).send_slice(&data, dest_ip);
@@ -7717,11 +7723,12 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
 
             // Install the socket unless another send on this socket — a
             // sibling thread or another holder of it — got there first, or it
-            // was closed meanwhile; then this one goes (its datagram is out).
+            // was closed or bound meanwhile; then this one goes (its datagram is out).
             let mut tbls2 = SOCK_TABLES.lock();
             let installed = match find_tbl(pid, &mut *tbls2) {
                 Some(tbl2) if slot < tbl2.socks.len() && tbl2.socks[slot].in_use
-                    && matches!(tbl2.socks[slot].state, SockState::IcmpUnbound) =>
+                    && matches!(tbl2.socks[slot].state, SockState::IcmpUnbound)
+                    && icmpconn::bound(tbl2.socks[slot].ofd) == bound =>
                 {
                     tbl2.socks[slot].state = SockState::IcmpBound { socket_handle, sid };
                     true
@@ -7789,8 +7796,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                         let mut made = None;
                         if let Some(s2) = st2.as_mut() {
                             if let Some(mut ns2) = new_icmp_socket(16, 16384) {
+                                let ok = ns2.bind(icmp::Endpoint::Raw).is_ok();
                                 icmpconn::apply(ofd, &mut ns2);
-                                if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = s2.try_add_raw(ns2); }
+                                if ok { made = s2.try_add_raw(ns2); }
                             }
                         }
                         drop(st2);

@@ -332,3 +332,99 @@ pub fn connected() {
     verdict("icmp_connect_dgram", one(SOCK_DGRAM));
     if euid() == 0 { verdict("icmp_connect_raw", one(SOCK_RAW)); } else { skip("icmp_connect_raw", "(not root)"); }
 }
+
+/// bind() on ping and raw sockets, as measured on Linux 7.3: requests leave from the address, answers come back to it, and a
+/// ping socket's messages carry the identifier it was bound to.
+pub fn bound() {
+    fn want(what: &str, got: libc::c_int, e: i32) -> Result<(), String> {
+        let is = if got == 0 { 0 } else { errno() };
+        if is == e { Ok(()) } else { Err(format!("{what}: {}, want {}", strerror(is), strerror(e))) }
+    }
+    fn is(s: &Sock, what: &str, ip: &str, port: u16) -> Result<(), String> {
+        let l = s.local().map(|l| (ip_str(&l), u16::from_be(l.sin_port)));
+        if l == Some((ip.into(), port)) { Ok(()) } else { Err(format!("getsockname {what}: {l:?}, want {ip}:{port}")) }
+    }
+    fn echo(ty: u8, seq: u16) -> [u8; 16] {
+        let mut p = [0x5au8; 16];
+        p[..8].copy_from_slice(&[ty, 0, 0, 0, 0x44, 0x55, 0, seq as u8]);
+        let c = csum(&p);
+        p[2..4].copy_from_slice(&c.to_be_bytes());
+        p
+    }
+    fn v4(ty: i32) -> Result<(), String> {
+        let new = || Sock::new(AF_INET, ty, IPPROTO_ICMP).map_err(|e| format!("socket: {}", strerror(e)));
+        let raw = ty == SOCK_RAW;
+        let to = sin4("127.0.0.1", 0);
+        let s = new()?;
+        want("an address of nobody", s.bind(&sin4("203.0.113.9", 0)), libc::EADDRNOTAVAIL)?;
+        want("a multicast address", s.bind(&sin4("224.0.0.1", 0)), if raw { 0 } else { libc::EADDRNOTAVAIL })?;
+        want("127.0.0.5", s.bind(&sin4("127.0.0.5", 77)), 0)?;
+        want("a second bind", s.bind(&sin4("127.0.0.5", 77)), if raw { 0 } else { libc::EINVAL })?;
+        let id = if raw { IPPROTO_ICMP as u16 } else { 77 };
+        is(&s, "after bind", "127.0.0.5", id)?;
+        if s.sendto(&echo(8, 1), &to) != 16 { return Err(format!("send: {}", last())); }
+        let mut b = [0u8; 64];
+        let head = if raw { 20 } else { 0 };
+        loop {
+            if s.poll(POLLIN, 3000).0 != 1 { return Err("no answer to the bound address".into()); }
+            let n = s.recv(&mut b, MSG_DONTWAIT);
+            if n == 16 + head as isize && b[head] == 0 { break; }
+        }
+        if raw && b[16..20] != [127, 0, 0, 5] { return Err(format!("the answer went to {:?}", &b[16..20])); }
+        let carried = be(b[head + 4], b[head + 5]);
+        if carried != if raw { 0x4455 } else { 77 } { return Err(format!("the answer has the identifier {carried}")); }
+        if raw {
+            // Answers to another address of this host are not for it.
+            let other = new()?;
+            if other.sendto(&echo(8, 2), &to) != 16 || wait_reply(&other, 2, 3000).is_none() { return Err(format!("no answer without a bind: {}", last())); }
+            if wait_reply(&s, 2, 200).is_some() { return Err("heard an answer to another address".into()); }
+        }
+        want("connect", s.connect(&sin4("127.0.0.1", 7)), 0)?;
+        is(&s, "after connect", "127.0.0.5", id)?;
+        want("a bind after connect", s.bind(&sin4("127.0.0.5", 77)), libc::EINVAL)?;
+        if !raw {
+            let any = new()?;
+            want("0.0.0.0", any.bind(&sin4("0.0.0.0", 0)), 0)?;
+            let own = any.local_port();
+            if own == 0 { return Err("no identifier of its own".into()); }
+            is(&any, "after 0.0.0.0", "0.0.0.0", own)?;
+            if any.sendto(&echo(8, 3), &to) != 16 || wait_reply(&any, 3, 3000).is_none() { return Err(format!("no answer after a bind to 0.0.0.0: {}", last())); }
+        }
+        Ok(())
+    }
+    fn v6(ty: i32) -> Result<(), String> {
+        let s = Sock::new(libc::AF_INET6, ty, libc::IPPROTO_ICMPV6).map_err(|e| format!("IPv6 socket: {}", strerror(e)))?;
+        let bind = |ip: &str| {
+            let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            a.sin6_family = libc::AF_INET6 as _;
+            a.sin6_port = 88u16.to_be();
+            a.sin6_addr.s6_addr = ip.parse::<std::net::Ipv6Addr>().unwrap().octets();
+            unsafe { libc::bind(s.fd(), (&a as *const libc::sockaddr_in6).cast(), 28) }
+        };
+        let raw = ty == SOCK_RAW;
+        want("2001:db8::9", bind("2001:db8::9"), libc::EADDRNOTAVAIL)?;
+        want("fe80::1 without a scope", bind("fe80::1"), libc::EINVAL)?;
+        want("a mapped address", bind("::ffff:127.0.0.1"), if raw { libc::EADDRNOTAVAIL } else { libc::EINVAL })?;
+        want("::1", bind("::1"), 0)?;
+        want("a second ::1", bind("::1"), if raw { 0 } else { libc::EINVAL })?;
+        let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut n = 28;
+        let r = unsafe { libc::getsockname(s.fd(), (&mut a as *mut libc::sockaddr_in6).cast(), &mut n) };
+        let (ip, port) = (std::net::Ipv6Addr::from(a.sin6_addr.s6_addr), u16::from_be(a.sin6_port));
+        if r != 0 || !ip.is_loopback() || port != if raw { 58 } else { 88 } { return Err(format!("getsockname with IPv6: {ip} {port}")); }
+        a.sin6_port = 0;
+        let p = echo(128, 4);
+        if unsafe { libc::sendto(s.fd(), p.as_ptr().cast(), 16, 0, (&a as *const libc::sockaddr_in6).cast(), 28) } != 16 { return Err(format!("send to ::1: {}", last())); }
+        let mut b = [0u8; 64];
+        loop {
+            if s.poll(POLLIN, 3000).0 != 1 { return Err("no answer to ::1".into()); }
+            if s.recv(&mut b, MSG_DONTWAIT) == 16 && b[0] == 129 { return Ok(()); }
+        }
+    }
+    let one = |ty| v4(ty).and_then(|()| v6(ty).map_err(|e| format!("IPv6: {e}")));
+    match Sock::new(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) {
+        Err(libc::EACCES) => skip("icmp_bind_dgram", "(ping_group_range)"),
+        _ => verdict("icmp_bind_dgram", one(SOCK_DGRAM)),
+    }
+    if euid() == 0 { verdict("icmp_bind_raw", one(SOCK_RAW)); } else { skip("icmp_bind_raw", "(not root)"); }
+}

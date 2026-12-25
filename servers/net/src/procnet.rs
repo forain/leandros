@@ -591,7 +591,8 @@ impl super::nldiag::Sockets for SocketsOf {
 /// (TCP_CLOSE), or 1 with the peer after a connect.
 fn raw_row(s: &Snap, v6: bool) -> Option<InetRow> {
     if s.sock_type != SOCK_RAW as u8 || !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { return None; }
-    let (src, remote, st) = icmpconn::of(s.ofd).map_or(([0; 16], ([0; 16], 0), 7), |p| (a16(p.src), (a16(p.ip), p.port), 1));
+    let src = icmpconn::src(s.ofd).map_or([0; 16], a16);
+    let (remote, st) = icmpconn::of(s.ofd).map_or((([0; 16], 0), 7), |p| ((a16(p.ip), p.port), 1));
     Some(InetRow { local: (src, if v6 { 58 } else { 1 }), remote, st, txq: 0, rxq: 0, uid: uid_of(s.pid), inode: s.ofd })
 }
 
