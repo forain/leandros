@@ -191,7 +191,7 @@ struct Node {
     /// memfd seals (F_SEAL_*); only an anonymous-file instance accepts them.
     seals: u32,
     /// memfd label (`/memfd:<name> (deleted)` for `/proc/self/exe`).
-    mname: Vec<u8>,
+    mname: fscore::fast::MemfdName,
     /// Made by the kernel (devtmpfs): `k_remove` deletes only such an inode (Linux `dev_mynode`).
     kmade: bool,
 }
@@ -234,7 +234,7 @@ impl St {
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: FIRST_SEQ, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: Vec::new(), kmade: false });
+                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
@@ -675,7 +675,7 @@ impl MemFs {
             let s = self.st.lock_keyed(&ST);
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
             // Under the inode's lock, as no seal lands while it is held.
-            if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 { return Err(EPERM); }
+            if fscore::fast::seals_deny_fallocate(n.seals, true, 0, 0) { return Err(EPERM); }
             let size = n.attr.size;
             let end = end.min(size);
             let head = if off % PG != 0 && off < end && n.ext.contains(off / PG) {
@@ -1075,8 +1075,7 @@ impl FileOps for MemFs {
         let _io = io.write();
         {
             let mut s = self.st.lock_keyed(&ST);
-            // As on Linux: also with KEEP_SIZE.
-            if s.nodes.get(&ino.0).is_some_and(|n| n.seals & SEAL_GROW != 0 && end > n.attr.size) { return Err(EPERM); }
+            if s.nodes.get(&ino.0).is_some_and(|n| fscore::fast::seals_deny_fallocate(n.seals, false, end, n.attr.size)) { return Err(EPERM); }
             s.charge_all(ino.0, off / PG, (end - 1) / PG)?;
             let n = s.nodes.get_mut(&ino.0).unwrap();
             let t = now();
@@ -1453,26 +1452,23 @@ impl fscore::fast::FastFs for MemFast {
         let r = g.nodes.get(&ino).map_or(false, |n| n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0);
         r
     }
-    fn memfd_name(&self, port: u32, file_id: u64) -> Option<([u8; 32], usize)> {
+    fn memfd_name(&self, port: u32, file_id: u64) -> Option<fscore::fast::MemfdName> {
         let m = mnt_by_port(port)?;
         if !m.fs.anon.load(Ordering::Relaxed) { return None; }
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return None };
         let s = m.fs.st.lock_keyed(&ST);
-        let n = s.nodes.get(&ino)?;
-        let mut b = [0u8; 32];
-        let l = n.mname.len().min(32);
-        b[..l].copy_from_slice(&n.mname[..l]);
-        Some((b, l))
+        let name = s.nodes.get(&ino)?.mname.clone();
+        Some(name)
     }
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
     }
-    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: fscore::fast::MemfdName, seals: u32) {
         let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
         let mut g = m.fs.st.lock_keyed(&ST);
         if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
-            n.mname = name[..name.len().min(32)].to_vec();
+            n.mname = name;
             n.seals = seals;
         }
     }

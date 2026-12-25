@@ -417,8 +417,7 @@ struct TmpVmo {
     /// Seals are only permitted on memfd inodes; also gates `F_GET_SEALS`.
     is_memfd: bool,
     /// memfd_create's name (debug label; /proc/self/exe of a memfd exec).
-    mname: [u8; 32],
-    mnlen: u8,
+    mname: fscore::fast::MemfdName,
     /// A **borrowed** VMO aliases physical frames it does not own — currently a
     /// PRIME/dmabuf export whose pages ARE a DRM dumb buffer's contiguous buddy
     /// block. Teardown (`vmo_free_slot`) must NOT free these frames: the DRM
@@ -599,7 +598,7 @@ static TMP_ZERO_PAGE: [u8; 4096] = [0u8; 4096];
 impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
-        TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
+        TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: None,
                  borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, grave: None }
     }
 
@@ -1254,7 +1253,7 @@ fn exec_sealed(idx: usize, old: u32, new: u32) -> bool {
 ///
 /// `made`: the last component of the name it was created under, `seals`: the seals it starts with. Another thread can
 /// put another file at the number `fd` before this call: that one is left as it is.
-pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
+pub fn mark_memfd(pid: u32, fd: usize, name: fscore::fast::MemfdName, made: &[u8], seals: u32) {
     let file = fd_ref(pid, fd); // the marks are for ever: never on another file
     let idx = match file.kind() {
         Some(VnodeKind::MountedFile { port, file_id }) => return fscore::fast::set_memfd_name(port, file_id as u64, name, seals),
@@ -1266,14 +1265,13 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
     if tmp[idx].len != 0 || tmp[idx].path().rsplit(|&c| c == b'/').next() != Some(made) { return; }
     tmp[idx].on = TmpMnt::Off; // the name it was made under is not where it is
     let mut vmos = TMP_VMOS.lock();
-    let n = name.len().min(32);
     match vmos[idx].as_mut() {
-        Some(vmo) => { vmo.is_memfd = true; vmo.seals |= seals; vmo.mname[..n].copy_from_slice(&name[..n]); vmo.mnlen = n as u8; }
+        Some(vmo) => { vmo.is_memfd = true; vmo.seals |= seals; vmo.mname = name; }
         None => {
             let mut v = TmpVmo::new_owned(true);
             v.len = tmp[idx].len;
             v.seals = seals;
-            v.mname[..n].copy_from_slice(&name[..n]); v.mnlen = n as u8;
+            v.mname = name;
             vmos[idx] = Some(v);
         }
     }
@@ -1288,16 +1286,15 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
 // (re-exec, exit), lazily, by `exe_pin_gc`.
 
 /// A pending pin: holds the slot alive until committed or dropped.
-pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: [u8; 32], nlen: usize, live: bool }
+pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: fscore::fast::MemfdName, live: bool }
 
 impl ExeRef {
     /// What names the pin for [`exe_unpin`]: (mount port or `u32::MAX`, open-file slot or tmpfs slot).
     pub fn raw(&self) -> (u32, u64) { self.served.unwrap_or((u32::MAX, self.idx as u64)) }
     /// The exe path string, "/memfd:<name> (deleted)".
     pub fn path(&self) -> alloc::vec::Vec<u8> {
-        let mut v = alloc::vec::Vec::from(&b"/memfd:"[..]);
-        v.extend_from_slice(&self.name[..self.nlen]);
-        v.extend_from_slice(b" (deleted)");
+        let mut v = alloc::vec![0u8; 17 + self.name.as_deref().map_or(0, |n| n.len())];
+        fscore::fast::memfd_path(&self.name, &mut v);
         v
     }
 }
@@ -1343,20 +1340,18 @@ pub fn fd_is_memfd(pid: u32, fd: usize) -> bool {
 pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
     // An anonymous file of the memfs instance: the pin is a second open-file slot of the same inode.
     if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
-        let (name, nlen) = fscore::fast::memfd_name(port, file_id as u64)?;
+        let name = fscore::fast::memfd_name(port, file_id as u64)?;
         let fid = fscore::fast::dup_open(port, file_id as u64, 0, pid)?;
-        return Some(ExeRef { idx: 0, served: Some((port, fid)), name, nlen, live: true });
+        return Some(ExeRef { idx: 0, served: Some((port, fid)), name, live: true });
     }
     let idx = tmpfile_owner_of(pid, fd)?;
     let tmp = TMP_FILES.lock();
     let vmos = TMP_VMOS.lock();
     let vmo = vmos[idx].as_ref()?;
     if !vmo.is_memfd || !tmp[idx].in_use() { return None; }
-    let mut name = [0u8; 32];
-    name[..vmo.mnlen as usize].copy_from_slice(&vmo.mname[..vmo.mnlen as usize]);
-    let nlen = vmo.mnlen as usize;
+    let name = vmo.mname.clone();
     TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
-    Some(ExeRef { idx, served: None, name, nlen, live: true })
+    Some(ExeRef { idx, served: None, name, live: true })
 }
 
 /// Record `r` as `tgid`'s exe memfd, releasing what it pinned before.
@@ -1376,8 +1371,8 @@ pub fn exe_pin_commit(tgid: u32, r: ExeRef) {
 /// TMP_FDREFS count, dropped by `exe_pin_gc` once it execs something else).
 pub fn exe_pin_inherit(parent: u32, child: u32) {
     let mut t = EXE_PINS.lock();
-    let (idx, served, name, nlen) = match t.iter().find_map(|e| match e {
-        Some((g, r)) if *g == parent => Some((r.idx, r.served, r.name, r.nlen)), _ => None }) {
+    let (idx, served, name) = match t.iter().find_map(|e| match e {
+        Some((g, r)) if *g == parent => Some((r.idx, r.served, r.name.clone())), _ => None }) {
         Some(x) => x,
         None => return,
     };
@@ -1386,7 +1381,7 @@ pub fn exe_pin_inherit(parent: u32, child: u32) {
         Some((port, fid)) => match fscore::fast::dup_open(port, fid, 0, parent) { Some(n) => Some((port, n)), None => return },
         None => { TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); None }
     };
-    t[slot] = Some((child, ExeRef { idx, served, name, nlen, live: true }));
+    t[slot] = Some((child, ExeRef { idx, served, name, live: true }));
 }
 
 /// Release pins whose tgid no longer runs a memfd image (`keep` is spared).
@@ -1456,7 +1451,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
         (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode, tmp[idx].len) = (cred.euid, cred.egid, 0o600, len);
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
-            pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
+            pages, len, seals: 0, is_memfd: true, mname: None,
             borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, grave: None,
         });
         // The descriptor's reference, before anybody can take the slot for one to collect.
@@ -1870,25 +1865,25 @@ pub fn vmo_may_map_to(id: u64, end: usize) -> bool {
 }
 
 /// `/proc/<pid>/maps` name of the VMO `id` into `out` (its tmpfs path; a
-/// memfd as Linux shows one, `/memfd:<name> (deleted)`). 0 if it is gone.
+/// memfd as Linux shows one, `/memfd:<name> (deleted)`, also with its last
+/// descriptor gone). 0 if there is none.
 pub fn vmo_name(id: u64, out: &mut [u8]) -> usize {
     let idx = vmo_id_slot(id);
     if id == 0 { return 0; }
-    let tmp = TMP_FILES.lock();
-    let vmos = TMP_VMOS.lock();
-    let memfd = match vmos.get(idx).and_then(|v| v.as_ref()) { Some(v) if v.id == id => v.is_memfd, _ => return 0 };
-    let path = tmp[idx].path();
-    let (name, suffix): (&[u8], &[u8]) = match path.strip_prefix(b"/tmp/memfd:") {
-        Some(rest) if memfd => (rest, b" (deleted)"),
-        _ => (path, b""),
-    };
-    let mut n = 0;
-    let prefix: &[u8] = if memfd && path.starts_with(b"/tmp/memfd:") { b"/memfd:" } else { b"" };
-    for &b in prefix.iter().chain(name.iter()).chain(suffix.iter()) {
-        if n == out.len() { break; }
-        out[n] = b; n += 1;
+    {
+        let tmp = TMP_FILES.lock();
+        let vmos = TMP_VMOS.lock();
+        if let Some(v) = vmos.get(idx).and_then(|v| v.as_ref()).filter(|v| v.id == id) {
+            if v.mname.is_some() { return fscore::fast::memfd_path(&v.mname, out); }
+            // A file of tmpfs, or a dma-buf.
+            let path = tmp[idx].path();
+            let n = path.len().min(out.len());
+            out[..n].copy_from_slice(&path[..n]);
+            return n;
+        }
     }
-    n
+    let name = TMP_ZOMBIES.lock().find(id).and_then(|v| v.mname.clone());
+    if name.is_some() { fscore::fast::memfd_path(&name, out) } else { 0 }
 }
 
 /// Identity and size of the tmpfs object behind `fd` if it has ever been
@@ -20016,7 +20011,7 @@ pub(crate) fn backing_punch(kind: VnodeKind, off: u64, len: u64) -> i64 {
             // No pages at all: nothing to free.
             let Some(vmo) = vmos[idx].as_mut() else { return 0 };
             if vmo.borrowed { return -95; }
-            if vmo.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return -1; } // EPERM
+            if fscore::fast::seals_deny_fallocate(vmo.seals, true, 0, 0) { return -1; } // EPERM
             let (first, last) = vmo_punch(vmo, off, end);
             let id = vmo.id;
             drop(vmos);
@@ -20043,7 +20038,7 @@ pub fn vmo_punch_hole(id: u64, off: usize, end: usize) -> i64 {
     if id == 0 { return -22; }
     fn punch(v: &mut TmpVmo, off: usize, end: usize) -> Result<(usize, usize), i64> {
         if v.borrowed { return Err(-95); }
-        if v.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(-1); } // EPERM
+        if fscore::fast::seals_deny_fallocate(v.seals, true, 0, 0) { return Err(-1); } // EPERM
         Ok(vmo_punch(v, off, end))
     }
     let idx = vmo_id_slot(id);
@@ -20110,9 +20105,13 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             if tmp[idx].is_dir { return err_reply(-21); } // EISDIR
             if tmp[idx].snap() != Snap::No { return err_reply(-95); } // EOPNOTSUPP
             if end > MAX_TMP_FILE_SIZE { return err_reply(-27); } // EFBIG
-            tmp_kill_setid(&mut tmp, idx, &kcred); // Linux file_modified
             let mut vmos = TMP_VMOS.lock();
             let len = tmp[idx].len;
+            // Refused before anything of the file changes, as on Linux.
+            if vmos[idx].as_ref().is_some_and(|v| fscore::fast::seals_deny_fallocate(v.seals, punch, end as u64, len as u64)) {
+                return err_reply(-1); // EPERM
+            }
+            tmp_kill_setid(&mut tmp, idx, &kcred); // Linux file_modified
             let vmo = vmos[idx].get_or_insert_with(|| { let mut v = TmpVmo::new_owned(false); v.len = len; v });
             // A dmabuf export's frames belong to the DRM layer.
             if vmo.borrowed { return err_reply(-19); } // ENODEV
@@ -24432,14 +24431,12 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         }
     };
     // A memfd is known by the name it was made with; the inode behind it has none.
-    let mut named = [0u8; 7 + 32 + 10];
+    let mut named = [0u8; fscore::fast::MEMFD_NAME_MAX + 17];
     let info = match info {
         FdInfo::Mounted(port, file_id) => match fscore::fast::memfd_name(port, file_id as u64) {
-            Some((name, n)) => {
-                named[..7].copy_from_slice(b"/memfd:");
-                named[7..7 + n].copy_from_slice(&name[..n]);
-                named[7 + n..17 + n].copy_from_slice(b" (deleted)");
-                FdInfo::Static(&named[..17 + n])
+            Some(name) => {
+                let n = fscore::fast::memfd_path(&name, &mut named);
+                FdInfo::Static(&named[..n])
             }
             None => info,
         },
@@ -24544,10 +24541,17 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
                     PSYS_ORIGIN.lock().iter().find(|e| e.0 == i).map(|e| e.1.clone())
                 } else { None };
                 let path = match &origin { Some(o) => &o[..], None => tmp[i].path() };
+                // A memfd is known by the name it was made with, not by that of the node behind it.
+                let memfd = TMP_VMOS.lock()[i].as_ref().and_then(|v| v.mname.clone());
                 let mut l = 0usize;
-                for &c in path.iter().chain(suffix.iter()) {
-                    if l == buf_len || l == st.len() { break; }
-                    st[l] = c; l += 1;
+                if memfd.is_some() {
+                    let max = buf_len.min(st.len());
+                    l = fscore::fast::memfd_path(&memfd, &mut st[..max]);
+                } else {
+                    for &c in path.iter().chain(suffix.iter()) {
+                        if l == buf_len || l == st.len() { break; }
+                        st[l] = c; l += 1;
+                    }
                 }
                 l
             };
