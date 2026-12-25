@@ -559,6 +559,27 @@ pub fn bench() {
         v.sort_unstable();
         line += &format!(" {name}={}", v[4]);
     }
+    // open and close alone: a file of the caller, one of another process, its directory, and a process that is not there.
+    let none = (2..=4_194_304).rev().find(|n| !std::path::Path::new(&format!("/proc/{n}")).exists()).unwrap_or(0);
+    for (name, path) in [("openself_ns", "/proc/self/stat".to_string()), ("openpid_ns", format!("{big}/stat")), ("opendir_ns", big.clone()), ("opennone_ns", format!("/proc/{none}/stat"))] {
+        let path = CString::new(path).unwrap();
+        let mut v: Vec<u64> = (0..9).map(|_| {
+            let (t, mut k) = (Instant::now(), 0u64);
+            loop {
+                for _ in 0..64 {
+                    let fd = unsafe { open(path.as_ptr(), 0, 0) };
+                    // Not what is meant to be timed: 0 says so.
+                    if (fd < 0) != (name == "opennone_ns") { return 0; }
+                    if fd >= 0 { unsafe { close(fd); } }
+                }
+                k += 64;
+                let e = t.elapsed().as_nanos() as u64;
+                if e > 100_000_000 { return e / k; }
+            }
+        }).collect();
+        v.sort_unstable();
+        line += &format!(" {name}={}", v[4]);
+    }
     println!("{line}");
     let _ = std::io::stdout().flush();
 }
