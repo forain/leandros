@@ -13962,6 +13962,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
 #[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
 pub(crate) fn mount_overlay(_c: &MountCall<'_>) -> isize { -19 }
 #[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+fn mount_overlay_ns(_mns: sched::ns::NsId, _tns: &[u8], _source_m: MStr, _flags: usize, _data_m: MStr, _mflags: u8) -> isize { -19 }
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
 fn ovl_mount_at(_data_m: MStr, _flags: usize, _target: &str, _hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> { Err(-19) }
 
 /// A killable wait on `q`: until `cond()` (true), or a signal the thread will die of is pending (false).
@@ -14028,6 +14030,7 @@ fn mount_overlay_shown(c: &MountCall<'_>, mp: &[u8]) -> isize {
 
 /// mount -t overlay in mount namespace `mns` at its path `tns`: the overlay is made on a hidden superblock root and
 /// attached to that namespace's tree only; it lives until its last mount node goes.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usize, data_m: MStr, mflags: u8) -> isize {
     let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
