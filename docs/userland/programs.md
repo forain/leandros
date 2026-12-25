@@ -279,7 +279,7 @@ architectures: `vfstest`, `f2fstest`, `permtest`, `privtest`, `memtest`, `uptrte
 `evsplit`. The table of what each covers, how to run them, and the rules for trusting a result
 are in [../development/testing.md](../development/testing.md).
 
-`nettest` (Rust) and `udptest` (C) are built both for the guest (static musl) and
+`nettest` and `udptest` (Rust) are built both for the guest (static musl) and
 for a Linux host, so the two runs' result lines can be diffed — Linux is the oracle.
 
 ## Limitations & open work

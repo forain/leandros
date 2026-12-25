@@ -321,7 +321,7 @@ def step_triggers(var, arch):
             ("program_lock_file", "userland/nmtest/Cargo.lock", {"nmtest"}),
             ("program_build_script", "userland/blanktest/build.sh", {"blanktest"}),
             ("shared_library_source", "lib/instsetup/src/lib.rs", {"leandros-install", "userland"}),
-            ("c_source", "userland/udptest/udptest.c", {"userland"}),
+            ("c_source", "userland/tcpresv/tcpresv.c", {"userland"}),
             ("c_header", "userland/vcpucanary.h", {"userland"}),
             ("c_source_elsewhere", "scripts/ec2bench/ec2bench.c", {"userland"}),
             ("embedded_file_elsewhere", "drivers/src/rpi_hevc/testdata/intra.crc", {"userland"}),

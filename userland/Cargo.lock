@@ -450,6 +450,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "udptest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "uinputtest"
 version = "0.1.0"
 

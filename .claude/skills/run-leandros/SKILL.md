@@ -174,9 +174,9 @@ QEMU's stderr goes to `/tmp/leandros-qemu-stderr.log`.
   echo to 10.9.0.255), reassembles the guest's fragments (stats: alignment,
   DF, overlap, max frame), sends ICMP unreachables for UDP 9 and TCP SYNs to
   81/82/83, tracks IGMP, and takes commands on UDP 7000 (`MCAST`, `IGMP`,
-  `FRAGS`, `TOS`, `STATS`). Cases (userland/udptest/peer.c): peer_frag_echo,
+  `FRAGS`, `TOS`, `STATS`). Cases (userland/udptest/src/peer.rs): peer_frag_echo,
   peer_frag_rx, peer_tos, peer_refused, peer_tcp_icmp, peer_bcast, peer_mdns.
-  Needs a udptest in the image built with peer.c. Own boot of throwaway image
+  Needs a udptest in the image built with peer.rs. Own boot of throwaway image
   clones, run id `<caller>-udppeer`; every frame is logged to
   `$UDPPEER_OUT/peer-frames.log` (default `/tmp/udppeer-<arch>/`, with the
   serial log). Prints `udppeertest: PASS|FAIL`.
