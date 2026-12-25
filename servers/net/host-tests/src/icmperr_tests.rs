@@ -122,7 +122,7 @@ fn a_damaged_error_is_refused() {
         }
         // Another protocol, and an echo reply.
         let mut f = whole.clone();
-        f[quoted + if N == 4 { 9 } else { 6 }] = 47;
+        f[quoted + if N == 4 { 9 } else { 6 }] = 2;
         assert_eq!(read::<N>(&f), None);
         let mut f = frame(&Error { proto: if N == 4 { 1 } else { 58 }, ..e }, 64, &[]);
         f[quoted + if N == 4 { 20 } else { 40 }] = if N == 4 { 0 } else { 129 };
@@ -130,4 +130,29 @@ fn a_damaged_error_is_refused() {
     }
     go([10, 0, 0, 1], Some(14));
     go([0xfd; 16], None);
+}
+
+/// An error in fragments is refused, and one that quotes a later fragment, which has no ports. A first fragment has them.
+#[test]
+fn an_error_with_fragments() {
+    let e = Error { src: [10, 0, 0, 1], dst: [10, 0, 0, 2], proto: 17, from: ([10, 0, 0, 2], 1), to: ([10, 0, 0, 3], 2) };
+    let whole = frame(&e, 64, &[]);
+    for (at, v, ok) in [(20, 0x2000u16, false), (20, 1, false), (20, 0x4000, true), (48, 1, false), (48, 0x2001, false), (48, 0x2000, true)] {
+        let mut f = whole.clone();
+        f[at..at + 2].copy_from_slice(&v.to_be_bytes());
+        assert_eq!(read::<4>(&f).is_some(), ok, "{at} {v:x}");
+    }
+}
+
+/// A protocol without ports: only the addresses change, not the bytes where TCP has its ports.
+#[test]
+fn an_error_about_another_protocol() {
+    let e = Error { src: [10, 0, 0, 1], dst: [10, 0, 0, 2], proto: 17, from: ([10, 0, 0, 2], 0x1234), to: ([10, 0, 0, 3], 0x5678) };
+    let mut f = frame(&e, 64, &[]);
+    f[42 + 9] = 47;
+    let q = read::<4>(&f).unwrap();
+    assert_eq!((q.proto, q.from, q.to), (47, ([10, 0, 0, 2], 0), ([10, 0, 0, 3], 0)));
+    let l4 = f[62..].to_vec();
+    assert!(write(&mut f, &Error { src: q.src, dst: [172, 17, 0, 2], proto: 47, from: ([172, 17, 0, 2], 0), to: q.to }));
+    assert_eq!((&f[30..34], &f[54..58], &f[62..]), (&[172, 17, 0, 2][..], &[172, 17, 0, 2][..], &l4[..]));
 }

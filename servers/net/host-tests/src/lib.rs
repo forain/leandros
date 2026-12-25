@@ -156,6 +156,9 @@ mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
 #[cfg(test)]
+#[path = "../../src/defrag.rs"]
+mod defrag;
+#[cfg(test)]
 #[path = "../../src/icmperr.rs"]
 mod icmperr;
 #[cfg(test)]

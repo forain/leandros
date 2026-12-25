@@ -41,6 +41,7 @@ mod vxhdr;
 mod vxlan;
 mod fwd;
 mod fwd6;
+mod defrag;
 mod icmperr;
 pub mod netwatch;
 
@@ -4153,9 +4154,14 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
         }
     }
 
-    if fwd::nic_rx(netif.id, &buf[..len], false) { return Rx::Elsewhere; }
+    // A fragment waits for the rest where addresses may be translated: `whole` is the datagram.
+    let whole = if fwd::gathers(&buf[..len]) {
+        let Some(f) = fwd::gather(fwd::NIC_LINK | netif.id as u32, &buf[..len]) else { return Rx::Elsewhere };
+        Some(f)
+    } else { None };
+    if fwd::nic_rx(netif.id, whole.as_deref().unwrap_or(&buf[..len]), false) { return Rx::Elsewhere; }
     // No memory for the frame: it is lost and counted, as when a driver cannot refill its ring.
-    let Some(mut data) = try_copy(&buf[..len]) else {
+    let Some(mut data) = whole.or_else(|| try_copy(&buf[..len])) else {
         stats.rx_drop.fetch_add(1, Ordering::Relaxed);
         return Rx::Dropped; // the next pass goes on with the ring
     };
