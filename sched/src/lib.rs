@@ -2971,7 +2971,9 @@ fn begin_fatal(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool
     let bit = 1u64 << (signo - 1);
     let Some(tgid) = rq.find_pid(pid).filter(|t| !t.kthread).map(|t| t.tgid) else { return false };
     let Some(l) = rq.find_pid(tgid) else { return false };
-    if tgid == 1 || l.group_dying != 0 { return false; }
+    if tgid == 1 { return false; }
+    // It ends already. While a core file is written the others still sleep, one perhaps with a lock that the writer waits for.
+    if l.group_dying != 0 { return kill && l.core_by != 0; }
     // Its tracer sees any other signal first.
     if !kill && ptrace::enabled() && rq.thread_slots(tgid).any(|i| rq.get(i).map_or(false, |t| t.tgid == tgid && ptrace::linked(t))) { return false; }
     if !kill && (signal::SIG_COREDUMP & bit != 0 || l.signal_actions[(signo - 1) as usize].handler != 0 || pidns::is_ns_init(l)) {
