@@ -160,6 +160,8 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 /// space. Registered by the kernel to run the same fd/pipe/socket teardown
 /// the `EXIT` syscall performs — see `register_exit_teardown_hook`.
 static EXIT_SETTLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// [`set_thread_exit_hook`].
+static THREAD_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// See [`register_group_settled_hook`].
 static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -11609,6 +11611,12 @@ pub fn exit(code: i32) -> ! {
     errtrace_exit(pid, code, 0, "thread");
     // A kernel thread is not a process: defensive diversion.
     if RUN_QUEUE.lock().find_pid(pid).map_or(false, |t| t.kthread) { kthread_exit(); }
+    let leaves = THREAD_EXIT_HOOK.load(Ordering::Acquire);
+    if !leaves.is_null() {
+        // SAFETY: only `set_thread_exit_hook` stores here.
+        let hook: fn() = unsafe { core::mem::transmute(leaves) };
+        hook();
+    }
 
     // Release this task's fds *before* it becomes a zombie.
     //
@@ -12765,6 +12773,9 @@ pub fn register_exit_teardown_hook(hook: fn(u32)) {
 pub fn register_exit_settle_hook(hook: fn()) {
     EXIT_SETTLE_HOOK.store(hook as *mut (), Ordering::Release);
 }
+
+/// Runs in every thread of a process at the start of its [`exit`], where it may sleep.
+pub fn set_thread_exit_hook(hook: fn()) { THREAD_EXIT_HOOK.store(hook as *mut (), Ordering::Release); }
 
 /// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
 /// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's

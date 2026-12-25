@@ -214,19 +214,26 @@ pub fn io_worker_frame() -> usize {
 }
 
 /// The calling thread is about to `exit`. True: only [`spawn_io_worker`] threads of its process stay, which now have to end.
-pub fn leaves_io_workers() -> bool {
+pub fn leaves_io_workers() -> bool { leave() == (true, true) }
+
+/// The calling thread is about to end. Is it the last one of the program, not counting [`spawn_io_worker`] threads? Of
+/// several that ask at once exactly one is.
+pub(crate) fn leaves_last() -> bool { leave().0 }
+
+/// [`leaves_last`], and are there workers?
+fn leave() -> (bool, bool) {
     let mut rq = super::RUN_QUEUE.lock();
     let me = super::current_pid();
-    let Some(t) = rq.find_pid_mut(me) else { return false };
+    let Some(t) = rq.find_pid_mut(me).filter(|t| !t.io_worker) else { return (false, false) };
     t.leaving = true;
     let tgid = t.tgid;
     let mut workers = false;
     for i in rq.thread_slots(tgid) {
         let Some(t) = rq.get(i) else { continue };
         if t.tgid != tgid || t.pid == me || t.exiting || t.state == super::TaskState::Zombie { continue; }
-        if t.io_worker { workers = true; } else if !t.leaving { return false; }
+        if t.io_worker { workers = true; } else if !t.leaving { return (false, workers); }
     }
-    workers
+    (true, workers)
 }
 
 /// Linux `flush_signal_handlers`: every signal has its default action, but one that is ignored stays so.

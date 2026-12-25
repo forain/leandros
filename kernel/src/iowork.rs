@@ -77,7 +77,10 @@ static POOLS: spin::Mutex<Vec<Arc<Pool>>> = spin::Mutex::new(Vec::new());
 static USED: AtomicBool = AtomicBool::new(false);
 
 /// With `aio=1` or `io_uring=1`.
-pub fn enable() { mm::vmm::set_space_end_hook(space_ended); }
+pub fn enable() {
+    mm::vmm::set_space_end_hook(space_ended);
+    sched::set_thread_exit_hook(thread_exits);
+}
 
 fn key(serial: u32, place: usize) -> u64 { sched::poll_key(sched::poll_class::IO_WORKER, serial.wrapping_mul(64) | place as u32) }
 
@@ -114,8 +117,8 @@ fn space_ended(id: u64) {
     aio::space_ended(id);
 }
 
-/// A thread of the process calls exit(2).
-pub fn thread_exits() {
+/// The hook of the end of a thread, whatever ends it.
+fn thread_exits() {
     if !USED.load(Ordering::Acquire) || !sched::leaves_io_workers() { return; }
     let _end = MustFinish::new();
     let Some(p) = mine(false) else { return };

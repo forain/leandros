@@ -746,7 +746,7 @@ pub struct Task {
     /// so of two threads exiting at once exactly one sees itself last and
     /// tears the process fd table down).
     pub exiting: bool,
-    /// It has called exit(2) and is on its way to `exit` ([`crate::leaves_io_workers`]).
+    /// It is on its way to `exit` or in it ([`crate::leaves_io_workers`]).
     pub leaving: bool,
     /// Made by [`crate::spawn_io_worker`]: it runs in the kernel only.
     pub io_worker: bool,

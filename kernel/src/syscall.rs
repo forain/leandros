@@ -2735,7 +2735,7 @@ fn dispatch_inner(
         // ── Process lifecycle ─────────────────────────────────────────────────
         // `exit` releases the fds itself: the process's with its last
         // thread, not with a leader that pthread_exits first (lane proclife).
-        EXIT    => { iowork::thread_exits(); exit(a0 as i32) }
+        EXIT    => exit(a0 as i32),
         SYS_SPAWN => sys_spawn(a0, a1, a2),
         WAIT4   => sys_wait4(a0, a1, a2, a3),
         WAITID  => sys_waitid(a0, a1, a2, a3),
