@@ -1952,17 +1952,26 @@ fn t_kvalow() -> T {
     let t_sq = now();
     let mut grabbed = 0usize;
     let mut head = 0usize; // intrusive list through the grabbed blocks: no heap use while squeezed
-    for order in [9usize, 0] {
-        while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
-            let Some(p) = mm::buddy::alloc(order) else { break };
-            grabbed += 1;
-            if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
-            let hv = mm::phys_to_virt(p) as *mut usize;
-            unsafe { hv.write(head); hv.add(1).write(order); }
-            head = p;
+    // The boot goes on beside the test and the number of free pages moves (memory given back by others, per-CPU
+    // lists refilled between the parts of the sum): one more look after the last block can read high. Take what came
+    // back and look again; the look that counts is the last one before the ioremap.
+    let (mut free, mut rounds) = (0, 0);
+    while rounds < 16 {
+        rounds += 1;
+        for order in [9usize, 0] {
+            while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
+                let Some(p) = mm::buddy::alloc(order) else { break };
+                grabbed += 1;
+                if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+                let hv = mm::phys_to_virt(p) as *mut usize;
+                unsafe { hv.write(head); hv.add(1).write(order); }
+                head = p;
+            }
         }
+        free = mm::buddy::free_pages();
+        if free <= res + 1 { break; }
     }
-    let low = mm::buddy::free_pages() <= res + 1;
+    let low = free <= res + 1;
     let ms_sq = (now() - t_sq) / 1_000_000;
     let t_io = now();
     // 160 MiB: larger than any reusable range, so it needs fresh page tables (alloc_user under pressure).
@@ -1977,7 +1986,7 @@ fn t_kvalow() -> T {
     }
     kva::set_hold_parked(false);
     let ms_rel = (now() - t_rel) / 1_000_000;
-    t.check(low, &format!("free memory squeezed to the reserve (squeeze {} ms, ioremap {} ms, release {} ms)", ms_sq, ms_io, ms_rel));
+    t.check(low, &format!("free memory squeezed to the reserve (free {} pages, reserve {}, round {}, squeeze {} ms, ioremap {} ms, release {} ms)", free, res, rounds, ms_sq, ms_io, ms_rel));
     t.check(true, &format!("ioremap under memory pressure returned ({})", if big.is_some() { "mapped" } else { "refused" }));
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
