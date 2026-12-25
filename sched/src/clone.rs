@@ -179,6 +179,54 @@ pub struct ChildStart {
     pub into: Option<crate::cgroup::StartIn>,
     /// CLONE_CLEAR_SIGHAND: no handlers of the creator, see [`clear_handlers`].
     pub clear_sighand: bool,
+    /// The thread never goes to user mode but runs this function of the kernel with this argument ([`spawn_io_worker`]).
+    pub entry: Option<(extern "C" fn(usize) -> !, usize)>,
+}
+
+/// A thread of the calling process that runs `entry(arg)` in the kernel, for I/O that a call has begun and does not wait for
+/// (Linux: `create_io_thread`). It is an ordinary thread to a kill, a stop, an execve and the limits, and has the creator's
+/// memory, descriptors and credentials; only SIGKILL and SIGSTOP reach it. `entry` calls `signal::check_and_deliver_signals`
+/// with [`io_worker_frame`] where it holds nothing, and ends with `exit(0)`. `frame_ptr`: the caller's. The caller makes the
+/// descriptor table a shared one first (`vfs::fd_table_shared`). Returns the thread's id or a negative errno.
+pub fn spawn_io_worker(frame_ptr: usize, entry: extern "C" fn(usize) -> !, arg: usize) -> isize {
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_UNTRACED.
+    const FLAGS: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x80_0000;
+    let me = super::current_pid();
+    let start = ChildStart { entry: Some((entry, arg)), ..ChildStart::default() };
+    let r = clone_thread(FLAGS, None, 0, 0, 0, 0, frame_ptr, 0, start, |child| {
+        if crate::fdkey::any() { crate::fdkey::inherit(me, child); }
+        super::set_comm(child, b"iou-wrk");
+        0
+    }, |child| { super::clear_comm(child); let _ = crate::fdkey::drop(child); });
+    r
+}
+
+/// The caller's process runs in the memory of another one (a vfork child).
+pub fn borrows_mm() -> bool {
+    let rq = super::RUN_QUEUE.lock();
+    rq.find_pid(super::current_pid()).and_then(|t| rq.find_pid(t.tgid)).map_or(true, |l| l.mm_borrowed)
+}
+
+/// The user frame of the calling worker: zeros where the program counter and the stack pointer are.
+pub fn io_worker_frame() -> usize {
+    let me = super::current_pid();
+    super::RUN_QUEUE.lock().find_pid(me).map_or(0, |t| t.kernel_stack + super::KERNEL_STACK_SIZE - crate::context::UserFrame::ON_STACK)
+}
+
+/// The calling thread is about to `exit`. True: only [`spawn_io_worker`] threads of its process stay, which now have to end.
+pub fn leaves_io_workers() -> bool {
+    let mut rq = super::RUN_QUEUE.lock();
+    let me = super::current_pid();
+    let Some(t) = rq.find_pid_mut(me) else { return false };
+    t.leaving = true;
+    let tgid = t.tgid;
+    let mut workers = false;
+    for i in rq.thread_slots(tgid) {
+        let Some(t) = rq.get(i) else { continue };
+        if t.tgid != tgid || t.pid == me || t.exiting || t.state == super::TaskState::Zombie { continue; }
+        if t.io_worker { workers = true; } else if !t.leaving { return false; }
+    }
+    workers
 }
 
 /// Linux `flush_signal_handlers`: every signal has its default action, but one that is ignored stays so.
@@ -1029,6 +1077,19 @@ pub fn clone_thread(
             // A thread starts with its creator's GS base, as on Linux.
             child_ctx.gs_base = crate::context::current_gs_base();
         }
+        if let Some((entry, arg)) = start.entry {
+            // SAFETY: the new thread's own frame, which nobody else sees yet.
+            #[cfg(target_arch = "aarch64")]
+            unsafe { (*child_frame_ptr).elr_el1 = 0; (*child_frame_ptr).sp_el0 = 0; }
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            unsafe { (*child_frame_ptr).rip = 0; (*child_frame_ptr).rsp = 0; }
+            let c = CpuContext::new_task_with_arg(entry as *const () as usize, arg, child_frame_ptr as usize);
+            #[cfg(target_arch = "aarch64")]
+            { child_ctx.gregs = c.gregs; child_ctx.sp = c.sp; }
+            #[cfg(target_arch = "x86_64")]
+            { let (fs, gs) = (child_ctx.fs_base, child_ctx.gs_base); child_ctx = c; child_ctx.fs_base = fs; child_ctx.gs_base = gs; }
+        }
 
         // ── Collect parent credentials and page table ─────────────────────────
         let (rlimits, affinity, policy);
@@ -1155,6 +1216,10 @@ pub fn clone_thread(
             if start.clear_sighand { clear_handlers(&mut child); }
         } else {
             child.signal_actions = [DEFAULT_SIGACTION; 64];
+        }
+        if start.entry.is_some() {
+            child.io_worker = true;
+            child.set_signal_mask(!(1 << (crate::signal::SIGKILL - 1) | 1 << (crate::signal::SIGSTOP - 1)));
         }
         child.vfork_pending = flags & CLONE_VFORK != 0;
         if flags & CLONE_CHILD_CLEARTID != 0 {

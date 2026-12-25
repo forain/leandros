@@ -47,6 +47,10 @@ mod landlock;
 pub(crate) mod sysvipc;
 #[path = "aio.rs"]
 pub(crate) mod aio;
+#[path = "iowork.rs"]
+mod iowork;
+#[path = "uring.rs"]
+pub(crate) mod uring;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -1257,6 +1261,9 @@ mod nr {
     pub const CLOSE_RANGE:         usize = 436;
     pub const UNSHARE:             usize = 97;
     pub const SETNS:               usize = 268;
+    pub const IO_URING_SETUP:      usize = 425;
+    pub const IO_URING_ENTER:      usize = 426;
+    pub const IO_URING_REGISTER:   usize = 427;
     pub const PIDFD_OPEN:          usize = 434;
     pub const OPEN_TREE: usize = 428;
     pub const MOVE_MOUNT: usize = 429;
@@ -1577,6 +1584,9 @@ mod nr {
     pub const CLOSE_RANGE:         usize = 436;
     pub const UNSHARE:             usize = 272;
     pub const SETNS:               usize = 308;
+    pub const IO_URING_SETUP:      usize = 425;
+    pub const IO_URING_ENTER:      usize = 426;
+    pub const IO_URING_REGISTER:   usize = 427;
     pub const PIDFD_OPEN:          usize = 434;
     pub const OPEN_TREE: usize = 428;
     pub const MOVE_MOUNT: usize = 429;
@@ -2725,7 +2735,7 @@ fn dispatch_inner(
         // ── Process lifecycle ─────────────────────────────────────────────────
         // `exit` releases the fds itself: the process's with its last
         // thread, not with a leader that pthread_exits first (lane proclife).
-        EXIT    => exit(a0 as i32),
+        EXIT    => { iowork::thread_exits(); exit(a0 as i32) }
         SYS_SPAWN => sys_spawn(a0, a1, a2),
         WAIT4   => sys_wait4(a0, a1, a2, a3),
         WAITID  => sys_waitid(a0, a1, a2, a3),
@@ -3232,10 +3242,14 @@ fn dispatch_inner(
         // Linux AIO, with `aio=1`.
         IO_SETUP      if aio::on() => aio::sys_io_setup(a0, a1),
         IO_DESTROY    if aio::on() => aio::sys_io_destroy(a0),
-        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2),
+        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2, frame_ptr),
         IO_CANCEL     if aio::on() => aio::sys_io_cancel(a0, a1, a2),
         IO_GETEVENTS  if aio::on() => aio::sys_io_getevents(a0, a1, a2, a3, a4),
         IO_PGETEVENTS if aio::on() => aio::sys_io_pgetevents(a0, a1, a2, a3, a4, a5),
+        // io_uring, with `io_uring=1`.
+        IO_URING_SETUP    if uring::on() => uring::sys_setup(a0, a1),
+        IO_URING_ENTER    if uring::on() => uring::sys_enter(int_arg(a0), a1 as u32, a2 as u32, a3 as u32, a4, a5, frame_ptr),
+        IO_URING_REGISTER if uring::on() => uring::sys_register(int_arg(a0), a1 as u32, a2, a3 as u32),
 
         // Kernel keyrings and statmount/listmount: Linux without CONFIG_KEYS
         // (or before 6.8) answers ENOSYS without a trace; podman/crun/systemd
@@ -3802,6 +3816,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             Some(Ok(f)) => { phys_addr = f[0]; own_pins = Some(f); }
             Some(Err(e)) => return e,
             None => {}
+        }
+    }
+    if let Some(vfs::VnodeKind::IoUring { id }) = kind {
+        match uring::mmap(id, off, len) {
+            Ok(f) => { phys_addr = f[0]; own_pins = Some(f); }
+            Err(e) => return e,
         }
     }
     // /dev/video0: the V4L2 layer hands out its frame buffers directly.
@@ -25988,7 +26008,7 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
         }
     };
     let cgroup = if flags & CLONE_INTO_CGROUP != 0 { Some(cgroup as usize) } else { None };
-    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0 };
+    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0, entry: None };
     // set_tid: one entry per pid-namespace level, and there is one level.
     let set_tid_pid = if set_tid_size != 0 {
         if set_tid_size > 1 { return -22; }

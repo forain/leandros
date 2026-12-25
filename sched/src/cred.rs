@@ -93,6 +93,30 @@ fn may_signal(c: &Caller, t: &Task, sig: u32) -> bool {
 /// the scheduler. Before the first task, and with the credential snapshots switched off, the kernel pays.
 pub fn payer() -> crate::share::Payer { payer_and_owner().0 }
 
+/// The credentials of a thread, for a worker of its process that does something in its name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IoCred { /** uid, gid, euid, egid, suid, sgid, fsuid, fsgid */ ids: [u32; 8], caps: [u64; 6], ngroups: u8, groups: [u32; task::NGROUPS_MAX] }
+
+impl IoCred {
+    fn of(t: &Task) -> IoCred {
+        IoCred { ids: [t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.fsuid, t.fsgid], caps: t.caps, ngroups: t.ngroups, groups: t.groups }
+    }
+    /// The caller's.
+    pub fn current() -> Option<IoCred> { RUN_QUEUE.lock().find_pid(current_pid()).map(IoCred::of) }
+
+    /// The calling worker has these from now on. They are those of a thread of the same process, so nothing about the process changes.
+    pub fn adopt(&self) {
+        let mut rq = RUN_QUEUE.lock();
+        let Some(t) = rq.find_pid_mut(current_pid()).filter(|t| t.io_worker) else { return };
+        if IoCred::of(t) == *self { return; }
+        crate::uidcount::moved(t.uid, self.ids[0]);
+        [t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.fsuid, t.fsgid] = self.ids;
+        (t.caps, t.ngroups, t.groups) = (self.caps, self.ngroups, self.groups);
+        crate::fsctx::publish(t);
+        bump_gen();
+    }
+}
+
 /// [`payer`], and with one look the user and group that a new object of the calling task belongs to (its fsuid and fsgid).
 /// None for the owner: the task runs with a borrowed credential, or has no published one.
 pub fn payer_and_owner() -> (crate::share::Payer, Option<(u32, u32)>) {

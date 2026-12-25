@@ -1949,6 +1949,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("mm.failinj").map_or(false, |v| v == "1") { mm::failinj::ENABLED.store(true, Ordering::Relaxed); }
     // `aio=1` (default off): Linux AIO, io_setup and the calls after it (kernel/src/aio.rs).
     if cmdline_knob("aio").map_or(false, |v| v == "1") { syscall::aio::enable(); }
+    // `io_uring=1` (default off): io_uring (kernel/src/uring.rs).
+    if cmdline_knob("io_uring").map_or(false, |v| v == "1") { syscall::uring::enable(); }
     // `kmem.failinj=1` (test only, default off): /proc/sys/vm/kfail fails kernel-heap/buddy allocations of the writer's tgid (mm/src/kfail.rs).
     if cmdline_knob("kmem.failinj").map_or(false, |v| v == "1") {
         mm::kfail::set_tgid_hook(|| sched::current_tgid() as u32);

@@ -95,7 +95,7 @@ pub mod slotid;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 
-pub use clone::{fork_current, fork_current_with, ForkOpts, ChildStart, clone_thread, parent_of_caller};
+pub use clone::{fork_current, fork_current_with, ForkOpts, ChildStart, clone_thread, parent_of_caller, spawn_io_worker, io_worker_frame, leaves_io_workers, borrows_mm};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
@@ -5228,6 +5228,10 @@ pub mod poll_class {
     pub const KMSG: u32 = 39;
     /// A context of Linux AIO, indexed by its number: an event came, or the context is gone.
     pub const AIO: u32 = 40;
+    /// An io_uring, indexed by its number: a completion came.
+    pub const URING: u32 = 42;
+    /// A worker of a process ([`crate::spawn_io_worker`]), indexed by the pool's number and its place there: there is work.
+    pub const IO_WORKER: u32 = 43;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

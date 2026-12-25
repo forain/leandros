@@ -232,6 +232,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
 | `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
 | `aio=1` | off | Linux AIO: `io_setup`, `io_submit` and the others | [syscalls](syscalls.md) |
+| `io_uring=1` | off | io_uring: `io_uring_setup`, `io_uring_enter`, `io_uring_register` | [syscalls](syscalls.md#io_uring-io_uring1) |
 | `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
 | `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
 | `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |

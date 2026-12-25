@@ -1,10 +1,9 @@
 //! Linux AIO: io_setup, io_submit, io_getevents and what belongs to them. Boot option `aio=1`; without it ENOSYS, and
 //! programs use threads.
 //!
-//! An operation runs in io_submit, in the thread that submits it, as Linux does for everything but O_DIRECT. So it has the
-//! credentials, limits, address space and open file of that call, and nothing of it is left when the call returns: exit,
-//! exec and close find nothing to cancel. It also means that a program gains nothing over pread and pwrite but the calls
-//! being there. docs/kernel/syscalls.md says what is missing.
+//! A read or write of a regular file opened with O_DIRECT is done by a worker of the process (iowork.rs), so several run at
+//! once. Anything else runs in io_submit, in the thread that submits it, as on Linux, and nothing of it is left when the call
+//! returns. docs/kernel/syscalls.md says what is missing.
 //!
 //! A context belongs to an address space: a fork child has none, and the end of the address space (exit, exec) is the end
 //! of the context. Its id is the address of the ring (`struct aio_ring`) in the process, from which programs take events
@@ -14,6 +13,7 @@
 //! its place, say a file of a FUSE server that does not answer, nobody waits for it with the ring's lock held.
 
 use super::*;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sched::ksync::{KMutex, KWaitQueue};
@@ -23,12 +23,15 @@ static ON: AtomicBool = AtomicBool::new(false);
 
 /// `aio=1`.
 pub fn enable() {
-    mm::vmm::set_space_end_hook(space_ended);
+    iowork::enable();
     vfs::AIO_ON.store(true, Ordering::Relaxed);
     ON.store(true, Ordering::Release);
 }
 #[inline]
 pub fn on() -> bool { ON.load(Ordering::Acquire) }
+
+/// As the VFS keeps it, on both architectures.
+const O_DIRECT: u32 = 0o40000;
 
 const EINTR: isize = -4;
 const EBADF: isize = -9;
@@ -110,7 +113,7 @@ fn lookup(at: usize) -> Option<Arc<Ctx>> {
 }
 
 /// The hook of the end of an address space: its contexts go. None of its threads is in a call any more.
-fn space_ended(id: u64) {
+pub(super) fn space_ended(id: u64) {
     if vfs::AIO_NR.load(Ordering::Relaxed) == 0 { return; }
     loop {
         let gone = {
@@ -300,7 +303,7 @@ fn destroy(at: usize) -> isize {
     0
 }
 
-pub fn sys_io_submit(at: usize, nr: usize, list: usize) -> isize {
+pub fn sys_io_submit(at: usize, nr: usize, list: usize, frame: usize) -> isize {
     if (nr as isize) < 0 { return EINVAL; }
     let slots = {
         let _end = MustFinish::new();
@@ -308,7 +311,7 @@ pub fn sys_io_submit(at: usize, nr: usize, list: usize) -> isize {
     };
     let mut done = 0;
     while done < nr.min(slots) {
-        let r = match ua::read_user::<u64>(list.wrapping_add(done * 8)) { Some(p) => submit(at, p as usize), None => EFAULT };
+        let r = match ua::read_user::<u64>(list.wrapping_add(done * 8)) { Some(p) => submit(at, p as usize, frame), None => EFAULT };
         if r < 0 { return if done > 0 { done as isize } else { r }; }
         done += 1;
         if sched::signal::fatal_signal_pending() { break; }
@@ -317,9 +320,13 @@ pub fn sys_io_submit(at: usize, nr: usize, list: usize) -> isize {
 }
 
 /// One `struct iocb`, taken apart.
-struct Op { code: u16, prio: u16, fd: usize, buf: usize, len: usize, off: i64, rw: usize, flags: u32, resfd: usize }
+pub(super) struct Op { code: u16, prio: u16, pub fd: usize, buf: usize, len: usize, pub off: i64, pub rw: usize, flags: u32, resfd: usize }
+impl Op {
+    /// For io_uring: a transfer.
+    pub fn new(fd: usize, buf: usize, len: usize, off: i64, rw: usize) -> Op { Op { code: 0, prio: 0, fd, buf, len, off, rw, flags: 0, resfd: 0 } }
+}
 
-fn submit(at: usize, cb: usize) -> isize {
+fn submit(at: usize, cb: usize, frame: usize) -> isize {
     const FLAG_RESFD: u32 = 1;
     // Read once: the program may change it meanwhile. aio_data; aio_key, aio_rw_flags; aio_lio_opcode, aio_reqprio,
     // aio_fildes; aio_buf; aio_nbytes; aio_offset; aio_reserved2; aio_flags, aio_resfd.
@@ -334,18 +341,27 @@ fn submit(at: usize, cb: usize) -> isize {
     let iov = match buffers(&op) { Ok(v) => v, Err(e) => return e };
     let Some(c) = lookup(at) else { return EINVAL };
     if let Err(e) = c.begin() { return e; }
-    let bell = if op.flags & FLAG_RESFD == 0 { Ok(None) } else { vfs::eventfd_ref_of(current_pid(), op.resfd).map(Some) };
-    let r = match bell {
-        Err(e) => Err(e as isize),
-        Ok(_) => run(&op, &iov),
-    };
-    c.end(r.ok().map(|res| [w[0], cb as u64, res as u64, 0]));
-    if let Ok(Some(slot)) = bell {
-        if r.is_ok() { vfs::eventfd_slot_signal(slot); }
-        vfs::eventfd_slot_unref(slot);
-    }
-    match r { Ok(_) => 0, Err(e) => e }
+    let bell = if op.flags & FLAG_RESFD == 0 { Ok(None) } else { vfs::eventfd_ref_of(current_pid(), op.resfd).map(|s| Some(Bell(s))) };
+    let bell = match bell { Ok(b) => b, Err(e) => { c.end(None); return e as isize; } };
+    let end = End { c, bell, data: w[0], cb: cb as u64, over: false };
+    match run(op, iov, end, frame) { Ok(()) => 0, Err(e) => e }
 }
+
+/// A reference to an eventfd.
+pub(super) struct Bell(pub vfs::SlotId);
+impl Bell { pub fn ring(&self) { vfs::eventfd_slot_signal(self.0); } }
+impl Drop for Bell { fn drop(&mut self) { vfs::eventfd_slot_unref(self.0); } }
+
+/// What is owed to an operation of a [`Ctx::begin`]: its event, or if it is dropped before, only its slot.
+struct End { c: Arc<Ctx>, bell: Option<Bell>, data: u64, cb: u64, over: bool }
+impl End {
+    fn event(mut self, res: isize) {
+        self.over = true;
+        self.c.end(Some([self.data, self.cb, res as u64, 0]));
+        if let Some(b) = &self.bell { b.ring(); }
+    }
+}
+impl Drop for End { fn drop(&mut self) { if !self.over { self.c.end(None); } } }
 
 const PREAD: u16 = 0;
 const PWRITE: u16 = 1;
@@ -364,12 +380,12 @@ fn buffers(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
     }
 }
 
-/// The operation. Ok: its result, for the event. Err: it was not begun, io_submit fails.
-fn run(op: &Op, iov: &[[usize; 2]]) -> Result<isize, isize> {
+/// The operation. Ok: `end` has its result, or gets it from a worker. Err: it was not begun, io_submit fails.
+fn run(op: Op, iov: Vec<[usize; 2]>, end: End, frame: usize) -> Result<(), isize> {
     let pid = current_pid();
-    priority(op)?;
+    priority(&op)?;
     loop {
-        let file = vfs::fd_ref(pid, op.fd);
+        let mut file = vfs::fd_ref(pid, op.fd);
         if file.is_none() || file.path_only() { return Err(EBADF); }
         // Linux takes every file with a read_iter and waits in io_submit for a pipe or socket. Those have better calls.
         if !file.is_file() && !file.is_block_dev() { return Err(EINVAL); }
@@ -385,18 +401,41 @@ fn run(op: &Op, iov: &[[usize; 2]]) -> Result<isize, isize> {
                 if op.rw & !RWF_SUPPORTED != 0 { return Err(EOPNOTSUPP); }
                 if op.rw & RWF_APPEND != 0 && op.rw & RWF_NOAPPEND != 0 { return Err(EINVAL); }
                 if op.rw & RWF_NOWAIT != 0 && vfs::fd_rwf_nowait_capable(pid, op.fd) == Some(false) { return Err(EOPNOTSUPP); }
-                transfer(pid, op, &file, iov, write)
+                // The page cache is quick or can't be waited for by itself; a transfer that goes past it is what AIO is for.
+                if file.is_file() && file.open_flags() & O_DIRECT != 0 {
+                    // In a program with one thread the file has no reference yet.
+                    if !file.is_held() {
+                        let held = vfs::fd_ref_held(pid, op.fd).0;
+                        if held.description() == file.description() { file = held; }
+                    }
+                    if let Some(cred) = sched::cred::IoCred::current() {
+                        if let Some(kept) = file.keep() {
+                            let run = Box::new(move |file: vfs::FileRef| {
+                                let r = no_restart(transfer(current_pid(), &op, &file, &iov, write));
+                                // Whoever has seen the event finds the file closed if it has closed it.
+                                drop(file);
+                                end.event(r);
+                            });
+                            if let Err(w) = iowork::queue(iowork::Work { file: kept, cred, tag: (0, 0), run }, frame) { (w.run)(w.file.take()); }
+                            return Ok(());
+                        }
+                    }
+                }
+                transfer(pid, &op, &file, &iov, write)
             }
         };
         // Another thread gave the number to another file before anything was done.
         if r == EBADF && vfs::fd_moved(pid, op.fd, &file) { continue; }
-        // The call isn't made again, so there is no restart.
-        return Ok(if matches!(r, ERESTARTSYS | ERESTARTNOHAND | ERESTART_RESTARTBLOCK) { EINTR } else { r });
+        end.event(no_restart(r));
+        return Ok(());
     }
 }
 
+/// The call isn't made again, so there is no restart.
+pub(super) fn no_restart(r: isize) -> isize { if matches!(r, ERESTARTSYS | ERESTARTNOHAND | ERESTART_RESTARTBLOCK) { EINTR } else { r } }
+
 /// The buffer as a vector of one. EFAULT: no address of user space.
-fn one(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
+pub(super) fn one(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
     if op.buf.checked_add(op.len).map_or(true, |e| e > USER_SPACE_END) { return Err(EFAULT); }
     let mut v = Vec::new();
     v.try_reserve_exact(1).map_err(|_| ENOMEM)?;
@@ -405,7 +444,7 @@ fn one(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
 }
 
 /// The vector of `aio_nbytes` elements at `aio_buf`, checked as Linux `import_iovec` does.
-fn vector(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
+pub(super) fn vector(op: &Op) -> Result<Vec<[usize; 2]>, isize> {
     if op.len > UIO_MAXIOV { return Err(EINVAL); }
     let mut v = Vec::new();
     v.try_reserve_exact(op.len).map_err(|_| ENOMEM)?;
@@ -432,7 +471,7 @@ fn priority(op: &Op) -> Result<(), isize> {
 }
 
 /// preadv2 or pwritev2 at a position, with the vector in the kernel (`rw_vectored_on`).
-fn transfer(pid: u32, op: &Op, file: &vfs::FileRef, iov: &[[usize; 2]], write: bool) -> isize {
+pub(super) fn transfer(pid: u32, op: &Op, file: &vfs::FileRef, iov: &[[usize; 2]], write: bool) -> isize {
     let ap: u64 = if op.rw & RWF_NOAPPEND != 0 { 1 } else if op.rw & RWF_APPEND != 0 { 2 } else { 0 };
     let nowait = op.rw & RWF_NOWAIT != 0;
     // Several buffers that are appended are one piece, as in `rw_vectored_on`: the position lock, then the append lock.
@@ -472,7 +511,7 @@ fn transfer(pid: u32, op: &Op, file: &vfs::FileRef, iov: &[[usize; 2]], write: b
     total as isize
 }
 
-/// No operation outlives io_submit, and on Linux a read or write can't be cancelled either: EINVAL.
+/// A read or write can't be cancelled, as on Linux: EINVAL.
 pub fn sys_io_cancel(at: usize, cb: usize, _result: usize) -> isize {
     if ua::read_user::<u32>(cb.wrapping_add(8)).is_none() { return EFAULT; }
     let _end = MustFinish::new();
