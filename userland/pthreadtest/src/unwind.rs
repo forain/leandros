@@ -9,15 +9,18 @@
 //! test there), then switches the mode on for the real check and back at the end.
 //!
 //! Then the wait status of processes that end in other ways, with threads that run in user mode, are stopped, or outlive the
-//! leader. Last, kill -9 of a process that waits for its vfork child, which used to ignore it. This holds in either mode.
+//! leader. Then kill -9 of a process that waits for its vfork child, which used to ignore it. This holds in either mode.
+//!
+//! Last, an execve that a SIGKILL beats while it waits for a thread inside its own `exit()` (held there by `exithold` of
+//! `/proc/leandros_asfree`): no descriptor of a thread that it had already removed stays open.
 
 use super::*;
 use super::killwait::{counter, lines, num, wait_ms};
 
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const KILL: i64 = 62; pub const CLONE: i64 = 56; pub const EXECVE: i64 = 59; pub const EXIT: i64 = 60; pub const EXIT_GROUP: i64 = 231; }
+mod nr { pub const KILL: i64 = 62; pub const CLONE: i64 = 56; pub const EXECVE: i64 = 59; pub const EXIT: i64 = 60; pub const EXIT_GROUP: i64 = 231; pub const UNSHARE: i64 = 272; }
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const KILL: i64 = 129; pub const CLONE: i64 = 220; pub const EXECVE: i64 = 221; pub const EXIT: i64 = 93; pub const EXIT_GROUP: i64 = 94; }
+mod nr { pub const KILL: i64 = 129; pub const CLONE: i64 = 220; pub const EXECVE: i64 = 221; pub const EXIT: i64 = 93; pub const EXIT_GROUP: i64 = 94; pub const UNSHARE: i64 = 97; }
 
 const CTL: &[u8] = b"/proc/leandros_killunwind\0";
 const THREADS: usize = 8;
@@ -330,13 +333,111 @@ unsafe fn test_vfork() -> bool {
     report(b"killunwind_vfork\0", t >= 0 && st == 9)
 }
 
+/// Words shared by a test and its processes: 1 = how far the process is.
+static mut SHARED: *mut u32 = core::ptr::null_mut();
+
+unsafe fn step(v: u32) { core::ptr::write_volatile(SHARED.add(1), v); }
+/// Wait until the process got to step `v`, at most 5 s.
+unsafe fn wait_step(v: u32) -> bool {
+    for _ in 0..500 {
+        if core::ptr::read_volatile(SHARED.add(1)) >= v { return true; }
+        usleep(10_000);
+    }
+    false
+}
+unsafe fn new_shared() -> bool {
+    let w = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as *mut u32; // RW, SHARED|ANON
+    if w as isize == -1 { return false; }
+    SHARED = w;
+    true
+}
+
+/// A thread of `pid` stays `us` inside its exit(): the first one that is not the leader.
+unsafe fn arm_hold(pid: i32, us: u32) -> bool {
+    let mut cmd = [0u8; 48];
+    let mut p = 0;
+    let mut put = |s: &[u8]| for &c in s { cmd[p] = c; p += 1; };
+    let dec = |mut v: u32, b: &mut [u8; 10]| -> usize { let mut k = 10; while v > 0 { k -= 1; b[k] = b'0' + (v % 10) as u8; v /= 10; } k };
+    let mut b = [0u8; 10];
+    put(b"exithold ");
+    let k = dec(pid as u32, &mut b); put(&b[k..]);
+    put(b" ");
+    let k = dec(us, &mut b); put(&b[k..]);
+    let fd = open(b"/proc/leandros_asfree\0".as_ptr(), 1);
+    if fd < 0 { return false; }
+    let r = write(fd, cmd.as_ptr(), p);
+    close(fd);
+    r == p as isize
+}
+
+/// Runs in user mode with a descriptor table of its own, the only one that still names the write end of the test's pipe.
+extern "C" fn own_table(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        if syscall(nr::UNSHARE, 0x400i64) != 0 { exit(4); }
+        step(1);
+    }
+    loop { core::hint::spin_loop(); }
+}
+
+extern "C" fn exits_when_armed(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        while core::ptr::read_volatile(SHARED.add(1)) < 3 { usleep(5_000); }
+        step(4);
+        syscall(nr::EXIT, 0i64);
+    }
+    core::ptr::null_mut()
+}
+
+/// execve removes a thread that runs in user mode, with a descriptor table of its own, and waits for another one inside
+/// `exit()`. SIGKILL comes meanwhile. The files of the removed thread are closed with the process.
+unsafe fn test_exec_tables() -> bool {
+    let was_on = mode_is_on();
+    let mut pp = [-1i32; 2];
+    let mut ok = set_mode(true) && new_shared() && syscall(gk2nr::PIPE2, pp.as_mut_ptr() as i64, 0i64) == 0;
+    let [r, w] = pp;
+    let child = fork();
+    if child == 0 {
+        close(r);
+        let mut t: pthread_t = core::ptr::null_mut();
+        if pthread_create(&mut t, core::ptr::null(), own_table, core::ptr::null_mut()) != 0 { exit(2); }
+        if !wait_step(1) { exit(3); }
+        close(w);
+        if pthread_create(&mut t, core::ptr::null(), exits_when_armed, core::ptr::null_mut()) != 0 { exit(2); }
+        step(2);
+        if !wait_step(4) { exit(3); }
+        usleep(200_000); // the thread is inside exit() by now
+        step(5);
+        exec_self();
+    }
+    close(w);
+    ok &= wait_step(2) && arm_hold(child, 2_000_000);
+    step(3);
+    ok &= wait_step(5);
+    usleep(300_000); // the execve waits for the thread in exit()
+    syscall(nr::KILL, child as i64, 9i64);
+    let mut st = -1;
+    let t = wait_ms(child, &mut st, 5_000);
+    // Nobody has the write end any more: end of file.
+    let mut p = PollFd { fd: r, events: 1, revents: 0 };
+    #[cfg(target_arch = "x86_64")]
+    let n = syscall(gk2nr::POLL, &mut p as *mut PollFd as i64, 1i64, 2000i64);
+    #[cfg(target_arch = "aarch64")]
+    let n = { let ts = [2i64, 0i64]; syscall(gk2nr::POLL, &mut p as *mut PollFd as i64, 1i64, ts.as_ptr() as i64, 0i64, 0i64) };
+    close(r);
+    set_mode(was_on);
+    ll_print(b"killunwind exec_tables_status=", st as i64);
+    ll_print(b"killunwind exec_tables_revents=", p.revents as i64);
+    report(b"killunwind_exec_tables\0", ok && t >= 0 && st == 9 && n == 1 && p.revents & 0x10 != 0)
+}
+
 pub unsafe fn test_killunwind() -> bool {
     let a = test_leak();
     let b = test_status();
     let c = test_vfork();
     let d = test_many();
     let e = test_exec_crash();
-    a && b && c && d && e
+    let f = test_exec_tables();
+    a && b && c && d && e && f
 }
 
 pub fn exec_status() -> i32 { EXEC_STATUS }

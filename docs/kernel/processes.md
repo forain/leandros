@@ -120,7 +120,7 @@ With the option nothing is reaped inside a system call: a wait that ignores the 
 
 Memory: a killed thread needs some to get out. It has the reserve like every task being killed (`killunwind::dying`), also inside `exit()`, and a copy to or from user memory fails instead of waiting for a page. The OOM killer keeps its victim while threads of it end or free memory grows, and chooses another process after 2 s without either.
 
-An `execve` that loses against another thread ending the process returns from `sys_execve` first (`EXEC_LOST`), so the new image and the argument buffers are given back; `exec_lost` then ends the thread.
+An `execve` that loses against another thread ending the process returns from `sys_execve` first (`EXEC_LOST`), so the new image and the argument buffers are given back; `exec_lost` then ends the thread. A thread that the `execve` had already removed while it ran in user mode has not closed a descriptor table of its own (`unshare(CLONE_FILES)`): the last thread of the process does (`drop_tables_left` in `exit()`; `pthreadtest killunwind`, `killunwind_exec_tables`).
 
 What goes when the option becomes the only way: the in-place reap in `kill_next_group_member` for everything but an `execve`, and `must_finish` sections whose only purpose is that reap. A `must_finish` section that keeps a *signal* from cutting a sequence short stays.
 

@@ -11645,7 +11645,12 @@ pub fn exit(code: i32) -> ! {
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     if pid != tgid { run_exit_teardown(pid); }
-    if last { run_exit_teardown(tgid); }
+    if last {
+        // An execve that a kill beat had some threads removed by their CPUs already, and left the rest to the kill:
+        // nobody but the last thread gives back the tables of those. (No socket holds: they left no system call behind.)
+        drop_tables_left(tgid);
+        run_exit_teardown(tgid);
+    }
     // A leader that leaves before its threads: the process's resources stay, a
     // descriptor table of its own goes with it as any thread's.
     else if pid == tgid && fdkey::any() { run_own_table_hook(pid); }
