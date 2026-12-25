@@ -407,7 +407,7 @@ fn run(ring: &Arc<Ring>, e: &[u64; 8], frame: usize) -> bool {
             match probe_fd_events_seq_inner(current_pid(), fd, events, 0, desc) {
                 None => flight.done(EBADF),
                 Some((ev, ..)) if ev & 0x20 != 0 => flight.done(EBADF), // POLLNVAL
-                Some((0, ..)) => watch(fd, desc, events, true, flight.tag(), Box::new(Ready(flight)), frame),
+                Some((0, ..)) => watch(fd, desc, events, true, flight.tag(), Box::new(Ready(flight)), 0, frame),
                 Some((ev, ..)) => flight.done(ev as isize),
             }
         }
@@ -421,9 +421,9 @@ fn run(ring: &Arc<Ring>, e: &[u64; 8], frame: usize) -> bool {
 
 impl Flight { fn tag(&self) -> (u32, u64) { (self.ring.id, self.data) } }
 
-fn watch(fd: usize, desc: u32, events: u32, poll: bool, tag: (u32, u64), what: Box<dyn Watched>, frame: usize) {
-    match iowork::watch(fd, desc, events, tag, poll, what, frame) {
-        Err(w) => w.gone(EOPNOTSUPP),
+fn watch(fd: usize, desc: u32, events: u32, poll: bool, tag: (u32, u64), what: Box<dyn Watched>, bytes: usize, frame: usize) {
+    match iowork::watch(fd, desc, events, tag, poll, what, bytes, frame) {
+        Err((w, e)) => w.gone(e),
         // Closed by another thread meanwhile: its end may have come before this.
         Ok(()) => if get(tag.0).is_none() { iowork::ring_gone(tag.0); },
     }
@@ -450,8 +450,8 @@ impl Watched for Waiting {
     fn gone(self: Box<Self>, why: isize) { self.flight.done(why); }
 }
 
-/// Have `f` done with the file by a worker, or here if there can be none.
-fn by_worker(flight: Flight, file: vfs::FileRef, fd: usize, frame: usize, f: impl FnOnce(&vfs::FileRef) -> isize + Send + 'static) {
+/// Have `f`, which has `bytes` of memory besides itself, done with the file by a worker, or here if there can be none.
+fn by_worker(flight: Flight, file: vfs::FileRef, fd: usize, bytes: usize, frame: usize, f: impl FnOnce(&vfs::FileRef) -> isize + Send + 'static) {
     let desc = file.description();
     // In a program with one thread the file has no reference yet.
     let mut file = if file.is_held() { file } else { vfs::fd_ref_held(current_pid(), fd).0 };
@@ -463,14 +463,14 @@ fn by_worker(flight: Flight, file: vfs::FileRef, fd: usize, frame: usize, f: imp
         let r = match file { Ok(file) => no_restart(f(&file)), Err(e) => e };
         flight.done(r);
     });
-    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run }, frame) { (w.run)(Ok(w.file.take())); }
+    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run, bytes }, frame) { (w.run)(Ok(w.file.take())); }
 }
 
 fn fsync(flight: Flight, fd: usize, kind: u64, frame: usize) {
     let file = vfs::fd_ref(current_pid(), fd);
     let sync = move |file: &vfs::FileRef| vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]), current_pid(), file));
     if file.is_none() || file.path_only() { flight.done(EBADF) }
-    else if file.is_file() { by_worker(flight, file, fd, frame, sync) }
+    else if file.is_file() { by_worker(flight, file, fd, 0, frame, sync) }
     else if file.is_block_dev() { let r = no_restart(sync(&file)); flight.done(r) }
     else { flight.done(EINVAL) }
 }
@@ -492,8 +492,8 @@ fn rw_begin(flight: Flight, op: Op, iov: Vec<[usize; 2]>, write: bool, frame: us
             return flight.done(r);
         }
         if file.is_file() {
-            let fd = op.fd;
-            return by_worker(flight, file, fd, frame, move |file| transfer(current_pid(), &op, file, &iov, write));
+            let (fd, bytes) = (op.fd, iov.capacity() * 16);
+            return by_worker(flight, file, fd, bytes, frame, move |file| transfer(current_pid(), &op, file, &iov, write));
         }
         let r = no_restart(transfer(pid, &op, &file, &iov, write));
         return flight.done(r);
@@ -505,8 +505,8 @@ fn rw_begin(flight: Flight, op: Op, iov: Vec<[usize; 2]>, write: bool, frame: us
         // O_NONBLOCK does not matter, as on Linux: the program does not wait anyway.
         Some(EAGAIN) if op.rw & RWF_NOWAIT == 0 => {
             let Some(cred) = IoCred::current() else { return flight.done(EAGAIN) };
-            let (fd, tag) = (op.fd, flight.tag());
-            watch(fd, desc, if write { 4 } else { 1 }, false, tag, Box::new(Waiting { flight, op, iov, write, desc, cred }), frame);
+            let (fd, tag, bytes) = (op.fd, flight.tag(), iov.capacity() * 16);
+            watch(fd, desc, if write { 4 } else { 1 }, false, tag, Box::new(Waiting { flight, op, iov, write, desc, cred }), bytes, frame);
         }
         Some(r) => flight.done(sigpipe_if(op.fd, r, 0)),
     }

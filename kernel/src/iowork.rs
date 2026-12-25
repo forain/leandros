@@ -16,6 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use sched::cred::IoCred;
+use sched::share::{Limits, Shares};
 
 /// Threads for transfers, at most.
 const MOST: usize = 32;
@@ -23,10 +24,30 @@ const MOST: usize = 32;
 const POLLER: usize = 63;
 const IDLE_NS: u64 = 5_000_000_000;
 const EAGAIN: isize = -11;
+const ENOMEM: isize = -12;
+const EOPNOTSUPP: isize = -95;
+/// Bytes of kernel memory for all work that is queued, done or watched, and one user's part of it.
+const HELD: Limits = Limits { max: 64 << 20, reserve: 8 << 20, share: 32 << 20 };
 
 /// Something to do with an open file.
 pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64),
-    /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send> }
+    /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send>,
+    /** bytes of memory it has besides `run` */ pub bytes: usize }
+
+/// Bytes by user. Its lock is the last one taken.
+static USERS: spin::Mutex<Shares> = spin::Mutex::new(Shares::new());
+/// Memory that a user pays for until this is dropped.
+struct Charge { uid: u32, bytes: usize }
+impl Charge {
+    /// None: the user has its part, or there is none left.
+    fn take(bytes: usize) -> Option<Charge> {
+        let p = sched::cred::payer();
+        let mut u = USERS.lock();
+        HELD.check(p, u.of(p.uid) + bytes, u.total() + bytes).ok()?;
+        if u.add_n(p.uid, bytes) { Some(Charge { uid: p.uid, bytes }) } else { None }
+    }
+}
+impl Drop for Charge { fn drop(&mut self) { USERS.lock().sub_n(self.uid, self.bytes); } }
 
 /// What the poller does when a descriptor is ready. `Some(self)` back: it was not, go on watching.
 pub trait Watched: Send {
@@ -34,12 +55,12 @@ pub trait Watched: Send {
     /// The descriptor was closed or names another file now, or the program does not want it any more.
     fn gone(self: Box<Self>, why: isize);
 }
-struct Watch { id: u64, fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Option<Box<dyn Watched>> }
+struct Watch { id: u64, fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Option<Box<dyn Watched>>, _paid: Charge }
 
 /// While there is `work`, `made` has a place for transfers, and while something is `watched`, the poller's: a thread gives its place
 /// back only when nothing is left for it, and whoever fails to start the last one ends what was given to it ([`Pool::start`]).
 struct State {
-    work: VecDeque<Work>,
+    work: VecDeque<(Work, Charge)>,
     /// Sorted by id. `what` is None while the poller has it in hand.
     watched: Vec<Watch>,
     next: u64,
@@ -116,15 +137,16 @@ impl Pool {
             if s.made & !(1 << POLLER) == 0 { core::mem::swap(&mut work, &mut s.work); }
             if place == POLLER { core::mem::swap(&mut watched, &mut s.watched); }
         }
-        for w in work { drop(w.file); (w.run)(Err(EAGAIN)); }
+        for (w, _paid) in work { drop(w.file); (w.run)(Err(EAGAIN)); }
         for w in watched { if let Some(w) = w.what { w.gone(EAGAIN); } }
         false
     }
 }
 
-/// Have `w` done by a worker. Err: there can be none, the caller does it. `frame`: the user frame of the call.
+/// Have `w` done by a worker. Err: there can be none, or too much is queued, and the caller does it. `frame`: the user frame of the call.
 pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
     let Some(p) = mine(true) else { return Err(w) };
+    let Some(paid) = Charge::take(core::mem::size_of::<(Work, Charge)>() + core::mem::size_of_val(&*w.run) + w.bytes) else { return Err(w) };
     let most = (4 * sched::active_cpu_count()).clamp(4, MOST);
     let mut started = None;
     let mut s = loop {
@@ -138,7 +160,7 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
         drop(s);
         started = Some(p.start(free, frame));
     };
-    s.work.push_back(w);
+    s.work.push_back((w, paid));
     let i = (s.idle & !(1 << POLLER)).trailing_zeros() as usize;
     if i < 64 { s.idle &= !(1 << i); }
     drop(s);
@@ -146,21 +168,23 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
     Ok(())
 }
 
-/// Watch `fd` while it is the open file description `desc`. Err: there can be no poller.
-pub fn watch(fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Box<dyn Watched>, frame: usize) -> Result<(), Box<dyn Watched>> {
-    let Some(p) = mine(true) else { return Err(what) };
+/// Watch `fd` while it is the open file description `desc`. `bytes`: of memory that `what` has besides itself. Err: too much is
+/// watched (ENOMEM), or there can be no poller.
+pub fn watch(fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Box<dyn Watched>, bytes: usize, frame: usize) -> Result<(), (Box<dyn Watched>, isize)> {
+    let Some(p) = mine(true) else { return Err((what, EOPNOTSUPP)) };
+    let Some(paid) = Charge::take(core::mem::size_of::<Watch>() + core::mem::size_of_val(&*what) + bytes) else { return Err((what, ENOMEM)) };
     let mut s = loop {
         let mut s = p.st.lock();
         if s.made >> POLLER & 1 != 0 { break s; }
         s.made |= 1 << POLLER;
         drop(s);
         // It may end again before the next look, if this thread does not run for long.
-        if !p.start(POLLER, frame) { return Err(what); }
+        if !p.start(POLLER, frame) { return Err((what, EAGAIN)); }
     };
-    if s.watched.try_reserve(1).is_err() { return Err(what); }
+    if s.watched.try_reserve(1).is_err() { return Err((what, ENOMEM)); }
     s.next += 1;
     let id = s.next;
-    s.watched.push(Watch { id, fd, desc, events, tag, poll, what: Some(what) });
+    s.watched.push(Watch { id, fd, desc, events, tag, poll, what: Some(what), _paid: paid });
     s.idle &= !(1 << POLLER);
     drop(s);
     sched::wake_poll_key(key(p.serial, POLLER));
@@ -180,7 +204,7 @@ pub fn cancel(tag: (u32, u64), poll: bool) -> Found {
         if let Some(w) = w.what { w.gone(-125); }
         return Found::Cancelled;
     }
-    let Some(i) = s.work.iter().position(|w| w.tag == tag && !poll) else { return Found::No };
+    let Some(i) = s.work.iter().position(|(w, _)| w.tag == tag && !poll) else { return Found::No };
     let w = s.work.remove(i);
     drop(s);
     drop(w); // says so itself
@@ -239,7 +263,7 @@ extern "C" fn worker(arg: usize) -> ! {
 impl Pool {
     /// One piece of work. True: done; false: there is none, and the place is marked as idle; None: the thread ends.
     fn next(&self, place: usize, until: u64) -> Option<bool> {
-        let w = {
+        let (w, _paid) = {
             let mut s = self.st.lock();
             s.idle &= !(1 << place);
             match s.work.pop_front() {

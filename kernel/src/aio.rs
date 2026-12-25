@@ -410,12 +410,13 @@ fn run(op: Op, iov: Vec<[usize; 2]>, end: End, frame: usize) -> Result<(), isize
                     }
                     if let Some(cred) = sched::cred::IoCred::current() {
                         if let Some(kept) = file.keep() {
+                            let bytes = iov.capacity() * 16;
                             let run = Box::new(move |file: Result<vfs::FileRef, isize>| {
                                 // Whoever has seen the event finds the file closed if it has closed it.
                                 let r = match file { Ok(f) => no_restart(transfer(current_pid(), &op, &f, &iov, write)), Err(e) => e };
                                 end.event(r);
                             });
-                            if let Err(w) = iowork::queue(iowork::Work { file: kept, cred, tag: (0, 0), run }, frame) { (w.run)(Ok(w.file.take())); }
+                            if let Err(w) = iowork::queue(iowork::Work { file: kept, cred, tag: (0, 0), run, bytes }, frame) { (w.run)(Ok(w.file.take())); }
                             return Ok(());
                         }
                     }
