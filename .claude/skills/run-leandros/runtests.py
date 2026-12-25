@@ -41,6 +41,7 @@ Options:
                             sharedmnt host:sharedmnttest.py (fs.sharedmnt=1: one vfat/exfat volume at several mount points; EBUSY without it)
                              udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
+                             f2fsmod  host:f2fsmodtest.py (private F2FS_FS=m build: the root and a second volume on f2fs.ko, unload x3 in the initrd, refused while mounted, f2fstest, power cut + fsck)
                              ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
                              ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
@@ -1354,6 +1355,8 @@ SUITES = {
     "ext4rw": ["host:ext4rwtest.py"],
     # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
     "ext4mod": ["host:ext4modtest.py"],
+    # f2fs as the loadable module f2fs.ko, the root included (private F2FS_FS=m variant): unload x3 in the initrd, refused while mounted, f2fstest, power cut, poweroff.
+    "f2fsmod": ["host:f2fsmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
     # file data (xfs.rw_data=1): fsx, copies, a full volume, many attributes; a killed VM, then recovery on the disk (xfs.rw_recover=1).
@@ -1794,6 +1797,7 @@ HOST_TIMEOUTS["fatmodtest.py"] = 7200
 HOST_TIMEOUTS["ext4rotest.py"] = 3600
 HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
+HOST_TIMEOUTS["f2fsmodtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
