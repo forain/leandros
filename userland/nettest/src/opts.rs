@@ -152,6 +152,61 @@ pub fn info() {
     })());
 }
 
+/// Both ends of an AF_UNIX connection know both names: the listener's for the connector and as its own for the accepted
+/// socket, and the connector's when it was bound. Also before accept, and after the listener has gone.
+pub fn unix_names() {
+    type Call = unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut libc::socklen_t) -> i32;
+    fn addr(name: &str) -> (libc::sockaddr_un, libc::socklen_t) {
+        let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        a.sun_family = libc::AF_UNIX as _;
+        for (d, s) in a.sun_path.iter_mut().zip(name.bytes()) { *d = s as _; }
+        (a, (2 + name.len() + !name.starts_with('\0') as usize) as _)
+    }
+    fn told(what: &str, f: Call, fd: i32, want: &str) -> Result<i32, String> {
+        let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut n = std::mem::size_of_val(&a) as libc::socklen_t;
+        let r = unsafe { f(fd, (&mut a as *mut libc::sockaddr_un).cast(), &mut n) };
+        check!(r >= 0, "{what}: {}", last());
+        let (w, wn) = addr(want);
+        let wn = if want.is_empty() { 2 } else { wn };
+        check!(n == wn && a.sun_family == w.sun_family && a.sun_path == w.sun_path, "{what}: {n} bytes, {:?}, want {wn}, {want:?}",
+            a.sun_path.iter().take((n as usize).saturating_sub(2)).map(|&c| c as u8 as char).collect::<String>());
+        Ok(r)
+    }
+    fn run(ty: i32, server: &str, client: &str) -> Result<(), String> {
+        let new = || Sock::new(libc::AF_UNIX, ty, 0).map_err(strerror);
+        let ((sa, sn), (ca, cn)) = (addr(server), addr(client));
+        let (l, c) = (new()?, new()?);
+        check!(unsafe { libc::bind(l.fd(), (&sa as *const libc::sockaddr_un).cast(), sn) } == 0 && l.listen(4) == 0, "listener: {}", last());
+        if !client.is_empty() {
+            check!(unsafe { libc::bind(c.fd(), (&ca as *const libc::sockaddr_un).cast(), cn) } == 0, "bind of the client: {}", last());
+        }
+        check!(unsafe { libc::connect(c.fd(), (&sa as *const libc::sockaddr_un).cast(), sn) } == 0, "connect: {}", last());
+        told("getpeername before accept", libc::getpeername, c.fd(), server)?;
+        told("getsockname before accept", libc::getsockname, c.fd(), client)?;
+        let s = Fd(told("accept", libc::accept, l.fd(), client)?);
+        drop(l);
+        told("getpeername of the client", libc::getpeername, c.fd(), server)?;
+        told("getsockname of the client", libc::getsockname, c.fd(), client)?;
+        told("getpeername of the accepted", libc::getpeername, s.0, client)?;
+        told("getsockname of the accepted", libc::getsockname, s.0, server)?;
+        drop(s);
+        told("getpeername after the peer closed", libc::getpeername, c.fd(), server).map(|_| ())
+    }
+    struct Fd(i32);
+    impl Drop for Fd { fn drop(&mut self) { unsafe { libc::close(self.0) }; } }
+    let mut r = Ok(());
+    for (ty, kind) in [(libc::SOCK_STREAM, "stream"), (libc::SOCK_SEQPACKET, "seqpacket")] {
+        for (server, client) in [("/tmp/nettest-S", ""), ("/tmp/nettest-S", "/tmp/nettest-C"), ("\0nettest-S", "\0nettest-C")] {
+            let name = |n: &str| if n.is_empty() { String::new() } else { format!("{n}{}", pid()) };
+            let (server, client) = (name(server), name(client));
+            r = r.and_then(|()| run(ty, &server, &client).map_err(|e| format!("{kind}, {server:?} and {client:?}: {e}")));
+            for p in [&server, &client] { if p.starts_with('/') { let _ = std::fs::remove_file(p); } }
+        }
+    }
+    verdict("unix_names", r);
+}
+
 pub fn accept_no_descriptor() {
     fn one(l: Sock, connect: impl Fn() -> Result<Sock, String>) -> Result<(), String> {
         let flags = unsafe { libc::fcntl(l.fd(), libc::F_GETFL) };

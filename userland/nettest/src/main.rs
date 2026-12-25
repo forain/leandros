@@ -50,6 +50,7 @@
 //!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
+//!   unix_names              getsockname, getpeername and accept name both ends of an AF_UNIX connection, also without the listener
 //!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
 //!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
 //!   listener_end_and_device a listener that leaves its link while another thread ends it is on no link afterwards
@@ -144,6 +145,7 @@ fn main() {
     if want("empty_read") { small::empty_read(); }
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }
+    if want("unix_names") { opts::unix_names(); }
     if want("unix_bind_twice") { races::unix_bind_twice(); }
     if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("listener_end_and_device") { races::listener_end_and_device(); }

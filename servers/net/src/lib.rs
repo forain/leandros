@@ -1118,6 +1118,10 @@ struct UnixConn {
     /// of a connect() is the process that called listen(), as on Linux.
     cred_a: PeerId,
     cred_b: PeerId,
+    /// The address of each end, for getsockname, getpeername and accept: what the connector was bound to, and the listener's.
+    /// They stay when the listener has gone.
+    name_a: UnixName,
+    name_b: UnixName,
     /// SO_PASSCRED of each end: a sender attaches SCM_CREDENTIALS for it.
     pc_a: bool,
     pc_b: bool,
@@ -1176,6 +1180,8 @@ impl UnixConn {
             fdq_ba: alloc::vec::Vec::new(),
             cred_a: PeerId::NONE,
             cred_b: PeerId::NONE,
+            name_a: UnixName::NONE,
+            name_b: UnixName::NONE,
             pc_a: false,
             pc_b: false,
             pre_ab: 0,
@@ -1356,6 +1362,23 @@ impl BoundPath {
                sock_id: 0, is_abstract: false, sock_type: 0, listening: false, cred: PeerId::NONE, netns: 0, shut: 0, refs: 0,
                _owner_pid: 0, _owner_sock: 0 }
     }
+}
+
+/// A bound AF_UNIX address as getsockname reports it: a pathname without its NUL, or an abstract name with the one it starts with.
+#[derive(Clone, Copy)]
+struct UnixName { b: [u8; PATH_MAX], len: u8 }
+
+impl UnixName {
+    /// No address.
+    const NONE: Self = Self { b: [0; PATH_MAX], len: 0 };
+
+    fn of(bp: &BoundPath) -> Self {
+        let len = if bp.is_abstract { bp.path_len }
+                  else { bp.path[..bp.path_len].iter().position(|&b| b == 0).unwrap_or(bp.path_len) };
+        Self { b: bp.path, len: len as u8 }
+    }
+
+    fn get(&self) -> &[u8] { &self.b[..self.len as usize] }
 }
 
 static BOUND_PATHS: Mutex<[BoundPath; MAX_BOUND]> =
@@ -6347,6 +6370,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         // writable/connected (an edge for it).
                         c[conn_idx].seq = c[conn_idx].seq.wrapping_add(1);
                     }
+                    let peer_name = unix_conn_name(conn_idx, true);
                     tbl.socks[new_slot] = SockEntry {
                         state:      SockState::UnixConnected { conn_idx, is_a: false },
                         in_use:     true,
@@ -6393,14 +6417,14 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     drop(tbls);
                     // Report the peer address AFTER releasing SOCK_TABLES: writing
                     // user memory can demand-page, and faulting under a spinlock is
-                    // the freeze hazard documented in the memory notes. The connector
-                    // has no bound path, so the peer is an unnamed AF_UNIX address:
+                    // the freeze hazard documented in the memory notes. A connector
+                    // without a bound path is an unnamed AF_UNIX address:
                     // sun_family = AF_UNIX, addrlen = sizeof(sa_family_t). std's
                     // SocketAddr parser rejects a nonzero addrlen whose family is not
                     // AF_UNIX ("file descriptor did not correspond to a Unix socket"),
                     // so both fields must be set — previously sun_family was zeroed to
                     // AF_UNSPEC and addrlen was left untouched.
-                    let told = addr_ptr == 0 || (addrlen_ptr != 0 && put_sockaddr_unnamed(addr_ptr, addrlen_ptr, AF_UNIX as u16));
+                    let told = addr_ptr == 0 || (addrlen_ptr != 0 && put_sockaddr_un(addr_ptr, addrlen_ptr, peer_name.get()));
                     dbg("[NET] accept pid="); dbg_u(pid as u64);
                     dbg(" sid="); dbg_u(listen_sock_id);
                     dbg(" conn="); dbg_u(conn_idx as u64);
@@ -6892,10 +6916,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
             let may = ent.as_ref().map_or(Err(-9), |e| unix_may_connect(&e.state));
             let mut conns = UNIX_CONNS.lock();
             let bound = BOUND_PATHS.lock();
-            let takes = bound.iter().any(|b| b.in_use && b.sock_id == sock_id && b.listening && b.shut & SHUT_RD_BIT == 0);
-            let may = if takes { may } else { may.and(Err(-111)) };
+            let to = bound.iter().find(|b| b.in_use && b.sock_id == sock_id && b.listening && b.shut & SHUT_RD_BIT == 0);
+            let may = if to.is_some() { may } else { may.and(Err(-111)) };
             match (ent, may) {
-                (Some(e), Ok(_)) => {
+                (Some(e), Ok(own)) => {
+                    conns[conn_idx].name_a = own.and_then(|i| bound.get(i)).map_or(UnixName::NONE, UnixName::of);
+                    conns[conn_idx].name_b = to.map_or(UnixName::NONE, UnixName::of);
                     e.state = SockState::UnixPendingAccept { conn_idx, sock_id };
                     conns[conn_idx].pending_sid = sock_id;
                     conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
@@ -6905,8 +6931,8 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
             may
         };
         match queued {
-            // The connection has no place for a name, so the one the socket
-            // was bound to is given back (Linux keeps it).
+            // The connection remembers the name the socket was bound to, but
+            // the name itself is free again (Linux keeps it).
             Ok(Some(idx)) => free_bound_idx(idx),
             Ok(None) => {}
             Err(e) => return err_reply(e),
@@ -8651,11 +8677,6 @@ fn read_control(ctrl_ptr: usize, ctrl_len: usize) -> Result<alloc::vec::Vec<u8>,
     Ok(c)
 }
 
-/// Store an unnamed address (family only, addrlen 2). Fault-tolerant.
-fn put_sockaddr_unnamed(addr_ptr: usize, addrlen_ptr: usize, family: u16) -> bool {
-    (addr_ptr == 0 || wr_user(addr_ptr, family)) && (addrlen_ptr == 0 || wr_user(addrlen_ptr, 2u32))
-}
-
 /// Parse the SCM_RIGHTS messages of a control buffer (`read_control`) into
 /// `out` (int fds). Returns the fd count, or Err(EINVAL) for a malformed cmsg
 /// or too many fds. Other cmsgs are skipped.
@@ -9843,12 +9864,7 @@ fn handle_getsockname(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     let endpoint = inet_local_endpoint(pid, fd);
     match endpoint {
         Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
-        None => match unix_bound_name(pid, fd) {
-            Some((name, len)) => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &name[..len]) {
-                return err_reply(-14);
-            },
-            None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &[]) { return err_reply(-14); },
-        },
+        None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, unix_bound_name(pid, fd).get()) { return err_reply(-14); },
     }
     ok_reply()
 }
@@ -9858,22 +9874,21 @@ fn name_room(addrlen_ptr: usize) -> Result<(), i32> {
     match sched::uaccess::read_user::<i32>(addrlen_ptr) { None => Err(-14), Some(n) if n < 0 => Err(-22), Some(_) => Ok(()) }
 }
 
-/// The address a bound AF_UNIX socket was bound to, as the caller wrote it
-/// (sun_path bytes: a pathname without its NUL, or `\0`-led abstract name).
-/// Read out with no lock held across the two tables (BOUND_PATHS is a leaf).
-fn unix_bound_name(pid: u32, fd: usize) -> Option<([u8; PATH_MAX], usize)> {
-    let slot = fd_to_slot(fd)?;
-    let idx = {
-        let mut tbls = SOCK_TABLES.lock();
-        let tbl = find_tbl(pid, &mut *tbls)?;
-        if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
-        match tbl.socks[slot].state { SockState::UnixListening { bound_idx } => bound_idx, _ => return None }
-    };
-    let bound = BOUND_PATHS.lock();
-    let bp = bound.get(idx).filter(|b| b.in_use)?;
-    let len = if bp.is_abstract { bp.path_len }
-              else { bp.path[..bp.path_len].iter().position(|&b| b == 0).unwrap_or(bp.path_len) };
-    Some((bp.path, len))
+/// The address of an AF_UNIX socket itself. Read out with no lock held
+/// across the two tables (BOUND_PATHS is a leaf).
+fn unix_bound_name(pid: u32, fd: usize) -> UnixName {
+    match sock_entry(pid, fd).map(|e| e.state) {
+        Some(SockState::UnixListening { bound_idx }) =>
+            BOUND_PATHS.lock().get(bound_idx).filter(|b| b.in_use).map_or(UnixName::NONE, UnixName::of),
+        Some(SockState::UnixConnected { conn_idx, is_a }) => unix_conn_name(conn_idx, is_a),
+        Some(SockState::UnixPendingAccept { conn_idx, .. }) => unix_conn_name(conn_idx, true),
+        _ => UnixName::NONE,
+    }
+}
+
+/// The address of end `is_a` of a connection.
+fn unix_conn_name(conn_idx: usize, is_a: bool) -> UnixName {
+    UNIX_CONNS.lock().get(conn_idx).filter(|c| c.in_use).map_or(UnixName::NONE, |c| if is_a { c.name_a } else { c.name_b })
 }
 
 /// Write `sockaddr_un { AF_UNIX, name }` for getsockname: a pathname gets its
@@ -9901,13 +9916,18 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     });
     // No peer (unconnected UDP, a listener, a socket never connected): ENOTCONN, as on Linux. It answered success with
     // an AF_UNSPEC address, which a caller asking "am I connected?" (the UDP connect/disconnect dance) took for yes.
-    let unix = matches!(sock_entry(pid, fd).map(|e| e.state), Some(SockState::UnixConnected { .. } | SockState::UnixPendingAccept { .. }));
-    if endpoint.is_none() && !unix { return err_reply(-107); }
+    let unix = match sock_entry(pid, fd).map(|e| e.state) {
+        Some(SockState::UnixConnected { conn_idx, is_a }) => Some(unix_conn_name(conn_idx, !is_a)),
+        Some(SockState::UnixPendingAccept { conn_idx, .. }) => Some(unix_conn_name(conn_idx, false)),
+        _ => None,
+    };
+    if endpoint.is_none() && unix.is_none() { return err_reply(-107); }
     if let Err(e) = room { return err_reply(e); }
-    match endpoint {
-        Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
-        None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &[]) { return err_reply(-14); },
-    }
+    let told = match (endpoint, unix) {
+        (Some(ep), _) => sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep),
+        (None, peer) => put_sockaddr_un(addr_ptr, addrlen_ptr, peer.unwrap_or(UnixName::NONE).get()),
+    };
+    if !told { return err_reply(-14); }
     ok_reply()
 }
 
