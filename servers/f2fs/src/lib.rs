@@ -11,13 +11,13 @@
 #![no_std]
 
 extern crate alloc;
-extern crate mm;
 
 use core::sync::atomic;
 use alloc::boxed::Box;
+mod kenv;
+use kenv::{drivers, ipc, mm, sched, vfs_server, virtio_blk};
 use ipc::{Message, port};
 use spin::Mutex;
-use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod evictflag;
