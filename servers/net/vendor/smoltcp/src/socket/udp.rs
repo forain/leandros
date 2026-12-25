@@ -170,6 +170,9 @@ pub struct Socket<'a> {
     family: Option<IpVersion>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// LEANDROS: what the waiting datagrams count together (`rx_charge`), and the most they may (`None` = the buffer's size).
+    rx_charged: usize,
+    rx_limit: Option<usize>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     /// LEANDROS: the connected peer. Only its datagrams are accepted (Linux's
@@ -210,6 +213,8 @@ impl<'a> Socket<'a> {
             family: None,
             rx_buffer,
             tx_buffer,
+            rx_charged: 0,
+            rx_limit: None,
             hop_limit: None,
             peer: None,
             reuseport: false,
@@ -358,6 +363,7 @@ impl<'a> Socket<'a> {
     /// LEANDROS: what is queued to be read, for `append_rx` of the socket that takes this one's place. Nothing is received
     /// afterwards.
     pub fn take_rx(&mut self) -> PacketBuffer<'a> {
+        self.rx_charged = 0;
         core::mem::replace(&mut self.rx_buffer, PacketBuffer::new(alloc::vec::Vec::new(), alloc::vec::Vec::new()))
     }
 
@@ -366,9 +372,21 @@ impl<'a> Socket<'a> {
         while let Ok((meta, data)) = old.dequeue() {
             let Ok(to) = self.rx_buffer.enqueue(data.len(), meta) else { break };
             to.copy_from_slice(data);
+            self.rx_charged += Self::rx_charge(data.len());
         }
         #[cfg(feature = "async")]
         self.rx_waker.wake();
+    }
+
+    /// LEANDROS: what a waiting datagram of `len` bytes counts: on Linux the memory of its packet, headers included.
+    fn rx_charge(len: usize) -> usize {
+        256 + (len + 380).next_power_of_two().max(704)
+    }
+
+    /// LEANDROS: SO_RCVBUF: a datagram that would take what waits over `limit` is dropped, unless nothing waits. What waits
+    /// already stays. The buffer doesn't grow for a larger limit.
+    pub fn set_rx_limit(&mut self, limit: Option<usize>) {
+        self.rx_limit = limit;
     }
 
     /// LEANDROS: owner token for the multicast source filter.
@@ -457,6 +475,7 @@ impl<'a> Socket<'a> {
         // Reset the RX and TX buffers of the socket.
         self.tx_buffer.reset();
         self.rx_buffer.reset();
+        self.rx_charged = 0;
 
         #[cfg(feature = "async")]
         {
@@ -608,6 +627,7 @@ impl<'a> Socket<'a> {
     pub fn recv(&mut self) -> Result<(&[u8], UdpMetadata), RecvError> {
         let (remote_endpoint, payload_buf) =
             self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
+        self.rx_charged = self.rx_charged.saturating_sub(Self::rx_charge(payload_buf.len()));
 
         net_trace!(
             "udp:{}:{}: receive {} buffered octets",
@@ -778,12 +798,15 @@ impl<'a> Socket<'a> {
         };
 
         let v6 = ip_repr.version() == crate::wire::IpVersion::Ipv6;
-        match self.rx_buffer.enqueue(size, metadata) {
-            Ok(buf) => {
+        let charged = self.rx_charged + Self::rx_charge(size);
+        let room = self.rx_buffer.is_empty() || self.rx_limit.map_or(true, |l| charged <= l);
+        match room.then(|| self.rx_buffer.enqueue(size, metadata)) {
+            Some(Ok(buf)) => {
                 buf.copy_from_slice(payload);
+                self.rx_charged = charged;
                 cx.stats.count_ip(v6, IpStat::UdpInDatagrams);
             }
-            Err(_) => {
+            _ => {
                 cx.stats.count_ip(v6, IpStat::UdpInErrors);
                 cx.stats.count_ip(v6, IpStat::UdpRcvbufErrors);
                 net_trace!(
@@ -1343,6 +1366,33 @@ mod test {
         };
         socket.process(cx, PacketMeta::default(), &REMOTE_IP_REPR, &repr, &[]);
         assert_eq!(socket.recv(), Ok((&[][..], REMOTE_END.into())));
+    }
+
+    /// LEANDROS: `set_rx_limit`: as many datagrams as Linux 7.3 keeps with a receive buffer of 8192, one of any size, and room again
+    /// after a read. Without a limit the buffer decides.
+    #[rstest]
+    #[case::ethernet(Medium::Ethernet)]
+    #[cfg(feature = "medium-ethernet")]
+    fn the_receive_limit_counts_packets(#[case] medium: Medium) {
+        let (mut iface, _, _) = setup(medium);
+        let repr = UdpRepr { src_port: REMOTE_PORT, dst_port: LOCAL_PORT };
+        let data = [7u8; 8000];
+        for (limit, len, kept) in [(Some(8192), 1, 8), (Some(8192), 100, 8), (Some(8192), 1000, 3), (Some(8192), 3000, 1), (Some(8192), 8000, 1), (Some(2304), 1, 2), (None, 100, 20)] {
+            let rx = PacketBuffer::new(vec![PacketMetadata::EMPTY; 20], vec![0; 160_000]);
+            let mut socket = socket(rx, buffer(0));
+            assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+            socket.set_rx_limit(limit);
+            let mut fill = |s: &mut Socket<'static>| for _ in 0..30 {
+                s.process(iface.context(), PacketMeta::default(), &REMOTE_IP_REPR, &repr, &data[..len]);
+            };
+            fill(&mut socket);
+            assert!(socket.recv().is_ok());
+            fill(&mut socket);
+            let mut n = 0;
+            while socket.recv().is_ok_and(|(d, _)| d.len() == len) { n += 1; }
+            assert_eq!(n, kept, "{limit:?}, {len} bytes");
+            assert_eq!(socket.rx_charged, 0);
+        }
     }
 
     #[test]

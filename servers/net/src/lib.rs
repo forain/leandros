@@ -6502,6 +6502,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        socket.set_rx_limit(udp_rx_limit(tbl.socks[slot].ofd));
         if !s.socket_set.try_reserve_slot() { return false; }
         s.socket_set.add(socket)
     };
@@ -6636,6 +6637,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+        socket.set_rx_limit(udp_rx_limit(tbl.socks[slot].ofd));
         if !s.socket_set.try_reserve_slot() { return Err(-12); }
         s.socket_set.add(socket)
     };
@@ -7127,6 +7129,7 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
             socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
             socket.set_owner(tbl.socks[slot].ofd);
     { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+            socket.set_rx_limit(udp_rx_limit(tbl.socks[slot].ofd));
             if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
             let handle = s.socket_set.add(socket);
             tbl.socks[slot].state = SockState::InetConnected {
@@ -10066,8 +10069,8 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         }
         return ok_reply();
     }
-    // SO_RCVBUF, and SO_RCVBUFFORCE that may pass rmem_max: stored as SO_SNDBUF is. It bounds the window a TCP socket offers;
-    // the others only read it back, their queues keep their size.
+    // SO_RCVBUF, and SO_RCVBUFFORCE that may pass rmem_max: stored as SO_SNDBUF is. It bounds the window a TCP socket offers
+    // and what waits in a UDP socket. An AF_UNIX socket only reads it back, as on Linux (unix(7)), and so does a raw one.
     if level == SOL_SOCKET as usize && (optname == SO_RCVBUF || optname == SO_RCVBUFFORCE) {
         let val: Option<i32> = if optlen < 4 { None } else { sched::uaccess::read_user::<i32>(optval_ptr) };
         let Some(v) = val else { return err_reply(if optlen < 4 { -22 } else { -14 }) };
@@ -10079,6 +10082,7 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         o.rcvbuf = (v * 2).max(RCVBUF_MIN);
         set_sock_opts(e.ofd, o);
         if is_tcp_entry(&e) { retune_tcp(pid, fd); }
+        if is_udp_entry(&e) { retune_udp(pid, fd); }
         return ok_reply();
     }
     // SO_LINGER: struct linger { int l_onoff; int l_linger; }. Turning it off
@@ -10230,6 +10234,25 @@ fn retune_tcp(pid: u32, fd: usize) {
     let o = sock_opts(e.ofd);
     if let Some(s) = stack_for(sid).as_mut() {
         apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, e.netns(), !e.connecting);
+    }
+}
+
+/// What may wait in each UDP socket of a description (SO_RCVBUF); None = what its buffer holds.
+fn udp_rx_limit(ofd: u32) -> Option<usize> {
+    let v = sock_opts(ofd).rcvbuf;
+    (v != 0).then_some(v as usize)
+}
+
+/// SO_RCVBUF on a UDP socket that has smoltcp sockets: the limit goes to each of them (a wildcard server has one per link).
+fn retune_udp(pid: u32, fd: usize) {
+    let Some(slot) = fd_to_slot(fd) else { return };
+    let tbls = SOCK_TABLES.read(); // as in retune_tcp
+    let Some(e) = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|e| e.in_use) else { return };
+    let SockState::InetConnected { socket_handle, sid, .. } = e.state else { return };
+    let limit = udp_rx_limit(e.ofd);
+    let hs = udpany::of(e.ofd).unwrap_or(udpany::NO_MIRRORS);
+    for (sid, h) in udpany::order(&hs, (sid, socket_handle)) {
+        if let Some(u) = stack_for(sid).as_mut().and_then(|s| s.socket_set.try_get_mut::<udp::Socket>(h)) { u.set_rx_limit(limit); }
     }
 }
 

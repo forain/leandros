@@ -149,6 +149,7 @@ fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::Ip
         if fam.is_some() { socket.set_family(fam); }
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
+        socket.set_rx_limit(udp_rx_limit(ofd));
         if !s.socket_set.try_reserve_slot() { return Err(()); }
         s.socket_set.add(socket)
     };
@@ -278,6 +279,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         // SO_REUSEPORT: the group's unicast spreading (smoltcp's demux).
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
+        socket.set_rx_limit(udp_rx_limit(ofd));
         if !s.socket_set.try_reserve_slot() { continue; }
         hs.set(sid, Some(s.socket_set.add(socket)));
     }

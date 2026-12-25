@@ -94,6 +94,24 @@ pub fn rcvbuf() {
             check!(s.recv(&mut b, MSG_DONTWAIT) > 0, "nothing arrived");
         }
         check!((1..=16384).contains(&queued), "{queued} bytes wait in a buffer of 16384");
+        // UDP: packets count with their headers, the first one always has room, and reading makes room again. Set before the
+        // bind, after it, and on a server of every address.
+        for (addr, late) in [("127.0.0.1", false), ("127.0.0.1", true), ("0.0.0.0", true)] {
+            let (c, s) = (Sock::udp().map_err(strerror)?, Sock::udp().map_err(strerror)?);
+            let set = || s.seti(SOL_SOCKET, SO_RCVBUF, 4096);
+            check!(late || set() == 0, "SO_RCVBUF of a UDP socket: {}", last());
+            check!(s.bind(&sin4(addr, 0)) == 0, "bind to {addr}: {}", last());
+            check!(!late || set() == 0, "SO_RCVBUF of a bound UDP socket: {}", last());
+            let to = sin4("127.0.0.1", s.local_port());
+            for (len, most) in [(100, 16), (1000, 6), (8000, 1), (100, 16)] {
+                for _ in 0..100 { check!(c.sendto(&b[..len], &to) == len as isize, "send: {}", last()); }
+                check!(s.poll(libc::POLLIN, 3000).0 == 1, "no datagram of {len} bytes");
+                let mut n = 0;
+                while s.recv(&mut b, MSG_DONTWAIT) == len as isize { n += 1; }
+                check!((1..=most).contains(&n), "{addr}, set {}: {n} datagrams of {len} bytes waited in a buffer of 8192",
+                    if late { "late" } else { "early" });
+            }
+        }
         Ok(())
     })());
 }
