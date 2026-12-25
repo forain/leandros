@@ -38,6 +38,7 @@ Options:
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
                              fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
+                            sharedmnt host:sharedmnttest.py (fs.sharedmnt=1: one vfat/exfat volume at several mount points; EBUSY without it)
                              udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
                              ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
@@ -666,6 +667,7 @@ ALONENEW = [
                 "host:xfsrwdata.py",
                 "host:fatrotest.py",
                 "host:fatrwtest.py",
+                "host:sharedmnttest.py",
                 "host:fatmodtest.py",
                 "host:ext4rotest.py",
                 "host:ext4rwtest.py",
@@ -1343,6 +1345,7 @@ SUITES = {
     "fatro": ["host:fatrotest.py"],
     # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
     "fatrw": ["host:fatrwtest.py"],
+    "sharedmnt": ["host:sharedmnttest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
     # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
@@ -1785,6 +1788,7 @@ HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
+HOST_TIMEOUTS["sharedmnttest.py"] = 1500
 HOST_TIMEOUTS["udiskstest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 7200
 HOST_TIMEOUTS["ext4rotest.py"] = 3600

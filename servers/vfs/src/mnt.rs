@@ -2577,7 +2577,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     let mut t = lock_room(&ALIASES, 1)?;
     if let Some(a) = t.iter_mut().find(|a| a.mountpoint == mountpoint) {
         // One entry for each place: this one would be lost with what is on it.
-        if a.fstype == "f2fs" { return Err(-16); }
+        if is_further(a) { return Err(-16); }
         let old_dp = own_inst(&a.source);
         let old = tmpfs_inst_of(&a.source);
         if let Some((_, id)) = ns_src(&a.source) { crate::sched_ns_put(id); }
@@ -2648,17 +2648,21 @@ pub fn f2fs_mounts_of(device: &[u8]) -> Long<Vec<u8>> {
     gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, device)).count(),
         |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, device)) { l.push(a.mountpoint.clone()); })
 }
-fn is_f2fs_of(a: &Alias, device: &[u8]) -> bool { a.fstype == "f2fs" && a.device == device }
+fn is_f2fs_of(a: &Alias, device: &[u8]) -> bool { is_further(a) && a.device == device }
+/// Is `a` a further mount of a volume? Its source is a door then; a bind mount may be given the name of any type.
+fn is_further(a: &Alias) -> bool { is_volume(a.fstype) && super::is_door(&a.source) && !crate::is_own_door(&a.source) }
+/// The types whose volume can have further mounts. (What is said of f2fs here holds for all of them.)
+pub fn is_volume(fstype: &str) -> bool { matches!(fstype, "f2fs" | "xfs" | "vfat" | "exfat" | "ext4" | "ext3" | "ext2") }
 /// Is there one at all?
 pub fn any_f2fs_mount_of(device: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, device)) }
 
 /// The door (`crate::open_door`) and the device of the f2fs instance an alias mounted exactly at `mountpoint` shows.
 pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| (a.source.clone(), a.device.clone()))
+    ALIASES.lock().iter().find(|a| is_further(a) && a.mountpoint == mountpoint).map(|a| (a.source.clone(), a.device.clone()))
 }
 
 /// The device of the f2fs instance that the alias `id` shows.
-pub fn f2fs_device_of(id: u32) -> Option<Vec<u8>> { ALIASES.lock().iter().find(|a| a.gen == id && a.fstype == "f2fs").map(|a| a.device.clone()) }
+pub fn f2fs_device_of(id: u32) -> Option<Vec<u8>> { ALIASES.lock().iter().find(|a| a.gen == id && is_further(a)).map(|a| a.device.clone()) }
 
 /// Open file descriptions opened through the alias with generation `gen`.
 pub fn open_refs(gen: u32) -> usize { MREFS.lock().get(gen).map_or(0, |d| d.0 as usize) }
@@ -2785,7 +2789,7 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
     NAMES.remove(&gone.mountpoint);
     detach(gone.gen, gone.kept(), old);
     // Another volume under the same name stays there, and so do its other mounts.
-    for a in t.iter_mut() { if under(&a.source, old) && (a.fstype != "f2fs" || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
+    for a in t.iter_mut() { if under(&a.source, old) && (!is_further(a) || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
     for g in MREFS.lock().values_mut().filter_map(|d| d.1.as_mut()) { if under(&g.1, old) { g.1 = rebase(&g.1, old, &cur); } }
     // Nothing else goes by the door of the mount that took over: it closes.
     let door = &gone.source;
@@ -2978,7 +2982,7 @@ pub fn has_suid_flag(id: u32) -> bool {
 
 /// Is `id` a further mount of an f2fs volume or an overlay with a root of its own, and do set-ID bits count on it?
 pub fn suid_volume(id: u32) -> bool {
-    ALIASES.lock().iter().any(|a| a.gen == id && matches!(a.fstype, "f2fs" | "overlay") && a.suid && a.flags & super::MNT_NOSUID == 0)
+    ALIASES.lock().iter().any(|a| a.gen == id && (a.fstype == "overlay" || is_further(a)) && a.suid && a.flags & super::MNT_NOSUID == 0)
 }
 
 /// Is the mount `id` a tmpfs that is always nosuid ([`crate::tmpfs_always_nosuid`])?

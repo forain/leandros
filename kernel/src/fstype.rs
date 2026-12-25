@@ -298,6 +298,70 @@ pub fn dev_mounted_here(dev: usize) -> bool {
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev) && !is_remote(&m.serve)) || fscore::detach::dev_busy_here(dev)
 }
 
+/// A further mount and the end of a volume exclude each other: whether another mount shows the volume is decided and acted on
+/// under this. Taken before `MOUNTS`.
+static SHARE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// May a mounted device of this type be mounted a second time? f2fs always (as when it is built in); the others with `fs.sharedmnt=1`
+/// on the kernel command line, else that is EBUSY.
+pub(crate) fn shares(name: &str) -> bool {
+    name == "f2fs" || vfs::alias::is_volume(name) && crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "fs.sharedmnt=1")
+}
+/// Has the volume on `dev` a further mount?
+fn shown_elsewhere(dev: Option<usize>) -> bool { dev.is_some_and(|d| vfs::alias::any_f2fs_mount_of(drivers::blkdev::dev_path(d).as_bytes())) }
+
+/// A second mount of a device, at `ns_mp` (as the caller's namespace spells it): the mount point shows the volume that is mounted (Linux
+/// `get_tree_bdev` takes the superblock that is there). None: the device is not mounted here, so mount it. EBUSY when that is of
+/// another type, does not share, is about to end, or is read-only where this one is not (or the other way round).
+pub(crate) fn mount_further(ty: &TypeRef, dev: usize, ns_mp: &[u8], fl: vfs_server::MountFlags) -> Option<Result<(), i32>> {
+    let _finish = sched::ksync::MustFinish::new();
+    let _one = SHARE.lock();
+    let m = MOUNTS.lock().iter().find(|m| m.dev == Some(dev)).cloned()?;
+    let busy = Some(Err(-16));
+    if is_remote(&m.serve) || m._ty.name() != ty.name() || !shares(ty.name()) || ns_mp == b"/" { return busy; }
+    let Some(e) = vfs::mounts().find(|e| e.port == m.port) else { return busy };
+    if e.rdonly != fl.rdonly || ns_mp == e.prefix.as_bytes() { return busy; }
+    // By a door of its own, not by the path of the first mount: neither shows what is mounted on the other.
+    let Some(door) = vfs::open_door(m.port) else { return busy };
+    let r = vfs::alias::add(ns_mp, door.as_bytes(), ty.name(), drivers::blkdev::dev_path(dev).as_bytes());
+    match r {
+        Ok(()) => { if !fl.nosuid { vfs::alias::set_suid(ns_mp, true); } vfs::door_ready(door.as_bytes()); }
+        Err(_) => vfs::close_door(door.as_bytes()),
+    }
+    Some(r)
+}
+
+/// The first mount of the volume on `port`, at `mp`, goes, and a further one takes its place. None: there is no other.
+/// Some(0): this mount is gone, the volume is not. EBUSY: something is mounted in it, or it is the root. ENOMEM: nothing happened.
+fn leave_shared(mp: &str, port: u32, dev: usize) -> Option<isize> {
+    use vfs::mnt::{MNT_NODEV, MNT_NOEXEC, MNT_NOSUID, MNT_RDONLY};
+    let _finish = sched::ksync::MustFinish::new();
+    let _one = SHARE.lock();
+    if !MOUNTS.lock().iter().any(|m| m.port == port) { return None; }
+    let device = drivers::blkdev::dev_path(dev).as_bytes();
+    let mut others = vfs::alias::f2fs_mounts_of(device).into_iter().peekable();
+    others.peek()?;
+    if mp == "/" || vfs::mounts().any(|e| e.prefix != mp && vfs::alias::under(e.prefix.as_bytes(), mp.as_bytes())) || vfs::alias::any_mountpoint_below(mp.as_bytes()) { return Some(-16); }
+    let ro = vfs::mounts().find(|e| e.port == port).is_some_and(|e| e.rdonly);
+    let mut nomem = false;
+    for to in others {
+        // The volume's flags become those of the mount that takes over.
+        let moved = vfs::alias::promote(mp.as_bytes(), device, &to, |new, had, suid| {
+            // Read-only on this mount alone (a bind remount): the volume has no such state to take over.
+            if had & MNT_RDONLY != 0 && !ro { return false; }
+            let Ok(n) = core::str::from_utf8(new) else { return false };
+            let n: &'static str = crate::syscall::mount_point_static(n);
+            let fl = vfs_server::MountFlags { rdonly: ro, nosuid: !suid || had & MNT_NOSUID != 0, nodev: had & MNT_NODEV != 0, noexec: had & MNT_NOEXEC != 0 };
+            if let Err(e) = vfs::rename_mount(mp, port, n, fl) { nomem |= e == -12; return false; }
+            vfs::set_mount_atime_mode(port, had);
+            true
+        });
+        if moved { return Some(0); }
+    }
+    // None took over: if one is still there, the volume stays.
+    if shown_elsewhere(Some(dev)) { Some(if nomem { -12 } else { -16 }) } else { None }
+}
+
 /// Before the server is shut down and the page-cache range dropped: syncs and flusher rounds still running on the mount end,
 /// and the dirty pages of a writable `Back` mount go to its server (the unmount of a mount that was never synced must not lose
 /// them). Other mounts have their own handlers: no double flush.
@@ -756,13 +820,19 @@ pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<us
         if !sv.is_ro() { return Some(0); }
         if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) || dev_of_port(port).is_some_and(drivers::blkdev::read_only) { return Some(-30); }
         sv.set_ro(false);
-        vfs_server::set_mount_rdonly_by_port(port, false);
+        show_ro(port, false);
         return Some(0);
     }
     // A server that can only read: the mount table may still say rw.
-    if sv.is_ro() { vfs_server::set_mount_rdonly_by_port(port, true); return Some(0); }
+    if sv.is_ro() { show_ro(port, true); return Some(0); }
     crate::syscall::drain_map_holds(); // handles of files that are unmapped by now are no writers
-    Some(match sv.prepare_ro() { Ok(()) => { vfs_server::set_mount_rdonly_by_port(port, true); 0 } Err(e) => e.neg() as isize })
+    Some(match sv.prepare_ro() { Ok(()) => { show_ro(port, true); 0 } Err(e) => e.neg() as isize })
+}
+/// The state of the volume on `port` in the mount table, for all its mounts.
+fn show_ro(port: u32, ro: bool) {
+    let _one = SHARE.lock();
+    vfs_server::set_mount_rdonly_by_port(port, ro);
+    if dev_of_port(port).is_some() { if let Some(e) = vfs::mounts().find(|e| e.port == port) { vfs::alias::set_f2fs_rdonly(e.device.as_bytes(), ro); } }
 }
 
 /// Start the write-back task of REMOTE file systems (first remote mount).
@@ -861,6 +931,8 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         if !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     }
     {
+        let _one = m.dev.map(|_| SHARE.lock());
+        if !is_remote(&m.serve) && shown_elsewhere(m.dev) { return Err(-16); } // it came since the caller looked
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
         // The same for the others.
@@ -929,6 +1001,14 @@ fn umount_serve_once(target: &str, port: u32, flags: usize, later: bool) -> Opti
     let used = || sv.open_files() > 0 || crate::syscall::mmap_files_on_port(port);
     let busy = || used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns(), vfs::mount_made(target, port));
     let remote = is_remote(&sv);
+    // A further mount keeps the volume: only this mount point goes, and only what came by it makes that busy.
+    if !remote && shown_elsewhere(dev) {
+        if !detach && crate::syscall::first_mount_busy(target, port) { return Some(-16); }
+        if let Some(r) = leave_shared(target, port, dev?) {
+            if r == 0 { if let Some(p) = vfs::mount_prefix_by_port(port) { vfs::inotify_mount_moved(target.as_bytes(), p.as_bytes()); } }
+            return Some(r);
+        }
+    }
     // MNT_FORCE ended the calls that wait for a server (`umount_begin`); a mount in use is EBUSY with it too, as on Linux.
     if !detach && busy() { return Some(-16); }
     // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
@@ -949,6 +1029,8 @@ fn umount_serve_once(target: &str, port: u32, flags: usize, later: bool) -> Opti
         let d = ServeDetached(m.clone(), fscore::fast::key_range_of_port(port));
         let d = if later { Arc::new(d) } else { match fscore::room::arc(d) { Ok(d) => d, Err(e) => return Some(e as isize) } };
         let mark = {
+            let _one = dev.map(|_| SHARE.lock());
+            if !remote && shown_elsewhere(dev) { return Some(-16); } // it came since the look above: once more
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
             let i = g.iter().position(|x| Arc::ptr_eq(x, &m))?;

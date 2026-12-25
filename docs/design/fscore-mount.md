@@ -72,6 +72,8 @@ through mount(2) so they are covered.
   door until the last file opened through it is closed, and a bind of a directory below one keeps it as well. When the first mount
   goes, the volume takes the flags of the one that takes over. A rename counts for every way into the volume (`mnt::moves`).
   Bind mounts have no door: they still name a path, so what is mounted on their source shows in them.
+  With `fs.sharedmnt=1` on the kernel command line the same holds for xfs, vfat, exfat and ext4/3/2 (`fstype::mount_further`,
+  `leave_shared`; suite `sharedmnt`). Without it a second mount of their device is EBUSY.
 * Reconfigure changes ro/rw only.
 * The shipped `/bin/mount` is the in-tree minimal tool (`-o ro|rw|remount` only), not util-linux,
   so it does not use the new API; util-linux from apk would pick fsopen automatically.

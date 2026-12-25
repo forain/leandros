@@ -647,7 +647,6 @@ fn exec_file_wfault_around(cap: usize) -> bool {
 }
 
 /// Number of program images held open on the mount on `port`.
-#[cfg(feature = "drv-f2fs-fs")]
 fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().filter(|e| e.port == port).count() }
 
 /// Can somebody still write to the volume on `port`: a file open for writing (through any of its mounts), a shared
@@ -699,8 +698,7 @@ fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 /// The same for the first mount of the overlay on `port`, which has no id: no `via_word` has the top bit.
 fn port_word(port: u32) -> u64 { 1 << 63 | port as u64 }
 
-/// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
-#[cfg(feature = "drv-f2fs-fs")]
+/// Is a file of the volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
 fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
@@ -12981,7 +12979,7 @@ fn ns0_picked_once(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, Option<u32>)> 
     let id = vfs::alias::id_at(ns);
     if id.is_none() { return fs(b).map(|e| (Some(e), None)); }
     if let Some((_, dev)) = vfs::alias::f2fs_source_at(ns) {
-        return Some((vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]), id));
+        return Some((vfs::mounts().find(|e| vfs::alias::is_volume(e.fstype) && e.device.as_bytes() == &dev[..]), id));
     }
     // (Bound onto itself: the file system that is there, if any.)
     Some((if vfs::mnt::is_sb_path(b) || b == ns { fs(b) } else { None }, id))
@@ -13270,14 +13268,13 @@ fn do_mount(
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
         // flags to this mount. Asked by the name the caller sees: `t` is the door to the volume.
         // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above. Another mount may stand on it: `alias` says no then.)
-        #[cfg(feature = "drv-f2fs-fs")]
         {
             let inst = own.and_then(|id| vfs::alias::f2fs_device_of(id).map(|dev| (id, dev)))
-                .and_then(|(id, dev)| vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]).map(|e| (id, e)));
+                .and_then(|(id, dev)| vfs::mounts().find(|e| vfs::alias::is_volume(e.fstype) && e.device.as_bytes() == &dev[..]).map(|e| (id, e)));
             if let Some((id, e)) = inst {
                 // The volume and the mount say the same afterwards, also when the process is killed.
                 let _stay = sched::ksync::must_finish();
-                let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
+                let r = crate::fstype::get(e.fstype).and_then(|t| t.def().remount).and_then(|f| f(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
                 if r == 0 {
                     vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
                     vfs::alias::set_suid_of(id, flags & 2 == 0); // MS_NOSUID
@@ -13585,7 +13582,7 @@ pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
 /// the read-only-device rule, and name the mount point. Err = the errno to return.
 /// The mount point as a `&'static str` (the common ones are not leaked).
-fn mount_point_static(target_str: &str) -> &'static str {
+pub(crate) fn mount_point_static(target_str: &str) -> &'static str {
     match target_str {
         "/mnt" => "/mnt",
         "/mnt/" => "/mnt",
@@ -14359,6 +14356,7 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
         .with_options(core::str::from_utf8(&data).unwrap_or(""));
     let ty = match crate::fstype::get("xfs") { Some(t) => t, None => return -19 };
+    if let Some(r) = mount_again(c, &ty, Some(dev_idx), read_only) { return r; }
     // The mount's port belongs to the kernel (pid 0), not to the caller: a port dies with its
     // owner, and the caller is usually a short-lived `mount` process.
     // `xfs.rw=1` and a volume that passes the read-write gate: the file system owns the write fence (raised before it read
@@ -14433,6 +14431,20 @@ pub(crate) fn mount_nfs4(c: &MountCall<'_>) -> isize {
     mount_fstype(c, &ty, &nfs_client::NfsType("nfs4"), None)
 }
 
+/// A mount of a device that is mounted (`fstype::mount_further`), with its flags. None: it is not mounted.
+fn mount_again(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, dev: Option<usize>, read_only: bool) -> Option<isize> {
+    let dev = dev.filter(|&d| crate::fstype::dev_mounted(d))?;
+    if crate::fstype::shares(ty.name()) { match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return Some(-20), Err(e) => return Some(e) } }
+    Some(match crate::fstype::mount_further(ty, dev, c.target.ns_bytes(), vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) })? {
+        Ok(()) => {
+            let fl = ns0_mnt_flags(c.flags & !1 | read_only as usize);
+            if fl != 0 { vfs::alias::set_flags(c.target.ns_bytes(), fl); }
+            0
+        }
+        Err(e) => e as isize,
+    })
+}
+
 /// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
 type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 
@@ -14451,6 +14463,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
     let rw = rw.filter(|_| !read_only).zip(dev);
     if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
+    if let Some(r) = mount_again(c, ty, dev, read_only) { return r; }
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -16001,6 +16014,19 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
     crate::serial_print_str(core::str::from_utf8(&l.b[..l.n]).unwrap_or("[UMOUNT] busy\n"));
 }
 
+/// Does somebody use the first mount of the volume on `port`, at `target`, which has further mounts: a cwd or root below it, or a file
+/// opened through it?
+pub(crate) fn first_mount_busy(target: &str, port: u32) -> bool {
+    let t = target.trim_end_matches('/');
+    if sched::cwd_or_root_in(t.as_bytes(), sched::current_mntns(), vfs::mount_made(target, port)) { return true; }
+    // Open files and mappings, program images among them, record the further mount they were opened through; the
+    // rest came through this one. Only an image in EXEC_FILES (no registry entry was to be had) knows its volume
+    // alone: not counted. The further mounts first: a close in between then only hides a file.
+    let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.device.as_bytes()));
+    let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
+    fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further)
+}
+
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the volume's lock is taken (writepages takes it). From the look for open files to the teardown no file can be
@@ -16029,15 +16055,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
     };
     if crate::f2fsfs::has_other_mounts(port) {
         if plain {
-            let t = target_str.trim_end_matches('/');
-            let mns = sched::current_mntns();
-            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(Some(-16)); }
-            // Open files and mappings, program images among them, record the further mount they were opened through; the
-            // rest came through this one. Only an image in EXEC_FILES (no registry entry was to be had) knows its volume
-            // alone: not counted. The further mounts first: a close in between then only hides a file.
-            let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.device.as_bytes()));
-            let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
-            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(Some(-16)); }
+            if first_mount_busy(target_str, port) { return Some(Some(-16)); }
         }
         if let Some(r) = crate::f2fsfs::leave_shared(target_str, port) {
             if r == 0 { left(); }

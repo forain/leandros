@@ -11102,9 +11102,9 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
 
 /// The instance an ns-0 f2fs mount at `r` shows: its `st_dev` and whether it is read-only.
 fn alias_f2fs_sb(r: &alias::Row) -> Option<(u64, bool)> {
-    if r.fstype != "f2fs" { return None; }
+    if !alias::is_volume(r.fstype) { return None; }
     let (_, dev) = alias::f2fs_source_at(&r.mountpoint)?;
-    MOUNTS.lock().iter().find(|e| e.in_use && e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]).map(|e| (e.dev, e.rdonly))
+    MOUNTS.lock().iter().find(|e| e.in_use && alias::is_volume(e.fstype) && e.device.as_bytes() == &dev[..]).map(|e| (e.dev, e.rdonly))
 }
 
 /// Per-mount options of an ns-0 mount in the Linux order: `ro`/`rw`, `nosuid`, `nodev`, `noexec`, then the atime mode.
