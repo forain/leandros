@@ -66,7 +66,9 @@ general path. Not measured yet:
 ## Before the default can be 1
 
 Read again 2026-12-23: no writer of a routing input without a bump was found. Still to run: the suites `vfs mnt ns fsabi inotify f2fs`
-with `--cmdline vfs.fast=2` on both architectures (`mismatch 0` at the end of each), then the perfab rows above.
+with `--cmdline vfs.fast=2` on both architectures, then the perfab rows above. `runtests.py` reads the counters after every command
+of such a run and fails it at the first `mismatch` that is not 0 (`vfast guard`); host scripts that boot VMs of their own are not
+covered by that.
 
 ## Tests
 

@@ -2483,6 +2483,17 @@ def lockdep_state(output):
                                   + ", ".join(f"{n}x {w.strip()}" for n, w in sites) + ")" if full else "")
 
 
+def vfast_wrong(cmdline, output):
+    """vfs.fast=2 compares each fast answer with the general path: what /proc/lockstat says against it, None if nothing. The kernel
+    writes only the first wrong answer to the console, so without this such a run passes."""
+    if "vfs.fast=2" not in (cmdline or "").split():
+        return None
+    m = re.search(r"^vfast mode (\d+) [^\r\n]*\bmismatch (\d+)[^\r\n]*", output, re.M)
+    if not m:
+        return "no counters in /proc/lockstat"
+    return m[0] if int(m[2]) or m[1] != "2" else None
+
+
 def guest_state(output):
     """The mounts, modules, cgroups, settings and processes (by name) in what STATE_SCRIPT printed; None: it is not whole."""
     found = collections.Counter(m[1].rstrip() for m in re.finditer(r"^\+((?:mount|module|cgroup|sysctl|process) .*?)\r?$", output, re.M))
@@ -3356,7 +3367,7 @@ def main(argv, _claimed=False):
         if not booted:
             all_ok = False
             continue
-        miss_seen = kill_seen = False
+        miss_seen = kill_seen = vfast_seen = False
         lock_seen, lock_log, lock_sum = set(), (None, 0), ""
         link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
@@ -3537,7 +3548,8 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else "")
+                                      + ("; grep '^vfast mode' /proc/lockstat" if "vfs.fast=2" in (cmdline or "").split() else ""), 60, arch, scale, lost)
                         now = guest_state(q["output"])
                         if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
                             print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
@@ -3553,6 +3565,12 @@ def main(argv, _claimed=False):
                             res.write(f"=== group-kill guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "group-kill-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["kill_" + x.split("=")[0] for x in left]})
+                        if q["status"] == "ok" and (wrong := vfast_wrong(cmdline, q["output"])) and not vfast_seen:
+                            vfast_seen = True
+                            all_ok = False
+                            print(f"=== vfast guard: FAIL {wrong} (after {c}; the first one is on the console: [vfast])", flush=True)
+                            res.write(f"=== vfast guard: FAIL after {c}\n{wrong}\n")
+                            entry["results"].append({"cmd": "vfast-guard", "rc": 1, "status": "ok", "secs": 0, "fails": ["vfast"]})
                         m = re.search(r"# sigfast.*?\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
                         if m and int(m.group(1)) > 0 and not miss_seen:
                             miss_seen = True
