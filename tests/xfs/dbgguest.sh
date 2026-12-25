@@ -40,7 +40,7 @@ initrd() {
   r="$(mktemp -d "$D/initrd.XXXXXX")"
   mkdir -p "$r"/{bin,dev,proc,sys,tmp,mnt,etc}
   : > "$r/etc/mtab"
-  local tools=(bash mount umount cat ls mkdir rm sync sleep find dmesg stat poweroff timeout grep head xfs_scrub xfs_io)
+  local tools=(bash mount umount cat ls mkdir rm sync sleep find dmesg stat poweroff timeout grep head tail xfs_scrub xfs_io)
   for t in "${tools[@]}"; do
     p="$(PATH=/usr/bin:/bin:$PATH command -v "$t")" || xfs_die "missing on this machine: $t"
     cp -L "$p" "$r/bin/$t"
@@ -66,12 +66,13 @@ stress() { fsstress -d "$1" -s "$2" -n "$ops" -p "$procs" >/tmp/stress.log 2>&1;
 case "$mode" in
   check) ;;
   age)
-    # rounds of random operations, each followed by removing every second tree of the rounds before: free space and
+    # rounds of random operations, each followed by removing the tree of the round before last: free space and
     # inode chunks in pieces, B+trees that grew and shrank
     for r in 1 2 3 4 5 6; do
-      mkdir -p "/mnt/age$r"; stress "/mnt/age$r" "$((seed + r))" || { echo "ORACLE-FAIL fsstress round $r"; rc=1; }
-      fsx -q -N 3000 -S "$((seed + r))" "/mnt/fsx$r" >/tmp/fsx.log 2>&1 || { echo "ORACLE-FAIL fsx round $r"; rc=1; }
-      [ $((r % 2)) = 0 ] && { rm -rf "/mnt/age$((r - 1))" || { echo "ORACLE-FAIL rm round $r"; rc=1; }; }
+      mkdir -p "/mnt/age$r"; stress "/mnt/age$r" "$((seed + r))" || { echo "ORACLE-FAIL fsstress round $r"; tail -n 6 /tmp/stress.log; rc=1; }
+      fsx -q -N 3000 -S "$((seed + r))" "/mnt/fsx$r" >/tmp/fsx.log 2>&1 || { echo "ORACLE-FAIL fsx round $r"; tail -n 8 /tmp/fsx.log; rc=1; }
+      # the tree of the round before last goes (two live trees at most: the small volumes would run out of space)
+      [ "$r" -ge 3 ] && { rm -rf "/mnt/age$((r - 2))" "/mnt/fsx$((r - 2))" "/mnt/fsx$((r - 2)).fsxgood" || { echo "ORACLE-FAIL rm round $r"; rc=1; }; }
       sync
     done;;
   stress)
