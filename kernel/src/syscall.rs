@@ -13993,6 +13993,10 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     // trusted.* belongs to CAP_SYS_ADMIN in the initial user namespace.
     let userxattr = o.userxattr || (has_upper && !cred.host_sysadmin());
     if o.metacopy && userxattr { return fail(-22); }
+    // What a FUSE server does not support would only show in the first copy-up.
+    if let Some(w) = work.as_ref().filter(|w| fscore::fast::remote(w.port)) {
+        if let Err(e) = overlay_server::check_remote_upper(w, &cx, userxattr) { return fail(e.neg() as isize); }
+    }
     let want_ro = flags & 1 != 0;
     let ro = !has_upper || want_ro;
     let volatile_ = o.volatile_ && !ro;

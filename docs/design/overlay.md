@@ -134,6 +134,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 
 ## Write side (lane ovl2)
 
+* An upper layer on FUSE is tried at mount (`check_remote_upper`): its server must support 0:0 character devices, `trusted.overlay.*`
+  (`user.` with `userxattr`) and file types in listings, else EINVAL. Linux asks for the same and for RENAME_WHITEOUT, which this
+  overlay does not use. Tests: ovltest `*_fuse_upper_refused`, host test `a_remote_upper_layer_needs_attributes_and_whiteouts`.
 * A layer call may sleep, on a FUSE layer for as long as the daemon likes, so no spin lock is held across one (`OvlFs::st` and the
   spin locks in a `Node` are for the tables only). The locks of the write side are flags a thread waits for asleep
   (`lock.rs`), one per object as in Linux: `Node::dirl` of a directory while its names change, `Node::cpl` of an object while

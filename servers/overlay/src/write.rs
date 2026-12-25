@@ -58,6 +58,37 @@ pub fn unmark_volatile(work: &fscore::stack::Layer, cx: &Cx) {
     }
 }
 
+/// Can the file system of `work`, whose server decides what it supports (FUSE), be the writable layer? An overlay needs whiteouts (0:0
+/// character devices), its own attributes and file types in directory listings there: tried in the workdir, EINVAL when one is missing.
+/// (Linux asks a remote upper layer for the same, and for RENAME_WHITEOUT, which this overlay does not use.)
+pub fn check_remote_upper(work: &fscore::stack::Layer, cx: &Cx, userxattr: bool) -> R<()> {
+    const NAME: &[u8] = b"#probe";
+    let missing = |e: Errno| if e == ENOSYS || e == EOPNOTSUPP || e == EPERM { EINVAL } else { e };
+    let told = || if let Some(n) = &work.notify { n(work.root.0, Some(NAME)); n(work.root.0, None); };
+    let remove = || work.changing(|fs| fs.unlink(work.root, NAME, false, cx));
+    let _ = remove(); // of a mount that was cut short
+    let e = work.changing(|fs| fs.create(work.root, NAME, NewNode::Chr(0), 0, cx)).map_err(missing)?;
+    let r = (|| {
+        if e.attr.kind() != S_IFCHR || e.attr.rdev != 0 { return Err(EINVAL); }
+        let (l, r) = Listing::read(work, work.root);
+        r.map_err(missing)?;
+        if !l.iter().any(|(n, _, k)| n == NAME && k == DirKind::Chr) { return Err(EINVAL); }
+        // On a directory: `user.` attributes are for files and directories only.
+        remove().map_err(missing)?;
+        let d = work.changing(|fs| fs.create(work.root, NAME, NewNode::Dir, 0o700, cx)).map_err(missing)?;
+        let ns = if userxattr { XattrNs::User } else { XattrNs::Trusted };
+        let r = work.changing(|fs| fs.xattr_set(d.ino, ns, b"overlay.opaque", b"0", 0)).map_err(missing);
+        let mut v = Vec::new();
+        let r = r.and_then(|_| work.reading(|fs| fs.xattr_get(d.ino, ns, b"overlay.opaque", &mut v)).map_err(missing));
+        work.changing(|fs| fs.unlink(work.root, NAME, true, cx)).map_err(missing)?;
+        r?;
+        if v == b"0" { Ok(()) } else { Err(EINVAL) }
+    })();
+    if r.is_err() { let _ = remove(); }
+    told();
+    r
+}
+
 /// See `OvlFs::changing`.
 struct Changing<'a>(&'a Node);
 impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
