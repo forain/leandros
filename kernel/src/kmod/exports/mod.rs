@@ -121,6 +121,7 @@ const _: sys::WaitNewFn = kapi_wait_new;
 const _: sys::WaitTimeoutFn = kapi_wait_timeout;
 const _: sys::WaitNotifyFn = kapi_wait_notify;
 const _: sys::NetdevRegisterFn = kapi_netdev_register;
+const _: sys::NetdevSetRxAllFn = kapi_netdev_set_rx_all;
 const _: sys::NetdevKickFn = kapi_netdev_kick;
 const _: sys::SndRegisterFn = kapi_snd_register;
 const _: sys::NetdevKickFn = kapi_netdev_kick_from_irq;
@@ -410,6 +411,7 @@ ksymtab! {
     sym!("kapi_mem_info", kapi_mem_info),
     sym!("kapi_irq_save", kapi_irq_save),
     sym!("kapi_irq_restore", kapi_irq_restore),
+    sym!("kapi_netdev_set_rx_all", kapi_netdev_set_rx_all),
     sym!("kapi_netdev_kick", kapi_netdev_kick),
     sym!("kapi_snd_register", kapi_snd_register),
     sym!("kapi_netdev_kick_from_irq", kapi_netdev_kick_from_irq),

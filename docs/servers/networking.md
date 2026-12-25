@@ -171,7 +171,7 @@ IPv6 is built bottom-up in the same smoltcp stacks, in layers that each shipped 
 
 ### MACVLAN and VXLAN links
 
-`ip link add link eth0 name mv0 type macvlan mode bridge` makes an interface with a MAC address of its own on a NIC, veth, tap, bridge or dummy (modes `private`, `vepa` and `bridge`; it can go to another namespace). As on Linux it can't talk to the interface below. The NIC must hand over frames for other addresses than its own: only `virtio-net` does so far, on another NIC the link is refused with `EOPNOTSUPP`.
+`ip link add link eth0 name mv0 type macvlan mode bridge` makes an interface with a MAC address of its own on a NIC, veth, tap, bridge or dummy (modes `private`, `vepa` and `bridge`; it can go to another namespace). As on Linux it can't talk to the interface below. The NIC must hand over frames for other addresses than its own: `virtio-net` does. `e1000e`, `r8169` and `macb` can be told to with the boot option `net.rxall=1`, which is off because it is not tested on the hardware; they stop when the last such link goes. On any other NIC (Wi-Fi, ENA) and without the option the link is refused with `EOPNOTSUPP`.
 
 `ip link add vx0 type vxlan id 42 remote 192.0.2.2 dstport 4789 dev eth0` puts frames into UDP datagrams to another machine ([`vxlan.rs`](../../servers/net/src/vxlan.rs), format and address table in [`vxhdr.rs`](../../servers/net/src/vxhdr.rs)). A frame goes to the machine its receiver was last heard from, else to `remote`. The datagrams go through a socket on the stack of the interface below; without `dev` that is the one on the way to `remote` when the link is made. The MTU is at most that of the interface below less 50.
 

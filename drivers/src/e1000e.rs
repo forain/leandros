@@ -1455,6 +1455,7 @@ impl Hw {
         rctl &= !(RCTL_EN | RCTL_MO_MASK | RCTL_SBP | RCTL_LPE | RCTL_LBM_MASK | RCTL_RDMTS_MASK | RCTL_DTYP_MASK
                   | RCTL_SZ_MASK | RCTL_BSEX | RCTL_UPE);
         rctl |= RCTL_BAM | RCTL_MPE | RCTL_SECRC; // 2048-byte buffers, all multicast, CRC stripped
+        if RX_ALL.load(Ordering::Relaxed) { rctl |= RCTL_UPE; }
         self.m.clr(RFCTL, RFCTL_EXTEN); // legacy descriptors
         self.m.w32(RCTL, rctl);
         self.m.flush();
@@ -2233,6 +2234,21 @@ pub fn rx_rearm() -> bool {
         hw::irq_rearm(&mut m, IRQ_EN.load(Ordering::Relaxed));
     }
     !matches!(r.rx.next(), RxEvent::Empty)
+}
+
+/// Frames for every address are wanted (a MACVLAN link); a reset programs it again.
+static RX_ALL: AtomicBool = AtomicBool::new(false);
+
+pub fn rx_all(on: bool) -> bool {
+    // The ring lock is held by who programs the receiver (`configure`).
+    let g = RINGS.lock();
+    RX_ALL.store(on, Ordering::Relaxed);
+    if g.is_some() && RUNNING.load(Ordering::Acquire) {
+        let m = Mmio(BASE.load(Ordering::Relaxed));
+        if on { m.set(RCTL, RCTL_UPE); } else { m.clr(RCTL, RCTL_UPE); }
+        m.flush();
+    }
+    true
 }
 
 pub fn rx_irq_driven() -> bool { RX_IRQ.load(Ordering::Relaxed) && RUNNING.load(Ordering::Relaxed) }

@@ -163,6 +163,7 @@ const ACCEPT_ERR_MASK: u32 = 0x30;
 const ACCEPT_BROADCAST: u32 = 0x08;
 const ACCEPT_MULTICAST: u32 = 0x04;
 const ACCEPT_MY_PHYS: u32 = 0x02;
+const ACCEPT_ALL_PHYS: u32 = 0x01;
 const ACCEPT_MASK: u32 = 0x3f;
 // TxConfig
 const TXCFG_AUTO_FIFO: u32 = 1 << 7;
@@ -1205,7 +1206,8 @@ impl Hw {
         self.m.w32(MAR0 + 4, 0xffff_ffff);
         self.m.w32(MAR0, 0xffff_ffff);
         let rc = self.m.r32(RX_CONFIG);
-        self.m.w32(RX_CONFIG, (rc & !0x0f) | ACCEPT_BROADCAST | ACCEPT_MULTICAST | ACCEPT_MY_PHYS);
+        self.m.w32(RX_CONFIG, (rc & !0x0f) | ACCEPT_BROADCAST | ACCEPT_MULTICAST | ACCEPT_MY_PHYS
+            | if RX_ALL.load(Ordering::Relaxed) { ACCEPT_ALL_PHYS } else { 0 });
         if !self.opts.eee && (34..=52).contains(&self.ver) && self.ver != 37 && self.ver != 39 {
             // MAC-side TX LPI off.
             if self.ver != 38 { self.m.clr8(EEE_LED, 0x07); }
@@ -2149,6 +2151,21 @@ pub fn rx_rearm() -> bool {
         }
     }
     !matches!(r.rx.next(), RxEvent::Empty)
+}
+
+/// Frames for every address are wanted (a MACVLAN link); a reset programs it again.
+static RX_ALL: AtomicBool = AtomicBool::new(false);
+
+pub fn rx_all(on: bool) -> bool {
+    // The ring lock is held by who programs the receiver (`hw_start`).
+    let g = RINGS.lock();
+    RX_ALL.store(on, Ordering::Relaxed);
+    if g.is_some() && RUNNING.load(Ordering::Acquire) {
+        let m = Mmio(BASE.load(Ordering::Relaxed));
+        let v = m.r32(RX_CONFIG) & !ACCEPT_ALL_PHYS;
+        m.w32(RX_CONFIG, v | if on { ACCEPT_ALL_PHYS } else { 0 });
+    }
+    true
 }
 
 /// Received frames raise an interrupt that wakes the net daemon.

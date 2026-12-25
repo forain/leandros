@@ -83,6 +83,8 @@ pub struct NetifOps {
     pub link_gen: fn(u8) -> u32,
     /// Driver details as `key: value` lines (for /proc/net/nic).
     pub info: fn(u8, &mut alloc::string::String),
+    /// Hand over the frames for every address, not only the card's own (or stop that). False: it cannot.
+    pub rx_all: fn(u8, bool) -> bool,
 }
 
 /// One registered network interface. `Copy`: callers take a copy and call
@@ -126,6 +128,7 @@ impl Netif {
     pub fn mac(&self) -> Option<[u8; 6]> { (self.ops.mac)(self.dev) }
     pub fn link(&self) -> (bool, u32, bool) { (self.ops.link)(self.dev) }
     pub fn link_generation(&self) -> u32 { (self.ops.link_gen)(self.dev) }
+    pub fn rx_all(&self, on: bool) -> bool { (self.ops.rx_all)(self.dev, on) }
     pub fn info_lines(&self, out: &mut alloc::string::String) {
         (self.ops.info)(self.dev, out);
         crate::netshape::info_line(self.id, out);
@@ -354,6 +357,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
         #[cfg(feature = "e1000e")] let _ = writeln!(out, "intel: {}", crate::e1000e::chip_name().unwrap_or("none"));
         #[cfg(feature = "macb")] let _ = writeln!(out, "macb: {}", crate::macb::state());
     },
+    rx_all: |_, _| true,
 };
 
 #[cfg(feature = "r8169")] static R8169_OPS: NetifOps = NetifOps {
@@ -367,6 +371,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| crate::r8169::link(),
     link_gen: |_| crate::r8169::link_generation(),
     info: |_, out| crate::r8169::info_lines(out),
+    rx_all: |_, on| crate::r8169::rx_all(on),
 };
 
 #[cfg(feature = "e1000e")] static E1000E_OPS: NetifOps = NetifOps {
@@ -380,6 +385,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| crate::e1000e::link(),
     link_gen: |_| crate::e1000e::link_generation(),
     info: |_, out| crate::e1000e::info_lines(out),
+    rx_all: |_, on| crate::e1000e::rx_all(on),
 };
 
 #[cfg(feature = "ena")] static ENA_OPS: NetifOps = NetifOps {
@@ -393,6 +399,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| crate::ena::link(),
     link_gen: |_| crate::ena::link_generation(),
     info: |_, out| crate::ena::info_lines(out),
+    rx_all: |_, _| false,
 };
 
 #[cfg(feature = "wifi-sim")] static WIFISIM_OPS: NetifOps = NetifOps {
@@ -406,6 +413,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| (crate::wifi_sim::link_up(), 54, true),
     link_gen: |_| crate::wifi_sim::link_generation(),
     info: |_, out| crate::wifi_sim::info_lines(out),
+    rx_all: |_, _| false,
 };
 
 #[cfg(feature = "iwlwifi")] static IWL_OPS: NetifOps = NetifOps {
@@ -419,6 +427,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| (crate::iwlwifi::link_up(), 0, true),
     link_gen: |_| crate::iwlwifi::link_generation(),
     info: |_, out| crate::iwlwifi::info_lines(out),
+    rx_all: |_, _| false,
 };
 
 #[cfg(feature = "brcmf")] static BRCMF_OPS: NetifOps = NetifOps {
@@ -432,6 +441,7 @@ static VIRTIO_OPS: NetifOps = NetifOps {
     link: |_| (crate::brcmf::netdev::link_up(), crate::brcmf::netdev::link_speed(), true),
     link_gen: |_| crate::brcmf::netdev::link_generation(),
     info: |_, out| crate::brcmf::netdev::info_lines(out),
+    rx_all: |_, _| false,
 };
 
 /// The poll-channel tag the net daemon parks on (besides its deadline and

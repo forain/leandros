@@ -699,6 +699,8 @@ pub mod netdev {
         }
     }
 
+    /// The netif `id` of this module can hand over the frames for every address: `f(ctx, on)` switches it.
+    pub fn set_rx_all(id: u8, f: kmod_abi::KRxAll) -> i32 { unsafe { sys::kapi_netdev_set_rx_all(owner(), id as u32, f) } }
     pub fn kick() { unsafe { sys::kapi_netdev_kick() } }
     pub fn kick_from_irq() { unsafe { sys::kapi_netdev_kick_from_irq() } }
 

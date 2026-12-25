@@ -265,6 +265,7 @@ pub(crate) fn daemon_pass() {
     // A closed or exited process's netlink socket still holds its netns.
     crate::nlsock::prune();
     crate::packet::prune();
+    crate::tunbe::rx_all_sync();
     if ANY_GONE.swap(false, Ordering::AcqRel) {
         for (w, word) in GONE.iter().enumerate() {
             let mut bits = word.load(Ordering::Acquire);

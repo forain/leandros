@@ -2566,6 +2566,7 @@ extern "C" fn kt_irq(_c: usize) -> u32 { 0 }
 extern "C" fn kt_nsend(_c: usize, _b: *const u8, len: usize) -> bool { KT_NIF_SENT.fetch_add(len as u32, Ordering::SeqCst); true }
 extern "C" fn kt_ntrue(_c: usize) -> bool { true }
 extern "C" fn kt_nfalse(_c: usize) -> bool { false }
+extern "C" fn kt_rxall(_c: usize, on: bool) -> bool { on }
 extern "C" fn kt_nrecv(_c: usize, _b: *mut u8, _cap: usize) -> i32 { -1 }
 extern "C" fn kt_nmac(_c: usize, o: *mut u8) -> bool { unsafe { core::ptr::copy_nonoverlapping([2u8, 0x4b, 0x54, 0, 0, 1].as_ptr(), o, 6); } true }
 extern "C" fn kt_nlink(_c: usize, up: *mut bool, mbps: *mut u32, full: *mut bool) { unsafe { *up = true; *mbps = 1000; *full = true; } }
@@ -2826,6 +2827,7 @@ fn kmodkapi_l6a(t: &mut T) {
     let wto = sym!("kapi_wait_timeout", sys::WaitTimeoutFn);
     let wnot = sym!("kapi_wait_notify", sys::WaitNotifyFn);
     let nreg = sym!("kapi_netdev_register", sys::NetdevRegisterFn);
+    let rxall = sym!("kapi_netdev_set_rx_all", sys::NetdevSetRxAllFn);
     let kick = sym!("kapi_netdev_kick", sys::NetdevKickFn);
     let sreg = sym!("kapi_snd_register", sys::SndRegisterFn);
     let kirq = sym!("kapi_netdev_kick_from_irq", sys::NetdevKickFn);
@@ -2892,6 +2894,9 @@ fn kmodkapi_l6a(t: &mut T) {
                 t.check(n.recv(&mut [0u8; 64]).is_none() && n.tx_ready() && !n.rx_irq_driven(), "recv none / tx_ready / rx_irq");
                 let mut s = String::new(); n.info_lines(&mut s);
                 t.check(s.contains("driver: ktest"), "info lines");
+                t.check(!n.rx_all(true), "a module that can't take every frame");
+                t.check(id == 0 || rxall(owner, 0, kt_rxall) != 0, "netdev_set_rx_all of another's netif is refused");
+                t.check(rxall(owner, id as u32, kt_rxall) == 0 && n.rx_all(true) && !n.rx_all(false), "rx_all goes through the module op");
             }
             let mut seen = false;
             crate::kmod::registry::registrations(owner, &mut |k, _| if k == kmod_abi::RegKind::NETDEV { seen = true });

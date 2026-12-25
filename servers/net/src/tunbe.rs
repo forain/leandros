@@ -185,8 +185,29 @@ fn macvlan_out(sid: Sid, low: Sid, mode: u32, f: Vec<u8>) {
     if !stays { low_out(low, f); }
 }
 
-/// Does NIC `n` hand over frames for other addresses than its own? The drivers of real ones have no switch for that yet.
-fn takes_all(n: &drivers::netdev::Netif) -> bool { n.driver() == "virtio-net" }
+/// The NICs that were asked for the frames of every address, one bit for each.
+static RX_ALL: AtomicU32 = AtomicU32::new(0);
+
+/// Make NIC `n` hand over frames for other addresses than its own. A real one only does with the boot option `net.rxall=1`,
+/// until that is tested on the hardware. The caller holds `VIFS`, as `rx_all_sync` does.
+fn takes_all(n: &drivers::netdev::Netif) -> bool {
+    if n.driver() != "virtio-net" && drivers::nvidia_probe::cmdline_opt("net.rxall") != Some(1) { return false; }
+    if !n.rx_all(true) { return false; }
+    RX_ALL.fetch_or(1 << n.id, Ordering::Relaxed);
+    true
+}
+
+/// The network thread: a NIC without a MACVLAN link takes its own frames only again.
+pub(crate) fn rx_all_sync() {
+    if RX_ALL.load(Ordering::Relaxed) == 0 { return; }
+    let v = VIFS.lock();
+    for id in 0..drivers::netdev::MAX_NETIF as u8 {
+        let low = crate::iface::sid_of(id);
+        if RX_ALL.load(Ordering::Relaxed) & 1 << id == 0 || v.iter().flatten().any(|x| matches!(x.kind, VifKind::Macvlan(_)) && x.peer == low) { continue; }
+        RX_ALL.fetch_and(!(1 << id), Ordering::Relaxed);
+        if let Some(n) = drivers::netdev::get(id as usize) { n.rx_all(false); }
+    }
+}
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
