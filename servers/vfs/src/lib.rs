@@ -4293,7 +4293,13 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
-fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) }
+fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) }
+/// `procfs.fdinfo=1`: `fdinfo` and what is in it are on the synth tree too. Off by default until its speed is measured.
+static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub(crate) fn set_proc_fdinfo(on: bool) { PROC_FDINFO_SYNTH.store(on, atomic::Ordering::Relaxed); }
+pub fn proc_fdinfo_synth() -> bool { PROC_FDINFO_SYNTH.load(atomic::Ordering::Relaxed) }
+/// `fdinfo` and everything below it.
+fn proc_fdinfo_name(f: &[u8]) -> bool { f.strip_prefix(b"fdinfo").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 /// `net` and everything below it.
 fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 
@@ -4562,6 +4568,54 @@ pub fn proc_mnt_version(tok: u64) -> u64 {
     let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
     if ns != 0 && sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return u64::MAX; }
     sched::ns::mnt_events(ns)
+}
+
+/// Run `f` on the descriptor table that `/proc/<vname>[/task/<tname>]/fdinfo` shows: the calling thread's own (perhaps private) one
+/// for its own directory, else that of the process. None: no such task, or a leader that has exited.
+fn fdinfo_tbl<R>(vname: &[u8], tname: Option<&[u8]>, mut f: impl FnMut(&mut ProcFdTable) -> R) -> Option<R> {
+    let t = proc_family_tid(vname, tname)?;
+    if sched::leaderless(t) { return None; }
+    if t == sched::current_pid() { return with_tbl(sched::tgid_of(t), f); }
+    let tg = sched::tgid_of(t);
+    loop {
+        let key = leader_key(tg);
+        let r = with_tbl_raw(key, &mut f);
+        if leader_key(tg) == key { return r; } // as in `find_tbl`
+    }
+}
+/// Is descriptor `fd` in `/proc/<vname>[/task/<tname>]/fdinfo`? 0-2 without an entry are the console, which is open.
+pub fn proc_fdinfo_has(vname: &[u8], tname: Option<&[u8]>, fd: usize) -> bool {
+    fdinfo_tbl(vname, tname, |t| t.fds.used(fd) || t.fds.implicit_console(fd)).unwrap_or(false)
+}
+/// The descriptors at or above `from` in that directory, ascending, as many as fit; how many.
+pub fn proc_fdinfo_fds(vname: &[u8], tname: Option<&[u8]>, from: usize, out: &mut [usize; 64]) -> usize {
+    fdinfo_tbl(vname, tname, |t| {
+        let mut n = t.fds.used_fds_from(from, &mut out[..61]);
+        for c in from..3 { if t.fds.implicit_console(c) { out[n] = c; n += 1; } }
+        out[..n].sort_unstable();
+        n
+    }).unwrap_or(0)
+}
+/// Text of `/proc/<vname>[/task/<tname>]/fdinfo/<fd>` for the token of [`proc_gated_open`]: position and flags at the time of the read.
+/// ENOENT when the descriptor is closed, or its process is gone or has executed another program since the open.
+pub fn proc_fdinfo_show(vname: &[u8], tname: Option<&[u8]>, fd: usize, tok: u64, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
+    let (kind, flags) = fdinfo_tbl(vname, tname, |t| match t.fds.get(fd) {
+        Some(e) => Some((Some(e.kind), e.flags)),
+        None => t.fds.implicit_console(fd).then_some((None, 2)),
+    }).flatten().ok_or(-2)?;
+    if !proc_token_live(tok) { return Err(-2); }
+    let pos = match kind { Some(VnodeKind::TmpFile { pos, .. } | VnodeKind::RamFile { pos, .. }) => pos as u64, _ => 0 };
+    out.try_reserve(64).map_err(|_| -12)?; // the text is shorter: nothing below allocates
+    let mut num = |lead: &[u8], mut v: u64, base: u64| {
+        let mut d = [0u8; 22]; let mut k = d.len();
+        loop { k -= 1; d[k] = b'0' + (v % base) as u8; v /= base; if v == 0 { break; } }
+        out.extend_from_slice(lead);
+        out.extend_from_slice(&d[k..]);
+    };
+    num(b"pos:\t", pos, 10);
+    num(b"\nflags:\t0", flags as u64, 8);
+    out.extend_from_slice(b"\nmnt_id:\t0\n");
+    Ok(())
 }
 
 /// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot

@@ -1230,6 +1230,8 @@ SUITES = {
     # /proc/<pid>/comm, prctl names and /bin/ps.
     # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
     "proc": ["/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/pstest", "/bin/procdirfdtest"],
+    # The parts of /proc that are on the tree with an option only (procfs.fdinfo=1, procfs.cmdline=1, set below).
+    "procopt": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest", "/bin/chroottest", "/bin/nstest"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
     # /dev/netctl: permission model, event stream, profiles (runs as root).
@@ -3052,6 +3054,7 @@ BY_HAND = {
     "sockacceptrep": "ten times one part of /bin/sockrace, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
+    "procopt": "options that are off by default; run it before one of their defaults changes",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
@@ -3228,6 +3231,7 @@ def main(argv, _claimed=False):
         cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
+    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))

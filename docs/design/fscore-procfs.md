@@ -384,9 +384,12 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `thread-self` too.
 * `<pid>/cmdline` is on the tree with `procfs.cmdline=1` on the kernel command line. Off by default: it was slower there when it was last
   measured. `proctest bench 20000`, row `open+read /proc/self/cmdline`, with and without the option decides the default.
-* Still on the intercepts: the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders and
-  `fdinfo` (they lead to an open file or a mount and an inode, not to a path: the tree has no kind for that; the kernel follows them,
-  `proc_magic`), the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
+* `fdinfo` is on the tree with `procfs.fdinfo=1` (`FdinfoProv`). Off by default until its speed is measured. With it a file tells position and
+  flags at the read, not at the open, and other users get EACCES for going through the folder too, as on Linux. Tests: suite `procopt`,
+  proctest `fdinfo_now`.
+* Still on the intercepts: the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders, and `fdinfo` without
+  the option (the links lead to an open file or a mount and an inode, not to a path: the tree has no kind for that; the kernel follows
+  them, `proc_magic`), the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
   `task_links`).
 * Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.
 
