@@ -4,9 +4,10 @@
 //! Adler-32 of every output frame (visible NV12 samples) with the FFmpeg `framecrc` references of the three
 //! hevccore test clips (drivers/src/rpi_hevc/testdata/*.crc).
 //!
-//!   /bin/hevcstatelesstest [intra|ipp|bpyr|all]
+//!   /bin/hevcstatelesstest [intra|ipp|bpyr|sessions|all]
 //!
 //! Each clip runs twice: CAPTURE `NV12` (kernel de-SAND) and CAPTURE `NC12` (NV12_COL128, de-SANDed here).
+//! On a Pi 5 the V3D reads every frame too and must see the same bytes as the CPU (gpu.rs).
 //! Output: `HEVCSTATELESS <clip>/<fmt> PASS|FAIL detail` and `HEVCSTATELESS summary pass=N fail=N skip=N`;
 //! exit status = FAIL count. Without /dev/video19 (default builds, QEMU) it prints SKIP and exits 0.
 //!
@@ -22,6 +23,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod gpu;
 
 use core::ffi::c_void;
 use hevcparse::dpb::NO_SLOT;
@@ -35,6 +37,7 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
     fn ioctl(fd: c_int, req: usize, ...) -> c_int;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn write(fd: c_int, buf: *const u8, n: usize) -> isize;
     fn _exit(status: c_int) -> !;
     fn alarm(s: u32) -> u32;
@@ -298,6 +301,7 @@ struct Run<'a> {
     pic_slot: u8,
     pic_poc: i32,
     why: &'static [u8],
+    gpu: Option<gpu::Gpu>,
 }
 
 impl Run<'_> {
@@ -421,6 +425,9 @@ impl Run<'_> {
         if cflags & 0x40 != 0 { self.err = true; self.why = b"capture ERROR flag"; return; }
         if g32(&b, 0) as usize != slot { self.err = true; self.why = b"capture index"; return; }
         self.slot_ts[slot] = ts;
+        if let Some(g) = self.gpu.as_mut() {
+            if let Err(e) = g.check(slot, self.dev.cap_map[slot]) { self.err = true; self.why = e; return; }
+        }
         self.slot_adler[slot] = self.frame_adler(slot);
     }
 
@@ -524,7 +531,11 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     t = T_CAP;
     if ioctl(vid, VIDIOC_STREAMON, &mut t as *mut u32 as usize) < 0 { return verdict(clip, fourcc, false, b"STREAMON capture", 0); }
     let mut run = Run { dev: &dev, expect: [0; 128], n_expect: 0, out_n: 0, ok: 0, bad: 0, err: false, serial: 0,
-        slot_ts: [0; 17], slot_adler: [0; 17], w, h, fourcc, pic_slot: 0, pic_poc: 0, why: b"" };
+        slot_ts: [0; 17], slot_adler: [0; 17], w, h, fourcc, pic_slot: 0, pic_poc: 0, why: b"", gpu: None };
+    let gfd = gpu::Gpu::open();
+    if let Some(gfd) = gfd {
+        match gpu::Gpu::new(gfd, vid, dev.cap_len) { Ok(g) => run.gpu = Some(g), Err(e) => { run.err = true; run.why = e; } }
+    }
     run.n_expect = expected(clip.crc, &mut run.expect);
     let mut pend = Pending::new();
     for nal in split_annexb(clip.data) {
@@ -569,6 +580,9 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
         }
         close(dfd);
     }
+    let (mut gpu_frames, mut gpu_stale) = (0, 0);
+    if let Some(g) = run.gpu.as_mut() { gpu_frames = g.frames; gpu_stale = g.stale; g.release(); }
+    if let Some(f) = gfd { close(f); }
     let mut t = T_CAP;
     ioctl(vid, VIDIOC_STREAMOFF, &mut t as *mut u32 as usize);
     t = T_OUT;
@@ -580,6 +594,8 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     if bad != 0 || outn != nexp || ok as usize != nexp { return verdict(clip, fourcc, false, b"adler mismatch or frame count", ok as u64); }
     if ex < 0 { return verdict(clip, fourcc, false, b"EXPBUF", ok as u64); }
     if !dmabuf_same { return verdict(clip, fourcc, false, b"EXPBUF dma-buf mapping differs from the V4L2 mmap", ok as u64); }
+    if gpu_stale != 0 { return verdict(clip, fourcc, false, b"the GPU sees stale lines in the frames", ok as u64); }
+    if gpu_frames != 0 { return verdict(clip, fourcc, true, b"adler32 == FFmpeg framecrc, the GPU sees the same", ok as u64); }
     verdict(clip, fourcc, true, b"adler32 == FFmpeg framecrc", ok as u64)
 }
 

@@ -299,6 +299,19 @@ fn tfu_every_source_tiling_extent() {
     assert_eq!(j.run(dbytes, 1 << 20), Err(SubmitError::Inval));
 }
 
+/// The job of `hevcstatelesstest` (gpu.rs): 128-byte rows as RGBA8 to UIF take exactly the bytes they read, so the whole
+/// decoded frame is compared and a buffer of the same size is enough.
+#[test]
+fn tfu_whole_buffer_as_rows() {
+    for rows in [8u32, 360, 4096] {
+        let j = J { iis: 32, ostride: rows / 8, ..J::new(4, 0, 6, 32, rows) };
+        let bytes = rows as u64 * 128;
+        assert_eq!(j.run(bytes, bytes), Ok(()), "{rows} rows");
+        assert_eq!(j.run(bytes - 1, bytes), Err(SubmitError::Inval), "{rows} rows, short destination");
+        assert_eq!(j.run(bytes, bytes - 1), Err(SubmitError::Inval), "{rows} rows, short source");
+    }
+}
+
 #[test]
 fn tfu_source_in_other_bo_or_nowhere() {
     let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };
