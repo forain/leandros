@@ -463,7 +463,7 @@ fn by_worker(flight: Flight, file: vfs::FileRef, fd: usize, bytes: usize, frame:
         let r = match file { Ok(file) => no_restart(f(&file)), Err(e) => e };
         flight.done(r);
     });
-    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run, bytes }, frame) { (w.run)(Ok(w.file.take())); }
+    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run, bytes, owed: false }, frame) { (w.run)(Ok(w.file.take())); }
 }
 
 fn fsync(flight: Flight, fd: usize, kind: u64, frame: usize) {

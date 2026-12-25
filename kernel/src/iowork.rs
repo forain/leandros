@@ -16,6 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use sched::cred::IoCred;
+use sched::ksync::KWaitQueue;
 use sched::share::{Limits, Shares};
 
 /// Threads for transfers, at most.
@@ -32,7 +33,8 @@ const HELD: Limits = Limits { max: 64 << 20, reserve: 8 << 20, share: 32 << 20 }
 /// Something to do with an open file.
 pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64),
     /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send>,
-    /** bytes of memory it has besides `run` */ pub bytes: usize }
+    /** bytes of memory it has besides `run` */ pub bytes: usize,
+    /** a write the program was told is under way: done also if it ends with exit_group or execve ([`finish_owed`]) */ pub owed: bool }
 
 /// Bytes by user. Its lock is the last one taken.
 static USERS: spin::Mutex<Shares> = spin::Mutex::new(Shares::new());
@@ -69,8 +71,10 @@ struct State {
     idle: u64,
     /// Only workers are left of the process.
     stop: bool,
+    /// The process ends or has an execve that can't fail any more: what would be owed is done in the call.
+    closing: bool,
 }
-struct Pool { space: u64, serial: u32, st: spin::Mutex<State> }
+struct Pool { space: u64, serial: u32, st: spin::Mutex<State>, /** Queued or running. Goes up under `st`. */ owed: AtomicU32, quiet: KWaitQueue }
 
 /// One per address space that has used them.
 static POOLS: spin::Mutex<Vec<Arc<Pool>>> = spin::Mutex::new(Vec::new());
@@ -92,8 +96,8 @@ fn mine(make: bool) -> Option<Arc<Pool>> {
     if make && sched::borrows_mm() { return None; }
     let there = POOLS.lock().iter().find(|p| p.space == space).cloned();
     if there.is_some() || !make { return there; }
-    let st = State { work: VecDeque::new(), watched: Vec::new(), next: 0, made: 0, idle: 0, stop: false };
-    let new = fscore::room::arc(Pool { space, serial: SERIAL.fetch_add(1, Ordering::Relaxed), st: spin::Mutex::new(st) }).ok()?;
+    let st = State { work: VecDeque::new(), watched: Vec::new(), next: 0, made: 0, idle: 0, stop: false, closing: false };
+    let new = fscore::room::arc(Pool { space, serial: SERIAL.fetch_add(1, Ordering::Relaxed), st: spin::Mutex::new(st), owed: AtomicU32::new(0), quiet: KWaitQueue::new() }).ok()?;
     let mut t = POOLS.lock();
     if let Some(p) = t.iter().find(|p| p.space == space) { return Some(p.clone()); }
     t.try_reserve(1).ok()?;
@@ -126,7 +130,21 @@ fn thread_exits() {
     for i in 0..64 { if made >> i & 1 != 0 { sched::wake_poll_key(key(p.serial, i)); } }
 }
 
+/// The caller is about to end its process with exit_group, or to replace its memory: wait for the writes that are owed, as Linux
+/// does (`exit_aio`). Only a kill ends the wait early.
+pub fn finish_owed() {
+    // A vfork child has no part in the work of the process whose memory it uses.
+    if !USED.load(Ordering::Acquire) || sched::borrows_mm() { return; }
+    let _end = MustFinish::new();
+    let Some(p) = mine(false) else { return };
+    p.st.lock().closing = true;
+    p.quiet.wait_event_killable_deadline(|| p.owed.load(Ordering::Acquire) == 0, u64::MAX);
+}
+
 impl Pool {
+    fn is_over(&self, owed: bool) {
+        if owed && self.owed.fetch_sub(1, Ordering::Release) == 1 { self.quiet.wake_all(); }
+    }
     /// Start the thread for `place`, which the caller has marked as made.
     fn start(&self, place: usize, frame: usize) -> bool {
         // From now on every use of a file has a reference of its own.
@@ -140,7 +158,7 @@ impl Pool {
             if s.made & !(1 << POLLER) == 0 { core::mem::swap(&mut work, &mut s.work); }
             if place == POLLER { core::mem::swap(&mut watched, &mut s.watched); }
         }
-        for (w, _paid) in work { drop(w.file); (w.run)(Err(EAGAIN)); }
+        for (w, _paid) in work { drop(w.file); (w.run)(Err(EAGAIN)); self.is_over(w.owed); }
         for w in watched { if let Some(w) = w.what { w.gone(EAGAIN); } }
         false
     }
@@ -154,7 +172,7 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
     let mut started = None;
     let mut s = loop {
         let mut s = p.st.lock();
-        if s.work.try_reserve(1).is_err() { return Err(w); }
+        if w.owed && s.closing || s.work.try_reserve(1).is_err() { return Err(w); }
         let free = (!s.made).trailing_zeros() as usize;
         // Without any thread one has to be started, also if this call has done so before and that one has ended.
         if s.made & !(1 << POLLER) != 0 { if started.is_some() || s.idle & !(1 << POLLER) != 0 || free >= most { break s; } }
@@ -163,6 +181,7 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
         drop(s);
         started = Some(p.start(free, frame));
     };
+    if w.owed { p.owed.fetch_add(1, Ordering::Relaxed); }
     s.work.push_back((w, paid));
     let i = (s.idle & !(1 << POLLER)).trailing_zeros() as usize;
     if i < 64 { s.idle &= !(1 << i); }
@@ -277,6 +296,7 @@ impl Pool {
         };
         w.cred.adopt();
         (w.run)(Ok(w.file.take()));
+        self.is_over(w.owed);
         Some(true)
     }
 

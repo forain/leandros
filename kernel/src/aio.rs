@@ -416,7 +416,7 @@ fn run(op: Op, iov: Vec<[usize; 2]>, end: End, frame: usize) -> Result<(), isize
                                 let r = match file { Ok(f) => no_restart(transfer(current_pid(), &op, &f, &iov, write)), Err(e) => e };
                                 end.event(r);
                             });
-                            if let Err(w) = iowork::queue(iowork::Work { file: kept, cred, tag: (0, 0), run, bytes }, frame) { (w.run)(Ok(w.file.take())); }
+                            if let Err(w) = iowork::queue(iowork::Work { file: kept, cred, tag: (0, 0), run, bytes, owed: write }, frame) { (w.run)(Ok(w.file.take())); }
                             return Ok(());
                         }
                     }

@@ -3214,7 +3214,7 @@ fn dispatch_inner(
         // owner, siblings reaped before the address space can go, fd
         // teardown through the registered hook); this used to be an inline
         // copy of its loop, which did not take part in the owner protocol.
-        EXIT_GROUP => sched::exit_group(a0 as i32),
+        EXIT_GROUP => { iowork::finish_owed(); sched::exit_group(a0 as i32) }
 
         // ── File advise / range operations (advisory — safe to no-op) ────────
         POSIX_FADVISE | READAHEAD => 0,
@@ -9354,6 +9354,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
     let parked = ExecParked::new(stay, new_as);
+    iowork::finish_owed();
     sched::robust::release_current();
     sched::prof::stamp(56);
     let old_tid = current_pid();
