@@ -10399,6 +10399,11 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             let pid = current_pid();
             let msg = make_vfs_msg(net_server::NET_RECV,
                 &[fd as u64, buf_ptr as u64, count as u64, 0, 0, 0]);
+            if is_kernel { // splice holds its buffer in a `must_finish` section
+                let recv = || net_reply_val(&net_server::handle(&msg, pid));
+                let n = recv();
+                return if n != -11 { n } else { net_block_timeo_q(pid, fd, false, false, None, true, true, recv) };
+            }
             net_block_lazy(pid, fd, false, false,
                 || net_reply_val(&net_server::handle(&msg, pid)))
         }
@@ -25297,7 +25302,7 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     let ptr = buf.as_ptr() as u64;
     if fd >= net_server::SOCK_FD_BASE && fd < EPOLL_FD_BASE {
         let msg = make_vfs_msg(net_server::NET_SEND, &[fd as u64, ptr, buf.len() as u64, 0, 0, 0]);
-        return net_block_timeo(pid, fd, net_fd_nonblock(pid, fd), true,
+        return net_block_timeo_q(pid, fd, net_fd_nonblock(pid, fd), true, None, false, true, // see `splice_buf`
         || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
@@ -25308,6 +25313,17 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
         || vfs_block_hint(pid, fd, &file, true));
     if r == -9 && vfs::fd_moved(pid, fd, &file) { FD_MOVED } else { r }
+}
+
+/// The bounce buffer of a splice whose end that is no pipe is `other`, and what makes a killed thread give it back: with a
+/// file or a socket there the thread finishes the call (those waits look for a kill or a stop themselves). On a terminal it
+/// may be stopped inside the call, so there it is not held. No wait for the pipe itself while this lives.
+struct SpliceBuf { buf: Vec<u8>, _run: Option<sched::ksync::MustFinish> } // dropped in this order
+fn splice_buf(pid: u32, other: usize, len: usize) -> Option<SpliceBuf> {
+    use vfs::VnodeKind as K;
+    let stay = is_sock_handle(other) || matches!(vfs::fd_ref(pid, other).kind(), Some(K::MountedFile { .. } | K::TmpFile { .. }));
+    let _run = if stay { Some(sched::ksync::must_finish()) } else { None };
+    Some(SpliceBuf { buf: try_zeroed(len)?, _run })
 }
 
 /// True when `fd` cannot take an explicit offset (splice's ESPIPE rule for
@@ -25369,7 +25385,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
     let (pin, pout) = (pipe_of(fd_in), pipe_of(fd_out));
     if pin.is_none() && pout.is_none() { return -22; } // neither end is a pipe
     // A pipe end used in the wrong direction is not open for that access.
-    if matches!(pin, Some((_, true))) || matches!(pout, Some((_, false))) { return -9; }
+    // (A FIFO opened O_RDWR is open for both.)
+    if matches!(pin, Some((_, true))) || matches!(pout, Some((_, false))) && !vfs::pipe_rdwr(pid, fd_out) { return -9; }
     if (pin.is_some() && off_in != 0) || (pout.is_some() && off_out != 0) { return -29; } // ESPIPE
     let mut oin = match splice_read_off(off_in) { Ok(o) => o, Err(e) => return e };
     let mut oout = match splice_read_off(off_out) { Ok(o) => o, Err(e) => return e };
@@ -25407,22 +25424,24 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // the ring even when another writer races into the same pipe
             // while the source read blocks.
             let nonblock = pipe_nonblock(fd_out);
-            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
+                // Dropped before every wait for the pipe.
+                let Some(mut kbuf) = splice_buf(pid, fd_in, len) else { break -12 };
                 let want = match vfs::pipe_reserve(rout, len) { Ok(s) => s, Err(e) => break e as isize };
                 if want == 0 {
+                    drop(kbuf);
                     if nonblock { break -11; }
                     let e = splice_park(wtag(rout), || vfs::pipe_ready(rout, true));
                     if e != 0 { break e; }
                     continue;
                 }
-                let kp = kbuf.as_mut_ptr() as usize;
+                let kp = kbuf.buf.as_mut_ptr() as usize;
                 let n = match oin {
                     Some(off) => pread_at(pid, fd_in, &vfs::fd_ref(pid, fd_in), kp, want, off as usize),
                     None => sys_read_impl(fd_in, kp, want, true),
                 };
                 let got = if n > 0 { n as usize } else { 0 };
-                let w = match vfs::pipe_commit(rout, kbuf.as_ptr(), got, want) {
+                let w = match vfs::pipe_commit(rout, kbuf.buf.as_ptr(), got, want) {
                     Ok(w) => w,
                     Err(e) => break e as isize,
                 };
@@ -25435,12 +25454,14 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             // pipe -> file/socket/console: take, write, then tell what the
             // destination took, so a short or failed write loses nothing.
             let nonblock = pipe_nonblock(fd_in);
-            let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
-                let n = match vfs::pipe_take(rin, kbuf.as_mut_ptr(), len) {
+                // Dropped before every wait for the pipe.
+                let Some(mut kbuf) = splice_buf(pid, fd_out, len) else { break -12 };
+                let n = match vfs::pipe_take(rin, kbuf.buf.as_mut_ptr(), len) {
                     Ok(0) => break 0,
                     Ok(n) => n,
                     Err(-11) if !nonblock => {
+                        drop(kbuf);
                         let e = splice_park(tag(rin), || vfs::pipe_ready(rin, false));
                         if e != 0 { break e; }
                         continue;
@@ -25448,8 +25469,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Err(e) => break e as isize,
                 };
                 let w = match oout {
-                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0, false, false),
-                    None => splice_write_out(pid, fd_out, &kbuf[..n]),
+                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.buf.as_ptr() as usize, n, off as usize, 0, false, false),
+                    None => splice_write_out(pid, fd_out, &kbuf.buf[..n]),
                 };
                 vfs::pipe_taken(rin, w.max(0) as usize);
                 if w < 0 { break if w == -11 { SPLICE_OTHER_EAGAIN } else { w }; }
@@ -25474,7 +25495,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     let (rin, rout) = match (vfs::pipe_end_of(pid, fd_in), vfs::pipe_end_of(pid, fd_out)) {
-        (Some((a, false)), Some((b, true))) if a != b => (a, b),
+        (Some((a, false)), Some((b, w))) if a != b && (w || vfs::pipe_rdwr(pid, fd_out)) => (a, b),
         _ => return -22,
     };
     if len == 0 { return 0; }

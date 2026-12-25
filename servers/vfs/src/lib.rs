@@ -81,7 +81,7 @@ pub mod ovl;
 mod tmppool;
 mod pipe;
 use tty_server::pty::PairId;
-pub use pipe::{RingId, pipe_end_of, pipe_ready, pipe_take, pipe_taken, pipe_reserve, pipe_commit, pipe_to_pipe, pipe_space, pipe_read, pipe_write, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
+pub use pipe::{RingId, pipe_end_of, pipe_rdwr, pipe_ready, pipe_take, pipe_taken, pipe_reserve, pipe_commit, pipe_to_pipe, pipe_space, pipe_read, pipe_write, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
 use pipe::{pipe_drop_ref, ring_change, ring_ident, ring_may};
 mod plock;
 mod tmpofd;

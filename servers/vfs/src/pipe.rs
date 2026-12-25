@@ -671,6 +671,11 @@ pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(RingId, bool)> {
     }
 }
 
+/// Is `fd` a FIFO opened O_RDWR? [`pipe_end_of`] calls it a read end, but it is open for writing too.
+pub fn pipe_rdwr(pid: u32, fd: usize) -> bool {
+    matches!(vfs_get_node_kind(pid, fd), Some(VnodeKind::Pipe { rdwr: true, .. }))
+}
+
 /// What a splice parked on this pipe end waits for: data or end of input on
 /// the read end, space or a vanished reader on the write end.
 pub fn pipe_ready(ring: RingId, is_write: bool) -> bool {
