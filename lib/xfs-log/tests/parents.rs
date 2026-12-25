@@ -196,6 +196,36 @@ fn many_links_and_random_changes() {
     repair_clean(&xl, &img, "parentlinks");
 }
 
+/// One file with 60000 names: its pointers need more than 512 blocks. Then all of the names go, and the file with them.
+#[test]
+fn a_file_with_60000_names() {
+    let Some((mut xl, img)) = setup() else { return };
+    xl.parent = true;
+    let root = xl.sb.rootino;
+    let dir = mkdir(&mut xl, &CFG, root, b"many", 0o755, &CR, None, NOW).unwrap();
+    let f = create_file(&mut xl, &CFG, dir, b"n0", 0o644, &CR, None, NOW).unwrap();
+    let free = free_blocks(&xl);
+    let n = 60_000;
+    for k in 1..n {
+        link(&mut xl, &CFG, dir, format!("n{k}").as_bytes(), f, NOW).unwrap_or_else(|e| panic!("link {k}: {e:?}"));
+    }
+    let blocks = u64::from_be_bytes(xl.inode_view(f).unwrap()[64..72].try_into().unwrap());
+    assert!(blocks > 512, "{blocks} blocks: not the case to test");
+    assert_eq!(check(&xl), n + 1);
+    xl.unmount().unwrap();
+    repair_clean(&xl, &img, "parent60000");
+    let mut xl = XLog::open(SimDev { ov: xl.dev.ov, ..SimDev::new(xl.dev.base) }, xl.sb).unwrap();
+    xl.parent = true;
+    for k in 0..n {
+        let (i, last) = unlink(&mut xl, &CFG, dir, format!("n{k}").as_bytes(), NOW).unwrap();
+        assert_eq!((i, last), (f, k + 1 == n));
+    }
+    inactivate(&mut xl, f).unwrap();
+    assert!(free_blocks(&xl) >= free, "blocks lost");
+    xl.unmount().unwrap();
+    repair_clean(&xl, &img, "parent60000gone");
+}
+
 /// Cut the writes of a run of name changes anywhere, recover, and look: no name without its pointer, none the other way round.
 /// XFS_PARENT_KEEP=DIR: a copy of some cuts before our recovery, for Linux (tests/xfs/xfsparent-test.sh --linux).
 #[test]

@@ -126,11 +126,9 @@ impl Plan {
         } else {
             let ids = relog(&mut xl, &intents)?;
             // 5.
-            xl.finishing = true;
             for (i, id) in intents.into_iter().zip(ids) {
                 i.finish(&mut xl, id)?;
             }
-            xl.finishing = false;
             xl.log_force()?;
         }
         done.unlinked = crate::ops_ns::reclaim_unlinked(&mut xl)?;

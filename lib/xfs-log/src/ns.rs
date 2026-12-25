@@ -608,9 +608,10 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             xl.trans_commit(tp)?;
         }
     }
-    // the attribute fork's blocks, in a transaction of their own
+    // the attribute fork's blocks, in transactions of their own
     let ip = xl.inode_view(ino)?;
     if ip[82] != 0 && (ip[83] == FMT_BTREE || (ip[83] == FMT_EXTENTS && crate::attr::anext(&ip) != 0)) {
+        crate::attrnode::shorten(xl, ino)?;
         let fk = load_attr(xl, ino)?;
         // (every block is logged as cancelled)
         let blocks = fk.exts.iter().fold(fk.bmbt.len() as u32, |n, e| n.saturating_add(e.len));

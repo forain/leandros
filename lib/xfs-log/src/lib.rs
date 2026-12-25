@@ -41,6 +41,7 @@ pub use bmap::*;
 pub use file::*;
 pub use dir::*;
 pub use ns::*;
+pub use attrnode::shorten_step;
 pub use attr::*;
 pub use write::*;
 

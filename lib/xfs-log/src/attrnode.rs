@@ -10,7 +10,7 @@
 //!
 //! A short form that would need more than one leaf becomes a tree at once: its entries go into a new one.
 //!
-//! Limits: the fork has at most [`MAX_BLOCKS`] blocks; what would need more is refused like a full disk. Filesystem blocks below 4 KiB: refused.
+//! Limits: a fork that would come near 65535 extents does not grow. Filesystem blocks below 4 KiB: refused.
 use crate::attr::*;
 use crate::da::{cnt, hdr, Blocks, Da, DaLeaf, Path, Src, St};
 use crate::dirnode::stamp_id;
@@ -24,8 +24,10 @@ use xfs_core::dir::{ATTR3_LEAF_MAGIC, DA3_NODE_MAGIC};
 use xfs_core::inode::*;
 use xfs_core::util::*;
 
-/// Most blocks of an attribute fork this writer makes: freeing a file logs each of them in one transaction.
-pub const MAX_BLOCKS: u64 = 512;
+/// Most blocks of an attribute fork that one transaction frees: each of them is logged as cancelled (`shorten`).
+pub const FREE_BLOCKS: u64 = 512;
+/// Most extents that it frees: every roll logs the intents of what is left again.
+const FREE_EXTS: usize = 256;
 /// The biggest entry with its value in the leaf (name and value, `local_size`). Linux keeps up to three quarters of a block there;
 /// a leaf that holds one of those still has room for one of ours, so a full leaf always has two entries to divide.
 /// (An entry of the short form, 255 bytes of name and of value, is one that stays.)
@@ -395,12 +397,8 @@ fn plan<'v, D: LogDev>(xl: &XLog<D>, mut fk: Fork, bl: Blocks, rmt: Option<(u64,
         go.extend(rest.exts.iter().map(|e| (e.off, e.len as u64)));
     }
     let new_blocks: u64 = come.iter().map(|r| r.1 as u64).sum();
-    let have: u64 = fk.exts.iter().map(|e| e.len as u64).sum();
-    if have + new_blocks > MAX_BLOCKS && new_blocks != 0 && !xl.finishing {
-        return Err(TOO_BIG);
-    }
     let gone_blocks: u64 = go.iter().map(|r| r.1).sum();
-    if last && gone_blocks > MAX_BLOCKS {
+    if last && gone_blocks > FREE_BLOCKS {
         return Err(LogError::Unsupported("attr: too many blocks to free at once"));
     }
     let mut res = ((new_blocks as usize + live + 4) * (bs + 256)) as u32 + (gone_blocks * 192) as u32;
@@ -559,6 +557,87 @@ impl Node<'_> {
         }
         Ok(None)
 }
+}
+
+/// Free blocks from the end of the attribute fork of an unlinked inode until one transaction can take the rest
+/// (`free_attr_fork`). The tree first becomes one leaf with one small entry: a recovery by Linux walks it from file block 0, so
+/// nothing may point to blocks that are gone. After a crash in between, the inode is still on the unlinked list, with the blocks
+/// that are left.
+pub(crate) fn shorten<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+    let mut first = true;
+    while shorten_step(xl, ino, first)? {
+        first = false;
+    }
+    Ok(())
+}
+
+/// One transaction of `shorten`; `first`: it writes the leaf too. False: the rest is small enough, nothing was done.
+pub fn shorten_step<D: LogDev>(xl: &mut XLog<D>, ino: u64, first: bool) -> Result<bool> {
+    let sb = xl.sb.clone();
+    let (bs, bb) = (sb.blocksize as usize, sb.blocksize / BB as u32);
+    let mut fk = load_attr(xl, ino)?;
+    let total: u64 = fk.exts.iter().map(|e| e.len as u64).sum();
+    if total <= FREE_BLOCKS && fk.exts.len() <= FREE_EXTS {
+        return Ok(false);
+    }
+    // what goes: whole extents and a part of one, from the end
+    let (mut lo, mut n, mut k) = (u64::MAX, 0u64, 0usize);
+    for e in fk.exts.iter().rev().take(FREE_EXTS) {
+        let l = (e.len as u64).min(FREE_BLOCKS - n);
+        if l == 0 {
+            break;
+        }
+        (lo, n, k) = (e.end() - l, n + l, k + 1);
+    }
+    let root = if first { fk.lookup(0).map(|e| sb.fsb_daddr(e.fsb)) } else { None };
+    let img = match root {
+        Some(_) => {
+            let mut b = try_zeroed(bs)?;
+            b[8..10].copy_from_slice(&ATTR3_LEAF_MAGIC.to_be_bytes());
+            let (_, e) = pack(b"x", b"")?;
+            fill(&mut b, &[(attr_hash(0, b"x", b""), ATTR_LOCAL, &e)]);
+            b
+        }
+        None => Vec::new(),
+    };
+    let ip = xl.inode_view(ino)?;
+    let cap = ip.len() - DINODE_CORE_SIZE - ip[82] as usize * 8;
+    let list = (k * 96) as u32;
+    let res = crate::ns::res_for(xl, ino, 8)?.saturating_add(list + n as u32 * 128 + bs as u32 + 256).saturating_add(tree_need(xl, &fk, cap, 2).1);
+    // the block map only shrinks: it needs no block
+    let blocks = crate::resv::inactivate_blocks(xl, ino, k as u64)?;
+    let mut cut = try_with_cap(k + 1)?;
+    fk.reserve(1)?;
+    let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Free)?;
+    let mut d = Dfops::new();
+    d.roll_bytes = 65536 + list;
+    let mut a = Alloc::new(xl, &mut tp);
+    if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(lo, u64::MAX)]) {
+        drop(a);
+        let _ = xl.trans_cancel(tp);
+        return Err(e);
+    }
+    if let (Some(daddr), Some(h)) = (root, hdr(&img)) {
+        let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_LEAF)?;
+        b.copy_from_slice(&img);
+        stamp_id(b, &h, daddr, &sb.block_uuid(), ino);
+        a.xl.log_buf(a.tp, daddr, 0, bs)?;
+    }
+    fk.cut_into(lo, u64::MAX / 2 - lo, &mut cut)?;
+    for x in &cut {
+        for i in 0..x.len as u64 {
+            a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + i), bb, BLFT_ATTR_LEAF)?;
+        }
+        a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
+    }
+    let ip = a.xl.inode_mut(a.tp, ino)?;
+    let at = ip.len() - cap;
+    ip[at..].fill(0);
+    store(&mut a, &mut d, ino, &mut fk, -(n as i64))?;
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(true)
 }
 
 #[cfg(test)]

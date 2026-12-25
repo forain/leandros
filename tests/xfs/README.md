@@ -480,7 +480,9 @@ btree root: Linux converts a fork that outgrows its extent list in place and rel
 bytes; a btree format data fork never moves its offset (root pointers are spaced for the capacity), device/uuid inodes have the
 fixed offsets Linux demands (1 / 2). Removing the last attribute removes the fork (a fixed-offset inode keeps an empty one).
 A leaf that outgrows one block goes over to the node form (`attrnode.rs`, the tree is `da.rs`; images with 4 KiB blocks), which keeps
-values outside the leaves from 512 bytes on and has at most 512 blocks. Attribute forks with incomplete entries (short form,
+values outside the leaves from 512 bytes on. It grows until the fork nears 65535 extents. When a deleted file has a fork of more than
+512 blocks, its tree first becomes one leaf, then the blocks go from the end, 512 per transaction; the test cuts this at any write, and
+Linux recovers the partly freed files. Attribute forks with incomplete entries (short form,
 leaf) are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
 undone before anything else changes), then frees + cancel items, the inode (core + short form bytes or extent list logged as
 ILOG_ADATA / ILOG_AEXT; our replay already restored both), the leaf and value block images. Format facts that cost a Linux
