@@ -9538,8 +9538,16 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                         arg(msg,2) as usize, arg(msg,3), true, arg(msg,4), h),
         VFS_CLOSE        => handle_close(caller_pid, arg(msg,0) as usize, arg(msg,1) != 0),
         VFS_STAT         => { let r = handle_stat(arg(msg,0) as usize, arg(msg,1) as usize); if reply_val(&r) >= 0 { bindpin_orphan_nlink(arg(msg,0) as usize, arg(msg,1) as usize); } r }
-        VFS_STATFS       => handle_statfs(arg(msg,0) as usize, arg(msg,1) as usize),
-        VFS_FSTATFS      => handle_fstatfs(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
+        VFS_STATFS       => {
+            let r = handle_statfs(arg(msg,0) as usize, arg(msg,1) as usize);
+            if reply_ok(&r) { statfs_add_mount(arg(msg,1) as usize, call_mount_flags(arg(msg,0) as usize)); }
+            r
+        }
+        VFS_FSTATFS      => {
+            let r = handle_fstatfs(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize);
+            if reply_ok(&r) && sched::ns::first_mntns() != 0 { statfs_add_mount(arg(msg,1) as usize, fd_mnt_rec(caller_pid, arg(msg,0) as usize).map(mnt_rec_flags)); }
+            r
+        }
         VFS_LSEEK        => handle_lseek(caller_pid, arg(msg,0) as usize,
                                           arg(msg,1) as i64, arg(msg,2) as u32, h),
         VFS_PIPE         => handle_pipe(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
@@ -23722,6 +23730,21 @@ fn statfs_stamp(buf_ptr: usize, port: u32) {
 
 fn statfs_set_flags(buf_ptr: usize, flags: u64) {
     let _ = sched::uaccess::write_user::<u64>(buf_ptr + 10 * STATFS_WORD, flags);
+}
+
+/// `vfs.mnttree=1`: the flags of the mount the file was reached through belong to f_flags too (Linux `calculate_f_flags`).
+fn statfs_add_mount(buf_ptr: usize, flags: Option<u8>) {
+    let Some(f) = flags.filter(|&f| f != 0) else { return };
+    let at = buf_ptr + 10 * STATFS_WORD;
+    if let Some(old) = sched::uaccess::read_user::<u64>(at) { statfs_set_flags(buf_ptr, old | mnt_to_st(f)); }
+}
+
+/// The flags of the mount the path at `path_ptr` of this call is on, with `vfs.mnttree=1`.
+fn call_mount_flags(path_ptr: usize) -> Option<u8> {
+    if sched::ns::first_mntns() == 0 { return None; }
+    let cx = mnt::callctx_get(sched::current_pid(), path_ptr)?;
+    let own = || cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id));
+    Some(match cx.via { Some(m) if m != MNT_GONE => mnt_rec_flags(m), _ => own() })
 }
 
 /// fstatfs(fd) — same answer as `handle_statfs`, selected by descriptor.

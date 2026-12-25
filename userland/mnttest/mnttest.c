@@ -1579,6 +1579,9 @@ static void tmpfs_anywhere(void) {
     report("tfs_mode_default_opts", stat(d, &st1) == 0 && (st1.st_mode & 07777) == 01777);
     struct statfs sf;
     report("tfs_nosuid_flag", statfs(d, &sf) == 0 && (sf.f_flags & 2));
+    int sfd = open(d, O_RDONLY | O_DIRECTORY);
+    report("tfs_nosuid_flag_fd", sfd >= 0 && fstatfs(sfd, &sf) == 0 && (sf.f_flags & 6) == 6);
+    if (sfd >= 0) close(sfd);
     ns_counts(&live1, &sb1);
     unsigned long tdev = mount_dev_minor(d);
     printf("# tfs count delta (old verdict) %d, churn running; mount dev minor %lu\n", sb1 - sb0, tdev);
@@ -4655,7 +4658,8 @@ static int e7x_ns0_view(int m) {
     int n = slurp("/proc/self/mounts", b, sizeof b);
     char *l = n > 0 ? strstr(b, " /tmp/e7x/vw ") : NULL;
     if (!l) rc = 15;
-    else if (!strstr(l, " ro,nosuid,nodev,noexec ")) { printf("  mounts line: %.80s\n", l); rc = 16; }
+    /* (Linux shows relatime here as well.) */
+    else if (!strstr(l, tree_on() ? " ro,nosuid,nodev,noexec,relatime " : " ro,nosuid,nodev,noexec ")) { printf("  mounts line: %.80s\n", l); rc = 16; }
     if (!rc) {
         n = slurp("/proc/self/mountinfo", b, sizeof b);
         l = n > 0 ? strstr(b, " /tmp/e7x/vw ") : NULL;
@@ -5404,13 +5408,13 @@ static int nsrun_probe(const char *tag, int rw) {
     if (lstat("/var/nsrun_l2", &st) || !S_ISLNK(st.st_mode)) { printf("  nsrun %s: lstat l2 not a link\n", tag); bad++; }
     return bad;
 }
-static int nsrun_ns_child(int m) { (void)m; if (unshare(CLONE_NEWNS) != 0) return 2; mount_(NULL, "/", NULL, (1UL << 15) | M_REC); return nsrun_probe("mntns", 1) ? 1 : 0; }
+static int nsrun_ns_child(int m) { (void)m; if (unshare(CLONE_NEWNS) != 0) return 2; mount_(NULL, "/", NULL, (1UL << 18) | M_REC); return nsrun_probe("mntns", 1) ? 1 : 0; }
 static int nsrun_usr_child(int m) { (void)m; if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 2; return nsrun_probe("userns", 0) ? 1 : 0; }
 /* A namespace with a bind mount and a pivoted-style view: /var bound elsewhere, tmpfs mounted. */
 static int nsrun_bind_child(int m) {
     (void)m;
     if (unshare(CLONE_NEWNS) != 0) return 2;
-    mount_(NULL, "/", NULL, (1UL << 15) | M_REC);
+    mount_(NULL, "/", NULL, (1UL << 18) | M_REC);
     mkdir("/tmp/nsrun_v", 0755);
     if (mount_("/var", "/tmp/nsrun_v", NULL, M_BIND) != 0) return 3;
     struct stat st; int fd, bad = 0;

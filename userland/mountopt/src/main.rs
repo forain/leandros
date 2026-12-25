@@ -2049,9 +2049,9 @@ fn links_lead(t: &mut T) {
     // What is looked up before the mount is asked for write access.
     if tree_on() {
         let open = |p: &str, how: c_int| match unsafe { openat(-100, cs(&format!("{b}/{p}")).as_ptr(), how, 0o600) } { -1 => errno_of(std::io::Error::last_os_error()), h => { unsafe { close(h); } 0 } };
-        let w = [open("none", 1), open("none/x", 0o101), open("none", 0o101), open("own/x", 1), open("stay", 1), open("stay", 0o101),
-            en(unsafe { chmod(cs(&format!("{b}/none")).as_ptr(), 0o600) }), en(unsafe { linkat(-100, cs(&format!("{b}/none")).as_ptr(), -100, cs(&format!("{b}/x")).as_ptr(), 0) })];
-        let v = [no(fs::remove_file(format!("{b}/none"))), no(fs::remove_file(format!("{b}/none/x"))), no(fs::create_dir(format!("{b}/none/x"))), no(fs::rename(format!("{b}/none"), format!("{b}/x")))];
+        let w = [open("absent", 1), open("absent/x", 0o101), open("absent", 0o101), open("own/x", 1), open("stay", 1), open("stay", 0o101),
+            en(unsafe { chmod(cs(&format!("{b}/absent")).as_ptr(), 0o600) }), en(unsafe { linkat(-100, cs(&format!("{b}/absent")).as_ptr(), -100, cs(&format!("{b}/x")).as_ptr(), 0) })];
+        let v = [no(fs::remove_file(format!("{b}/absent"))), no(fs::remove_file(format!("{b}/absent/x"))), no(fs::create_dir(format!("{b}/absent/x"))), no(fs::rename(format!("{b}/absent"), format!("{b}/x")))];
         t.check("mo_lead_ro_order", own && w == [2, 2, 30, 20, 21, 21, 2, 2] && v == [Some(30), Some(2), Some(2), Some(30)], (own, w, v));
     }
     // Another user's link in a sticky directory for everybody is not followed, on none of the mounts.
