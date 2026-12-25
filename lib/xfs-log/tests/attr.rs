@@ -168,6 +168,116 @@ fn node_form_grows_and_goes() {
     xl.unmount().unwrap();
 }
 
+/// Attributes in more extents than the inode can list: the fork goes to the btree format, as one leaf and as a tree of blocks,
+/// is edited there, and all of it goes away again. Two files take turns, so that the runs of neither one join.
+#[test]
+fn an_attribute_fork_in_many_extents() {
+    let Some((mut xl, f, bs)) = setup() else { return };
+    let two = [f[0], f[1]];
+    let blocks0 = two.map(|i| be64(&xl.inode_view(i).unwrap(), 64));
+    let count = |xl: &XLog<SimDev>, i: u64| {
+        let ip = xl.inode_view(i).unwrap();
+        (ip[83], u32::from_be_bytes(ip[76..80].try_into().unwrap()))
+    };
+    // values outside the leaf, each a run of its own
+    let name = |n: u32| format!("remote_{n:04}").into_bytes();
+    let n = if xl.sb.inodesize > 512 { 150 } else if bs < 4096 { 26 } else { 60 };
+    for k in 0..n {
+        for i in two {
+            attr_set(&mut xl, i, NS_USER, &name(k), &val(2 * bs, k as u8), SetMode::Create, NOW).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+        }
+    }
+    for i in two {
+        let (fmt, exts) = count(&xl, i);
+        assert!(fmt == 3 && exts >= n, "format {fmt}, {exts} extents: not the case to test");
+        if n <= 60 {
+            assert_eq!(attr_load(&xl, i).unwrap().form, AForm::Leaf);
+        }
+    }
+    xl.log_force().unwrap();
+    // small ones: one leaf no longer holds them (blocks below 4 KiB have no more than that)
+    let small = |k: u32| format!("small_{k:05}").into_bytes();
+    let more = if bs < 4096 { 0 } else { 900 };
+    for k in 0..more {
+        for i in two {
+            attr_set(&mut xl, i, NS_ROOT, &small(k), &val(40, k as u8), SetMode::Create, NOW).unwrap();
+        }
+    }
+    for i in two {
+        assert_eq!(attr_list(&xl, i).unwrap().len(), (n + more) as usize);
+        for k in 0..n {
+            assert_eq!(attr_get(&xl, i, NS_USER, &name(k)).unwrap().unwrap(), val(2 * bs, k as u8));
+        }
+        assert_eq!(count(&xl, i).0, 3);
+    }
+    xl.unmount().unwrap();
+    repair_clean(&xl, &std::env::var("XFS_ATTR_IMG").unwrap(), &format!("attrbt{bs}"));
+
+    let Some((mut xl, _, _)) = setup().map(|(x, f, b)| (XLog::open(SimDev { ov: xl.dev.ov, ..SimDev::new(x.dev.base) }, x.sb).unwrap(), f, b)) else { return };
+    // the first one loses them one by one, the second one is deleted as a whole
+    let mut rng = Rng(9);
+    let mut left: Vec<(u8, Vec<u8>)> = (0..n).map(|k| (NS_USER, name(k))).chain((0..more).map(|k| (NS_ROOT, small(k)))).collect();
+    while !left.is_empty() {
+        let (ns, a) = left.swap_remove(rng.below(left.len() as u64) as usize);
+        attr_remove(&mut xl, two[0], ns, &a, NOW).unwrap();
+        if left.len() % 97 == 0 {
+            assert_eq!(attr_list(&xl, two[0]).unwrap().len(), left.len());
+        }
+    }
+    let ip = xl.inode_view(two[0]).unwrap();
+    assert_eq!((ip[82], be64(&ip, 64)), (0, blocks0[0]), "blocks or the fork stayed");
+    let free = free_blocks(&xl);
+    let held = be64(&xl.inode_view(two[1]).unwrap(), 64) - blocks0[1];
+    let root = xl.sb.rootino;
+    if xl.sb.dirblklog != 0 {
+        return; // names there are not written
+    }
+    let dir = Dir::load(&xl, root).unwrap();
+    let last = (0..24).map(|k| format!("f{k:02}").into_bytes()).find(|x| dir.lookup(&xl, x).unwrap().is_some_and(|e| e.ino == two[1])).unwrap();
+    assert_eq!(unlink(&mut xl, root, &last, NOW).unwrap(), (two[1], true));
+    inactivate(&mut xl, two[1]).unwrap();
+    assert!(free_blocks(&xl) >= free + held, "the blocks of the deleted file did not come back");
+    xl.unmount().unwrap();
+    repair_clean(&xl, &std::env::var("XFS_ATTR_IMG").unwrap(), &format!("attrbtgone{bs}"));
+}
+
+/// Many tiny attributes: the short form of a big inode holds more of them than one leaf does, so it goes over to a tree of blocks.
+#[test]
+fn tiny_attributes_outgrow_the_short_form() {
+    for (nl, vl) in [(3, 3), (3, 0), (4, 6), (12, 1), (3, 200)] {
+        let Some((mut xl, f, bs)) = setup() else { return };
+        if bs < 4096 {
+            return;
+        }
+        let ino = f[0];
+        let blocks0 = be64(&xl.inode_view(ino).unwrap(), 64);
+        let name = |k: u32| format!("{k:0nl$}").into_bytes();
+        let mut forms = Vec::new();
+        for k in 0..500 {
+            attr_set(&mut xl, ino, NS_USER, &name(k), &val(vl, k as u8), SetMode::Create, NOW).unwrap_or_else(|e| panic!("{nl}+{vl}, attribute {k}: {e:?}"));
+            let form = attr_load(&xl, ino).map(|c| format!("{:?}", c.form)).unwrap_or("Node".into());
+            if forms.last() != Some(&form) {
+                forms.push(form);
+            }
+        }
+        eprintln!("{nl}+{vl}: {forms:?}");
+        for k in 0..500 {
+            assert_eq!(attr_get(&xl, ino, NS_USER, &name(k)).unwrap().unwrap(), val(vl, k as u8));
+        }
+        if (nl, vl) == (3, 3) {
+            xl.unmount().unwrap();
+            repair_clean(&xl, &std::env::var("XFS_ATTR_IMG").unwrap(), "attrtiny");
+            continue;
+        }
+        for k in 0..500 {
+            attr_remove(&mut xl, ino, NS_USER, &name(k), NOW).unwrap();
+        }
+        let ip = xl.inode_view(ino).unwrap();
+        assert_eq!((ip[82], be64(&ip, 64)), (0, blocks0), "blocks or the fork stayed");
+        xl.unmount().unwrap();
+    }
+}
+
 /// A tree with one entry, as Linux can leave it (the root keeps its only child): the entry goes, and with it the whole fork.
 #[test]
 fn the_last_entry_of_a_tree() {

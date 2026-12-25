@@ -206,6 +206,28 @@ pub fn crash_image_unit(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &m
     }
 }
 
+/// The disk of an unmounted `xl` is clean for `xfs_repair -n`, on a copy of the image `base`. Says so and skips without the program.
+pub fn repair_clean(xl: &XLog<SimDev>, base: &str, tag: &str) {
+    if std::process::Command::new("xfs_repair").arg("-V").output().is_err() {
+        eprintln!("SKIP the Linux read-back: xfs_repair missing");
+        return;
+    }
+    let out = std::env::temp_dir().join(format!("xfs-{tag}-{}.img", std::process::id()));
+    std::fs::copy(base, &out).unwrap();
+    let o = File::options().write(true).open(&out).unwrap();
+    for (d, s) in &xl.dev.ov {
+        o.write_at(s, d * 512).unwrap();
+    }
+    drop(o);
+    let rep = std::process::Command::new("xfs_repair").arg("-n").arg(&out).output().unwrap();
+    if !rep.status.success() && std::env::var_os("XFS_KEEP_IMG").is_some() {
+        eprintln!("kept {}", out.display());
+    } else {
+        let _ = std::fs::remove_file(&out);
+    }
+    assert!(rep.status.success(), "{tag}: xfs_repair -n: {}{}", String::from_utf8_lossy(&rep.stdout), String::from_utf8_lossy(&rep.stderr));
+}
+
 /// Free blocks of the filesystem as the AG headers in the cache count them (freeblks + flcount + btreeblks).
 #[allow(dead_code)]
 pub fn free_blocks(xl: &XLog<SimDev>) -> u64 {

@@ -12,7 +12,6 @@
 use crate::dir::*;
 use crate::*;
 use alloc::vec::Vec;
-use xfs_core::btree::BmbtRec;
 use xfs_core::dir::*;
 use xfs_core::feature::*;
 use xfs_core::inode::*;
@@ -516,34 +515,26 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     }
     // the attribute fork's blocks, in a transaction of their own
     let ip = xl.inode_view(ino)?;
-    if ip[82] != 0 && ip[83] == FMT_EXTENTS {
-        let nr64 = be64(&ip, 120) & DIFLAG2_NREXT64 != 0;
-        let n = if nr64 { be32(&ip, 76) as usize } else { be16(&ip, 80) as usize };
-        let fo = DINODE_CORE_SIZE + ip[82] as usize * 8;
-        if n * 16 > ip.len() - fo {
-            return Err(LogError::Corrupt("inactivate: attribute extent count exceeds the fork"));
-        }
-        if n > 0 {
-            let exts: Vec<Ext> = (0..n)
-                .map(|i| {
-                    let r = BmbtRec::parse(&ip[fo + i * 16..fo + i * 16 + 16]);
-                    Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
-                })
-                .collect();
-            // (every block is logged as cancelled)
-            let blocks = exts.iter().fold(0u32, |n, e| n.saturating_add(e.len));
-            let res = res_for(xl, ino, 8)?.saturating_add(blocks.saturating_mul(128));
-            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
-            let mut d = Dfops::new();
-            let mut a = Alloc::new(xl, &mut tp);
-            lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;
-            free_attr_fork(&mut a, &mut d, ino, &exts)?;
-            a.finish(&mut d)?;
+    if ip[82] != 0 && (ip[83] == FMT_BTREE || (ip[83] == FMT_EXTENTS && crate::attr::anext(&ip) != 0)) {
+        let fk = load_attr(xl, ino)?;
+        // (every block is logged as cancelled)
+        let blocks = fk.exts.iter().fold(fk.bmbt.len() as u32, |n, e| n.saturating_add(e.len));
+        let res = res_for(xl, ino, 8)?.saturating_add(blocks.saturating_mul(128)).saturating_add((fk.exts.len() as u32).saturating_mul(96));
+        let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, (fk.exts.len() + fk.bmbt.len()) as u64)?, Resv::Free)?;
+        let mut d = Dfops::new();
+        d.roll_bytes = 65536u32.saturating_add((fk.exts.len() as u32).saturating_mul(96));
+        let mut a = Alloc::new(xl, &mut tp);
+        if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
             drop(a);
-            xl.trans_commit(tp)?;
+            let _ = xl.trans_cancel(tp);
+            return Err(e);
         }
+        free_attr_fork(&mut a, &mut d, ino, &fk)?;
+        a.finish(&mut d)?;
+        drop(a);
+        xl.trans_commit(tp)?;
     }
-    // Safety net (a btree-format attribute fork): the inode stays on the unlinked list, which Linux
+    // Safety net (a fork this code does not know): the inode stays on the unlinked list, which Linux
     // frees at its next log recovery; freeing it here would leak its blocks.
     if be64(&xl.inode_view(ino)?, 64) != 0 {
         return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));

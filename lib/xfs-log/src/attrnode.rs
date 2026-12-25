@@ -7,8 +7,9 @@
 //! else changed), and all of it is one transaction. A leaf block that changes is written compactly, so it has one free region. An
 //! entry flagged as incomplete, which Linux can leave after a crash, stays as it is and is never found.
 //!
-//! Limits: the fork's extents fit in the inode (no btree format attribute fork) and it has at most [`MAX_BLOCKS`] blocks; what
-//! would need more is refused like a full disk. Filesystem blocks below 4 KiB: refused.
+//! A short form that would need more than one leaf becomes a tree at once: its entries go into a new one.
+//!
+//! Limits: the fork has at most [`MAX_BLOCKS`] blocks; what would need more is refused like a full disk. Filesystem blocks below 4 KiB: refused.
 use crate::attr::*;
 use crate::da::{cnt, hdr, Blocks, Da, DaLeaf, Path, Src, St};
 use crate::dirnode::stamp_id;
@@ -18,8 +19,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use xfs_core::allocfmt::RMAP_ATTR_FORK;
 use xfs_core::attr::*;
-use xfs_core::btree::BmbtRec;
-use xfs_core::dir::{hashname, ATTR3_LEAF_MAGIC, DA3_NODE_MAGIC};
+use xfs_core::dir::{ATTR3_LEAF_MAGIC, DA3_NODE_MAGIC};
 use xfs_core::inode::*;
 use xfs_core::util::*;
 
@@ -27,9 +27,9 @@ use xfs_core::util::*;
 pub const MAX_BLOCKS: u64 = 512;
 /// The biggest entry with its value in the leaf (name and value, `local_size`). Linux keeps up to three quarters of a block there;
 /// a leaf that holds one of those still has room for one of ours, so a full leaf always has two entries to divide.
-pub(crate) const LOCAL_MAX: usize = 512;
+/// (An entry of the short form, 255 bytes of name and of value, is one that stays.)
+pub(crate) const LOCAL_MAX: usize = 516;
 const TOO_BIG: LogError = LogError::Unsupported("attribute fork cannot grow");
-const RES_BASE: u32 = 1 << 17;
 const HDR: usize = ATTR3_LEAF_HDR_SIZE;
 const ENT: usize = 8;
 
@@ -53,6 +53,11 @@ fn entry(b: &[u8], i: usize) -> Option<Ent> {
 }
 fn name_of<'a>(b: &'a [u8], e: &Ent) -> &'a [u8] {
     if e.flags & ATTR_LOCAL != 0 { &b[e.at + 3..e.at + 3 + b[e.at + 2] as usize] } else { &b[e.at + 9..e.at + 9 + b[e.at + 8] as usize] }
+}
+/// The value of an entry that has it in the leaf.
+fn value_of<'a>(b: &'a [u8], e: &Ent) -> Option<&'a [u8]> {
+    let v = e.at + 3 + b[e.at + 2] as usize;
+    if e.flags & ATTR_LOCAL != 0 { b.get(v..v + be16(b, e.at) as usize) } else { None }
 }
 /// Bytes of the block that its entries need.
 fn used(b: &[u8]) -> usize {
@@ -142,8 +147,9 @@ struct Hit {
     rem: Option<(u32, u32)>,
 }
 
-fn find<S: Src>(xl: &S, bl: &Blocks, ns: u8, name: &[u8]) -> Result<Option<Hit>> {
-    let (t, h) = (da(0), hashname(name));
+/// `key`: only an entry with this value (parent pointers).
+fn find<S: Src>(xl: &S, bl: &Blocks, ns: u8, name: &[u8], key: Option<&[u8]>) -> Result<Option<Hit>> {
+    let (t, h) = (da(0), attr_hash(ns, name, key.unwrap_or(&[])));
     let mut path = t.descend(xl, bl, h)?;
     loop {
         let b = bl.peek(xl, path.leaf)?;
@@ -152,7 +158,7 @@ fn find<S: Src>(xl: &S, bl: &Blocks, ns: u8, name: &[u8]) -> Result<Option<Hit>>
             if e.hash > h {
                 return Ok(None);
             }
-            if e.hash == h && e.flags & !ATTR_LOCAL == ns && name_of(&b, &e) == name {
+            if e.hash == h && e.flags & !ATTR_LOCAL == ns && name_of(&b, &e) == name && key.is_none_or(|k| value_of(&b, &e) == Some(k)) {
                 let rem = (e.flags & ATTR_LOCAL == 0).then(|| (be32(&b, e.at), be32(&b, e.at + 4)));
                 return Ok(Some(Hit { path, idx: i, rem }));
             }
@@ -189,37 +195,20 @@ fn insert<S: Src>(xl: &S, bl: &mut Blocks, t: &Da<ALeaf>, hash: u32, flags: u8, 
     t.fix_up(xl, bl, &p.nodes, h)
 }
 
-/// The extents of the attribute fork of an inode in the extents format.
-fn exts_of<D: LogDev>(xl: &XLog<D>, ip: &[u8]) -> Result<Vec<Ext>> {
-    let a0 = DINODE_CORE_SIZE + ip[82] as usize * 8;
-    let n = anext(ip);
-    if a0 > ip.len() || n > (ip.len() - a0) / 16 {
-        return Err(LogError::Corrupt("attr: extent count exceeds the fork"));
-    }
-    let mut v = try_with_cap(n)?;
-    for r in ip[a0..].chunks_exact(16).take(n).map(BmbtRec::parse) {
-        v.push(Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten });
-    }
-    check_exts(&xl.sb, &v)?;
-    Ok(v)
-}
-
 /// The tree of `ino` when its attributes are in the node form. Unwritten forms and damage are left to `attr_load`.
-fn open<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Option<(Blocks, Vec<Ext>)>> {
+fn open<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Option<(Blocks, Fork)>> {
     let ip = xl.inode_view(ino)?;
-    if ip[82] == 0 || ip[83] != FMT_EXTENTS || anext(&ip) == 0 {
+    if ip[82] == 0 || !matches!(ip[83], FMT_EXTENTS | FMT_BTREE) || anext(&ip) == 0 {
         return Ok(None);
     }
-    let exts = exts_of(xl, &ip)?;
-    let Some(e) = exts.first().filter(|e| e.off == 0) else { return Ok(None) };
+    let fk = load_attr(xl, ino)?;
+    let Some(e) = fk.exts.first().filter(|e| e.off == 0) else { return Ok(None) };
     let mut b = try_zeroed(xl.sb.blocksize as usize)?;
     xl.read_cached(xl.sb.fsb_daddr(e.fsb), &mut b)?;
     if be16(&b, 8) != DA3_NODE_MAGIC {
         return Ok(None);
     }
-    let mut map = try_with_cap(exts.len())?;
-    map.extend_from_slice(&exts);
-    Ok(Some((Blocks::new(ino, b.len(), map), exts)))
+    Ok(Some((Blocks::new(ino, b.len(), fk.try_clone_exts()?), fk)))
 }
 
 /// Are the attributes of `ino` in the node form?
@@ -230,26 +219,26 @@ pub(crate) fn is_node<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<bool> {
 /// The value of one attribute. The outer None: not in the node form.
 #[allow(clippy::type_complexity)]
 pub(crate) fn get<D: LogDev>(xl: &XLog<D>, ino: u64, ns: u8, name: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-    let Some((bl, exts)) = open(xl, ino)? else { return Ok(None) };
-    let Some(h) = find(xl, &bl, ns, name)? else { return Ok(Some(None)) };
+    let Some((bl, fk)) = open(xl, ino)? else { return Ok(None) };
+    let Some(h) = find(xl, &bl, ns, name, None)? else { return Ok(Some(None)) };
     if let Some((vb, vl)) = h.rem {
-        return read_remote(xl, ino, &Fork { exts, ..Default::default() }, vb, vl as usize).map(|v| Some(Some(v)));
+        return read_remote(xl, ino, &fk, vb, vl as usize).map(|v| Some(Some(v)));
     }
     let b = bl.peek(xl, h.path.leaf)?;
     let e = entry(&b, h.idx).ok_or(LogError::Corrupt("attr: entry outside the block"))?;
-    let v = e.at + 3 + b[e.at + 2] as usize;
-    Ok(Some(Some(try_bytes(&b[v..v + be16(&b, e.at) as usize])?)))
+    let v = value_of(&b, &e).ok_or(LogError::Corrupt("attr: value outside the block"))?;
+    Ok(Some(Some(try_bytes(v)?)))
 }
 
-/// `f` gets flags (namespace) and name of every attribute, in hash order. False: not in the node form. Holds one leaf in memory.
-pub(crate) fn names<D: LogDev>(xl: &XLog<D>, ino: u64, f: &mut dyn FnMut(u8, &[u8]) -> Result<()>) -> Result<bool> {
+/// `f` gets flags (namespace), name and value (empty when it is not in the leaf) of every attribute, in hash order. False: not in the node form. Holds one leaf in memory.
+pub(crate) fn each<D: LogDev>(xl: &XLog<D>, ino: u64, f: &mut dyn FnMut(u8, &[u8], &[u8]) -> Result<()>) -> Result<bool> {
     let Some((bl, _)) = open(xl, ino)? else { return Ok(false) };
     let t = da(0);
     let mut p = t.first(xl, &bl)?;
     loop {
         let b = bl.peek(xl, p.leaf)?;
         for e in (0..cnt(&b)).filter_map(|i| entry(&b, i)).filter(|e| e.flags & ATTR_INCOMPLETE == 0) {
-            f(e.flags & !ATTR_LOCAL, name_of(&b, &e))?;
+            f(e.flags & !ATTR_LOCAL, name_of(&b, &e), value_of(&b, &e).unwrap_or(&[]))?;
         }
         drop(b);
         if !t.next(xl, &bl, &mut p)? {
@@ -258,75 +247,115 @@ pub(crate) fn names<D: LogDev>(xl: &XLog<D>, ino: u64, f: &mut dyn FnMut(u8, &[u
     }
 }
 
-/// Set (`value`) or remove (None) an attribute in the tree; a single leaf at block 0 becomes one. The caller checked the arguments.
-pub(crate) fn change<D: LogDev>(xl: &mut XLog<D>, ino: u64, ns: u8, name: &[u8], value: Option<&[u8]>, mode: SetMode, now: Now) -> Result<()> {
+/// Where an entry's value is kept, and the entry's bytes as a leaf has them (the block of a value outside is still 0).
+fn pack(name: &[u8], v: &[u8]) -> Result<(bool, Vec<u8>)> {
+    let local = local_size(name.len(), v.len()) <= LOCAL_MAX;
+    let mut e = try_zeroed(if local { local_size(name.len(), v.len()) } else { remote_size(name.len()) })?;
+    if local {
+        e[..2].copy_from_slice(&(v.len() as u16).to_be_bytes());
+        e[2] = name.len() as u8;
+        e[3..3 + name.len()].copy_from_slice(name);
+        e[3 + name.len()..3 + name.len() + v.len()].copy_from_slice(v);
+    } else {
+        e[4..8].copy_from_slice(&(v.len() as u32).to_be_bytes());
+        e[8] = name.len() as u8;
+        e[9..9 + name.len()].copy_from_slice(name);
+    }
+    Ok((local, e))
+}
+
+/// Plan `edits` in the tree; a single leaf at block 0, or a short form, becomes one. The caller checked the arguments. At most one
+/// of the edits may have a value outside the leaf, before or after.
+pub(crate) fn prepare<'v, D: LogDev>(xl: &XLog<D>, ino: u64, edits: &[Edit<'v>]) -> Result<Node<'v>> {
     let bs = xl.sb.blocksize as usize;
     if bs < 4096 {
         return Err(NODE_FORM);
     }
-    let exts = exts_of(xl, &xl.inode_view(ino)?)?;
-    let mut map = try_with_cap(exts.len())?;
-    map.extend_from_slice(&exts);
-    let mut bl = Blocks::new(ino, bs, map);
     let t = da(xl.dir_break);
+    let ip = xl.inode_view(ino)?;
+    let short = ip[82] != 0 && ip[83] == FMT_LOCAL;
+    let fk = if short { new_attr_fork(xl)? } else { load_attr(xl, ino)? };
+    let mut bl = Blocks::new(ino, bs, fk.try_clone_exts()?);
+    if short {
+        let mut root = try_zeroed(bs)?;
+        root[8..10].copy_from_slice(&ATTR3_LEAF_MAGIC.to_be_bytes());
+        fill(&mut root, &[]);
+        bl.create(0, root)?;
+        for e in &attr_load(xl, ino)?.ents {
+            let (local, b) = pack(&e.name, &e.value)?;
+            if !local {
+                return Err(LogError::Corrupt("attr: short form entry too long"));
+            }
+            insert(xl, &mut bl, &t, attr_hash(e.flags, &e.name, &e.value), e.flags | ATTR_LOCAL, &b)?;
+        }
+    }
     // (Linux can leave a root with one child)
     t.collapse(xl, &mut bl)?;
-    let hit = find(xl, &bl, ns, name)?;
-    match (value, mode, &hit) {
-        (Some(_), SetMode::Create, Some(_)) => return Err(LogError::Exists),
-        (None, _, None) | (Some(_), SetMode::Replace, None) => return Err(LogError::NotFound),
-        _ => {}
-    }
-    let gone = hit.as_ref().and_then(|h| h.rem).map(|(vb, vl)| (vb as u64, rmt_blocks(bs, vl as usize) as u64)).filter(|r| r.1 != 0);
-    if let Some(h) = &hit {
-        remove_at(xl, &mut bl, &t, h)?;
-    }
-    let mut rmt: Option<(u64, &[u8])> = None;
-    if let Some(v) = value {
-        let hash = hashname(name);
-        let local = local_size(name.len(), v.len()) <= LOCAL_MAX;
-        let mut e = try_zeroed(if local { local_size(name.len(), v.len()) } else { remote_size(name.len()) })?;
-        if local {
-            e[..2].copy_from_slice(&(v.len() as u16).to_be_bytes());
-            e[2] = name.len() as u8;
-            e[3..3 + name.len()].copy_from_slice(name);
-            e[3 + name.len()..3 + name.len() + v.len()].copy_from_slice(v);
-        } else {
-            e[4..8].copy_from_slice(&(v.len() as u32).to_be_bytes());
-            e[8] = name.len() as u8;
-            e[9..9 + name.len()].copy_from_slice(name);
+    let (mut rmt, mut gone): (Option<(u64, &'v [u8])>, Option<(u64, u64)>) = (None, None);
+    for ed in edits {
+        let hit = find(xl, &bl, ed.flags, ed.name, ed.key)?;
+        match (ed.value, ed.mode, &hit) {
+            (Some(_), SetMode::Create, Some(_)) => return Err(LogError::Exists),
+            (None, _, None) | (Some(_), SetMode::Replace, None) => return Err(LogError::NotFound),
+            _ => {}
         }
-        insert(xl, &mut bl, &t, hash, if local { ns | ATTR_LOCAL } else { ns }, &e)?;
+        if let Some(h) = &hit {
+            if let Some((vb, vl)) = h.rem.filter(|r| r.1 != 0) {
+                gone = Some((vb as u64, rmt_blocks(bs, vl as usize) as u64));
+            }
+            remove_at(xl, &mut bl, &t, h)?;
+        }
+        let Some(v) = ed.value else { continue };
+        let (local, e) = pack(ed.name, v)?;
+        insert(xl, &mut bl, &t, attr_hash(ed.flags, ed.name, v), if local { ed.flags | ATTR_LOCAL } else { ed.flags }, &e)?;
         if !local {
             // the value goes where neither the fork nor the changed tree has a block
             let n = rmt_blocks(bs, v.len()) as u64;
             let (mut at, mut o) = (1u64, 1u64);
             while o < at + n {
-                if bl.mapped(o) || exts.iter().any(|x| x.off <= o && o < x.end()) {
+                if bl.mapped(o) || fk.lookup(o).is_some() {
                     at = o + 1;
                 }
                 o += 1;
             }
-            let h = find(xl, &bl, ns, name)?.ok_or(LogError::Corrupt("attr: a new entry is not found"))?;
+            let h = find(xl, &bl, ed.flags, ed.name, None)?.ok_or(LogError::Corrupt("attr: a new entry is not found"))?;
             let b = bl.edit(xl, h.path.leaf)?;
             let p = entry(b, h.idx).ok_or(LogError::Corrupt("attr: entry outside the block"))?.at;
             b[p..p + 4].copy_from_slice(&(at as u32).to_be_bytes());
             rmt = Some((at, v));
         }
-    } else if be16(&bl.peek(xl, 0)?, 8) == ATTR3_LEAF_MAGIC && ALeaf::is_empty(&bl.peek(xl, 0)?) {
+    }
+    if be16(&bl.peek(xl, 0)?, 8) == ATTR3_LEAF_MAGIC && ALeaf::is_empty(&bl.peek(xl, 0)?) {
         // (Linux can leave a tree with one entry; ours is a single leaf long before)
         bl.drop_blk(0);
     }
-    store(xl, ino, &exts, &bl, rmt, gone, now)
+    plan(xl, fk, bl, rmt, gone)
 }
 
-/// Write what the change made of the tree, in one transaction. No block left: the attribute fork goes.
-fn store<D: LogDev>(xl: &mut XLog<D>, ino: u64, exts: &[Ext], bl: &Blocks, rmt: Option<(u64, &[u8])>, old: Option<(u64, u64)>, now: Now) -> Result<()> {
-    let sb = xl.sb.clone();
-    let (bs, bb) = (bl.bs, (bl.bs / BB) as u32);
-    let brk = xl.attr_brk;
-    // the runs that come (file block, count, in one piece) and those that go
-    let was = |o: u64| exts.iter().any(|x| x.off <= o && o < x.end());
+/// A planned change of the tree.
+pub(crate) struct Node<'v> {
+    pub ino: u64,
+    /// The fork as it is, with room for the change.
+    pub fk: Fork,
+    pub need: (u32, u64, Resv),
+    bl: Blocks,
+    rmt: Option<(u64, &'v [u8])>,
+    old: Option<(u64, u64)>,
+    /// The runs that come (file block, count, in one piece) and those that go.
+    come: Vec<(u64, u32)>,
+    go: Vec<(u64, u64)>,
+    last: bool,
+    /// Bytes of the attribute fork.
+    cap: usize,
+    after: Fork,
+    cut: Vec<Ext>,
+    made: Vec<Ext>,
+}
+
+/// What it takes to write the changed tree. No block left: the attribute fork goes.
+fn plan<'v, D: LogDev>(xl: &XLog<D>, mut fk: Fork, bl: Blocks, rmt: Option<(u64, &'v [u8])>, old: Option<(u64, u64)>) -> Result<Node<'v>> {
+    let (ino, bs) = (bl.owner, bl.bs);
+    let was = |o: u64| fk.lookup(o).is_some();
     let live = bl.cur.iter().filter(|(_, b)| b.st == St::Live).count();
     let (mut come, mut go): (Vec<(u64, u32)>, Vec<(u64, u64)>) = (try_with_cap(live + 1)?, try_with_cap(bl.cur.len() + 1)?);
     for (&o, b) in &bl.cur {
@@ -344,8 +373,8 @@ fn store<D: LogDev>(xl: &mut XLog<D>, ino: u64, exts: &[Ext], bl: &Blocks, rmt: 
     if last {
         // whatever else the fork holds belongs to nobody
         let (mut rest, mut cut) = (Fork::default(), Vec::new());
-        rest.reserve(exts.len() + go.len())?;
-        rest.exts.extend_from_slice(exts);
+        rest.reserve(fk.exts.len() + go.len())?;
+        rest.exts.extend_from_slice(&fk.exts);
         for &(o, n) in &go {
             rest.cut_into(o, n, &mut cut)?;
         }
@@ -353,7 +382,7 @@ fn store<D: LogDev>(xl: &mut XLog<D>, ino: u64, exts: &[Ext], bl: &Blocks, rmt: 
         go.extend(rest.exts.iter().map(|e| (e.off, e.len as u64)));
     }
     let new_blocks: u64 = come.iter().map(|r| r.1 as u64).sum();
-    let have: u64 = exts.iter().map(|e| e.len as u64).sum();
+    let have: u64 = fk.exts.iter().map(|e| e.len as u64).sum();
     if have + new_blocks > MAX_BLOCKS && new_blocks != 0 {
         return Err(TOO_BIG);
     }
@@ -361,8 +390,8 @@ fn store<D: LogDev>(xl: &mut XLog<D>, ino: u64, exts: &[Ext], bl: &Blocks, rmt: 
     if last && gone_blocks > MAX_BLOCKS {
         return Err(LogError::Unsupported("attr: too many blocks to free at once"));
     }
-    let res = RES_BASE + ((new_blocks as usize + live + 4) * (bs + 256)) as u32 + (gone_blocks * 192) as u32;
-    let (blocks, kind) = if new_blocks > 0 {
+    let mut res = ((new_blocks as usize + live + 4) * (bs + 256)) as u32 + (gone_blocks * 192) as u32;
+    let (mut blocks, kind) = if new_blocks > 0 {
         (crate::resv::attr_set(xl, new_blocks, come.len() as u64)?, Resv::Normal)
     } else if gone_blocks > 0 {
         (crate::resv::attr_remove(xl, go.len() as u64)?, Resv::Free)
@@ -370,139 +399,149 @@ fn store<D: LogDev>(xl: &mut XLog<D>, ino: u64, exts: &[Ext], bl: &Blocks, rmt: 
         (0, Resv::Normal)
     };
     // every new run adds an extent, every cut splits at most one
-    let most = exts.len() + come.len() + go.len() + 2;
-    let (mut fk, mut after) = (Fork::default(), Fork::default());
-    fk.reserve(most)?;
-    fk.exts.extend_from_slice(exts);
+    let k = come.len() + go.len() + 2;
+    let ip = xl.inode_view(ino)?;
+    if fk.exts.len() + k > u16::MAX as usize {
+        return Err(TOO_BIG);
+    }
+    let cap = if last { ip.len() - DINODE_CORE_SIZE - ip[82] as usize * 8 } else { afork_exts_cap(&ip, fk.exts.len() + come.len()).ok_or(TOO_BIG)? };
+    if !last && (new_blocks > 0 || gone_blocks > 0) {
+        let (b, l) = tree_need(xl, &fk, cap, k);
+        blocks += b;
+        res += l;
+    }
+    let most = fk.exts.len() + k;
+    fk.reserve(k)?;
+    let mut after = Fork::default();
     after.reserve(most)?;
-    let mut cut: Vec<Ext> = try_with_cap(most)?;
-    let mut made: Vec<Ext> = try_with_cap(come.len())?;
-    let mut tp = xl.trans_alloc_blocks(res, blocks, kind)?;
-    let mut d = Dfops::new();
-    let mut a = Alloc::new(xl, &mut tp);
-    if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
-        drop(a);
-        let _ = xl.trans_cancel(tp);
-        return Err(e);
-    }
-    // ---- allocation first
-    let mut ok = true;
-    for &(off, n) in &come {
-        let owner = Owner::File { ino, off, flags: RMAP_ATTR_FORK };
-        let mut got = None;
-        // behind the blocks before it, so that the extents stay few
-        if let Some(p) = fk.exts.iter().find(|e| e.end() == off) {
-            let next = p.fsb + p.len as u64;
-            if next >> sb.agblklog == p.fsb >> sb.agblklog {
-                got = a.alloc_vextent(&mut d, sb.fsb_agno(next), &Req { minlen: n, maxlen: n, near: Some(sb.fsb_agbno(next)), exact: true, owner })?;
+    let (cut, made) = (try_with_cap(most)?, try_with_cap(come.len())?);
+    Ok(Node { ino, fk, need: (res, blocks, kind), bl, rmt, old, come, go, last, cap, after, cut, made })
+}
+
+impl Node<'_> {
+    /// Write it (see `Prep::exec`).
+    pub(crate) fn exec<D: LogDev>(self, a: &mut Alloc<D>, d: &mut Dfops, now: Now) -> Result<Option<LogError>> {
+        let Node { ino, mut fk, bl, rmt, old, come, go, last, cap, mut after, mut cut, mut made, .. } = self;
+        let sb = a.xl.sb.clone();
+        let (bs, bb) = (bl.bs, (bl.bs / BB) as u32);
+        let brk = a.xl.attr_brk;
+        // ---- allocation first
+        // (what was mapped before the change; `was` below looks at a copy, the fork is edited)
+        let before = Fork { exts: fk.try_clone_exts()?, ..Default::default() };
+        let was = |o: u64| before.lookup(o).is_some();
+        let mut ok = true;
+        for &(off, n) in &come {
+            let owner = Owner::File { ino, off, flags: RMAP_ATTR_FORK };
+            let mut got = None;
+            // behind the blocks before it, so that the extents stay few
+            if let Some(p) = fk.exts.iter().find(|e| e.end() == off) {
+                let next = p.fsb + p.len as u64;
+                if next >> sb.agblklog == p.fsb >> sb.agblklog {
+                    got = a.alloc_vextent(d, sb.fsb_agno(next), &Req { minlen: n, maxlen: n, near: Some(sb.fsb_agbno(next)), exact: true, owner })?;
+                }
             }
+            if got.is_none() {
+                got = a.alloc_vextent(d, sb.ino_agno(ino), &Req { minlen: n, maxlen: n, near: None, exact: false, owner })?;
+            }
+            let Some(e) = got else {
+                ok = false;
+                break;
+            };
+            let x = Ext { off, fsb: ((e.agno as u64) << sb.agblklog) | e.agbno as u64, len: e.len, unw: false };
+            fk.insert(x)?;
+            made.push(x);
         }
-        if got.is_none() {
-            got = a.alloc_vextent(&mut d, sb.ino_agno(ino), &Req { minlen: n, maxlen: n, near: None, exact: false, owner })?;
+        if !ok {
+            // give back what was taken: nothing else of this transaction changed anything
+            for x in made {
+                a.free_extent(d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
+            }
+            return Ok(Some(LogError::NoSpace));
         }
-        let Some(e) = got else {
-            ok = false;
-            break;
-        };
-        let x = Ext { off, fsb: ((e.agno as u64) << sb.agblklog) | e.agbno as u64, len: e.len, unw: false };
-        fk.insert(x)?;
-        made.push(x);
-    }
-    after.exts.extend_from_slice(&fk.exts);
-    let mut cap = None;
-    if ok {
+        after.exts.extend_from_slice(&fk.exts);
         for &(o, n) in &go {
             after.cut_into(o, n, &mut cut)?;
         }
-        let ip = a.xl.inode_view(ino)?;
-        cap = if last { Some(ip.len() - DINODE_CORE_SIZE - ip[82] as usize * 8) } else { afork_cap(&ip, 16 * after.exts.len().max(1)) };
-    }
-    let Some(cap) = cap else {
-        // give back what was taken: nothing else of this transaction changed anything
-        for x in made {
-            a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
-        }
-        a.finish(&mut d)?;
-        drop(a);
-        xl.trans_commit(tp)?;
-        return Err(if ok { TOO_BIG } else { LogError::NoSpace });
-    };
-    // ---- the blocks that go
-    let mut freed = 0i64;
-    for &(o, n) in &go {
-        let tag = if old == Some((o, n)) { BLFT_ATTR_RMT } else { BLFT_ATTR_LEAF };
-        fk.cut_into(o, n, &mut cut)?;
-        for x in &cut {
-            for k in 0..x.len as u64 {
-                a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + k), bb, tag)?;
-            }
-            a.free_extent(&mut d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
-            freed += x.len as i64;
-        }
-    }
-    // ---- the inode
-    if !made.is_empty() || freed != 0 {
-        let ip = a.xl.inode_mut(a.tp, ino)?;
-        let isz = ip.len();
-        let start = isz - cap;
-        let old_start = DINODE_CORE_SIZE + ip[82] as usize * 8;
-        let nb = be64(ip, 64) as i64 + made.iter().map(|x| x.len as i64).sum::<i64>() - freed;
-        ip[64..72].copy_from_slice(&(nb as u64).to_be_bytes());
-        ip[old_start.min(start)..].fill(0);
-        // a data fork that cannot move keeps the offset, with an empty attribute fork behind it
-        ip[82] = if last && dfork_used(ip).1 { 0 } else { ((start - DINODE_CORE_SIZE) / 8) as u8 };
-        ip[83] = FMT_EXTENTS;
-        let n = after.exts.len();
-        if nr64(ip) { ip[76..80].copy_from_slice(&(n as u32).to_be_bytes()) } else { ip[80..82].copy_from_slice(&(n as u16).to_be_bytes()) }
-        for (e, r) in after.exts.iter().zip(ip[start..].chunks_exact_mut(16)) {
-            r.copy_from_slice(&BmbtRec { startoff: e.off, startblock: e.fsb, blockcount: e.len, unwritten: false }.pack());
-        }
-        a.xl.log_inode_afork(a.tp, ino)?;
-    }
-    stamp(&mut a, ino, now, &[48])?;
-    // ---- the block images
-    let uuid = sb.block_uuid();
-    let at = |o: u64| after.lookup(o).map(|e| sb.fsb_daddr(e.fsb + (o - e.off))).ok_or(LogError::Corrupt("attr: block not mapped"));
-    for (&o, k) in bl.cur.iter().filter(|(_, b)| b.st == St::Live) {
-        let (img, daddr) = (&k.b[..], at(o)?);
-        let tag_of = |b: &[u8]| if be16(b, 8) == DA3_NODE_MAGIC { BLFT_DA_NODE } else { BLFT_ATTR_LEAF };
-        let fresh = !was(o);
-        let same = |b: &[u8]| b[..12] == img[..12] && b[56..] == img[56..];
-        if !fresh {
-            let mut now = vec![0u8; bs];
-            a.xl.read_cached(daddr, &mut now)?;
-            if same(&now) {
-                continue;
-            }
-            if be16(&now, 8) == be16(img, 8) {
-                a.xl.buf_get(a.tp, daddr, bb, tag_of(img))?;
+        // ---- the blocks that go
+        let mut freed = 0i64;
+        for &(o, n) in &go {
+            let tag = if old == Some((o, n)) { BLFT_ATTR_RMT } else { BLFT_ATTR_LEAF };
+            fk.cut_into(o, n, &mut cut)?;
+            for x in &cut {
+                for k in 0..x.len as u64 {
+                    a.xl.buf_inval(a.tp, sb.fsb_daddr(x.fsb + k), bb, tag)?;
+                }
+                a.free_extent(d, ext_of(&sb, x.fsb, x.len), Owner::File { ino, off: x.off, flags: RMAP_ATTR_FORK })?;
+                freed += x.len as i64;
             }
         }
-        // (every change writes a leaf as a whole; a block that changes its type is a new one)
-        let h = hdr(img).ok_or(LogError::Corrupt("attr: block without a type"))?;
-        let b = a.xl.buf_get_new(a.tp, daddr, bb, tag_of(img))?;
-        b.copy_from_slice(img);
-        stamp_id(b, &h, daddr, &uuid, ino);
-        a.xl.log_buf(a.tp, daddr, 0, bs)?;
-    }
-    if let Some((first, v)) = rmt {
-        for (k, part) in v.chunks(rmt_payload(bs)).enumerate() {
-            let daddr = at(first + k as u64)?;
-            let img = render_rmt(bs, daddr, ino, &uuid, (k * rmt_payload(bs)) as u32, part, brk);
-            let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
-            b.copy_from_slice(&img);
+        // ---- the inode
+        if !made.is_empty() || freed != 0 {
+            let ip = a.xl.inode_mut(a.tp, ino)?;
+            let isz = ip.len();
+            let start = isz - cap;
+            let old_start = DINODE_CORE_SIZE + ip[82] as usize * 8;
+            ip[old_start.min(start)..].fill(0);
+            // a data fork that cannot move keeps the offset, with an empty attribute fork behind it
+            ip[82] = if last && dfork_used(ip).1 { 0 } else { ((start - DINODE_CORE_SIZE) / 8) as u8 };
+            let delta = made.iter().map(|x| x.len as i64).sum::<i64>() - freed;
+            if last {
+                let nb = be64(ip, 64) as i64 + delta;
+                ip[64..72].copy_from_slice(&(nb as u64).to_be_bytes());
+                ip[83] = FMT_EXTENTS;
+                if nr64(ip) { ip[76..80].fill(0) } else { ip[80..82].fill(0) }
+                let t = free_tree(a, d, ino, &fk)?;
+                let ip = a.xl.inode_mut(a.tp, ino)?;
+                let nb = be64(ip, 64) as i64 - t;
+                ip[64..72].copy_from_slice(&(nb as u64).to_be_bytes());
+                a.xl.log_inode_afork(a.tp, ino)?;
+            } else {
+                store(a, d, ino, &mut fk, delta)?;
+            }
+        }
+        stamp(a, ino, now, &[48])?;
+        // ---- the block images
+        let uuid = sb.block_uuid();
+        let at = |o: u64| after.lookup(o).map(|e| sb.fsb_daddr(e.fsb + (o - e.off))).ok_or(LogError::Corrupt("attr: block not mapped"));
+        for (&o, k) in bl.cur.iter().filter(|(_, b)| b.st == St::Live) {
+            let (img, daddr) = (&k.b[..], at(o)?);
+            let tag_of = |b: &[u8]| if be16(b, 8) == DA3_NODE_MAGIC { BLFT_DA_NODE } else { BLFT_ATTR_LEAF };
+            let fresh = !was(o);
+            let same = |b: &[u8]| b[..12] == img[..12] && b[56..] == img[56..];
+            if !fresh {
+                let mut now = vec![0u8; bs];
+                a.xl.read_cached(daddr, &mut now)?;
+                if same(&now) {
+                    continue;
+                }
+                if be16(&now, 8) == be16(img, 8) {
+                    a.xl.buf_get(a.tp, daddr, bb, tag_of(img))?;
+                }
+            }
+            // (every change writes a leaf as a whole; a block that changes its type is a new one)
+            let h = hdr(img).ok_or(LogError::Corrupt("attr: block without a type"))?;
+            let b = a.xl.buf_get_new(a.tp, daddr, bb, tag_of(img))?;
+            b.copy_from_slice(img);
+            stamp_id(b, &h, daddr, &uuid, ino);
             a.xl.log_buf(a.tp, daddr, 0, bs)?;
         }
-    }
-    a.finish(&mut d)?;
-    drop(a);
-    xl.trans_commit(tp)?;
-    Ok(())
+        if let Some((first, v)) = rmt {
+            for (k, part) in v.chunks(rmt_payload(bs)).enumerate() {
+                let daddr = at(first + k as u64)?;
+                let img = render_rmt(bs, daddr, ino, &uuid, (k * rmt_payload(bs)) as u32, part, brk);
+                let b = a.xl.buf_get_new(a.tp, daddr, bb, BLFT_ATTR_RMT)?;
+                b.copy_from_slice(&img);
+                a.xl.log_buf(a.tp, daddr, 0, bs)?;
+            }
+        }
+        Ok(None)
+}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xfs_core::dir::hashname;
     use alloc::collections::BTreeMap;
 
     struct NoSrc;
@@ -534,7 +573,7 @@ mod tests {
             for step in 0..3000u32 {
                 let name = alloc::format!("n{}", next(&mut r) % 700).into_bytes();
                 let grow = step < 1800 && next(&mut r) % 4 != 0;
-                let hit = find(&NoSrc, &bl, 0, &name).unwrap();
+                let hit = find(&NoSrc, &bl, 0, &name, None).unwrap();
                 assert_eq!(hit.is_some(), model.contains_key(&name));
                 if let Some(h) = &hit {
                     remove_at(&NoSrc, &mut bl, &t, h).unwrap();

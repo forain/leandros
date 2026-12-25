@@ -20,7 +20,8 @@
 //! (`Unsupported`: the da-node form, an attribute fork that cannot grow) must leave the inode as it was.
 //! Env XFSATTR_BREAK = attr_brk bits of the writer (deliberately broken variants, see write.rs).
 //! XFSATTR_SCEN: `tiny` (a small log), `full` (base made by `fill`: no data fork growth, NoSpace is a
-//! refusal), `repl` (most sets replace an existing attribute with a value of another size and form).
+//! refusal), `repl` (most sets replace an existing attribute with a value of another size and form), `node` (several leaves),
+//! `btree` (two inodes take turns with values outside the leaf: more extents than the inode can list).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -277,7 +278,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         if drain && model.iter().all(|(i, a)| a.is_empty() || frozen.contains(i)) {
             break;
         }
-        let ino = if bulk_left > 0 { bulk_ino } else if !drain && rng.below(100) < 45 { busy[rng.below(3) as usize] } else { live[rng.below(live.len() as u64) as usize] };
+        let ino = if bulk_left > 0 { if scen == "btree" { busy[bulk_left % 2] } else { bulk_ino } } else if !drain && rng.below(100) < 45 { busy[rng.below(3) as usize] } else { live[rng.below(live.len() as u64) as usize] };
         let now = (1_700_000_000 + ops as i64, rng.below(1_000_000_000) as u32);
         let kind = if bulk_left > 0 { bulk_left -= 1; 200 } else if drain { if rng.below(100) < 90 { 60 } else { 88 } } else { mixleft -= 1; rng.below(100) };
         let kind = if noattr && kind < 80 { 80 + kind % 8 } else { kind };
@@ -372,7 +373,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 200 => {
                     // one set of a run of small sets on one inode: fills a short form, converts to a leaf
                     let name = format!("s{}", bulk_left).into_bytes();
-                    let l = rng.below(30) as usize;
+                    let l = if scen == "btree" { bs as usize + rng.below(bs) as usize } else { rng.below(30) as usize };
                     let v = val(&mut rng, bs, l);
                     let ns = fix_ns(&xl, ino, 0);
                     match attr_set(&mut xl, ino, ns, &name, &v, SetMode::Any, now) {
@@ -399,6 +400,9 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                     if scen == "node" {
                         bulk_left += 250;
                         bulk_ino = busy[0];
+                    }
+                    if scen == "btree" {
+                        bulk_left += 100;
                     }
                     did = false;
                     touched = None;
