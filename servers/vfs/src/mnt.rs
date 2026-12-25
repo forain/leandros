@@ -2346,15 +2346,17 @@ pub fn ns_src(p: &[u8]) -> Option<(u8, u16)> {
 /// Mount points made by self-binds (for `ns0_mountpoints`).
 pub fn self_binds() -> Result<Vec<(Vec<u8>, u64)>, i32> { copy_of(&SELF_BINDS, |m| Ok((copy(&m.0)?, m.4))) }
 /// `f` of every entry of a table, whose copy is allocated without the lock.
-fn copy_of<T, R>(t: &Mutex<Vec<T>>, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> {
+fn copy_of<T, R>(t: &Mutex<Vec<T>>, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> { some_of(t, |_| true, f) }
+/// The same of the entries that `pick` takes: no memory is asked for when there are none.
+fn some_of<T, R>(t: &Mutex<Vec<T>>, pick: impl Fn(&T) -> bool, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> {
     let mut v = Vec::new();
     loop {
         let g = t.lock();
-        if v.capacity() >= g.len() {
-            for e in g.iter() { push(&mut v, f(e)?)?; }
+        let want = g.iter().filter(|e| pick(e)).count();
+        if v.capacity() >= want {
+            for e in g.iter().filter(|e| pick(e)) { push(&mut v, f(e)?)?; }
             return Ok(v);
         }
-        let want = g.len();
         drop(g);
         v = grown(want)?;
     }
@@ -2576,15 +2578,15 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
         || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
 }
 
-/// The alias and bind mounts made at a name below that of the mount `id`, after it: (mount point, id), deepest first. (An older one is
-/// covered by it.)
-pub fn mounts_below(id: u32) -> Result<Vec<(Vec<u8>, u32)>, i32> {
-    let mut all = copy_of(&ALIASES, |a| Ok((copy(&a.mountpoint)?, a.gen, a.made)))?;
-    for m in copy_of(&SELF_BINDS, |m| Ok((copy(&m.0)?, m.2, m.4)))? { push(&mut all, m)?; }
-    let Some((mp, made)) = all.iter().position(|m| m.1 == id).map(|i| { let m = all.swap_remove(i); (m.0, m.2) }) else { return Ok(Vec::new()) };
-    all.retain(|m| m.2 > made && m.0 != mp && under(&m.0, &mp));
+/// The alias and bind mounts made at a name below `mp`, that of the mount `id`, after it: (mount point, id), deepest first. (An older
+/// one is covered by it.) An umount asks this: it must not need memory for the mounts that lie elsewhere.
+pub fn mounts_below(id: u32, mp: &[u8]) -> Result<Vec<(Vec<u8>, u32)>, i32> {
+    let since = made(id);
+    let hit = |p: &[u8], made: u64| made > since && p != mp && under(p, mp);
+    let mut all = some_of(&ALIASES, |a| hit(&a.mountpoint, a.made), |a| Ok((copy(&a.mountpoint)?, a.gen)))?;
+    for m in some_of(&SELF_BINDS, |m| hit(&m.0, m.4), |m| Ok((copy(&m.0)?, m.2)))? { push(&mut all, m)?; }
     all.sort_unstable_by_key(|m| core::cmp::Reverse(m.0.len()));
-    Ok(all.into_iter().map(|m| (m.0, m.1)).collect())
+    Ok(all)
 }
 /// A file system was mounted by a name that leads through an alias mount: an umount of that one which has not seen it looks again.
 pub fn mounted_through() { changed(); }

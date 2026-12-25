@@ -15335,7 +15335,7 @@ fn ns0_below(ns: &[u8]) -> Result<(Vec<vfs::MountEntry>, Vec<(Vec<u8>, u32)>), i
     let none = (Vec::new(), Vec::new());
     let Some((sb, refs)) = vfs::alias::overlay_sb_at(ns).or_else(|| vfs::alias::tmpfs_sb_at(ns)) else { return Ok(none) };
     let (Some(id), Some(root)) = (vfs::alias::id_at(ns), vfs::mnt::sb_root(sb)) else { return Ok(none) };
-    let shown = vfs::alias::mounts_below(id)?;
+    let shown = vfs::alias::mounts_below(id, ns)?;
     // While the root has another mount, only what was mounted through this one.
     let mut served: Vec<_> = vfs::mounts().filter(|e| {
         let p = e.prefix.as_bytes();
