@@ -528,6 +528,23 @@ fn redirect_accept(o: &mut Out) {
     }
 }
 
+/// Where the threads of this process and of its children wait: name and state, the system call with its arguments, wchan.
+fn waits() {
+    let me = std::process::id();
+    let text = |p: String| std::fs::read_to_string(p).unwrap_or_else(|e| format!("({e})")).trim().to_string();
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()) {
+        let stat = text(format!("/proc/{p}/stat"));
+        let parent = stat.rsplit(") ").next().and_then(|r| r.split(' ').nth(1)?.parse::<u32>().ok());
+        if p != me && parent != Some(me) { continue; }
+        for t in std::fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten() {
+            let d = format!("/proc/{p}/task/{}", t.file_name().to_string_lossy());
+            let stat = text(format!("{d}/stat"));
+            println!("sockrace:   {} {}, syscall {}, wchan {}", if p == me { "self" } else { "child" },
+                     stat.split(' ').take(4).collect::<Vec<_>>().join(" "), text(format!("{d}/syscall")), text(format!("{d}/wchan")));
+        }
+    }
+}
+
 /// Says that a case begins; if it is not over (dropped) after 20 s, that is a failure and the end of the program.
 struct Limit(Arc<AtomicU32>);
 impl Limit {
@@ -538,7 +555,7 @@ impl Limit {
         std::thread::spawn(move || {
             let t = Instant::now();
             while o.load(SeqCst) == 0 {
-                if t.elapsed() > Duration::from_secs(20) { println!("sockrace: FAIL {what}: not over after 20 s"); std::process::exit(1); }
+                if t.elapsed() > Duration::from_secs(20) { println!("sockrace: FAIL {what}: not over after 20 s"); waits(); std::process::exit(1); }
                 ms(20);
             }
         });
