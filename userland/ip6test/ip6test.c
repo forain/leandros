@@ -1706,6 +1706,27 @@ static int tcp6_source(const unsigned char *dst, unsigned char *src) {
     return ok;
 }
 
+/* errno of a connection to `dst` (0 = connected, ETIMEDOUT = nothing within 20 s) and the time it took. */
+static int connect6_errno(const unsigned char *dst, long *ms) {
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
+    struct timespec t0, t1;
+    memcpy(&a.sin6_addr, dst, 16);
+    int s = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0), e = 0;
+    if (s < 0) return errno;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) e = errno;
+    if (e == EINPROGRESS) {
+        struct pollfd p = { .fd = s, .events = POLLOUT };
+        socklen_t l = sizeof e;
+        if (poll(&p, 1, 20000) != 1) e = ETIMEDOUT;
+        else getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    *ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    close(s);
+    return e;
+}
+
 /* An RA with two PIOs: both prefixes on-link and a SLAAC address for each; one expiring with
  * valid lifetime 0 takes away only its own address and route, with RTM_DELADDR / RTM_DELROUTE. */
 static void test_ra_two_pios(void) {
@@ -1756,6 +1777,11 @@ static void test_ra_two_pios(void) {
     CHECK("ra_pio_timed_expiry_only_one", r == 0 && up && t1gone && inet6_flags(h2) >= 0 && route6_onlink(pf[1]) && !route6_onlink(pf[0]));
     if (nl >= 0) nl_wait_del(nl, a1, pf[0], &da1, &dr1, 1, 1, 5);
     CHECK("ra_pio_timed_expiry_notify", nl >= 0 && da1 && dr1);
+    /* A connection to an on-link address nobody has: three solicitations a second apart, then EHOSTUNREACH. */
+    unsigned char none[16]; memcpy(none, a2, 16); none[15] ^= 0x55;
+    long ms = 0; int e = connect6_errno(none, &ms);
+    if (e != EHOSTUNREACH || ms < 1500 || ms > 10000) printf("ip6test: connect to nobody: errno %d after %ld ms\n", e, ms);
+    CHECK("connect_to_a_silent_neighbor_ehostunreach", e == EHOSTUNREACH && ms >= 1500 && ms <= 10000);
     inject_ra_pio(pf + 1, v0b, 1);
     wait_addr(h2, 0, 10);
     if (nl >= 0) close(nl);

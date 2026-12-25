@@ -577,7 +577,8 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
         o = &o[l..];
     }
     if dns_changed { dns_publish(); }
-    // Router: this advertisement speaks for its sender only.
+    // Router: this advertisement speaks for its sender only, and shows that it lives.
+    s.interface.neighbor_heard(IpAddress::Ipv6(Ipv6Address(src)));
     SLAAC.lock()[id].routers.heard(rtrlist::Router { addr: src, until: now + rlife as u64 * SEC, pref: rtrlist::pref_of(icmp[5]) }, now);
     changed |= use_router(id, s, now);
     if changed { iface::notify(id as u8); }
@@ -592,7 +593,8 @@ fn use_router(id: usize, s: &mut crate::NetStack, now: u64) -> bool {
         t[id].routers.expire(now);
         (t[id].router, t[id].routers)
     };
-    let new = all.pick(cur, |_| false);
+    // One that answers no solicitation is the last choice (RFC 4861 6.3.6).
+    let new = all.pick(cur, |a| s.interface.neighbor_dead(IpAddress::Ipv6(Ipv6Address(*a))));
     if new != cur {
         SLAAC.lock()[id].router = new;
         match new {
