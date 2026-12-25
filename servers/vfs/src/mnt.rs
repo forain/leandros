@@ -2576,6 +2576,19 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
         || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
 }
 
+/// The alias and bind mounts made at a name below that of the mount `id`, after it: (mount point, id), deepest first. (An older one is
+/// covered by it.)
+pub fn mounts_below(id: u32) -> Result<Vec<(Vec<u8>, u32)>, i32> {
+    let mut all = copy_of(&ALIASES, |a| Ok((copy(&a.mountpoint)?, a.gen, a.made)))?;
+    for m in copy_of(&SELF_BINDS, |m| Ok((copy(&m.0)?, m.2, m.4)))? { push(&mut all, m)?; }
+    let Some((mp, made)) = all.iter().position(|m| m.1 == id).map(|i| { let m = all.swap_remove(i); (m.0, m.2) }) else { return Ok(Vec::new()) };
+    all.retain(|m| m.2 > made && m.0 != mp && under(&m.0, &mp));
+    all.sort_unstable_by_key(|m| core::cmp::Reverse(m.0.len()));
+    Ok(all.into_iter().map(|m| (m.0, m.1)).collect())
+}
+/// A file system was mounted by a name that leads through an alias mount: an umount of that one which has not seen it looks again.
+pub fn mounted_through() { changed(); }
+
 /// The instance of `device` served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
 /// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
 /// `f(new, flags, suid)` moves the mount registration (`flags`/`suid`: the alias's own); it runs with the alias table locked, so no path translates between the

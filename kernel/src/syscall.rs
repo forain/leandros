@@ -13372,7 +13372,14 @@ fn do_mount(
     let way = ns0_way(target_path.ns_bytes(), target_path.via);
     let r = mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex });
     if r == 0 {
-        if let Some(e) = vfs::top_mount_at(target_str).filter(|e| Some(e.made) != before) { vfs::set_mount_way(e.port, way); }
+        if let Some(e) = vfs::top_mount_at(target_str).filter(|e| Some(e.made) != before) {
+            vfs::set_mount_way(e.port, way);
+            // An umount of the mount it stands on either sees it now or was done before: then nothing leads to it.
+            if way != 0 {
+                vfs::alias::mounted_through();
+                if !vfs::alias::is_alias(way) { return ns0_detach(alloc::vec![e], Vec::new()).err().unwrap_or(-16); }
+            }
+        }
     }
     // (tmpfs takes the place of the alias mount instead: `ground_of` has another answer then.)
     if let Some(o) = over.filter(|_| r == 0) {
@@ -15302,6 +15309,41 @@ fn umount2_once(target_ptr: usize, umount_flags: usize) -> isize {
     -16
 }
 
+/// What is mounted below the alias mount at the name `ns`, when that shows a tmpfs or overlay with a hidden root: nothing leads to those
+/// directories once its last mount is gone. The file systems, the newest first, and the alias mounts, the deepest first.
+fn ns0_below(ns: &[u8]) -> Result<(Vec<vfs::MountEntry>, Vec<(Vec<u8>, u32)>), i32> {
+    let none = (Vec::new(), Vec::new());
+    let Some((sb, refs)) = vfs::alias::overlay_sb_at(ns).or_else(|| vfs::alias::tmpfs_sb_at(ns)) else { return Ok(none) };
+    let (Some(id), Some(root)) = (vfs::alias::id_at(ns), vfs::mnt::sb_root(sb)) else { return Ok(none) };
+    let shown = vfs::alias::mounts_below(id)?;
+    // While the root has another mount, only what was mounted through this one.
+    let mut served: Vec<_> = vfs::mounts().filter(|e| {
+        let p = e.prefix.as_bytes();
+        p.len() > root.len() && vfs::alias::under(p, &root) && (refs <= 1 || e.way == id) || shown.iter().any(|m| m.1 == e.way)
+    }).collect();
+    served.sort_unstable_by_key(|e| core::cmp::Reverse(e.made));
+    Ok((served, shown))
+}
+/// MNT_DETACH of these mounts ([`ns0_below`]): their files and directories in use keep the file systems until the last one goes.
+fn ns0_detach(served: Vec<vfs::MountEntry>, shown: Vec<(Vec<u8>, u32)>) -> Result<(), isize> {
+    let _stay = sched::ksync::must_finish();
+    let there = |e: &vfs::MountEntry| vfs::top_mount_at(e.prefix).is_some_and(|n| n.made == e.made);
+    for e in served.iter().filter(|e| there(e)) {
+        let mut r = None;
+        crate::fstype::for_each(&mut |d| {
+            if r.is_none() { if let Some(u) = d.umount { r = u(e.prefix, e, 2); } }
+        });
+        // (Another umount may have been faster.)
+        if r != Some(0) && there(e) { return Err(r.unwrap_or(-16)); }
+    }
+    crate::loopdisk::reap();
+    for (mp, _) in shown.iter().filter(|m| vfs::alias::id_at(&m.0) == Some(m.1)) {
+        if vfs::alias::f2fs_source_at(mp).is_some_and(|(door, _)| vfs::door_in_use(&door)) { return Err(-16); }
+        vfs::alias::remove(mp);
+    }
+    Ok(())
+}
+
 /// umount2(2) in the initial namespace. None: its mounts changed between the look at the name and the removal, so look again.
 /// The path and the mount must belong together: a rename above may take the mount to another name meanwhile. The path that was
 /// found then leads to what is mounted there (a tmpfs instance, the source of a bind mount), and that would go away instead.
@@ -15344,6 +15386,15 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
     if over.is_none() {
         if let Some((door, _)) = vfs::alias::f2fs_source_at(target_path.ns_bytes()) {
             if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return refused(-16); }
+        }
+    }
+    // What is mounted below a tmpfs or overlay keeps it. With MNT_DETACH that goes first, and then the name is looked at again.
+    if over.is_none() {
+        let (served, shown) = match ns0_below(target_path.ns_bytes()) { Ok(b) => b, Err(e) => return Some(e as isize) };
+        if !served.is_empty() || !shown.is_empty() {
+            if !lazy { return refused(-16); }
+            if vfs::alias::gen() != at { return None; }
+            return ns0_detach(served, shown).err();
         }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the

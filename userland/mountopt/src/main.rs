@@ -2149,6 +2149,56 @@ fn overlay(t: &mut T) {
     um(&m);
 }
 
+/// A mount on a directory of an overlay or tmpfs keeps that one mounted. MNT_DETACH takes both, and releases what the lower one used.
+fn umount_below(t: &mut T) {
+    let (a, b, c, m) = (d("a"), d("b"), d("c"), d("m"));
+    for kind in ["overlay", "tmpfs"] { for on in ["overlay", "tmpfs", "bind"] {
+        let n = |x: &str| format!("mo_below_{kind}_{on}{x}");
+        // The layers of the overlays are on file systems of their own, whose umount tells whether they are released.
+        let r = [&b, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+        for x in [&b, &c] { for n in ["l", "u", "w"] { let _ = fs::create_dir(format!("{x}/{n}")); } }
+        let put = |ty: &str, at: &str, dir: &str| match ty {
+            "overlay" => mnt(&["-t", "overlay", "-o", &format!("lowerdir={at}/l,upperdir={at}/u,workdir={at}/w"), "overlay", dir]),
+            "bind" => mnt(&["--bind", &a, dir]),
+            _ => mnt(&["-t", "tmpfs", "none", dir]),
+        };
+        let sub = format!("{m}/sub");
+        let make = || { let x = put(kind, &b, &m); let _ = fs::create_dir(&sub); (x.0, put(on, &c, &sub)) };
+        let q = make();
+        if r != [0; 2] || q.0 != 0 || q.1.0 != 0 { println!("{}: SKIP ({r:?} {q:?})", n("")); um_all(); continue; }
+        let file = format!("{sub}/f");
+        let w = fs::write(&file, "x").is_ok();
+        let e = um_err(&m);
+        t.check(&n("_busy"), w && e == 16 && fs::read(&file).ok().as_deref() == Some(b"x") && info(&sub).is_some(), (w, e, info(&sub)));
+        let e = (um_err(&sub), um_err(&m), um_err(&c), um_err(&b));
+        t.check(&n("_in_order"), e == (0, 0, 0, 0), e);
+        um_all();
+        let r = [&b, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+        for x in [&b, &c] { for n in ["l", "u", "w"] { let _ = fs::create_dir(format!("{x}/{n}")); } }
+        let q = make();
+        // A file that is open below goes on, and holds the file system it is on until it is closed.
+        let w = fs::write(&file, "y").is_ok();
+        let f = fs::File::open(&file);
+        let e = if unsafe { umount2(cs(&m).as_ptr(), 2) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+        let read = f.as_ref().ok().and_then(|mut f| { let mut s = String::new(); std::io::Read::read_to_string(&mut f, &mut s).ok().map(|_| s) });
+        t.check(&n("_lazy"), r == [0; 2] && q.0 == 0 && q.1.0 == 0 && w && e == 0 && info(&m).is_none() && info(&sub).is_none() && read.as_deref() == Some("y"), (&q, w, e, info(&m), info(&sub), read));
+        // (Linux lets the mount of a layer go at any time, here an overlay keeps it.)
+        let held = um_err(&c);
+        drop(f);
+        let e = (if on == "overlay" && held == 16 { um_err(&c) } else { held }, um_err(&b));
+        t.check(&n("_lazy_released"), e == (0, 0), (held, e));
+        um_all();
+        let _ = fs::remove_file(format!("{a}/f"));
+    } }
+    // One that was there before is covered, and does not count.
+    let _ = fs::create_dir_all(format!("{a}/sub"));
+    let r = (mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, mnt(&["-t", "tmpfs", "none", &a]).0);
+    let e = um_err(&a);
+    t.check("mo_below_covered", r == (0, 0) && e == 0 && um(&format!("{a}/sub")), (r, e));
+    um_all();
+    let _ = fs::remove_dir(format!("{a}/sub"));
+}
+
 /// The home volume a second time: a further mount of a mounted f2fs volume has flags of its own.
 fn f2fs_again(t: &mut T) {
     let dev = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines()
@@ -2591,6 +2641,7 @@ fn main() {
     umount_names(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
+    umount_below(&mut t);
     f2fs_again(&mut t);
     all(&mut t);
     codes(&mut t);
