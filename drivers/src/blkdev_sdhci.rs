@@ -20,6 +20,8 @@ fn up(idx: usize) -> bool { idx >= reg::RESERVED }
 pub fn has_f2fs(dev_idx: usize) -> bool { if up(dev_idx) { reg::has_f2fs(dev_idx) } else { crate::sdhci::has_f2fs(dev_idx) } }
 pub fn info(dev_idx: usize) -> Option<crate::BlkDevInfo> { if up(dev_idx) { reg::info(dev_idx) } else { crate::sdhci::info(dev_idx) } }
 pub fn read_only(dev_idx: usize) -> bool { if up(dev_idx) { reg::read_only(dev_idx) } else { crate::sdhci::read_only(dev_idx) } }
+/// Read-only by itself, not through a fence: an SD card has no fence.
+pub fn read_only_disk(dev_idx: usize) -> bool { if up(dev_idx) { reg::read_only_disk(dev_idx) } else { crate::sdhci::read_only(dev_idx) } }
 
 const SD_BLOCK: usize = 4096;
 /// SD I/O lights the Pi 5 ACT LED (DTB `led-act` trigger `mmc0`).

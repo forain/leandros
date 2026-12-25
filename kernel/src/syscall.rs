@@ -13638,6 +13638,12 @@ impl Drop for DiskTurn {
 /// this order: the claim keeps the thread from being removed before all are given back.)
 struct BlkClaim(#[allow(dead_code)] vfs::block::Mounting, #[allow(dead_code)] DiskTurn, #[allow(dead_code)] drivers::blkdev::DiskClaim);
 
+/// Is a read-write mount of the device EROFS? The fence of a volume that is mounted from it is no reason: what a second mount of that
+/// gets is decided in `mount_again`.
+fn disk_refuses_writes(dev: usize) -> bool {
+    drivers::blkdev::read_only(dev) && (drivers::blkdev::read_only_disk(dev) || !crate::fstype::dev_mounted(dev))
+}
+
 /// Device, read-only, mount point, and the claim on the device: hold it until the mount is in its file system's table.
 fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, BlkClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
@@ -13702,7 +13708,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     // mounts only read-only, as Linux answers EROFS for a read-write mount
     // of a read-only block device.
     let read_only = flags & MS_RDONLY != 0;
-    if !read_only && drivers::blkdev::read_only(dev_idx) {
+    if !read_only && disk_refuses_writes(dev_idx) {
         crate::serial_print_str("[BLK] mount: ");
         crate::serial_print_str(&drivers::blkdev::dev_path(dev_idx)[5..]);
         crate::serial_print_str(" is read-only; refusing a read-write mount (use -o ro)\n");
@@ -14838,7 +14844,7 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
     if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
     let Some(name) = source.and_then(|s| s.strip_prefix("/dev/")) else { return false };
     // A loop device is a disk of the block layer only while it is mounted, so its node is asked.
-    vfs::block::loop_read_only(name.as_bytes()).unwrap_or_else(|| drivers::blkdev::lookup_name(name).is_some_and(drivers::blkdev::read_only))
+    vfs::block::loop_read_only(name.as_bytes()).unwrap_or_else(|| drivers::blkdev::lookup_name(name).is_some_and(disk_refuses_writes))
 }
 
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed

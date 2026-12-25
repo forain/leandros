@@ -901,6 +901,11 @@ pub fn read_only(dev_idx: usize) -> bool {
     get(dev_idx).map_or(false, |e| entry_ro(dev_idx, &e))
 }
 
+/// As [`read_only`], without the fences: does the disk itself, or the policy for it, refuse writes?
+pub fn read_only_disk(dev_idx: usize) -> bool {
+    get(dev_idx).map_or(false, |e| e.dev.read_only() || (e.parent.is_some() && policy_ro(dev_idx)))
+}
+
 /// Write one 4096-byte block to device `dev_idx` at logical block `blk`.
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let io = io_enter();

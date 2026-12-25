@@ -82,7 +82,7 @@ def main():
     def shared(sh, dev):
         for n, ty in IMGS.items():
             m = f"mount -t {ty} -o rw {dev[n]}"
-            o = sh(f"{m} /mnt/a; echo A=$?; {m},noexec /mnt/b; echo B=$?; echo new > /mnt/b/x; cat /mnt/a/x; echo DEV $(stat -c %d /mnt/a) $(stat -c %d /mnt/b); "
+            o = sh(f"{m} /mnt/a; echo A=$?; {m} -o noexec /mnt/b; echo B=$?; echo new > /mnt/b/x; cat /mnt/a/x; echo DEV $(stat -c %d /mnt/a) $(stat -c %d /mnt/b); "
                    f"grep ' /mnt/[ab] ' /proc/mounts; mount -t {ty} -o ro {dev[n]} /mnt/c; echo RO=$?; {m} /mnt/file; echo FILE=$?")
             check(f"{n}: two mounts, one volume", "A=0" in o and "B=0" in o and re.search(r"^new$", o, re.M) is not None and re.search(r"DEV (\d+) \1$", o, re.M) is not None, o)
             check(f"{n}: each has its line and its flags", re.search(rf"^{dev[n]} /mnt/a {ty} rw(?!.*noexec)", o, re.M) is not None and re.search(rf"^{dev[n]} /mnt/b {ty} rw.*noexec", o, re.M) is not None, o)
