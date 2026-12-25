@@ -6610,6 +6610,14 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
         if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
         if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
     }
+    // MONOTONIC_RAW and the _COARSE clocks cannot be slept on, relative or absolute
+    // (Linux: EOPNOTSUPP once the time was read).
+    if matches!(clkid as i32, 4 | 5 | 6) {
+        if rqtp_ptr != 0 {
+            if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
+        }
+        return -95; // EOPNOTSUPP
+    }
     // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
     let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
     if matches!(clkid as i32, 7 | 9) { return boottime_nanosleep(flags & TIMER_ABSTIME == 0, rqtp_ptr, rmtp_ptr); }
@@ -6619,7 +6627,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if rqtp_ptr == 0 { return 0; }
     let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => sched::realtime_to_monotonic_ns(ns),
+        CLOCK_REALTIME => sched::realtime_to_monotonic_ns(ns),
         CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
         _ => ns,
@@ -6628,7 +6636,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if target <= monotonic_ns() { return 0; }
     // A wall-clock deadline is re-translated whenever the clock is stepped
     // while this thread sleeps (`sleep_until_realtime_ns`).
-    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI) {
+    if matches!(clkid, CLOCK_REALTIME | CLOCK_TAI) {
         return sleep_until_realtime_ns(ns, clkid == CLOCK_TAI);
     }
     // Absolute sleeps have nothing to report in rmtp on EINTR (the caller

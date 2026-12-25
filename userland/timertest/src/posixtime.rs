@@ -123,6 +123,17 @@ pub unsafe fn test_timer_create_clockids() -> bool {
             ok = false;
         }
     }
+    // clock_nanosleep refuses the same clocks, relative and absolute.
+    let past = ts_from_ns(1_000);
+    for clk in [4 as c_long, 5, 6] {
+        for flags in [0 as c_long, TIMER_ABSTIME as c_long] {
+            let r = syscall(nr::CLOCK_NANOSLEEP, clk, flags, &past as *const timespec as c_long, 0 as c_long);
+            if r != -(EOPNOTSUPP as c_long) {
+                print_kv(b"  nanosleep_mismatch_clk=\0", clk as u64);
+                ok = false;
+            }
+        }
+    }
     let mut id: c_int = 0;
     let created = raw_timer_create(1, &ev, &mut id) == 0;
     let del1 = syscall(pnr::TIMER_DELETE, id as c_long) == 0;
