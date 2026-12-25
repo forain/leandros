@@ -11,6 +11,7 @@ use std::os::raw::{c_char, c_int, c_ulong, c_void};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::{exit, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,15 @@ const LIMIT: Duration = Duration::from_secs(150);
 fn p(n: &str) -> String { format!("{MNT}/{n}") }
 fn pattern(n: usize) -> Vec<u8> { (0..n).map(|i| (i * 31 + i / 4096) as u8).collect() }
 
+/// The server is unreachable: nothing passes until this is false again.
+static MUTE: AtomicBool = AtomicBool::new(false);
+/// The server is slow: ms before every request.
+static SLOW: AtomicU64 = AtomicU64::new(0);
+fn hold() {
+    std::thread::sleep(Duration::from_millis(SLOW.load(Ordering::Acquire)));
+    while MUTE.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(10)); }
+}
+
 /// Pass bytes between a TCP connection and a connection of the in-memory server.
 fn bridge(srv: &Arc<Server>, tcp: TcpStream) {
     let Ok(conn) = srv.env().connect() else { return };
@@ -44,12 +54,12 @@ fn bridge(srv: &Arc<Server>, tcp: TcpStream) {
     let c = conn.clone();
     std::thread::spawn(move || {
         let mut b = vec![0u8; 65536];
-        while let Ok(n) = c.recv(&mut b) { if n == 0 || wr.write_all(&b[..n]).is_err() { break; } }
+        while let Ok(n) = c.recv(&mut b) { while MUTE.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(10)); } if n == 0 || wr.write_all(&b[..n]).is_err() { break; } }
         let _ = wr.shutdown(Shutdown::Both);
     });
     std::thread::spawn(move || {
         let mut b = vec![0u8; 65536];
-        while let Ok(n) = rd.read(&mut b) { if n == 0 || conn.send(&b[..n], 0).is_err() { break; } }
+        while let Ok(n) = rd.read(&mut b) { hold(); if n == 0 || conn.send(&b[..n], 0).is_err() { break; } }
         conn.shutdown();
         let _ = rd.shutdown(Shutdown::Both);
     });
@@ -298,6 +308,48 @@ fn busy() -> ! {
     }
     loop { std::thread::sleep(Duration::from_secs(1)); }
 }
+/// A program is killed with unsaved data in some files and a lock. If the server answers, however slowly, the data is there when the
+/// program is gone. If it does not, the program is gone soon all the same, and data and lock follow when the server is back.
+fn killed_with_unsaved_data(s: &Arc<Server>) -> Res {
+    let me = e("own program", std::env::current_exe())?;
+    for silent in [false, true] {
+        let mut c = e("start", Command::new(&me).arg("--unsaved").stdout(Stdio::piped()).spawn())?;
+        let mut b = [0u8; 1];
+        e("the program's sign", c.stdout.take().ok_or("no pipe")?.read_exact(&mut b))?;
+        let ids: Vec<u64> = (0..UNSAVED).filter_map(|k| s.find(ROOT_INO, format!("unsaved-{k}").as_bytes())).collect();
+        let locked = ids.len() == UNSAVED && s.locked(ids[0]) == [(0, u64::MAX, true)];
+        if silent { MUTE.store(true, Ordering::Release); } else { SLOW.store(400, Ordering::Release); }
+        let t = Instant::now();
+        let killed = c.kill();
+        let mut gone = false;
+        while !gone && t.elapsed() < Duration::from_secs(45) { gone = matches!(c.try_wait(), Ok(Some(_))); std::thread::sleep(Duration::from_millis(10)); }
+        let took = t.elapsed();
+        let saved = ids.iter().filter(|i| s.stable(**i) == b"unsaved").count();
+        SLOW.store(0, Ordering::Release);
+        MUTE.store(false, Ordering::Release);
+        e("kill", killed)?;
+        e("wait", c.wait())?;
+        println!("nfstest: killed with unsaved data, silent server {silent}: gone {gone} after {} ms, {saved} files saved", took.as_millis());
+        want("the program had the lock", locked)?;
+        want("a killed program is gone in 45 s", gone)?;
+        want("the server had the data when the program was gone", silent || saved == UNSAVED)?;
+        want("nothing passed a silent server", !silent || saved == 0)?;
+        want("the data arrives", until(|| ids.iter().all(|i| s.stable(*i) == b"unsaved")))?;
+        want("the lock is given back", until(|| s.locked(ids[0]).is_empty()))?;
+        for k in 0..UNSAVED { e("remove", fs::remove_file(p(&format!("unsaved-{k}"))))?; }
+    }
+    Ok(())
+}
+const UNSAVED: usize = 5;
+/// The process that `killed_with_unsaved_data` kills.
+fn unsaved() -> ! {
+    let mut f: Vec<File> = (0..UNSAVED).map(|k| File::create(p(&format!("unsaved-{k}"))).expect("create")).collect();
+    // The lock first: taking it writes the file back.
+    record(&f[0], 6, 1, 0, 0).expect("lock");
+    for f in &mut f { f.write_all(b"unsaved").expect("write"); }
+    println!("ready");
+    loop { std::thread::sleep(Duration::from_secs(1)); }
+}
 fn busy_and_unmount(s: &Arc<Server>) -> Res {
     let f = e("open", File::open(p("big")))?;
     want("umount with an open file is EBUSY", umount_it(0) == EBUSY)?;
@@ -310,6 +362,7 @@ fn busy_and_unmount(s: &Arc<Server>) -> Res {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--true") { return; }
     if std::env::args().nth(1).as_deref() == Some("--busy") { busy(); }
+    if std::env::args().nth(1).as_deref() == Some("--unsaved") { unsaved(); }
     if std::env::args().nth(1).as_deref() == Some("--lock") { lock_and_wait(); }
     match std::env::args().nth(1).as_deref() {
         Some("--trylock") => lock_once(false),
@@ -329,9 +382,9 @@ fn main() {
         ENODEV => { println!("nfstest: SKIP (this kernel has no NFS client)"); return; }
         n => { println!("mount: FAIL (errno {n})"); exit(1); }
     }
-    let cases: [(&str, fn(&Arc<Server>) -> Res); 14] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
+    let cases: [(&str, fn(&Arc<Server>) -> Res); 15] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
         ("directories", directories), ("mapping", mapping), ("removed_while_open", removed_while_open), ("permissions", permissions), ("execute", execute),
-        ("server_restart", server_restart), ("sync", sync_all), ("locks", locks), ("killed_in_a_call", killed_in_a_call), ("busy_and_unmount", busy_and_unmount)];
+        ("server_restart", server_restart), ("sync", sync_all), ("locks", locks), ("killed_in_a_call", killed_in_a_call), ("killed_with_unsaved_data", killed_with_unsaved_data), ("busy_and_unmount", busy_and_unmount)];
     let mut bad = 0;
     for (n, f) in cases {
         match f(&srv) { Ok(()) => println!("nfs_{n}: PASS"), Err(w) => { bad += 1; println!("nfs_{n}: FAIL ({w})"); } }

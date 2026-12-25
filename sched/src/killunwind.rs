@@ -1,8 +1,8 @@
 //! A group kill (exit_group, a fatal signal, execve) and the threads it finds in the middle of a system call.
 //!
-//! By default the killer takes such a thread out of the run queue where it sleeps and frees its kernel stack: no destructor
+//! With `sched.killunwind=0` the killer takes such a thread out of the run queue where it sleeps and frees its kernel stack: no destructor
 //! on that stack ever runs, so every buffer, reference, counter and flag the call held stays behind (only threads with a
-//! sleeping lock or a `ksync::must_finish_begin` section are let out first). With `sched.killunwind=1` the thread leaves the
+//! sleeping lock or a `ksync::must_finish_begin` section are let out first). By default (`=1`) the thread leaves the
 //! call by itself, as on Linux: the kill wakes it, its wait sees the dying group (`signal::has_deliverable_signal`,
 //! `signal::fatal_signal_pending`) and returns an error, the stack unwinds, and the thread runs its own `exit()` at its return to
 //! user mode. For an `execve` it parks there instead (`signal::park_for_group_exit`), and is taken with an empty stack.

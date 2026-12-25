@@ -2971,7 +2971,9 @@ fn begin_fatal(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, directed: bool
     let bit = 1u64 << (signo - 1);
     let Some(tgid) = rq.find_pid(pid).filter(|t| !t.kthread).map(|t| t.tgid) else { return false };
     let Some(l) = rq.find_pid(tgid) else { return false };
-    if tgid == 1 || l.group_dying != 0 { return false; }
+    if tgid == 1 { return false; }
+    // It ends already. While a core file is written the others still sleep, one perhaps with a lock that the writer waits for.
+    if l.group_dying != 0 { return kill && l.core_by != 0; }
     // Its tracer sees any other signal first.
     if !kill && ptrace::enabled() && rq.thread_slots(tgid).any(|i| rq.get(i).map_or(false, |t| t.tgid == tgid && ptrace::linked(t))) { return false; }
     if !kill && (signal::SIG_COREDUMP & bit != 0 || l.signal_actions[(signo - 1) as usize].handler != 0 || pidns::is_ns_init(l)) {
@@ -11407,6 +11409,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // Lane loginhang: a leader inside kernel code holding (or queued for) a
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
+        // Nor one in its own `exit()`, as in `kill_next_group_member`: it ends as a Zombie, with every step done. (`exiting` is
+        // set under this lock, so this holds below too.)
+        if l.exiting && l.state != TaskState::Zombie { return GroupKillStep::Deferred(l.pid); }
         if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
         // Nor one inside a system call that it is to leave by itself.
         if killunwind::must_unwind(l) { return GroupKillStep::Deferred(l.pid); }
@@ -11645,7 +11650,12 @@ pub fn exit(code: i32) -> ! {
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     if pid != tgid { run_exit_teardown(pid); }
-    if last { run_exit_teardown(tgid); }
+    if last {
+        // An execve that a kill beat had some threads removed by their CPUs already, and left the rest to the kill:
+        // nobody but the last thread gives back the tables of those. (No socket holds: they left no system call behind.)
+        drop_tables_left(tgid);
+        run_exit_teardown(tgid);
+    }
     // A leader that leaves before its threads: the process's resources stay, a
     // descriptor table of its own goes with it as any thread's.
     else if pid == tgid && fdkey::any() { run_own_table_hook(pid); }

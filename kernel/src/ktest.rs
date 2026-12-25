@@ -1911,8 +1911,16 @@ fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
         while mm::vmm::test_queued() && now() - t0 < 2_000_000_000 { mm::paging::tlb_service_pending(); core::hint::spin_loop(); }
         taken = !mm::vmm::test_queued();
     } else { mm::vmm::set_hold_deferred(false); }
-    let t0 = now();
-    let got = mm::buddy::alloc_user(0);
+    // Memory that a program gives back meanwhile goes first: the queue is needed only after that.
+    let mut t0 = now();
+    let mut got = mm::buddy::alloc_user(0);
+    for _ in 0..1 << 20 {
+        if !mm::vmm::test_queued() { break; }
+        let Some(p) = got else { break };
+        keep(p, 0);
+        t0 = now();
+        got = mm::buddy::alloc_user(0);
+    }
     let ms = (now() - t0) / 1_000_000; // 100 and refused: the other CPU was away for longer than the allocator waits
     let rest = mm::vmm::test_queued();
     mm::vmm::set_slow_free(false);
@@ -4691,7 +4699,10 @@ fn t_blkreuse() -> T {
             && blkdev::part_indices(d).len() == 2
             && blkdev::lookup_name(&paths[0][5..]).is_some();
         if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
-        let (_, quiet) = blkdev::remove_disk_sync(d, 0);
+        // A program that lists the disks just now has the object for a moment too: that goes away, a leak does not.
+        let (_, quiet) = blkdev::remove_disk_sync(d, if inside.is_none() { 2000 } else { 0 });
+        let t0 = now();
+        while seen.strong_count() > inside.is_some() as usize && now() - t0 < 2_000_000_000 { kthread::msleep(1); }
         let kept = quiet == inside.is_none() && seen.strong_count() == inside.is_some() as usize;
         drop(inside);
         if !kept || seen.strong_count() != 0 {

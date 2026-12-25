@@ -131,7 +131,7 @@ impl NfsFs {
         for b in r { owner.extend_from_slice(&[b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]]); }
         let mut verifier = [0; 8];
         verifier.copy_from_slice(&r[..8]);
-        let cfg = Config { owner, verifier, machine: kenv::machine_name(), timeo_ns: o.timeo_ns, soft: o.soft.then_some(o.retrans), rsize: o.rsize, wsize: o.wsize };
+        let cfg = Config { owner, verifier, machine: kenv::machine_name(), timeo_ns: o.timeo_ns, soft: o.soft.then_some(o.retrans), rsize: o.rsize, wsize: o.wsize, leave_ns: o.leave_ns };
         let c = Client::start(env.clone(), cfg).map_err(eno)?;
         let (fh, a) = match c.mount_root(&o.path) { Ok(x) => x, Err(e) => { c.stop(); return Err(eno(e)); } };
         let mut fs = NfsFs {

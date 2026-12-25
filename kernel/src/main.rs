@@ -1971,9 +1971,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
     if cmdline_knob("mm.kshrink").map_or(false, |v| v == "1") { mm::shrink::PRESSURE_ON.store(true, core::sync::atomic::Ordering::Relaxed); }
     if cmdline_knob("mm.mag").map_or(false, |v| v == "0") { mm::slab::mag_disable(); }
-    // `sched.killunwind=1` (default 0): killed threads leave their system call by themselves
+    // `sched.killunwind=` (default 1; 0 turns it off): killed threads leave their system call by themselves
     // (sched/src/killunwind.rs).
-    sched::killunwind::set_on(cmdline_knob("sched.killunwind").map_or(false, |v| v != "0"));
+    sched::killunwind::set_on(cmdline_knob("sched.killunwind").map_or(true, |v| v != "0"));
     // `sched.rt=1` (default 0): real-time priorities and SCHED_IDLE have an effect (sched/src/rt.rs).
     sched::rt::set_on(cmdline_knob("sched.rt").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }

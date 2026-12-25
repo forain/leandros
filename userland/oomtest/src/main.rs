@@ -1986,8 +1986,13 @@ fn case_knofail() -> u32 {
         }
     }
     // One thread of a child lingers in a scope, another calls exit_group: the exit waits for the scope to end.
+    const KILLUNWIND: &str = "/proc/leandros_killunwind";
     let exit_probe = |name: &str, hold: bool, extra: &mut u32| {
         cmd(if hold { "nofail nohold 0" } else { "nofail nohold 1" });
+        // With `sched.killunwind=1` (the default) the killed thread leaves its scope by itself, so nothing stays behind that
+        // the hold could prevent: the control needs the older way, in which exit_group takes the thread off its stack.
+        let unwind = !hold && std::fs::read_to_string(KILLUNWIND).is_ok_and(|s| s.lines().any(|l| l == "mode on"));
+        if unwind && std::fs::write(KILLUNWIND, "off").is_err() { println!("knofail exit_group {name}: cannot turn killunwind off"); }
         let t = Instant::now();
         match std::process::Command::new("/bin/oomtest").arg("knofail-linger2").spawn() {
             Ok(mut ch) => {
@@ -2003,6 +2008,7 @@ fn case_knofail() -> u32 {
             Err(e) => { println!("knofail exit_group {name}: BAD spawn {e}"); *extra += 1; }
         }
         cmd("nofail nohold 0");
+        if unwind { let _ = std::fs::write(KILLUNWIND, "on"); }
     };
     exit_probe("with the hold", true, &mut extra);
     // Negative control: scopes ignored, the same probes fail like the allocator did before.

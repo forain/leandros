@@ -49,6 +49,9 @@ pub trait Env: Send + Sync {
     fn wake(&self, ev: &Event);
     /// The calling task has been killed: stop waiting. Always false in a service thread.
     fn killed(&self) -> bool;
+    /// The calling task is in the exit of a killed process and closes its files: it waits for a server that answers, but not for ever
+    /// (`Config::leave_ns`). `killed` is false there. Always false in a service thread.
+    fn leaving(&self) -> bool;
     fn spawn(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool;
     fn log(&self, msg: &str);
 }

@@ -34,6 +34,10 @@ extern "C" {
     fn access(path: *const u8, mode: c_int) -> c_int;
     fn usleep(us: u32) -> c_int;
     fn sleep(s: u32) -> u32;
+    fn _exit(status: c_int) -> !;
+    fn fork() -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn waitpid(pid: c_int, st: *mut c_int, opts: c_int) -> c_int;
     fn malloc(n: usize) -> *mut c_void;
     fn free(p: *mut c_void);
     fn __errno_location() -> *mut c_int;
@@ -41,14 +45,12 @@ extern "C" {
 
 #[panic_handler]
 fn panic(_i: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn _exit(status: c_int) -> !;
-    }
     unsafe { _exit(134) }
 }
 
 const O_RDWR: c_int = 2;
 const F_OK: c_int = 0;
+const WNOHANG: c_int = 1;
 const POLLOUT: i16 = 4;
 const POLLERR: i16 = 8;
 const POLLHUP: i16 = 16;
@@ -565,7 +567,53 @@ unsafe fn t_storage(path: *const u8, pat: *const u8) -> i32 {
     (FAILS != 0) as i32
 }
 
+/// A SIGKILL ends a process that waits without a timeout in BULK on an endpoint which has nothing to say: in the
+/// transfer itself, or (`behind`) for the endpoint that a pending URB of its own holds. The endpoint works afterwards.
+unsafe fn killed_in_bulk(path: *const u8, behind: bool) {
+    let what = if behind { "for the endpoint of a pending URB" } else { "in the transfer" };
+    let pid = fork();
+    if pid == 0 {
+        let Some(d) = opendev(path, cstr(path)) else { _exit(1) };
+        let mut f = Ifc::default();
+        let rc = find_if(&d, 3, &mut f);
+        let mut ifn = f.num as u32;
+        if rc != 0 || ioctl(d.fd, U_CLAIM, &mut ifn as *mut u32) != 0 { _exit(1) }
+        let rep = addr_of_mut!(HREP) as *mut u8;
+        let u = addr_of_mut!(HURB);
+        drain(d.fd, &f, u, rep);
+        if behind && submit(d.fd, u, 1, f.ep_intr_in, rep, 8) != 0 { _exit(1) }
+        let mut b = [0u8; 8];
+        let r = sync_bulk(d.fd, f.ep_intr_in, &mut b, 0);
+        say!("BULK without a timeout came back: {}", r);
+        _exit(2);
+    }
+    usleep(2_500_000); // drain takes 0.4 s, and more if keys were pressed
+    let mut st = 0;
+    let there = waitpid(pid, &mut st, WNOHANG) == 0;
+    kill(pid, 9);
+    let mut ms = 0;
+    let gone = loop {
+        if waitpid(pid, &mut st, WNOHANG) == pid { break true; }
+        if ms >= 10_000 { break false; }
+        usleep(20_000);
+        ms += 20;
+    };
+    check!(there && gone && st & 0x7f == 9, "SIGKILL ends a BULK that waits {} (waiting {}, gone {} after {} ms, status {:x})", what, there, gone, ms, st);
+    if !gone { return; }
+    let Some(d) = opendev(path, cstr(path)) else { return };
+    let mut f = Ifc::default();
+    find_if(&d, 3, &mut f);
+    let mut ifn = f.num as u32;
+    let c = ioctl(d.fd, U_CLAIM, &mut ifn as *mut u32);
+    let mut b = [0u8; 8];
+    let r = sync_bulk(d.fd, f.ep_intr_in, &mut b, 200);
+    check!(c == 0 && r == -ETIMEDOUT, "the endpoint is free and idle after that (claim {}, BULK {})", c, r);
+    close(d.fd);
+}
+
 unsafe fn t_kbd(path: *const u8) -> i32 {
+    killed_in_bulk(path, false);
+    killed_in_bulk(path, true);
     let Some(d) = opendev(path, cstr(path)) else { return 1 };
     let mut f = Ifc::default();
     let rc = find_if(&d, 3, &mut f);

@@ -80,7 +80,11 @@ impl Client {
     }
 
     fn wait_late(&self, l: &Locks) -> Res<()> {
-        while l.late.load(Ordering::Acquire) != 0 { self.pause(Who::User, 50 * MS)?; }
+        let start = self.env.now_ns();
+        while l.late.load(Ordering::Acquire) != 0 {
+            self.give_up(Who::User, start)?;
+            self.pause_in(Who::User, 50 * MS, start)?;
+        }
         Ok(())
     }
 

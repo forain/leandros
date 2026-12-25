@@ -40,7 +40,7 @@
 //!                           passed, so that they become Zombies together.
 //!                           `w` = only non-leader threads count and wait, `l`
 //!                           = the leader too;
-//!   `exithold <tgid> <us>`  lane groupkillexit: one non-leader thread of `tgid`
+//!   `exithold <tgid> <us> [l]` lane groupkillexit: one non-leader thread of `tgid` (`l`: its leader)
 //!                           parks `us` (<= 2 s) inside exit(), after the
 //!                           teardown steps and before thread_children_on_exit,
 //!                           the robust-futex release and its clear_child_tid
@@ -98,7 +98,8 @@ static BUSY_HELD: AtomicBool = AtomicBool::new(false);
 static ARMED_SPACE: AtomicUsize = AtomicUsize::new(0);
 static BUSY_WAITS: AtomicU64 = AtomicU64::new(0);
 static OVERLAPS: AtomicU64 = AtomicU64::new(0);
-// Lane groupkillexit knob: one non-leader thread of HOLD_PID parks inside exit().
+// Lane groupkillexit knob: one non-leader thread of HOLD_PID (HOLD_LEADER: the leader) parks inside exit().
+static HOLD_LEADER: AtomicBool = AtomicBool::new(false);
 static HOLD_PID: AtomicU32 = AtomicU32::new(0);
 static HOLD_US: AtomicU64 = AtomicU64::new(0);
 static HOLD_DEADLINE: AtomicU64 = AtomicU64::new(0);
@@ -211,11 +212,11 @@ pub fn exit_race(pid: Pid, tgid: Pid) {
     else { LL_RACE_TIMEOUT.fetch_add(1, Ordering::Relaxed); }
 }
 
-/// `exithold`: a non-leader thread of `tgid` in `exit`, before its
+/// `exithold`: a non-leader thread of `tgid` (or its leader, as armed) in `exit`, before its
 /// clear_child_tid step, parks for the armed time (once; no lock held). Call
 /// only after `any_armed()`.
 pub fn exit_hold(pid: Pid, tgid: Pid) {
-    if pid == tgid || HOLD_PID.load(Ordering::Relaxed) != tgid { return; }
+    if HOLD_PID.load(Ordering::Acquire) != tgid || (pid == tgid) != HOLD_LEADER.load(Ordering::Relaxed) { return; }
     let t0 = crate::monotonic_ns();
     if t0 >= HOLD_DEADLINE.load(Ordering::Relaxed) { return; }
     if HOLD_PID.compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
@@ -377,6 +378,8 @@ pub fn control(cmd: &str) -> i32 {
         Some("exithold") => {
             if crate::task_as(pid).is_none() { return -3; }
             let us = match num(it.next()) { Some(u) if u >= 1 && u <= 2_000_000 => u, _ => return -22 };
+            let leader = match it.next() { None => false, Some("l") => true, _ => return -22 };
+            HOLD_LEADER.store(leader, Ordering::Relaxed);
             HOLD_US.store(us, Ordering::Relaxed);
             HOLD_DEADLINE.store(crate::monotonic_ns().saturating_add(AUTO_RELEASE_NS), Ordering::Relaxed);
             HOLD_PID.store(pid, Ordering::Release);

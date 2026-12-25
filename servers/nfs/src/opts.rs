@@ -35,6 +35,8 @@ pub struct Opts {
     pub lock_flock: bool,
     /// At the end of the mount: without a reply for the first, and in any case after the second (ns), what is not written is lost.
     pub last: (u64, u64),
+    /// How long the exit of a killed program waits for a server that sends nothing (`nfs4::client::Config::leave_ns`).
+    pub leave_ns: u64,
 }
 
 /// Options that change nothing here: generic ones, and those of features this client does not have or always has.
@@ -58,7 +60,7 @@ impl Opts {
         if host.is_empty() || !path.starts_with('/') || path.split('/').any(|c| c == ".." || c.len() > 255) { return Err(EINVAL); }
         let mut addr = host.parse::<IpAddr>().ok();
         let mut o = Opts { addr: IpAddr::from([0, 0, 0, 0]), port: 2049, path: path.as_bytes().to_vec(), rdonly, rsize: 1 << 20, wsize: 1 << 20, timeo_ns: 60 * SEC,
-            retrans: 2, soft: false, softerr: false, acreg: (3 * SEC, 60 * SEC), acdir: (30 * SEC, 60 * SEC), cache_pos: true, cache_neg: true, sync: false, resvport: true, lock_posix: true, lock_flock: true, last: (60 * SEC, 600 * SEC) };
+            retrans: 2, soft: false, softerr: false, acreg: (3 * SEC, 60 * SEC), acdir: (30 * SEC, 60 * SEC), cache_pos: true, cache_neg: true, sync: false, resvport: true, lock_posix: true, lock_flock: true, last: (60 * SEC, 600 * SEC), leave_ns: 10 * SEC };
         let (mut major, mut minor) = (4, None);
         for (k, v) in params {
             let s = v.as_deref().unwrap_or("");

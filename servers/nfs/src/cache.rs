@@ -98,11 +98,12 @@ impl NfsFs {
     /// (and [`WRITE_GATE`])
     pub(crate) fn lock_gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0 | 1 << 63) }
     fn gate_at(&self, key: u64) -> R<Gate<'_>> {
+        let start = self.env.now_ns();
         loop {
             let seen = self.gate_ev.seq();
             if self.gates.lock().insert(key) { return Ok(Gate { fs: self, key }); }
             if self.is_down() { return Err(EIO); }
-            if self.env.killed() { return Err(Errno(4)); }
+            if self.env.killed() || self.c.must_leave(start, true) { return Err(Errno(4)); }
             self.env.wait(&self.gate_ev, seen, self.env.now_ns() + 1_000_000_000);
         }
     }
