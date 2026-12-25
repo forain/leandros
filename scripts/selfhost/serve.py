@@ -11,6 +11,7 @@ is enough for SLIRP. Nothing here is meant for a shared network. See docs/develo
 import argparse
 import http.server
 import os
+import socketserver
 import sys
 
 
@@ -76,7 +77,13 @@ def main():
             self.end_headers()
             print(f"received {n} ({os.path.getsize(os.path.join(out, n))} bytes)", file=sys.stderr, flush=True)
 
-    s = http.server.ThreadingHTTPServer((a.bind, a.port), H)
+    class S(http.server.ThreadingHTTPServer):
+        # HTTPServer.server_bind asks the DNS for the name of the address, which takes many seconds on macOS.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    s = S((a.bind, a.port), H)
     print(f"serving {src} on {a.bind}:{a.port}, uploads -> {out}", file=sys.stderr, flush=True)
     s.serve_forever()
 
