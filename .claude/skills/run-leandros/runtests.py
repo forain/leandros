@@ -1541,6 +1541,8 @@ SUITES = {
     "epollracerep": ["/bin/epolltest race"] * 20,
     # The core files of proctest five times; also with --cmdline 'sched.killunwind=1'. By hand.
     "corerep": ["/bin/proctest core"] * 5,
+    # A process of several threads that kills itself, thousands of times under load. By hand.
+    "selfkillrep": ["/bin/killmt 2000 self_kill", "/bin/killmt 1500 self_kill_sh"],
     # The kernel's own tests of work queues and of the cross-CPU MSR call, a boot each. By hand.
     "ktestwq": ["host:workqueuetest.py", "host:msrcalltest.py"],
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
@@ -2959,6 +2961,7 @@ BY_HAND = {
     "oomkfragrep": "ten times oomkfrag",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
+    "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
     "oomkfailkill": "a search for sites without an error path, not a gate",

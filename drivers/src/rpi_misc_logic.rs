@@ -916,11 +916,23 @@ pub mod sdgrant {
     /// register is written through its 32-bit-aligned window in the mock).
     pub const REG_ARGUMENT1: usize = 0x08;
     pub const REG_COMMAND: usize = 0x0E;
+    /// Transfer Mode (16 bits), its Auto CMD12 / Auto CMD23 bits, and "Data Present" of the Command register.
+    pub const REG_TRANSFER_MODE: usize = 0x0C;
+    pub const TM_AUTO: u32 = 1 << 2 | 1 << 3;
+    pub const DATA_PRESENT: u16 = 1 << 5;
 
     /// The command-issue step of the driver in seam form: refuse (no register
     /// access at all) or program Argument 1 then the Command register.
+    ///
+    /// Transfer Mode keeps its value between commands. A command without data must not go out with the Auto CMD bits of the
+    /// last transfer: the controller would send CMD23 first, which a card outside `tran` refuses, and then not send the
+    /// command itself (the CMD12 that ends a broken write, the CMD13 of a flush). Linux clears them too (`sdhci_set_transfer_mode`).
     pub fn issue(regs: &mut impl Regs32, granted: bool, index: u8, app: bool, arg: u32, word: u16) -> bool {
         if !allows(granted, index, app) { return false; }
+        if word & DATA_PRESENT == 0 {
+            let mode = regs.r(REG_TRANSFER_MODE) & 0xFFFF;
+            if mode & TM_AUTO != 0 { regs.w(REG_TRANSFER_MODE, mode & !TM_AUTO); }
+        }
         regs.w(REG_ARGUMENT1, arg);
         regs.w(REG_COMMAND, word as u32);
         true
@@ -1034,6 +1046,84 @@ pub mod sdverify {
     /// Test aid: what the first wrong read on a Pi 5 looked like. The 8 sectors from `at` hold what belongs 4 sectors further on.
     pub fn shift_as_seen(b: &mut [u8], at: usize) {
         if b.len() >= (at + 12) * 512 { b.copy_within((at + 4) * 512..(at + 12) * 512, at * 512); }
+    }
+}
+
+/// The end of an ADMA2 request.
+pub mod sdadma {
+    /// Error Interrupt Status bit 9: ADMA Error.
+    pub const EI_ADMA: u16 = 1 << 9;
+
+    /// Did a request that reported Transfer Complete and no error really end well?
+    /// `err`: Error Interrupt Status, which is cleared before each command, so its ADMA bit belongs to this request.
+    /// `adma`: the ADMA Error Status register. It explains an ADMA error interrupt and means little without one: it is not among
+    /// the registers that a CMD or DAT reset is documented to clear, so after one ADMA error it can stay set while transfers work.
+    /// `left` is its value after the last abort; only what is new in it counts.
+    pub fn completed(err: u16, adma: u8, left: u8) -> bool {
+        err & EI_ADMA == 0 && adma & 0b111 & !left == 0
+    }
+}
+
+/// Whether multi-block requests tell the card their length first (CMD23) or are open-ended and stopped by a CMD12. Decided once per probe.
+pub mod sdcmd23 {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Mode {
+        /// Not asked for (`sdhci.cmd23=0`, or the board's default), or no card was probed.
+        Off = 0,
+        On = 1,
+        /// The card says that it has no CMD23.
+        NoCard = 2,
+        /// The card register that tells (SCR) could not be read.
+        ScrError = 3,
+        /// The card says that it has CMD23, but is known to hang with it.
+        Quirk = 4,
+        /// The controller is older than version 3.00: no Auto CMD23.
+        Host = 5,
+    }
+
+    impl Mode {
+        pub fn from_u8(v: u8) -> Mode {
+            match v { 1 => Mode::On, 2 => Mode::NoCard, 3 => Mode::ScrError, 4 => Mode::Quirk, 5 => Mode::Host, _ => Mode::Off }
+        }
+        /// As in `/proc/leandros_sd`.
+        pub fn name(self) -> &'static str {
+            match self {
+                Mode::Off => "off", Mode::On => "on", Mode::NoCard => "no-card", Mode::ScrError => "scr-error",
+                Mode::Quirk => "quirk", Mode::Host => "host",
+            }
+        }
+    }
+
+    pub const SCR_TRIES: usize = 3;
+
+    /// Cards that hang with CMD23 (Linux drivers/mmc/core/quirks.h, `MMC_QUIRK_BLK_NO_CMD23` for SD): manufacturer, OEM id if it
+    /// matters, product name.
+    const QUIRKS: [(u8, Option<u16>, &[u8; 5]); 2] = [(0x09, None, b"AF SD"), (0x27, Some(0x5048), b"APUSD")];
+
+    /// `cid`: the 128-bit register, manufacturer in the top byte.
+    pub fn has_quirk(cid: u128) -> bool {
+        let b = cid.to_be_bytes();
+        QUIRKS.iter().any(|(man, oem, name)| b[0] == *man && oem.map_or(true, |o| b[1..3] == o.to_be_bytes()) && b[3..8] == name[..])
+    }
+
+    /// CMD23 support according to the SCR (in the order of the wire). The bit counts from version 3.00 of the SD specification on, as in Linux.
+    /// None: this is no SCR (unknown structure, or nothing but zeros).
+    pub fn scr_has_cmd23(scr: &[u8; 8]) -> Option<bool> {
+        if scr[0] >> 4 != 0 || scr.iter().all(|&b| b == 0) { return None; }
+        let v3 = scr[0] & 0xF == 2 && scr[2] & 0x80 != 0;
+        Some(v3 && scr[3] & 2 != 0)
+    }
+
+    /// `host_version`: the Host Controller Version register. `read_scr` asks the card; it is called up to `SCR_TRIES` times.
+    pub fn choose(asked: bool, host_version: u16, cid: u128, mut read_scr: impl FnMut() -> Option<[u8; 8]>) -> Mode {
+        if !asked { return Mode::Off; }
+        if host_version & 0xFF < 2 { return Mode::Host; }
+        if has_quirk(cid) { return Mode::Quirk; }
+        for _ in 0..SCR_TRIES {
+            if let Some(has) = read_scr().and_then(|s| scr_has_cmd23(&s)) { return if has { Mode::On } else { Mode::NoCard }; }
+        }
+        Mode::ScrError
     }
 }
 
@@ -1192,6 +1282,118 @@ mod tests {
         assert!(g.overlaps(1_003_520 * 512, 1));
         assert!(g.overlaps(0, u64::MAX / 4));
         assert!(!g.overlaps(1_003_520 * 512 - 4096, 4096)); // p1 end / gap
+    }
+
+    #[test]
+    fn a_command_without_data_goes_out_without_auto_cmd() {
+        extern crate std;
+        use std::vec::Vec;
+        use sdgrant::*;
+        /// Transfer Mode, with the Command register in the upper half of a 32-bit read, and the order of the writes.
+        struct Host { tm: u32, log: Vec<(usize, u32)> }
+        impl Regs32 for Host {
+            fn r(&mut self, off: usize) -> u32 { assert_eq!(off, REG_TRANSFER_MODE); self.tm | 0x193A << 16 }
+            fn w(&mut self, off: usize, v: u32) { if off == REG_TRANSFER_MODE { self.tm = v; } self.log.push((off, v)); }
+        }
+        // After a multi-block write (DMA, block count, multi, and one of the auto bits): CMD12 and CMD13.
+        for auto in [1 << 2, 1 << 3] {
+            for (index, word) in [(12u8, 0x0CDB_u16), (13, 0x0D1A)] {
+                let mut h = Host { tm: 0x23 | auto, log: Vec::new() };
+                assert!(issue(&mut h, true, index, false, 7, word));
+                assert_eq!(h.log, [(REG_TRANSFER_MODE, 0x23), (REG_ARGUMENT1, 7), (REG_COMMAND, word as u32)]);
+            }
+        }
+        // Data commands and tuning keep what the driver has set; without the bits nothing is written.
+        for (index, tm, word) in [(18u8, 0x3B, 0x123A_u16), (25, 0x27, 0x193A), (19, 0x10, 0x133A), (13, 0x33, 0x0D1A)] {
+            let mut h = Host { tm, log: Vec::new() };
+            assert!(issue(&mut h, true, index, false, 7, word));
+            assert_eq!((h.tm, h.log.len()), (tm, 2));
+        }
+    }
+
+    fn cid(man: u8, oem: u16, name: &[u8; 5]) -> u128 {
+        let mut b = [0x5Au8; 16];
+        b[0] = man;
+        b[1..3].copy_from_slice(&oem.to_be_bytes());
+        b[3..8].copy_from_slice(name);
+        u128::from_be_bytes(b)
+    }
+
+    #[test]
+    fn an_old_adma_error_does_not_fail_later_requests() {
+        use sdadma::{completed, EI_ADMA};
+        /// A controller whose ADMA Error Status outlives the CMD/DAT reset, as `REG_ADMA_ERROR` may; `keeps`: it does.
+        struct Host { adma: u8, err: u16, keeps: bool }
+        impl Host {
+            fn request(&mut self, table_error: u8) { self.err = 0; if table_error != 0 { self.err = EI_ADMA; self.adma = table_error; } }
+            fn abort(&mut self) -> u8 { self.err = 0; if !self.keeps { self.adma = 0; } self.adma }
+        }
+        for keeps in [true, false] {
+            // Length mismatch in ST_STOP, and with the state that QEMU gives; an invalid descriptor.
+            for code in [0b100, 0b111, 0b001] {
+                let mut h = Host { adma: 0, err: 0, keeps };
+                h.request(0);
+                assert!(completed(h.err, h.adma, 0));
+                h.request(code);
+                assert!(!completed(h.err, h.adma, 0));
+                let left = h.abort();
+                for _ in 0..5 { h.request(0); assert!(completed(h.err, h.adma, left), "keeps={keeps} code={code:#b}"); }
+                // The same error again is still seen.
+                h.request(code);
+                assert!(!completed(h.err, h.adma, left));
+            }
+        }
+        // The register alone, without the interrupt: counts when it is new. A part of the old value is not new.
+        assert!(!completed(0, 0b100, 0) && !completed(0, 0b101, 0b100) && completed(0, 0b011, 0b111));
+        // Other bits are reserved; other errors are for the wait to judge.
+        assert!(completed(0, 0xF8, 0) && completed(1 << 4, 0, 0));
+    }
+
+    #[test]
+    fn cmd23_quirk_cards_are_those_of_linux() {
+        use sdcmd23::has_quirk;
+        assert!(has_quirk(cid(0x09, 0x4150, b"AF SD")) && has_quirk(cid(0x09, 0, b"AF SD")));
+        assert!(has_quirk(cid(0x27, 0x5048, b"APUSD")));
+        assert!(!has_quirk(cid(0x27, 0x5049, b"APUSD")), "another OEM");
+        assert!(!has_quirk(cid(0x03, 0x5344, b"SR128")) && !has_quirk(cid(0x03, 0x5344, b"AF SD")));
+        assert!(!has_quirk(cid(0x09, 0x5048, b"APUSD")) && !has_quirk(cid(0x27, 0x5048, b"SD32G")) && !has_quirk(0));
+    }
+
+    #[test]
+    fn cmd23_support_from_the_scr() {
+        use sdcmd23::scr_has_cmd23;
+        assert_eq!(scr_has_cmd23(&[0x02, 0x45, 0x80, 0x03, 0, 0, 0, 0]), Some(true));
+        assert_eq!(scr_has_cmd23(&[0x02, 0x45, 0x80, 0x02, 0, 0, 0, 0]), Some(true));
+        // CMD20 alone; no command at all; the bit in a card older than 3.00.
+        for s in [[0x02, 0x45, 0x80, 0x01, 0, 0, 0, 0], [0x02, 0x35, 0x80, 0, 0, 0, 0, 0], [0x02, 0x35, 0, 0x02, 0, 0, 0, 0], [0x01, 0x25, 0x80, 0x02, 0, 0, 0, 0]] {
+            assert_eq!(scr_has_cmd23(&s), Some(false), "{s:x?}");
+        }
+        assert_eq!((scr_has_cmd23(&[0; 8]), scr_has_cmd23(&[0xFF; 8])), (None, None));
+    }
+
+    #[test]
+    fn cmd23_mode_and_its_reasons() {
+        use sdcmd23::*;
+        const HAS: [u8; 8] = [0x02, 0x45, 0x80, 0x03, 0, 0, 0, 0];
+        const HAS_NOT: [u8; 8] = [0x02, 0x45, 0x80, 0x01, 0, 0, 0, 0];
+        let good = cid(0x03, 0x5344, b"SR128");
+        // The answers of the card in turn; how often it was asked.
+        let run = |asked, host, cid, answers: &[Option<[u8; 8]>]| {
+            let mut n = 0;
+            let m = choose(asked, host, cid, || { n += 1; answers.get(n - 1).copied().flatten() });
+            (m, n)
+        };
+        assert_eq!(run(true, 0x1002, good, &[Some(HAS)]), (Mode::On, 1));
+        assert_eq!(run(true, 0x0003, good, &[Some(HAS_NOT)]), (Mode::NoCard, 1));
+        assert_eq!(run(true, 2, good, &[None, Some([0xFF; 8]), Some(HAS)]), (Mode::On, 3));
+        assert_eq!(run(true, 2, good, &[None, None, None, Some(HAS)]), (Mode::ScrError, 3));
+        // The card is not asked when the answer does not matter.
+        assert_eq!(run(false, 2, good, &[Some(HAS)]), (Mode::Off, 0));
+        assert_eq!(run(true, 0x9901, good, &[Some(HAS)]), (Mode::Host, 0));
+        assert_eq!(run(true, 2, cid(0x27, 0x5048, b"APUSD"), &[Some(HAS)]), (Mode::Quirk, 0));
+        let names = [(Mode::Off, "off"), (Mode::On, "on"), (Mode::NoCard, "no-card"), (Mode::ScrError, "scr-error"), (Mode::Quirk, "quirk"), (Mode::Host, "host")];
+        for (m, name) in names { assert_eq!((Mode::from_u8(m as u8), m.name()), (m, name)); }
+        assert_eq!(Mode::from_u8(77), Mode::Off);
     }
 
     #[test]

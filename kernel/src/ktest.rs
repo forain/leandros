@@ -1911,7 +1911,9 @@ fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
         while mm::vmm::test_queued() && now() - t0 < 2_000_000_000 { mm::paging::tlb_service_pending(); core::hint::spin_loop(); }
         taken = !mm::vmm::test_queued();
     } else { mm::vmm::set_hold_deferred(false); }
+    let t0 = now();
     let got = mm::buddy::alloc_user(0);
+    let ms = (now() - t0) / 1_000_000; // 100 and refused: the other CPU was away for longer than the allocator waits
     let rest = mm::vmm::test_queued();
     mm::vmm::set_slow_free(false);
     if let Some(p) = got { mm::buddy::free(p, 0); }
@@ -1923,7 +1925,7 @@ fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
     }
     t.check(refused && held, &format!("memory is refused while the flush is not complete, and the pages stay queued{how}"));
     t.check(taken, &format!("somebody took the pages before the request{how}"));
-    t.check(got.is_some(), &format!("the same request gets memory once the flush is complete{how}"));
+    t.check(got.is_some(), &format!("the same request gets memory once the flush is complete{how}, {ms} ms"));
     t.check(!rest, &format!("the pages were taken off the queue for it{how}"));
 }
 

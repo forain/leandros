@@ -52,6 +52,8 @@
 //! Process-lifetime modes (src/proclife.rs, also run by default, all four as
 //! `killmt N proclife`): exit_settle, exec_kill, exec_exit, exec_state.
 //!
+//! src/selfkill.rs, with them: self_kill, self_kill_sh.
+//!
 //! cgroup modes (src/cgroups.rs, by name; all three as `killmt N cgroup`): cg_owner, cg_move, cg_kill.
 //!
 //! Extra modes (by name only): single_sleep / single_spin / single_pipe (one
@@ -78,6 +80,7 @@ use std::time::{Duration, Instant};
 
 mod fsmark;
 mod proclife;
+mod selfkill;
 mod cgroups;
 
 extern "C" {

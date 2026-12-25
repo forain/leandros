@@ -91,7 +91,7 @@ fn disposition(sig: i32) -> u64 {
 
 extern "C" fn usr2_handler(_: i32) {}
 
-pub const NAMES: [&str; 16] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_umount", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait", "exit_kill"];
+pub const NAMES: [&str; 18] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_umount", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait", "exit_kill", "self_kill", "self_kill_sh"];
 
 /// Run proclife mode `name` for `iters` iterations; prints PASS/FAIL.
 pub fn run(name: &str, iters: usize) -> bool {
@@ -112,6 +112,8 @@ pub fn run(name: &str, iters: usize) -> bool {
         "exec_leaderless" => exec_leaderless(iters.min(20)),
         "exec_kidwait" => exec_kidwait(iters.min(20)),
         "exit_kill" => exit_kill(iters.clamp(8, 40)),
+        "self_kill" => selfkill::self_kill(iters.max(300)),
+        "self_kill_sh" => selfkill::self_kill_sh(iters),
         _ => Err(format!("unknown mode {}", name)),
     };
     match r {
