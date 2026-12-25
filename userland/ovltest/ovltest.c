@@ -783,7 +783,7 @@ static void group_S(const char *tag)
     copy_prog("L1/prog");
     { long r0 = pcnt("ovl_map_redirect "); P(p, sizeof p, "M/prog");
       T("exec", run_prog(p) == 0);
-      T("exec_layer_pages", tmpl || r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
+      T("exec_layer_pages", tmpl || (r0 >= 0 && pcnt("ovl_map_redirect ") > r0));
       T("exec_copied_up", chmod(p, 0700) == 0 && exists("U/prog") && run_prog(p) == 0);
       P(p, sizeof p, "U/prog"); T("exec_upper_path", run_prog(p) == 0); }
     long red0 = pcnt("ovl_map_redirect ");
@@ -818,7 +818,7 @@ static void group_S(const char *tag)
     T("smap_remount", rw_mount(0) == 0);
     T("smap_persisted", has_at("M/sm", 0, "SHARED") && has_at("M/sm", 4096, "PAGE2") && has_at("U/sm", 0, "SHARED") && has_at("U/sm", 100, "UPPERX"));
     T("smap_lower_intact", has_at("L1/sm", 0, "aaaaaaaa") && has_at("L1/sm", 100, "aaaaaa"));
-    T("smap_counter_redirect", tmpl || red0 >= 0 && pcnt("ovl_map_redirect ") > red0);
+    T("smap_counter_redirect", tmpl || (red0 >= 0 && pcnt("ovl_map_redirect ") > red0));
     /* 5: munmap with no msync: write-back through the real fs */
     P(p, sizeof p, "M/sm5"); fd = open(p, O_RDWR); m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     T("smap_munmap_map", m != MAP_FAILED);
