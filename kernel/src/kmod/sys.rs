@@ -8,6 +8,7 @@ const EPERM: isize = -1;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const EBUSY: isize = -16;
+const EAGAIN: isize = -11;
 const MAX_IMAGE: usize = 16 << 20;
 
 fn errno(e: KmodErr) -> isize {
@@ -88,6 +89,7 @@ fn zombie(id: kmod_abi::KmodId, nm: &str, why: &str) -> isize {
 
 /// delete_module: U0 busy checks, then Going -> (drain upper, drain lower, exit on a kthread
 /// with a timeout, revoke) -> free, or Zombie when anything cannot be proven quiet.
+/// As on Linux a module in use is EWOULDBLOCK (= EAGAIN); EBUSY is one that cannot be unloaded, or that is coming or going.
 pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
     use super::gate::{self, Class};
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -110,7 +112,7 @@ pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
     if let Some(why) = registry::busy_reason(m.id) {
         registry::set_state(m.id, State::Live);
         drivers::pci::serial_debug(&alloc::format!("[kmod] {} busy: {}\n", s, why));
-        return EBUSY;
+        return EAGAIN;
     }
     // D9: close the Upper gate and re-judge against a quiescent upper edge (an open may have raced the check above)., then judge busy rules against a quiescent upper edge.
     if !g.close_and_drain(Class::Upper, 2000) { return zombie(m.id, s, "upper drain timeout"); }
@@ -123,7 +125,7 @@ pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
         registry::reopened(m.id);
         registry::set_state(m.id, State::Live);
         drivers::pci::serial_debug(&alloc::format!("[kmod] {} busy: {}\n", s, why));
-        return EBUSY;
+        return EAGAIN;
     }
     registry::unbind_upper(m.id);
     // The driver thread must see should_stop before the hook runs, or it can re-enable RX/TX after the flush.

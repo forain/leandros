@@ -333,8 +333,8 @@ def main():
                 "modprobe -r virtio_net; rm -r /tmp/mpp; insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1) third=8; echo P3=$(cat /sys/module/virtio_net/parameters/third); "
                 "modprobe -r virtio_net; modprobe virtio_net 'bad=a b'; echo PB_RC=$?; modprobe virtio_net; echo PG=$(ls /sys/module/virtio_net/parameters 2>/dev/null | grep -c third); echo MT13_END")
         check("module parameters reach the module and /sys/module, for this load only", all(x in o for x in ("PD_RC=1", "No such device", "PN_RC=0", "PO_RC=0", "P=5-7", "P3=8", "PB_RC=1", "PG=0")), o.strip()[-400:])
-        o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; exec 3<&-; echo MT9_END")
-        check("modprobe -r of a busy module fails (EBUSY)", "BUSY_RC=1" in o, o.strip()[-250:])
+        o = run("modprobe nvme; sleep 2; exec 3</dev/nvme0n1; modprobe -r nvme; echo BUSY_RC=$?; kmodctl rmmod nvme; rmmod nvme; exec 3<&-; echo MT9_END")
+        check("removal of a module in use fails with EAGAIN: is in use", "BUSY_RC=1" in o and "(errno 11)" in o and o.count("is in use") == 2, o.strip()[-250:])
         if arch == "aarch64":
             pi_mods("4G")
         console_clean("")

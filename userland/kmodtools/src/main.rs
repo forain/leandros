@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! modprobe [-rnqvfibDRc] [-C CONF] [-a] NAME|ALIAS|PATH [params]   load (soft dependencies first) or remove (-r)
-//! rmmod [-fwsv] NAME...                             delete_module (-w: retry while busy)
+//! rmmod [-fwsv] NAME...                             delete_module (-w: retry while in use)
 //! insmod PATH [params]                              finit_module of one file
 //! lsmod                                             /proc/modules in the Linux lsmod layout
 //! modinfo [-F FIELD] [-0] NAME|PATH...              header fields, aliases and soft dependencies
@@ -38,7 +38,8 @@ use leandros_libc::syscall::{nr, syscall1, syscall2, syscall3, syscall4};
 const O_NONBLOCK: usize = 0o4000;
 const O_TRUNC: usize = 0o1000;
 const ENOENT: i32 = 2;
-const EBUSY: i32 = 16;
+/// The module is in use (Linux EWOULDBLOCK).
+const EAGAIN: i32 = 11;
 const EEXIST: i32 = 17;
 const AT_FDCWD: usize = -100isize as usize;
 
@@ -103,6 +104,7 @@ fn strerror(e: i32) -> &'static str {
         5 => "Input/output error",
         8 => "Exec format error",
         9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
         12 => "Cannot allocate memory",
         13 => "Permission denied",
         14 => "Bad address",
@@ -422,7 +424,7 @@ fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
     if !o.dry {
         if let Err(e) = delete(name, O_NONBLOCK) {
             if depth > 0 { return Err(e); }
-            if e == EBUSY { err(&format!("modprobe: ERROR: could not remove '{}': {}\nmodprobe: ERROR: could not remove module {}: Device or resource busy\n", name, strerror(e), name)); }
+            if e == EAGAIN { err(&format!("modprobe: FATAL: Module {} is in use.\n", name)); }
             else { err(&format!("modprobe: ERROR: could not remove '{}': {}\n", name, strerror(e))); }
             return Err(e);
         }
@@ -432,7 +434,7 @@ fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
 }
 
 /// Remove those of `deps` that no loaded module other than `gone` has as a soft dependency. `/proc/modules` counts registrations,
-/// not users, so whether one is in use is for the kernel to say (EBUSY).
+/// not users, so whether one is in use is for the kernel to say (EAGAIN).
 fn remove_unused(o: &Opts, deps: &[String], gone: &str, depth: usize) {
     for d in deps {
         let mods = loaded();
@@ -599,11 +601,11 @@ fn rmmod(args: &[String]) -> i32 {
         loop {
             match delete(&n, flags) {
                 Ok(()) => break,
-                Err(EBUSY) if wait => sleep_ms(100),
+                Err(EAGAIN) if wait => sleep_ms(100),
                 Err(e) => {
                     let m = match e {
                         ENOENT => format!("rmmod: ERROR: Module {} is not currently loaded\n", n),
-                        EBUSY => format!("rmmod: ERROR: Module {} is in use\n", n),
+                        EAGAIN => format!("rmmod: ERROR: Module {} is in use\n", n),
                         _ => format!("rmmod: ERROR: could not remove module {}: {}\n", n, strerror(e)),
                     };
                     err(&m);

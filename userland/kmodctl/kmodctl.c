@@ -2,7 +2,7 @@
 //   kmodctl list              pretty /proc/modules
 //   kmodctl load <path>       finit_module(fd, "", 0)
 //   kmodctl load <name>       same, for /lib/modules/<this kernel's build-id>/<name>.kmod (disk root, else the /run/modules copy init stages)
-//   kmodctl unload <name>     delete_module(name, 0) (the kernel refuses: EBUSY)
+//   kmodctl unload <name>     delete_module(name, 0) (EAGAIN: in use, EBUSY: not unloadable)
 //   kmodctl info <path>       dump the 128-byte module header
 // Errors print strerror and the errno number; exit status 1.
 #define _GNU_SOURCE

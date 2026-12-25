@@ -198,7 +198,7 @@ pub extern "C" fn kapi_atomic_free(p: *mut u8) -> bool {
 
 // ── console / scanout hold ───────────────────────────────────────────────────
 
-/// The module's GPU bring-up thread starts (`on`) or has finished: while it runs `rmmod` answers EBUSY, as Linux
+/// The module's GPU bring-up thread starts (`on`) or has finished: while it runs `rmmod` answers EAGAIN, as Linux
 /// refuses to unload a module that is still in use. 0, -19 no live module.
 #[no_mangle]
 pub extern "C" fn kapi_nv_bringup(owner: KmodId, on: bool) -> i32 {

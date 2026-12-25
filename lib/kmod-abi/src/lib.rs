@@ -103,7 +103,7 @@ impl RegKind {
     pub const FBHOLD: RegKind = RegKind(21);
     /// Late-start (handle 1) and GPU kexec-unload (handle 2) hooks in `drivers::gpu_hooks`.
     pub const GPUHOOK: RegKind = RegKind(22);
-    /// A GPU bring-up thread is running (`kapi_nv_bringup`, handle 1): `rmmod` is refused with EBUSY meanwhile.
+    /// A GPU bring-up thread is running (`kapi_nv_bringup`, handle 1): `rmmod` is refused with EAGAIN meanwhile.
     pub const BRINGUP: RegKind = RegKind(23);
     /// A file-system type (`kapi_fs_register`); the handle is the type's id. Busy while a superblock, mount or lookup of it is live.
     pub const FSTYPE: RegKind = RegKind(24);
