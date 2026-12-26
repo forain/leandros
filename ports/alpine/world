@@ -89,7 +89,15 @@ xdg-desktop-portal-leandros
 # cosmic-files. eudev-libs is not here: libudev.so.1 is the LeandrOS shim, the real one goes to /usr/lib/eudev (private.list).
 eudev
 udisks2
-gvfs
+# gvfs-leandros (forain/leandros-apk): Alpine's gvfs without GNOME online accounts and OneDrive; provides/replaces gvfs.
+gvfs-leandros
+# The Secret Service (org.freedesktop.secrets) and the portal's Secret backend, where programs keep passwords. Alpine's gvfs
+# depends on it and gvfs-leandros does not, so it is named here. No pam_gnome_keyring line: a login does not unlock it.
+gnome-keyring
+
+# Linux-PAM (forain/leandros-apk): Alpine's with unix_chkpwd set-user-ID root, which an `apk upgrade` of Alpine's takes away.
+# Provides/replaces linux-pam.
+linux-pam-leandros
 
 # Fingerprint readers: fprintd and its PAM module are Alpine's, the library is our build with the driver of the laptop's reader
 # (138a:00ab). Off until root runs `fprint-login enable`; `apk add libfprint-validity-setup` brings the script that fetches the
