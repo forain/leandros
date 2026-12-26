@@ -25297,9 +25297,17 @@ pub mod op {
         };
         match installed {
             Ok(fd) => {
-                // The name the file was opened by, for the events of later calls on the descriptor.
-                if inotify::files_watched() {
-                    if let Some((o, w)) = inotify_fd_ofd(pid, fd, None) { inotify_note(o, path, w, false); }
+                if inotify::armed() {
+                    // Since the test above another thread may have added a watch and then given the file this name.
+                    let isdir = if inotify::may_watch(path) {
+                        let kind = inotify_kind(path);
+                        inotify::inode(path, inotify::IN_OPEN | inotify_dflag(kind));
+                        kind == Some(true)
+                    } else { false };
+                    // The name the file was opened by, for the events of later calls on the descriptor.
+                    if inotify::files_watched() {
+                        if let Some((o, w)) = inotify_fd_ofd(pid, fd, None) { inotify_note(o, path, w, isdir); }
+                    }
                 }
                 OpenRes::Done(fd as isize)
             }

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/inotify.h>
@@ -879,6 +880,42 @@ static void t_open_unwatched(void)
            && n2 == 1 && g[0].wd == wd && g[0].mask == IN_OPEN);
     close(fd); unlink(b);
     close(ifd);
+}
+
+/* Opens rr/f as soon as there is one. */
+static void *open_when_there(void *p)
+{
+    int fd;
+    while ((fd = open(p, O_RDONLY)) < 0 && errno == ENOENT) sched_yield();
+    if (fd >= 0) close(fd);
+    return fd >= 0 ? p : NULL;
+}
+/* A file moves into a directory that is watched since a moment, while another thread tries to open it there: the open that finds it is
+ * reported, however the two fall together. */
+static void t_open_rename_race(void)
+{
+    mkd("rs"); mkd("rr"); touch("rs/f");
+    char p[128]; path(p, "rr/f");
+    int ifd = inotify_init1(IN_NONBLOCK), rounds = 0, good = 0;
+    for (int i = 0; i < 200; i++) {
+        pthread_t t;
+        void *opened = NULL;
+        if (pthread_create(&t, NULL, open_when_there, p)) break;
+        if (i % 2) sched_yield();
+        int wd = watch(ifd, "rr", IN_OPEN);
+        ren("rs/f", "rr/f");
+        pthread_join(t, &opened);
+        struct got g[4]; int n = drain(ifd, g, 4);
+        rounds++;
+        good += opened && wd > 0 && n == 1 && g[0].wd == wd && g[0].mask == IN_OPEN && !strcmp(g[0].name, "f");
+        inotify_rm_watch(ifd, wd);
+        drain(ifd, g, 4);
+        ren("rr/f", "rs/f");
+    }
+    if (rounds != good) printf("t_open_rename_race: %d of %d opens reported\n", good, rounds);
+    report("t_open_rename_race", rounds == 200 && good == rounds);
+    close(ifd);
+    rm("rs/f");
 }
 
 static void t_attrib_chmod(void)
@@ -2282,7 +2319,7 @@ static void l2_l3_cases(void)
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
     t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
-    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched();
+    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched(); t_open_rename_race();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
