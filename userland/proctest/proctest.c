@@ -4858,6 +4858,10 @@ static void ns_rights(void) {
             if (syscall(SYS_getdents64, d, l, sizeof l) >= 0 || errno != EBADF) _exit(9);
             if (openat(d, ".", O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(10);
             if (access(p, R_OK) == 0 || errno != EACCES || access(p, X_OK)) _exit(11);
+            /* the mode is asked for this user, not for anybody; its own fd is open to a process that another user owns */
+            snprintf(l, sizeof l, "/proc/%d/comm", (int)c);
+            if (access(l, R_OK) || access(l, W_OK) == 0 || errno != EACCES) _exit(12);
+            if (access("/proc/self/fd", R_OK | X_OK)) _exit(13);
             _exit(0);
         }
         waitpid(w, &s, 0);

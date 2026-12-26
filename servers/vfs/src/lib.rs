@@ -13477,6 +13477,26 @@ fn proc_folder_mode(path: &[u8]) -> u32 {
     if path.ends_with(b"/fd") { 0o500 } else if path.ends_with(b"/ns") { 0o511 } else { 0o555 }
 }
 
+/// `st_mode` of what [`proc_stat_kind`] found at `path`.
+fn proc_kind_mode(path: &[u8], dir: bool, name: &[u8]) -> u32 {
+    if dir { return 0o040000 | proc_folder_mode(path); }
+    let rw = [&b"comm"[..], b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"].contains(&name);
+    if rw { 0o100644 } else { 0o100444 }
+}
+
+/// access(2) of a per-process procfs path by the owner and mode that stat shows. `None`: not one, or it names nothing.
+fn proc_access(pid: u32, path: &[u8], amode: u32, eaccess: bool) -> Option<Message> {
+    let (dir, owner, name) = proc_stat_kind(path)??;
+    if amode & 7 == 0 { return Some(ok_reply()); }
+    // A process always gets into its own fd, whoever owns it (Linux proc_fd_permission).
+    if dir && strip_trailing_slash(path).ends_with(b"/fd") && sched::tgid_of(owner) == sched::tgid_of(pid) { return Some(ok_reply()); }
+    let (uid, gid) = sched::cred::proc_dump_owner(owner);
+    let meta = xattr::FileMeta { mode: proc_kind_mode(path, dir, name) as u16, uid, gid };
+    let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+    let ok = xattr::access_check(&meta, &cred, None, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
+    Some(if ok { ok_reply() } else { err_reply(-13) })
+}
+
 /// stat of a per-process procfs path: `None` not one; `Some(None)` it names
 /// nothing (ENOENT); else `(is_dir, owner pid, file name)`.
 fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
@@ -23119,6 +23139,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
                                      amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
         return if ok { ok_reply() } else { err_reply(-13) };
     }
+    if let Some(m) = proc_access(pid, raw, amode, eaccess) { return m; }
     // procfs is synthesized here, not stored on the root mount: proxying
     // would ask the root filesystem, which answers ENOENT, so `[ -r
     // /proc/meminfo ]` failed while `cat` worked. The kernel's stat-based
@@ -24212,8 +24233,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             let mut st = [0u8; STAT_SIZE];
             if let Some(port) = find_mount_port(path) { let _ = stat_mount_call(port, path_ptr, st.as_mut_ptr() as usize, follow, &mut DevSrc::Path); }
         }
-        let mode = if dir { 0o040000 | proc_folder_mode(path) } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
-        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
+        write_stat_full(stat_ptr, proc_kind_mode(path, dir, name), if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
