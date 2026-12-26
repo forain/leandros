@@ -1379,6 +1379,7 @@ SUITES = {
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
+    "uevtest": ["host:uevtesttest.py"],  # netlink uevents: user senders, MSG_CTRUNC, ENOBUFS; also in regress
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
     "blkpgreg": ["host:blkpgregtest.py"],
