@@ -1,0 +1,13 @@
+# Host tests of the adaptive spin of IoMutex (sched/src/iospin.rs). Own workspace:
+#
+#   cd sched/iospin-tests && cargo test
+[package]
+name = "iospin-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

@@ -87,6 +87,7 @@ pub mod clock;
 pub mod ntp;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
+mod iospin;
 pub mod percpu;
 pub mod uidcount;
 pub mod share;

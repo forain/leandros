@@ -227,12 +227,12 @@ pub(crate) fn clear_on_exec(t: &mut crate::task::Task) {
 
 /// After the registration was cleared, forget the per-CPU copy too so the
 /// return path stops looking at the old address. Call with RUN_QUEUE held
-/// (see `sys_rseq`).
+/// (see `sys_rseq`). `RESUME` stays: the notify bit may also stand for the
+/// CPU limit of the task's cgroup, and without an area it costs one look.
 pub(crate) fn forget_current() {
     let c = cpu();
     CUR_ADDR[c].store(0, Ordering::Relaxed);
     CUR_SIG[c].store(0, Ordering::Relaxed);
-    RESUME[c].fetch_and(!RESUME_NOTIFY, Ordering::Relaxed);
 }
 
 /// Program counter of the user context in `frame_ptr`.
@@ -354,11 +354,15 @@ pub fn sys_rseq(addr: usize, len: usize, flags: usize, sig: usize) -> isize {
     // Task and per-CPU copy change in one RUN_QUEUE hold: nothing can yield
     // under the spinlock, so the CPU read here is the one the stores land on
     // (a stale index would point another task's return path at this area).
-    // RESUME makes this very syscall's return publish the current CPU.
+    // RESUME makes this very syscall's return publish the current CPU. The bit
+    // is added: a switch that is due (`RESUME_RESCHED`) stays due.
     let mut rq = crate::RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid_mut(pid) { t.rseq = reg; crate::slot::publish(t); }
-    on_dispatch(cpu(), &reg, false);
-    cid_acquire(cpu(), crate::current_tgid());
+    let c = cpu();
+    CUR_ADDR[c].store(reg.addr, Ordering::Relaxed);
+    CUR_SIG[c].store(reg.sig, Ordering::Relaxed);
+    RESUME[c].fetch_or(RESUME_NOTIFY, Ordering::Relaxed);
+    cid_acquire(c, crate::current_tgid());
     drop(rq);
     0
 }
