@@ -119,6 +119,16 @@ unsafe fn t_priority_order() {
     check(b"open after unlink is ENOENT", mq_open(b"/mqt_prio", O_RDWR, None), ENOENT);
 }
 
+/// A receive that gives up `wait` ns from now: its result and how long it took.
+#[inline(never)]
+unsafe fn timed_recv(fd: i64, wait: i64) -> (i64, i64) {
+    let mut buf = [0u8; 16]; let mut pr = 0u32;
+    let t0 = now_ns();
+    let ts = [(t0 + wait) / 1_000_000_000, (t0 + wait) % 1_000_000_000];
+    let r = recv(fd, &mut buf, &mut pr, ts.as_ptr() as i64);
+    (r, now_ns() - t0)
+}
+
 unsafe fn t_nonblock_and_timeout() {
     mq_unlink(b"/mqt_nb");
     let fd = mq_open(b"/mqt_nb", O_CREAT | O_RDWR | O_NONBLOCK, Some((2, 16)));
@@ -130,10 +140,10 @@ unsafe fn t_nonblock_and_timeout() {
     let a = [0i64; 8];
     sc(nr::MQ_GETSETATTR, [fd, a.as_ptr() as i64, 0, 0, 0, 0]);
     check(b"drain 1", recv(fd, &mut buf, &mut pr, 0), 1); check(b"drain 2", recv(fd, &mut buf, &mut pr, 0), 1);
-    let t0 = now_ns();
-    let ts = [(t0 + 150_000_000) / 1_000_000_000, (t0 + 150_000_000) % 1_000_000_000];
-    check(b"timed receive on empty is ETIMEDOUT", recv(fd, &mut buf, &mut pr, ts.as_ptr() as i64), ETIMEDOUT);
-    let dt = now_ns() - t0;
+    // The first call brings the code into memory, so that the second one measures the wait and not a read of this program.
+    check(b"timed receive with its time over is ETIMEDOUT", timed_recv(fd, -1_000_000).0, ETIMEDOUT);
+    let (r, dt) = timed_recv(fd, 150_000_000);
+    check(b"timed receive on empty is ETIMEDOUT", r, ETIMEDOUT);
     truth(b"timed receive waited ~150ms", dt >= 140_000_000 && dt < 2_000_000_000);
     send(fd, b"a", 0, 0); send(fd, b"b", 0, 0);
     let t1 = now_ns();
