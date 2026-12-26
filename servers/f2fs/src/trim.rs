@@ -161,7 +161,7 @@ pub fn set_discard(port: u32, on: bool) -> bool {
         on = false;
     }
     if on && !STARTED.swap(true, atomic::Ordering::AcqRel)
-        && sched::spawn(worker, 0).map(|p| sched::set_comm(p, b"f2fs-discard")).is_none() {
+        && !kenv::start_thread(worker, b"f2fs-discard") {
         STARTED.store(false, atomic::Ordering::Release);
         on = false;
     }
@@ -183,7 +183,8 @@ pub fn set_discard(port: u32, on: bool) -> bool {
     on
 }
 
-fn worker() -> ! {
+kenv::thread_fn! {
+fn worker() {
     loop {
         let ports = *ONLINE.lock();
         let any = ports.iter().any(|&p| p != 0);
@@ -195,6 +196,7 @@ fn worker() -> ! {
             for p in ONLINE.lock().iter_mut().filter(|p| **p == port) { *p = 0; }
         }
     }
+}
 }
 
 /// One batch of the queue of `port`. False: the option is not on (any more).

@@ -34,8 +34,24 @@ if [ ! -f "$full" ]; then
   "$T/xfsattr" fill "$base" "$full" 6 > "$W/fill.txt" 2>&1 || xfs_die "fill failed: $(tail -2 "$W/fill.txt")"
   xfs_repair_n "$full" > "$W/fill-repair.txt" 2>&1 || xfs_die "repair -n not clean on the filled base (see $W/fill-repair.txt)"
 fi
+export XFS_KEEP_CUTS="$W/cuts"; rm -rf "$XFS_KEEP_CUTS"; mkdir -p "$XFS_KEEP_CUTS"
+linux_cut() {
+  local m r=0
+  xfs_guard_image "$1"
+  m="$(mktemp -d "$W/mnt.XXXXXX")"
+  sudo mount -o loop,nouuid "$1" "$m" || { rmdir "$m"; return 1; }
+  xfs_umount "$m" || r=1
+  rmdir "$m"
+  [ $r = 0 ] && xfs_repair_n "$1" > "$1.repair.txt" 2>&1
+}
 ( cd "$XFS_HERE/../.." && XFS_ATTR_IMG="$base" cargo test -p xfs-log --release --target "$host" --test attr -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-attr.txt"
 grep -q 'test result: ok' "$W/cargo-attr.txt" || xfs_die "cargo test --test attr failed"
+# a file whose big attribute fork was partly freed at the crash: Linux frees the rest and finds the volume clean
+for img in "$XFS_KEEP_CUTS"/*.img; do
+  [ -f "$img" ] || continue
+  linux_cut "$img" || xfs_die "Linux does not recover $img"
+  rm -f "$img"
+done
 export XFSWR_BREAK="${XFSWR_BREAK:-0}"
 # linux_replay IMG: mount (replays), dump every attribute into IMG.getfattr, umount; refuses anything that is not a plain file of ours
 linux_replay() {

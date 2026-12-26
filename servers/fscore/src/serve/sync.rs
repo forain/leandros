@@ -237,6 +237,16 @@ impl Serve {
         r
     }
 
+    /// Remount read-write of a mount that [`prepare_ro_with`](Self::prepare_ro_with) made read-only: the server starts to write
+    /// again (`SuperOps::reconfigure`), then changes are let in. EROFS when it cannot, and the mount stays as it is.
+    pub fn back_to_rw_with(&self, store: &dyn PageStore) -> R<()> {
+        let Some(_g) = self.sync_enter(store) else { return Err(EBUSY) };
+        if !self.is_ro() { return Ok(()); }
+        self.fs.reconfigure(&FsContext { ro_req: Some(false), ..FsContext::default() }).map_err(|e| if e == EINVAL { EROFS } else { e })?;
+        self.set_ro(false);
+        Ok(())
+    }
+
     pub fn port(&self) -> u32 { self.port.load(Relaxed) }
 
     /// `VFS_FSYNC` of kind sync(2) / syncfs(2) (the message path; fsync of one file stays in `mutate`).
@@ -277,6 +287,8 @@ impl Serve {
     pub fn finalize(&self) -> R<()> { self.finalize_with(&crate::kstore::KSTORE) }
     #[cfg(feature = "kstore")]
     pub fn prepare_ro(&self) -> R<()> { self.prepare_ro_with(&crate::kstore::KSTORE) }
+    #[cfg(feature = "kstore")]
+    pub fn back_to_rw(&self) -> R<()> { self.back_to_rw_with(&crate::kstore::KSTORE) }
 }
 
 /// Without the kernel page cache (host builds without `kstore`): nothing is ever cached, so nothing is dirty.

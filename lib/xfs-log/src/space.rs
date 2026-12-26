@@ -778,8 +778,8 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         None
     }
 
-    /// A free block that is not busy, for the AGFL: the smallest free record that has one.
-    fn take_free_block(&mut self, agno: u32) -> Result<(Vec<u8>, u32)> {
+    /// A free block that is not busy, for the AGFL or the refcount tree: the smallest free record that has one.
+    pub(crate) fn take_free_block(&mut self, agno: u32) -> Result<(Vec<u8>, u32)> {
         for attempt in 0..2 {
             let mut r = self.rec_ge(agno, Tree::Cnt, &alloc_rec(0, 1))?;
             let mut steps = 0;

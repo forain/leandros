@@ -183,7 +183,7 @@ KWbPage.pgoff 8
 KWbPage.phys 16
 KWbPage.seq 24
 KWbPage.mapped 28
-KStoreOps size 368
+KStoreOps size 448
 KStoreOps.size 0
 KStoreOps._pad 4
 KStoreOps.read_cache_enabled 8
@@ -231,6 +231,56 @@ KStoreOps.copy_raw_nofault 336
 KStoreOps.dirty_run 344
 KStoreOps.oom_hope 352
 KStoreOps.end_fill_dirty 360
+KStoreOps.wt_update 368
+KStoreOps.note_ctime 376
+KStoreOps.atime_checked 384
+KStoreOps.atime_due 392
+KStoreOps.set_orphan 400
+KStoreOps.is_orphan 408
+KStoreOps.orphans 416
+KStoreOps.frames_from 424
+KStoreOps.buffer_account 432
+KStoreOps.housekeep 440
+KBlkReq size 24
+KBlkReq.off 0
+KBlkReq.buf 8
+KBlkReq.len 16
+KBlkDiscard size 24
+KBlkDiscard.unit 0
+KBlkDiscard.first 8
+KBlkDiscard.max 16
+KShrinkOps size 32
+KShrinkOps.size 0
+KShrinkOps.levels 4
+KShrinkOps.order 8
+KShrinkOps._pad 12
+KShrinkOps.count 16
+KShrinkOps.scan 24
+KShrinkCtl size 16
+KShrinkCtl.level 0
+KShrinkCtl.pressure 4
+KShrinkCtl.want 8
+KShrinkStat size 24
+KShrinkStat.freed_pages 0
+KShrinkStat.objs 8
+KShrinkStat.kept 16
+KIoLockStat size 112
+KIoLockStat.owner 0
+KIoLockStat.waiters 4
+KIoLockStat.oldest 8
+KIoLockStat._pad 12
+KIoLockStat.held_ns 16
+KIoLockStat.oldest_ns 24
+KIoLockStat.waits 32
+KIoLockStat.wait_ns 40
+KIoLockStat.wait_max_ns 48
+KIoLockStat.hold_max_ns 56
+KIoLockStat.win_acquires 64
+KIoLockStat.win_waits 72
+KIoLockStat.win_wait_ns 80
+KIoLockStat.win_wait_max_ns 88
+KIoLockStat.win_hold_ns 96
+KIoLockStat.win_hold_max_ns 104
 KChrOps size 56
 KChrOps.size 0
 KChrOps.flags 4

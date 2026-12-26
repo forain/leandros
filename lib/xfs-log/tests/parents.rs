@@ -16,6 +16,7 @@ use common::sim::*;
 const CFG: NsCfg = NsCfg { read_only: false };
 const CR: Creds = Creds { uid: 0, gid: 0, umask: 0o022 };
 const NOW: (i64, u32) = (1_700_000_000, 5);
+const PARENT: rwgate::Allow = rwgate::Allow { parent: true, reflink: false };
 
 fn setup() -> Option<(XLog<SimDev>, String)> {
     let Ok(p) = std::env::var("XFS_PARENT_IMG") else {
@@ -196,6 +197,36 @@ fn many_links_and_random_changes() {
     repair_clean(&xl, &img, "parentlinks");
 }
 
+/// One file with 60000 names: its pointers need more than 512 blocks. Then all of the names go, and the file with them.
+#[test]
+fn a_file_with_60000_names() {
+    let Some((mut xl, img)) = setup() else { return };
+    xl.parent = true;
+    let root = xl.sb.rootino;
+    let dir = mkdir(&mut xl, &CFG, root, b"many", 0o755, &CR, None, NOW).unwrap();
+    let f = create_file(&mut xl, &CFG, dir, b"n0", 0o644, &CR, None, NOW).unwrap();
+    let free = free_blocks(&xl);
+    let n = 60_000;
+    for k in 1..n {
+        link(&mut xl, &CFG, dir, format!("n{k}").as_bytes(), f, NOW).unwrap_or_else(|e| panic!("link {k}: {e:?}"));
+    }
+    let blocks = u64::from_be_bytes(xl.inode_view(f).unwrap()[64..72].try_into().unwrap());
+    assert!(blocks > 512, "{blocks} blocks: not the case to test");
+    assert_eq!(check(&xl), n + 1);
+    xl.unmount().unwrap();
+    repair_clean(&xl, &img, "parent60000");
+    let mut xl = XLog::open(SimDev { ov: xl.dev.ov, ..SimDev::new(xl.dev.base) }, xl.sb).unwrap();
+    xl.parent = true;
+    for k in 0..n {
+        let (i, last) = unlink(&mut xl, &CFG, dir, format!("n{k}").as_bytes(), NOW).unwrap();
+        assert_eq!((i, last), (f, k + 1 == n));
+    }
+    inactivate(&mut xl, f).unwrap();
+    assert!(free_blocks(&xl) >= free, "blocks lost");
+    xl.unmount().unwrap();
+    repair_clean(&xl, &img, "parent60000gone");
+}
+
 /// Cut the writes of a run of name changes anywhere, recover, and look: no name without its pointer, none the other way round.
 /// XFS_PARENT_KEEP=DIR: a copy of some cuts before our recovery, for Linux (tests/xfs/xfsparent-test.sh --linux).
 #[test]
@@ -261,13 +292,13 @@ fn a_crash_leaves_names_and_pointers_together() {
             copy(&std::path::Path::new(&d).join(format!("cut-{cut}.img")), tmp.to_str().unwrap());
         }
         let dev = SimDev::new(File::open(&tmp).unwrap());
-        let mut xl = match recover::plan_with(&dev, &Limits::default(), true).unwrap_or_else(|r| panic!("cut {cut} at {k}: {}", r.message())) {
+        let mut xl = match recover::plan_with(&dev, &Limits::default(), PARENT).unwrap_or_else(|r| panic!("cut {cut} at {k}: {}", r.message())) {
             Some(p) => {
                 dirty += 1;
                 p.run(dev).unwrap().0
             }
             None => {
-                let sb = rwgate::rw_gate_with(&dev, true).unwrap();
+                let sb = rwgate::rw_gate_with(&dev, PARENT).unwrap();
                 let mut x = XLog::open(dev, sb).unwrap();
                 x.parent = true;
                 x
@@ -307,11 +338,11 @@ fn what_linux_left_unfinished() {
         }
         assert_eq!(recover::plan(&dev, &Limits::default()).err().unwrap().rule, "parent");
         let done = |dev: SimDev| -> XLog<SimDev> {
-            let plan = recover::plan_with(&dev, &Limits::default(), true).unwrap_or_else(|r| panic!("{p}: {}", r.message()));
+            let plan = recover::plan_with(&dev, &Limits::default(), PARENT).unwrap_or_else(|r| panic!("{p}: {}", r.message()));
             match plan {
                 Some(r) => r.run(dev).unwrap_or_else(|e| panic!("{p}: {e:?}")).0,
                 None => {
-                    let sb = rwgate::rw_gate_with(&dev, true).unwrap();
+                    let sb = rwgate::rw_gate_with(&dev, PARENT).unwrap();
                     let mut x = XLog::open(dev, sb).unwrap();
                     x.parent = true;
                     x

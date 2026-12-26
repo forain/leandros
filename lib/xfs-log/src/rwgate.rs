@@ -31,10 +31,9 @@ impl Refusal {
     }
 }
 
-/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule, bit 1 the reflink-shared rule.
+/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule.
 static GATE_BREAK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub const GATE_BREAK_NO_RMAPBT: u32 = 1;
-pub const GATE_BREAK_SHARED: u32 = 2;
 pub fn set_gate_break(v: u32) {
     GATE_BREAK.store(v, core::sync::atomic::Ordering::Relaxed);
 }
@@ -52,23 +51,33 @@ fn rd<D: BlockDev>(dev: &D, daddr: u64, len: usize) -> Result<alloc::vec::Vec<u8
     Ok(b)
 }
 
-/// Check the volume on `dev` for a read-write mount. On success the parsed superblock. Reads only.
-pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
-    gate(dev, false, false)
+/// Volumes that pass the gate only when the caller asks for it. Default: none of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Allow {
+    /// Parent pointers (the caller sets `XLog::parent`).
+    pub parent: bool,
+    /// Shared blocks: the refcount btree may have records. The caller writes files through `reflink::unshare` and calls
+    /// `reflink::free_staging` before the first change.
+    pub reflink: bool,
 }
 
-/// `rw_gate`; with `parent` it also passes a volume with parent pointers (the caller sets `XLog::parent`).
-pub fn rw_gate_with<D: BlockDev>(dev: &D, parent: bool) -> Result<Superblock, Refusal> {
-    gate(dev, false, parent)
+/// Check the volume on `dev` for a read-write mount. On success the parsed superblock. Reads only.
+pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
+    gate(dev, false, Allow::default())
+}
+
+/// `rw_gate`; it also passes what `allow` names.
+pub fn rw_gate_with<D: BlockDev>(dev: &D, allow: Allow) -> Result<Superblock, Refusal> {
+    gate(dev, false, allow)
 }
 
 /// `rw_gate` for a volume as the replay of its log leaves it (`recover.rs`): the log is dirty, and inodes may wait on the unlinked
 /// lists. Everything else holds as for a clean one.
-pub(crate) fn rw_gate_recovering<D: BlockDev>(dev: &D, parent: bool) -> Result<Superblock, Refusal> {
-    gate(dev, true, parent)
+pub(crate) fn rw_gate_recovering<D: BlockDev>(dev: &D, allow: Allow) -> Result<Superblock, Refusal> {
+    gate(dev, true, allow)
 }
 
-fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblock, Refusal> {
+fn gate<D: BlockDev>(dev: &D, recovering: bool, allow: Allow) -> Result<Superblock, Refusal> {
     let mut b = vec![0u8; 4096];
     dev.read(0, &mut b).map_err(|_| Refusal::new("superblock", "read error"))?;
     if b.get(0..4) == Some(b"XFSB") && b[101] & 0xf != 5 {
@@ -129,7 +138,7 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblo
     if f2 & VERSION2_LAZYSBCOUNTBIT == 0 {
         return Err(Refusal::new("lazycount", "the superblock keeps exact counters (no lazy counters)"));
     }
-    if (inc & INCOMPAT_PARENT != 0 && !parent) || f2 & VERSION2_PARENTBIT != 0 {
+    if (inc & INCOMPAT_PARENT != 0 && !allow.parent) || f2 & VERSION2_PARENTBIT != 0 {
         return Err(Refusal::new("parent", "parent pointers (mkfs.xfs -n parent=0 makes a volume without them)"));
     }
     if sb.versionnum & 0x4000 != 0 {
@@ -149,7 +158,7 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblo
     let last = sb.dblocks.checked_mul(8).and_then(|n| n.checked_sub(8)).ok_or_else(|| Refusal::new("superblock", "volume size"))?;
     dev.read(last, &mut b).map_err(|_| Refusal::new("superblock", format!("the device ends before the volume ({} blocks)", sb.dblocks)))?;
 
-    // every AG: headers verify, roots verify, no inode on an unlinked list, no shared blocks
+    // every AG: headers verify, roots verify, no inode on an unlinked list, no shared blocks (unless allowed)
     for ag in 0..sb.agcount {
         let base = sb.agb_daddr(ag, 0);
         let agf = Agf::parse(&sb, ag, &rd(dev, base + 1, 512)?).map_err(|e| Refusal::new("ag-metadata", format!("AG {ag} AGF: {e:?}")))?;
@@ -178,15 +187,17 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblo
                 return Err(Refusal::new("unlinked", format!("AG {ag} unlinked bucket {k} holds inode {}: boot Linux to recover it", agi.unlinked[k])));
             }
         }
-        if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
+        if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 && allow.reflink {
+            root(BtKind::Refc, agf.refcount_root, agf.refcount_level, "refcountbt")?;
+        } else if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
             // an empty refcount tree: one level, no records (a leaf root). Anything else may mean shared blocks.
             let (rb, rl) = (agf.refcount_root, agf.refcount_level);
             let empty = rl == 1 && rb != 0 && rb < sb.ag_blocks(ag) && {
                 let blk = rd(dev, sb.agb_daddr(ag, rb), 4096)?;
                 SBlock::parse(&sb, BtKind::Refc, ag, rb, &blk).map(|r| r.numrecs() == 0 && r.hdr.level == 0).unwrap_or(false)
             };
-            if !empty && GATE_BREAK.load(core::sync::atomic::Ordering::Relaxed) & GATE_BREAK_SHARED == 0 {
-                return Err(Refusal::new("reflink-shared", format!("AG {ag}: the refcount btree is not empty (shared blocks need copy-on-write)")));
+            if !empty {
+                return Err(Refusal::new("reflink-shared", format!("AG {ag}: files share blocks: only xfs.rw_reflink=1 (with xfs.rw=1 xfs.rw_data=1) mounts this read-write")));
             }
         }
     }

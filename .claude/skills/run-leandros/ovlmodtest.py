@@ -127,6 +127,10 @@ def main():
         check("mount -t overlay autoloads overlay.ko; /proc/filesystems lists overlay", "MNT_RC=0" in o and re.search(r"^overlay Live", o, re.M) is not None and "lowerdata" in o, o.strip()[-300:])
         check("copy-up, create and whiteout work through the module", re.search(r"^up\s*\nnewfile\s*\nlowerdata", o, re.M) is not None and re.search(r"^n\s*$", o, re.M) is not None, o.strip()[-300:])
         check("rmmod is EBUSY while mounted; after umount rmmod works, module gone", re.search(r"EB_RC=[1-9]", o) is not None and "UM_RC=0" in o and re.search(r"RM_RC=0\s*\n0", o) is not None, o.strip()[-260:])
+        o = run(SETUP + "; /bin/fsmodhold fsopt overlay /mnt/ovm lowerdir=/tmp/o/l upperdir=/tmp/o/u workdir=/tmp/o/w; cat /mnt/ovm/f; umount /mnt/ovm; echo UM_RC=$?; "
+                "/bin/fsmodhold fsopt overlay /mnt/ovm nosuchoption=1; kmodctl rmmod overlay; echo RM_RC=$?; echo OPT_END")
+        check("the mount API takes the module's options and refuses an unknown one", re.search(r"^FSOPT ok\s*\nlowerdata", o, re.M) is not None and "UM_RC=0" in o
+              and "FSOPT nosuchoption: Invalid argument" in o and "RM_RC=0" in o, o.strip()[-300:])
         o = run("kmodctl load overlay; echo PCR0=$(grep -ao 'ovl_map_redirect [0-9]*' /proc/pcache | cut -d' ' -f2) PCF0=$(grep -ao 'ovl_map_fallback [0-9]*' /proc/pcache | cut -d' ' -f2); "
                 "/bin/ovltest > /tmp/ot.out 2>&1; echo OT_RC=$?; echo PCR1=$(grep -ao 'ovl_map_redirect [0-9]*' /proc/pcache | cut -d' ' -f2) PCF1=$(grep -ao 'ovl_map_fallback [0-9]*' /proc/pcache | cut -d' ' -f2); echo PASSES=$(grep -c '^PASS' /tmp/ot.out); grep '^FAIL' /tmp/ot.out; tail -n 3 /tmp/ot.out; echo OT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)

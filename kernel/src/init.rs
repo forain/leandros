@@ -439,6 +439,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     vfs_server::sysctl::PANIC.call_once(|| (crate::power::panic_timeout, crate::power::set_panic_timeout));
     fscore::textbusy::MOVED.call_once(|| sched::exe_moved);
     vfs_server::mnt::MAPPED.call_once(|| crate::syscall::mapped_in_ns);
+    vfs_server::mnt::END_APART.call_once(|| crate::syscall::end_volumes_apart);
 
     // ── USB ───────────────────────────────────────────────────────────────────
     usb::xhci::isoch::set_cmdline(crate::boot_cmdline().unwrap_or(""));

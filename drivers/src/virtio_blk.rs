@@ -897,9 +897,15 @@ impl VirtioDisk {
         if el > *warn_at {
             while *warn_at <= el && *warn_at != u64::MAX { *warn_at = warn_at.saturating_mul(2); }
             *slow = true;
+            // Tells whether the device still owes the request, and from one line to the next whether it answers others.
+            let ring = self.ring.try_lock().map(|q| unsafe {
+                (core::ptr::addr_of!((*q.avail).idx).mmio_read(), core::ptr::addr_of!((*q.used).idx).read_volatile(), q.last_used_idx)
+            });
+            let ring = ring.map_or(alloc::string::String::from("ring busy"),
+                |(asked, answered, seen)| alloc::format!("ring: asked {asked}, answered {answered}, seen {seen}"));
             crate::kenv::pci::serial_debug(&alloc::format!(
-                "[VIRTIO-BLK] slow request: type {} sector {} unanswered for {} ms (device_status {:#04x}); still waiting\n",
-                type_, sector, el / 1_000_000, st));
+                "[VIRTIO-BLK] slow request: type {} sector {} unanswered for {} ms (device_status {:#04x}); still waiting; disk of {} sectors, {}, {} interrupts\n",
+                type_, sector, el / 1_000_000, st, self.capacity_sectors, ring, BLK_IRQS.load(Ordering::Relaxed)));
         }
         Ok(el)
     }

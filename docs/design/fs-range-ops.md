@@ -44,15 +44,18 @@ f2fs (`servers/f2fs`, `handle_fallocate`):
 `sys_copy_file_range` (kernel/src/syscall.rs): `cfr_validate` (flags != 0 EINVAL; EBADF for no read
 access or an O_APPEND/read-only destination; EINVAL for non-regular files, negative offsets and an
 overlapping range inside one file; EOVERFLOW/EFBIG on offset arithmetic; EPERM on an immutable
-destination: the kernel passes iflags 0 because the volume enforces chattr itself, see below), then `cfr_plan` chooses remap / fs copy / generic. No filesystem implements
-`RemapOps` yet, so every copy is the generic positional read/write copy (`pread_at`/`pwrite_at`
-through the page cache, 64 KiB at a time). Cross-mount copies are allowed (Linux >= 5.19). NULL offset
+destination: the kernel passes iflags 0 because the volume enforces chattr itself, see below), then `cfr_plan` chooses remap / fs copy / generic. Before that
+`vfs::copy_range_fs` sends the copy to a FUSE daemon, or to a volume with `Fs::remap` (XFS with `xfs.rw_reflink=1`), which
+shares the whole blocks when both offsets are on one. Every other copy is the generic positional read/write copy
+(`pread_at`/`pwrite_at` through the page cache, 64 KiB at a time). Cross-mount copies are allowed (Linux >= 5.19). NULL offset
 pointers use and advance the description's offsets; non-NULL ones are read and advanced and the
 positions stay. Holes are copied as zeros (like Linux's splice fallback).
 
 ## FICLONE / FICLONERANGE / FIDEDUPERANGE
 `fs_range_ioctl` (servers/vfs): `clone_dispatch` gives EXDEV across superblocks, EOPNOTSUPP on the
-same one (no `remap_range` implementor), EBADF for a bad/read-only fd, EINVAL for non-regular files.
+same one, EBADF for a bad/read-only fd, EINVAL for non-regular files. FICLONE and FICLONERANGE between two files of a volume
+with `Fs::remap` go to `clone_range`: `VFS_COPY_RANGE` with word 6 set, which shares all of the range or fails (`remap_check`
+runs before the set-ID bits go; past RLIMIT_FSIZE it is EFBIG, never a shorter clone). FIDEDUPERANGE is EOPNOTSUPP everywhere.
 
 ## FIEMAP and SEEK_DATA/SEEK_HOLE
 f2fs: `fiemap` coalesces blocks with consecutive addresses (LAST flag on the extent reaching EOF),
@@ -82,4 +85,4 @@ Tests also: vfstest `falloc_reserve_f2fs`; f2fsorphantest phase 5 (`f2fstest fal
 `f2fscrash` also reserves half of the punched ranges again (`NEW_ADDR` slots at any crash point) and keeps one of its
 rewritten files behind a hole below an indirect node; with `--linux` the crashed images go through `fsck.f2fs`.
 Not done: unaligned punches in `f2fscrash`, tests for inline-data inodes (only Linux-formatted images contain them),
-remap_range implementors, tmpfs chattr flags, a per-write (not per-open) immutable check.
+FIDEDUPERANGE, clones on f2fs and through overlay, tmpfs chattr flags, a per-write (not per-open) immutable check.

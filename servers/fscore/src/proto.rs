@@ -180,7 +180,8 @@ pub fn open_file_io(tag: u64) -> bool {
 /// Filesystems that honour O_DIRECT (f2fs, xfs) update the per-open-file state; others never get it.
 pub const VFS_SETDIRECT:       u64 = 0x7C;
 /// `VFS_COPY_RANGE(file_in, off_in, file_out, off_out, len)` -> bytes copied or -errno (EOPNOTSUPP: use the read/write loop).
-/// Sent only to filesystems that copy on their own (FUSE).
+/// Sent only to filesystems that copy on their own (FUSE) or share blocks (`Fs::remap`). Data word 5 is the pid; word 6 is 1 for
+/// FICLONE and FICLONERANGE: all of the range as shared blocks or an error, and `len` 0 means up to the end of the source.
 pub const VFS_COPY_RANGE:      u64 = 0x7D;
 
 /// `VFS_TRUNCATE(path_ptr, len, limit)`: truncate(2) without opening the file, for a mount whose files come from a server (the

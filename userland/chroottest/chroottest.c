@@ -49,6 +49,8 @@
  *   chroot_dev_inside    mount -t devtmpfs /dev from inside the chroot;
  *                        /dev/null works; /proc/mounts lists both
  *   chroot_bind          mount --bind of a host directory into the chroot
+ *   chroot_names         trailing slashes and `..` after a name, also below
+ *                        a directory descriptor
  *   chroot_umount        umount of the chroot's /proc: /proc/self is gone
  *   chroot_unix_socket   AF_UNIX bind in the chroot (absolute, and relative
  *                        to the cwd) lands in the jail, under its bind-mounted
@@ -840,9 +842,40 @@ static int in_jail(void) {
     return bad;
 }
 
+/* Names with a trailing slash or a `..` after a name are walked one by one: the root must not get into the result twice. */
+static int in_jail_names(void) {
+    int bad = 0;
+    struct stat a, b;
+    CHK(stat("/sub/file", &a) == 0, "stat /sub/file errno %d", errno);
+    const char *same[] = { "/sub/../sub/file", "/bin/../sub/./file", "/../sub/../sub/file" };
+    for (int i = 0; i < 3; i++) CHK(stat(same[i], &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev, "stat %s errno %d", same[i], errno);
+    CHK(stat("/sub/", &b) == 0 && S_ISDIR(b.st_mode), "stat /sub/ errno %d", errno);
+    CHK(stat("/sub/file/", &b) < 0 && errno == ENOTDIR, "stat /sub/file/ errno %d", errno);
+    CHK(stat("/none/../sub", &b) < 0 && errno == ENOENT, "stat /none/../sub errno %d", errno);
+    CHK(mkdir("/made/", 0755) == 0 && stat("/made", &b) == 0 && S_ISDIR(b.st_mode), "mkdir /made/ errno %d", errno);
+    CHK(rmdir("/made/") == 0, "rmdir /made/ errno %d", errno);
+    int root = open("/", O_RDONLY | O_DIRECTORY), sub = open("/sub", O_RDONLY | O_DIRECTORY);
+    CHK(fstatat(root, "sub/", &b, 0) == 0 && S_ISDIR(b.st_mode), "fstatat(/, sub/) errno %d", errno);
+    CHK(fstatat(root, "bin/../sub/file", &b, 0) == 0 && a.st_ino == b.st_ino, "fstatat(/, bin/../sub/file) errno %d", errno);
+    CHK(fstatat(sub, "../sub/file", &b, 0) == 0 && a.st_ino == b.st_ino, "fstatat(/sub, ../sub/file) errno %d", errno);
+    /* `..` takes the right to search the directory it is looked for in, by its place below the root. */
+    CHK(chmod("/sub", 0700) == 0, "chmod /sub errno %d", errno);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (syscall(SYS_setresuid, 1000, 1000, 1000)) _exit(2);
+        _exit(fstatat(sub, "../bin", &b, 0) < 0 && errno == EACCES ? 0 : 1);
+    }
+    int st = -1;
+    CHK(pid > 0 && waitpid(pid, &st, 0) == pid && st == 0, "fstatat(/sub, ../bin) without the right to search /sub: status %#x", st);
+    chmod("/sub", 0755);
+    close(sub); close(root);
+    return bad;
+}
+
 static void chroot_cases(void) {
     const char *names[] = { "chroot_proc", "chroot_dev_inside", "chroot_bind", "chroot_umount" };
-    if (geteuid() != 0) { for (int i = 0; i < 4; i++) skip(names[i], "not root"); return; }
+    if (geteuid() != 0) { skip("chroot_names", "not root"); for (int i = 0; i < 4; i++) skip(names[i], "not root"); return; }
     char j[700], p[800], host[700];
     snprintf(j, sizeof j, "%s/jail", work);
     snprintf(host, sizeof host, "%s/hostdir", work);
@@ -874,6 +907,11 @@ static void chroot_cases(void) {
     }
     int st;
     waitpid(pid, &st, 0);
+    pid = fork();
+    if (pid == 0) _exit(chroot(j) < 0 || chdir("/") < 0 ? 100 : in_jail_names());
+    int names_st = -1;
+    if (pid > 0) waitpid(pid, &names_st, 0);
+    if (names_st == 0) pass("chroot_names"); else fail("chroot_names", "status %#x (checks above)", names_st);
     /* Whatever happened inside, leave no alias mounts behind. */
     umount(mnt);
     umount(p);

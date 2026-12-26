@@ -62,6 +62,8 @@ pub struct Fork {
     pub shape: Vec<Vec<Nd>>,
     /// The attribute fork of the inode, not its data fork.
     pub attr: bool,
+    /// The file may have blocks that another mapping uses too (the inode says so).
+    pub reflink: bool,
     /// Memory set aside for `store` (see `Room`).
     pub room: Room,
 }
@@ -521,7 +523,8 @@ fn parse_fork<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8], attr: bool) -> Resul
         };
         (ip[if attr { 83 } else { 5 }], n as usize, try_bytes(ip.get(at..at + sz).ok_or(LogError::Corrupt("bmap: fork offset"))?)?)
     };
-    let mut f = Fork { attr, ..Default::default() };
+    let reflink = !attr && be64(ip, 120) & xfs_core::inode::DIFLAG2_REFLINK != 0;
+    let mut f = Fork { attr, reflink, ..Default::default() };
     if fmt == 3 && fk.len() < 20 {
         return Err(LogError::Corrupt("bmap: no room for a btree root"));
     }

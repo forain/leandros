@@ -38,12 +38,13 @@ config MODULES
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
 config F2FS_FS
-	bool "F2FS file system (the root file system of every image)"
+	tristate "F2FS file system (the root file system of every image)"
 	default y
 	help
 	  The read-write F2FS server (servers/f2fs). Every image this repository builds has an F2FS root, so
 	  say Y unless the root is an initrd or another file system: without it mount -t f2fs is ENODEV, and
-	  firmware files, which are read from the F2FS root, are not found.
+	  firmware files, which are read from the F2FS root, are not found. =m builds f2fs.ko (needs MODULES=y): mount -t f2fs
+	  autoloads it, and rmmod is refused while a volume is mounted. /sys/fs/f2fs and /proc/f2fsstat are there with =y only.
 
 config XFS_FS
 	tristate "XFS filesystem server, read-only by default (xfs-server)"

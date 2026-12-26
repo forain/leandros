@@ -213,6 +213,9 @@ dependencies = [
  "fscore",
  "fscrc",
  "ipc",
+ "kmod-fs",
+ "kmod-kapi",
+ "kmod-rt",
  "mm",
  "overlay-server",
  "sched",
@@ -487,6 +490,16 @@ dependencies = [
  "fscore",
  "kmod-fs",
  "kmod-kapi",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-f2fs"
+version = "0.1.0"
+dependencies = [
+ "f2fs-server",
+ "kmod-fs",
  "kmod-rt",
  "spin",
 ]

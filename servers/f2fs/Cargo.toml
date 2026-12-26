@@ -10,6 +10,8 @@ crate-type = ["rlib"]
 default = ["kernel"]
 # Built into the kernel: src/kenv.rs hands out the kernel crates themselves.
 kernel = ["dep:ipc", "dep:sched", "dep:mm", "dep:drivers", "dep:vfs-server", "fscore/kernel", "fscore/kstore", "fscrc/kernel"]
+# Loadable module (modules/f2fs): the same names over the kapi_* groups, src/kenv_mod.rs.
+module = ["dep:kmod-fs", "dep:kmod-rt", "dep:kmod-kapi"]
 rpi5 = ["drivers?/rpi5"]
 raspi4b = ["drivers?/raspi4b"]
 
@@ -20,6 +22,10 @@ sched   = { path = "../../sched", optional = true }
 mm      = { path = "../../mm", optional = true }
 drivers = { path = "../../drivers", optional = true }
 vfs-server = { path = "../vfs", optional = true }
+# module crates: named by src/kenv_mod.rs only
+kmod-fs   = { path = "../../lib/kmod-fs", optional = true }
+kmod-rt   = { path = "../../lib/kmod-rt", optional = true }
+kmod-kapi = { path = "../../lib/kmod-kapi", optional = true }
 spin    = "0.9"
 fscore = { path = "../fscore", default-features = false }
 xattr   = { path = "../xattr" }

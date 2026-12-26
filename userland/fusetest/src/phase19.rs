@@ -21,7 +21,7 @@ unsafe fn set(i: usize, v: u32) { core::ptr::write_volatile(SH.add(i), v) }
 
 /// A root with "src" (node 2) and "slow" (node 3), both `LEN` long. A READ of "slow" is answered, with an error, by the first
 /// request that comes after `GO` was set.
-unsafe fn daemon19(fd: i32) -> ! {
+pub unsafe fn daemon19(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 16 + LEN] = [0; 16 + LEN];
     let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p64(b, 8, if n == 1 { 0 } else { LEN as u64 }); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };

@@ -70,6 +70,7 @@ pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 
 pub use crate::file::DIFLAG_PREALLOC;
 pub const DIFLAG_APPEND: u16 = 1 << 4;
+pub const DIFLAG_REALTIME: u16 = 1;
 
 pub const FALLOC_KEEP_SIZE: u32 = 0x01;
 pub const FALLOC_PUNCH_HOLE: u32 = 0x02;
@@ -1065,14 +1066,8 @@ impl DataIo {
         self.extend_to(xl, dst, doff)?;
         let mut done = 0;
         while done < n {
-            // never more than the source's piece: a refusal then costs no data of `dst` past it
-            let take = (n - done).min(STEP_BLOCKS);
-            self.unmap_blocks(xl, dst, dfb + done, take)?;
+            let take = crate::reflink::clone_piece(xl, src, sfb + done, dst, dfb + done, (n - done).min(STEP_BLOCKS))?;
             self.drop_pages(dst, dfb + done, dfb + done + take);
-            let mut k = 0;
-            while k < take {
-                k += crate::reflink::clone_step(xl, src, sfb + done + k, dst, dfb + done + k, take - k)?;
-            }
             done += take;
         }
         self.convert_size(xl, dst, &[], dend, true)?;

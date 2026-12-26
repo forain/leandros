@@ -400,10 +400,16 @@ pub type FsUnregisterFn = unsafe extern "C" fn(i64) -> i32;
 pub type FsAbiFn = unsafe extern "C" fn() -> u32;
 pub type BlkRawReadFn = unsafe extern "C" fn(u64, u64, *mut u8, usize) -> i32;
 pub type BlkInfoFn = unsafe extern "C" fn(u64, *mut KBlkInfo) -> i32;
+pub type BlkPathFn = unsafe extern "C" fn(u64, *mut u8, usize) -> isize;
 pub type FreeBytesFn = unsafe extern "C" fn() -> u64;
 pub type BlkFenceOwnFn = unsafe extern "C" fn(u64) -> i64;
 pub type BlkFenceReleaseFn = unsafe extern "C" fn(i64) -> i32;
 pub type BlkWriteFn = unsafe extern "C" fn(u64, u64, *const u8, usize, i64) -> i32;
+pub type BlkWriteFlagsFn = unsafe extern "C" fn(u64, u64, *const u8, usize, u32, i64) -> i32;
+pub type BlkWriteBatchFn = unsafe extern "C" fn(u64, *const KBlkReq, usize, i64, *mut usize) -> i32;
+pub type BlkCapsFn = unsafe extern "C" fn(u64) -> u32;
+pub type BlkDiscardInfoFn = unsafe extern "C" fn(u64, *mut KBlkDiscard) -> i32;
+pub type BlkDiscardFn = unsafe extern "C" fn(u64, u64, u64, i64, Option<KBlkDiscardAsk>, usize) -> i32;
 pub type BlkFlushFn = unsafe extern "C" fn(u64) -> i32;
 pub type NofailNewFn = unsafe extern "C" fn(usize) -> usize;
 pub type NofailFreeFn = unsafe extern "C" fn(usize);
@@ -424,6 +430,27 @@ pub const KNF_CAN: u32 = 2;
 pub struct KBlkInfo { pub sector_size: u32, pub read_only: u32, pub removable: u32, pub _pad: u32, pub bytes: u64 }
 const _: () = assert!(core::mem::size_of::<KBlkInfo>() == 24);
 
+/// One write of `kapi_blk_write_batch`: whole blocks of 4096 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KBlkReq { pub off: u64, pub buf: *const u8, pub len: usize }
+
+/// `kapi_blk_write_flags`: the data is durable when it returns; every write completed before is durable before it starts.
+pub const KBW_FUA: u32 = 1;
+pub const KBW_PREFLUSH: u32 = 2;
+
+/// `kapi_blk_caps` bits: the writes of a batch overlap in time; the device takes discards.
+pub const KBC_QUEUES: u32 = 1;
+pub const KBC_DISCARD: u32 = 2;
+
+/// Discard units of a device, in bytes: the size of one, where the first whole one starts, the largest request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KBlkDiscard { pub unit: u64, pub first: u64, pub max: u64 }
+
+/// Asked with (ctx, byte offset, bytes) before every discard command, with no lock held: 0 refuses it.
+pub type KBlkDiscardAsk = unsafe extern "C" fn(usize, u64, u64) -> i32;
+
 pub mod sys_fs {
     use super::*;
     extern "C" {
@@ -437,6 +464,8 @@ pub mod sys_fs {
         /// Read `len` bytes at byte offset `off` of block device `dev` (registry index). 0 or -EIO / -ENXIO.
         pub fn kapi_blk_raw_read(dev: u64, off: u64, buf: *mut u8, len: usize) -> i32;
         pub fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32;
+        /// The `/dev/...` name of block device `dev`, at most `cap` bytes of it. Its whole length, or -ENXIO.
+        pub fn kapi_blk_path(dev: u64, out: *mut u8, cap: usize) -> isize;
         /// Free physical memory in bytes.
         pub fn kapi_free_bytes() -> u64;
 
@@ -448,6 +477,19 @@ pub mod sys_fs {
         pub fn kapi_blk_fence_release(id: i64) -> i32;
         /// Write `len` bytes at byte offset `off` (sector multiples) as the owner `id`. 0, -EROFS (stale id), -EIO, -EINVAL.
         pub fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32;
+        /// The same with `KBW_*`; -EINVAL for a bit it does not know.
+        pub fn kapi_blk_write_flags(dev: u64, off: u64, buf: *const u8, len: usize, flags: u32, id: i64) -> i32;
+        /// `n` writes that may overlap in time, in no order; two on the same blocks keep theirs. All have ended when it returns, and a
+        /// flush after it covers them. On an error `*failed` (may be null) is the index of the first write that is not done; later
+        /// ones may be. -EROFS, -EIO, -EINVAL (not whole blocks, off the device), -ENXIO.
+        pub fn kapi_blk_write_batch(dev: u64, reqs: *const KBlkReq, n: usize, id: i64, failed: *mut usize) -> i32;
+        /// `KBC_*` of the device; 0 also when there is none.
+        pub fn kapi_blk_caps(dev: u64) -> u32;
+        /// 0, or -EOPNOTSUPP: no discard.
+        pub fn kapi_blk_discard_info(dev: u64, out: *mut KBlkDiscard) -> i32;
+        /// Discard the whole units inside `len` bytes at `off` (sector multiples) as the owner `id`; none inside is 0. `ask` (may be
+        /// null) gets `ctx` back. -EROFS, -EACCES (`ask` refused), -EIO, -EINVAL, -EOPNOTSUPP, -ENXIO. May stop early after a fatal signal (0).
+        pub fn kapi_blk_discard(dev: u64, off: u64, len: u64, id: i64, ask: Option<KBlkDiscardAsk>, ctx: usize) -> i32;
         /// Commit the device's write cache: 0 or -EIO.
         pub fn kapi_blk_flush(dev: u64) -> i32;
 
@@ -546,7 +588,83 @@ pub struct KStoreOps {
     pub oom_hope: extern "C" fn() -> usize,
     /// `PageStore::end_fill_dirty`, arguments as `end_fill` -> pages dirty from the first on (check `size`, older kernels end above).
     pub end_fill_dirty: extern "C" fn(u64, u32, u64, *const usize, usize, usize) -> usize,
+    // What a file system needs that keeps its own data path (check `size` up to `housekeep`, older kernels end above).
+    /// (key, pos, len, copy, ctx): put a write that is being applied into the cached pages it overlaps and doom their fills in
+    /// flight. `copy(ctx, at, dst, n)` copies `n` bytes that start `at` bytes into the write; it must not sleep. Never fails.
+    pub wt_update: extern "C" fn(u64, u64, usize, KWtCopy, usize),
+    /// The file's ctime/mtime changed: the next read looks at atime again.
+    pub note_ctime: extern "C" fn(u64),
+    /// (key, now): atime is up to date.
+    pub atime_checked: extern "C" fn(u64, u64),
+    /// (key, now, period) -> 1: a read has to look at atime.
+    pub atime_due: extern "C" fn(u64, u64, u64) -> u32,
+    /// The last name of a file went while it was open or mapped.
+    pub set_orphan: extern "C" fn(u64),
+    pub is_orphan: extern "C" fn(u64) -> u32,
+    /// (first key, last key, out, cap) -> how many of the orphans in the range were stored. The rest is for a later sweep.
+    pub orphans: extern "C" fn(u64, u64, *mut u64, usize) -> usize,
+    /// (key, from, out, cap) -> the physical addresses of the next cached pages from page `*from` on, which moves behind them;
+    /// 0: no more. No reference is taken.
+    pub frames_from: extern "C" fn(u64, *mut u64, *mut usize, usize) -> usize,
+    /// Pages of a cache of the module that count as buffers (negative: given back).
+    pub buffer_account: extern "C" fn(isize),
+    /// Background work: evict when memory is short or the cache over its cap. Cheap when there is nothing to do.
+    pub housekeep: extern "C" fn(),
 }
+
+/// (ctx, offset in the write, destination, bytes)
+pub type KWtCopy = extern "C" fn(usize, usize, *mut u8, usize);
+
+/// A cache that gives memory back (`kapi_shrinker_register`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KShrinkOps {
+    pub size: u32,
+    /// `KSHRINK_*`: the `drop_caches` bits it serves.
+    pub levels: u32,
+    /// Place in the order: 0 dentries and inodes, 1 page cache, 2 file-system metadata, 3 block layer.
+    pub order: u32,
+    pub _pad: u32,
+    /// (ctx) -> pages that could be given back.
+    pub count: Option<extern "C" fn(usize) -> usize>,
+    /// (ctx, how, result): may sleep; drops nothing dirty or pinned.
+    pub scan: Option<extern "C" fn(usize, *const KShrinkCtl, *mut KShrinkStat)>,
+}
+pub const KSHRINK_PAGECACHE: u32 = 1;
+pub const KSHRINK_SLAB: u32 = 2;
+/// `want`: pages asked for; `pressure`: 1 for a shortage of memory, 0 for `drop_caches`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KShrinkCtl { pub level: u32, pub pressure: u32, pub want: usize }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KShrinkStat { pub freed_pages: usize, pub objs: usize, pub kept: usize }
+
+/// What `kapi_iolock_stat` tells, times in ns. The `win_*` counters start again with every call that asks for them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KIoLockStat {
+    /// Thread that holds the lock (0: free) and since how long.
+    pub owner: u32,
+    /// Threads that wait, and the oldest of them.
+    pub waiters: u32,
+    pub oldest: u32,
+    pub _pad: u32,
+    pub held_ns: u64,
+    pub oldest_ns: u64,
+    pub waits: u64,
+    pub wait_ns: u64,
+    pub wait_max_ns: u64,
+    pub hold_max_ns: u64,
+    pub win_acquires: u64,
+    pub win_waits: u64,
+    pub win_wait_ns: u64,
+    pub win_wait_max_ns: u64,
+    pub win_hold_ns: u64,
+    pub win_hold_max_ns: u64,
+}
+pub const KIOL_NOWAIT: u32 = 1;
+pub const KIOL_BOUNDED: u32 = 2;
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
 /// identity of one open file description. `open` runs once per `open_id`, `close` once when the last
@@ -634,6 +752,15 @@ pub const OVL_F_METACOPY: u64 = 2;
 pub const OVL_F_LAYER_READ: u64 = 4;
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
+pub type UserPagesPinFn = unsafe extern "C" fn(usize, u32, *mut u64, usize) -> i32;
+pub type UserPagesUnpinFn = unsafe extern "C" fn(*const u64, usize);
+pub type ShrinkerRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, *const u8, usize, *const KShrinkOps, usize) -> i64;
+pub type ShrinkerUnregisterFn = unsafe extern "C" fn(i64) -> i32;
+pub type IolockNewFn = unsafe extern "C" fn(*const u8, usize, u32) -> usize;
+pub type IolockFreeFn = unsafe extern "C" fn(usize);
+pub type IolockLockFn = unsafe extern "C" fn(usize, u32) -> i64;
+pub type IolockUnlockFn = unsafe extern "C" fn(usize, i64);
+pub type IolockStatFn = unsafe extern "C" fn(usize, u32, *mut KIoLockStat);
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
 pub type PollWakeFn = unsafe extern "C" fn();
 pub type PollPrepareFn = unsafe extern "C" fn(u64);
@@ -652,6 +779,27 @@ pub mod sys_fsk {
     extern "C" {
         /// The kernel's page cache table. Never null; valid forever.
         pub fn kapi_kstore_ops() -> *const KStoreOps;
+
+        // ── a file system with a data path of its own ──
+        /// Pin `n` consecutive pages of the calling process from the page-aligned `ptr` on for device DMA; their physical addresses go
+        /// to `out`. `write`: the device writes into them. 0, or -EFAULT with nothing pinned: go through a buffer.
+        pub fn kapi_user_pages_pin(ptr: usize, write: u32, out: *mut u64, n: usize) -> i32;
+        pub fn kapi_user_pages_unpin(pages: *const u64, n: usize);
+        /// `ops` is copied. Handle (> 0), -EINVAL, -ENODEV. Unloading the module drops it too.
+        pub fn kapi_shrinker_register(owner: kmod_abi::KmodId, name: *const u8, nlen: usize, ops: *const KShrinkOps, ctx: usize) -> i64;
+        /// When it returns, `scan` may still be running; the unload waits for that. 0 or -ENOENT.
+        pub fn kapi_shrinker_unregister(handle: i64) -> i32;
+        /// A sleeping lock held across device I/O, with the wait and hold reports of `sched::iolock`. `spin`: a waiter spins for a
+        /// moment while the owner runs. 0: no memory.
+        pub fn kapi_iolock_new(name: *const u8, nlen: usize, spin: u32) -> usize;
+        /// Nobody holds it or waits for it.
+        pub fn kapi_iolock_free(h: usize);
+        /// `how`: 0 waits; `KIOL_NOWAIT` never does; `KIOL_BOUNDED` gives up after a while where sleeping is not allowed. The token for
+        /// `kapi_iolock_unlock` (>= 0), or -EAGAIN.
+        pub fn kapi_iolock_lock(h: usize, how: u32) -> i64;
+        pub fn kapi_iolock_unlock(h: usize, token: i64);
+        /// Takes no lock. `window` 0 leaves the `win_*` counters alone and out.
+        pub fn kapi_iolock_stat(h: usize, window: u32, out: *mut KIoLockStat);
         /// Copy between user and kernel memory (either side may fault): the bytes NOT copied.
         pub fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize;
         /// Wake every poller (`sched::wake_poll`).

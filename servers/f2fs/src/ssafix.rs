@@ -282,10 +282,7 @@ pub(crate) fn run(port: u32) -> Option<Report> {
     done.then_some(r)
 }
 
-extern "C" fn thread(port: usize) -> ! {
-    let _ = run(port as u32);
-    sched::kthread_exit()
-}
+kenv::thread_fn! { extern "C" fn thread(port: usize) { let _ = run(port as u32); } }
 
 #[cfg(test)]
 pub(crate) static STARTS: atomic::AtomicU32 = atomic::AtomicU32::new(0);

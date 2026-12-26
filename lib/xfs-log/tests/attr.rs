@@ -8,6 +8,10 @@ use xfs_core::util::be64;
 use xfs_log::*;
 
 mod common;
+#[path = "common/datagen.rs"]
+#[allow(dead_code)]
+mod datagen;
+use common::sim;
 use common::sim::*;
 
 const NOW: (i64, u32) = (1_700_000_000, 5);
@@ -239,6 +243,93 @@ fn an_attribute_fork_in_many_extents() {
     assert!(free_blocks(&xl) >= free + held, "the blocks of the deleted file did not come back");
     xl.unmount().unwrap();
     repair_clean(&xl, &std::env::var("XFS_ATTR_IMG").unwrap(), &format!("attrbtgone{bs}"));
+}
+
+/// An attribute fork of more than 512 blocks grows, keeps every attribute and is freed in steps. After a crash at any of them the
+/// recovery frees the rest. XFS_KEEP_CUTS=DIR keeps some of the crash images, for Linux to recover.
+#[test]
+fn a_fork_over_512_blocks() {
+    let Some((mut xl, f, bs)) = setup() else { return };
+    if bs < 4096 {
+        return;
+    }
+    let ino = f[0];
+    let blocks0 = be64(&xl.inode_view(ino).unwrap(), 64);
+    let name = |k: u32| format!("{:0>40}", k.wrapping_mul(0x9e37_79b9)).into_bytes();
+    let n = 14_000u32;
+    for k in 0..n {
+        attr_set(&mut xl, ino, NS_USER, &name(k), &val(400, k as u8), SetMode::Create, NOW).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+    }
+    let held = be64(&xl.inode_view(ino).unwrap(), 64) - blocks0;
+    assert!(held > 3 * 512, "{held} blocks: not the case to test");
+    for k in (0..n).step_by(7) {
+        assert_eq!(attr_get(&xl, ino, NS_USER, &name(k)).unwrap().unwrap(), val(400, k as u8));
+    }
+    for k in (0..n).step_by(200) {
+        attr_remove(&mut xl, ino, NS_USER, &name(k), NOW).unwrap();
+    }
+    assert_eq!(attr_list(&xl, ino).unwrap().len(), (n - n / 200) as usize);
+    xl.unmount().unwrap();
+    let img = std::env::var("XFS_ATTR_IMG").unwrap();
+    repair_clean(&xl, &img, &format!("attrbig{bs}"));
+
+    let sb = xl.sb.clone();
+    let mut xl = XLog::open(SimDev { ov: xl.dev.ov, ..SimDev::new(xl.dev.base) }, sb.clone()).unwrap();
+    let before = xl.dev.ov.clone();
+    let free = free_blocks(&xl);
+    let dir = Dir::load(&xl, sb.rootino).unwrap();
+    let gone = (0..24).map(|k| format!("f{k:02}").into_bytes()).find(|x| dir.lookup(&xl, x).unwrap().is_some_and(|e| e.ino == ino)).unwrap();
+    assert_eq!(unlink(&mut xl, sb.rootino, &gone, NOW).unwrap(), (ino, true));
+    xl.log_force().unwrap();
+    let start = xl.dev.journal.len();
+    // (each step reaches the disk by itself)
+    let mut steps = 0;
+    while shorten_step(&mut xl, ino, steps == 0).unwrap() {
+        xl.log_force().unwrap();
+        steps += 1;
+    }
+    assert!(steps > 2, "{steps} steps for {held} blocks");
+    inactivate(&mut xl, ino).unwrap();
+    assert!(free_blocks(&xl) >= free + held, "the blocks of the deleted file did not come back");
+    xl.unmount().unwrap();
+    repair_clean(&xl, &img, &format!("attrbiggone{bs}"));
+
+    let log = (sb.fsb_daddr(sb.logstart), sb.fsb_daddr(sb.logstart) + sb.logblocks as u64 * (bs as u64 / 512));
+    let (end, keep) = (xl.dev.journal.len(), std::env::var("XFS_KEEP_CUTS").ok());
+    let step = ((end - start) / 60).max(1);
+    let mut partly = 0;
+    for (c, k) in (start..=end).step_by(step).enumerate() {
+        let mut rng = Rng((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut dev = SimDev::new(xl.dev.base.try_clone().unwrap());
+        dev.ov = before.clone();
+        dev.ov.extend(datagen::crash_ov(&xl.dev.journal, k, c as u32 % 3, &mut rng, log, 8));
+        let part = logged_blocks(&dev, &sb, ino).is_some_and(|b| b > blocks0 && b < blocks0 + held);
+        partly += u32::from(part);
+        if let Some(d) = keep.as_ref().filter(|_| part || c % 6 == 0) {
+            let o = common::nsmodel::copy_sparse(&img, &format!("{d}/cut{k}{}.img", if part { "-part" } else { "" }));
+            for (d, s) in &dev.ov {
+                o.write_at(s, d * 512).unwrap();
+            }
+        }
+        let mut x = match recover::plan(&dev, &Limits::default()).unwrap_or_else(|e| panic!("cut {k}: {}", e.message())) {
+            Some(p) => p.run(dev).unwrap_or_else(|e| panic!("cut {k}: {e:?}")).0,
+            None => XLog::open(dev, sb.clone()).unwrap(),
+        };
+        assert!(free_blocks(&x) >= free + held, "cut {k}: blocks lost");
+        x.unmount().unwrap();
+        if c % 6 == 0 {
+            repair_clean(&x, &img, &format!("attrbigcut{k}"));
+        }
+    }
+    assert!(partly > 0, "no cut of {start}..{end} left the file ({held} blocks) partly freed");
+    println!("{partly} cuts left the file partly freed");
+}
+
+/// di_nblocks of `ino` as the log leaves it, before the recovery frees anything.
+fn logged_blocks(dev: &SimDev, sb: &Superblock, ino: u64) -> Option<u64> {
+    let rel = ino & ((1 << (sb.agblklog + sb.inopblog)) - 1);
+    let at = sb.agb_daddr(sb.ino_agno(ino), (rel >> sb.inopblog) as u32) + (rel & ((1 << sb.inopblog) - 1)) * sb.inodesize as u64 / 512;
+    recover(dev, sb).ok()?.sectors.get(&at).map(|b| be64(&b[..], 64))
 }
 
 /// Many tiny attributes: the short form of a big inode holds more of them than one leaf does, so it goes over to a tree of blocks.

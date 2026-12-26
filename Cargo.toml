@@ -56,6 +56,7 @@ members = [
     "modules/hello",
     "modules/hellofs",
     "modules/xfs",
+    "modules/f2fs",
     "modules/fat",
     "modules/ext4",
     "modules/fuse",

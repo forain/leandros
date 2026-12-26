@@ -7,7 +7,7 @@ Private CONFIG_MODULES=y CONFIG_FAT_FS=m variant of the tree. A FAT32 and an exF
   EBUSY          rmmod while mounted; after `umount -l` with an open fd; module stays Live each time
   unload         once the holder is gone the detached mount dies and rmmod works; types gone from /proc/filesystems
   reload x3      load / mount / hash / umount / rmmod, three times, same hash
-  race           200x mount/read/umount of both types, memory back; then 50x load/rmmod
+  race           200x mount/read/umount of both types, memory back; then 200x load/rmmod
   blacklist      second boot with modules.blacklist=fat: mount is ENODEV, nothing loaded
   whole run      no panic / oops / data abort / Zombie in the console log
 Then fatrotest.py and fatrwtest.py run on the same variant tree (every mount there autoloads the module).
@@ -184,9 +184,16 @@ def main():
                 f"mount -t exfat -o ro {xdev} /mnt/x; ls /mnt/x >/dev/null; umount /mnt/x; done; m1=$(memfree); echo MNT_DELTA_KB=$((m0-m1)); echo MN_END", 600)
         dm = re.search(r"MNT_DELTA_KB=(-?\d+)", o)
         check("200x mount/read/umount of both types with the module loaded: memory back (< 2 MiB)", dm is not None and int(dm.group(1)) < 2048, dm.group(0) if dm else o.strip()[-100:])
-        o = run(f"{MEMFN}; kmodctl rmmod fat; m0=$(memfree); i=0; while [ $i -lt 50 ]; do i=$((i+1)); kmodctl load fat || break; kmodctl rmmod fat || break; done; m1=$(memfree); echo LR_CYC=$i; echo LR_DELTA_KB=$((m0-m1)); echo LR_END", 300)
-        dm = re.search(r"LR_DELTA_KB=(-?\d+)", o)
-        check("50x load/rmmod: memory back (< 1 MiB)", "LR_CYC=50" in o and dm is not None and int(dm.group(1)) < 1024, o.strip()[-100:])
+        # Freed kernel stacks stay in a cache of up to 64 (mm/src/kstack.rs, 128 KiB each), and every load and unload runs
+        # processes and a kernel thread: what the cache holds is not lost. It is counted out, and the growth is shown after
+        # 50, 100 and 200 cycles: a cache levels off, a leak goes on with the cycles. The verdict is the one after 200.
+        LRFN = ("cached() { set -- $(grep '^cached ' /proc/kstackstat); echo $2; }; sample() { echo 3 > /proc/sys/vm/drop_caches; m=$(memfree); c=$(cached); }; "
+                "upto() { while [ $i -lt $1 ]; do i=$((i+1)); kmodctl load fat >/dev/null || break; kmodctl rmmod fat >/dev/null || break; done; sample; "
+                "echo LR_AT=$i RAW_KB=$((m0-m)) STACKS=$((c-c0)) LR_DELTA_KB=$((m0-m-(c-c0)*128)); }")
+        o = run(f"{MEMFN}; {LRFN}; kmodctl rmmod fat; sample; m0=$m; c0=$c; i=0; upto 50; upto 100; upto 200; echo LR_END", 600)
+        at = {int(m.group(1)): int(m.group(2)) for m in re.finditer(r"LR_AT=(\d+) RAW_KB=-?\d+ STACKS=-?\d+ LR_DELTA_KB=(-?\d+)", o)}
+        print("    | " + " / ".join(l for l in o.splitlines() if l.startswith("LR_AT=")))
+        check("200x load/rmmod: memory back (< 1 MiB, cached kernel stacks counted out)", sorted(at) == [50, 100, 200] and at[200] < 1024, str(at))
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
         rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=fat"], capture_output=True, text=True, errors="replace")

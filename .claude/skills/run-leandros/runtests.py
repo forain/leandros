@@ -38,8 +38,10 @@ Options:
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
                              fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
+                            sharedmnt host:sharedmnttest.py (fs.sharedmnt=1: one vfat/exfat volume at several mount points; EBUSY without it)
                              udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
+                             f2fsmod  host:f2fsmodtest.py (private F2FS_FS=m build: the root and a second volume on f2fs.ko, unload x3 in the initrd, refused while mounted, f2fstest, power cut + fsck)
                              ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
                              ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
@@ -666,6 +668,7 @@ ALONENEW = [
                 "host:xfsrwdata.py",
                 "host:fatrotest.py",
                 "host:fatrwtest.py",
+                "host:sharedmnttest.py",
                 "host:fatmodtest.py",
                 "host:ext4rotest.py",
                 "host:ext4rwtest.py",
@@ -1246,6 +1249,8 @@ SUITES = {
     "mnt": ["/bin/mnttest", "/bin/mnttest reapkill", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Faults with a card are SKIP (known fault).
     "mountopt": ["/bin/mountopt"],
+    # The same and the mount namespaces with a mount tree for init (off by default): covered mounts, propagation.
+    "mnttree": ["host:suitetest.py mountopt --cmdline vfs.mnttree=1", "host:suitetest.py mnt --cmdline vfs.mnttree=1"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
@@ -1341,6 +1346,7 @@ SUITES = {
     "fatro": ["host:fatrotest.py"],
     # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
     "fatrw": ["host:fatrwtest.py"],
+    "sharedmnt": ["host:sharedmnttest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
     # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
@@ -1349,6 +1355,8 @@ SUITES = {
     "ext4rw": ["host:ext4rwtest.py"],
     # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
     "ext4mod": ["host:ext4modtest.py"],
+    # f2fs as the loadable module f2fs.ko, the root included (private F2FS_FS=m variant): unload x3 in the initrd, refused while mounted, f2fstest, power cut, poweroff.
+    "f2fsmod": ["host:f2fsmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
     # file data (xfs.rw_data=1): fsx, copies, a full volume, many attributes; a killed VM, then recovery on the disk (xfs.rw_recover=1).
@@ -1783,11 +1791,13 @@ HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
+HOST_TIMEOUTS["sharedmnttest.py"] = 1500
 HOST_TIMEOUTS["udiskstest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 7200
 HOST_TIMEOUTS["ext4rotest.py"] = 3600
 HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
+HOST_TIMEOUTS["f2fsmodtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
@@ -3050,6 +3060,7 @@ BY_HAND = {
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
@@ -3077,6 +3088,7 @@ BY_HAND = {
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
+    "f2fsmod": "builds a kernel with F2FS_FS=m, which no image has, and takes up to two hours; run it after a change to F2FS or to its module",
     "f2fsdiozc": "boots with f2fs.diozc=1, which is off by default, and cuts the power many times; run it after a change to servers/f2fs/src/diozc.rs",
     "sshfs": "installs sshfs from the package server, so it needs the network",
     "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",

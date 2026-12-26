@@ -624,6 +624,7 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
         if m.fstype() != b"f2fs" { continue; }
         let mut path = [0u8; 33];
         let mp = m.mountpoint();
+        if mp.is_empty() { continue; } // covered by another mount: the kernel ends that volume itself
         path[..mp.len()].copy_from_slice(mp);
         if mp == b"/" {
             write_str("[init] Remounting / read-only\n");

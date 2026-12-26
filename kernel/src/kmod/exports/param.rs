@@ -19,6 +19,11 @@ pub extern "C" fn kapi_param_register(owner: KmodId, name: *const u8, len: usize
     let Ok(name) = core::str::from_utf8(unsafe { bytes(name, len) }) else { return -22 };
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return -22; }
     let Some(gate) = gate::get(owner) else { return -19 };
+    // A value given at the load is set now, as a change later is (its range was checked before the load).
+    if let Some(v) = gate.params().and_then(|p| p.list.iter().find(|(n, _)| kmod_abi::params::same(n, name))).and_then(|(_, v)| v.parse::<u64>().ok()) {
+        if v > max { return -22; }
+        match gate.call(gate::Class::Upper, || set(ctx, v)) { Some(0) => {} Some(e) => return e, None => return -19 }
+    }
     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let row = Arc::new(Row { id, owner, module: crate::kmod::name_str(&registry::name_of(owner)).into(), name: name.into(), max, get, set, ctx, gate });
     {

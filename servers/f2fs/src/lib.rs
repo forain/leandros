@@ -45,6 +45,10 @@ pub use ownerfix::scan_by_port as owner_scan_by_port;
 pub use vol::{lock_snapshot, locked_io_window, mount_lock_window, FsLockSnapshot};
 use vol::{act_code, each_vol, io_charge, lock_dev, lock_vol, ports_of, VolGuard, ACT_CHECKPOINT, IO_READ_DIRECT, IO_READ_MISS, IO_WRITE};
 mod fsimpl;
+#[cfg(feature = "module")]
+mod modfs;
+#[cfg(feature = "module")]
+pub use modfs::{module_exit, F2fsType};
 
 // ── VFS protocol constants ────────────────────────────────────────────────────
 
@@ -3388,7 +3392,7 @@ fn mag_clear_tables(m: usize) -> (usize, usize) {
 
 /// `(mount port, inode)` back from a page-cache key.
 fn key_port_ino(key: u64) -> (u32, u32) {
-    let (port, ino) = fscore::fast::port_ino_of_key(key);
+    let (port, ino) = kenv::fast::port_ino_of_key(key);
     (port, ino as u32)
 }
 
@@ -3597,10 +3601,11 @@ pub fn pcache_msync(key: u64, sync: bool) -> isize {
 }
 
 
+kenv::thread_fn! {
 /// Background page-cache task: keeps free memory above the watermark,
 /// writes back dirty pages no mapping holds any more, purges, and frees the
 /// pages of orphaned files nobody has open.
-fn pcache_thread() -> ! {
+fn pcache_thread() {
     let mut tick = 0u64;
     loop {
         if let Some(round) = sched::oom::wb::sleep(2, 100_000_000) {
@@ -3630,6 +3635,7 @@ fn pcache_thread() -> ! {
         if tick % 300 == 0 { pc_sweep_orphans(); sweep_maps_all(); }
         mm::failinj::bg_leave();
     }
+}
 }
 
 /// Background writeback of every mounted volume through fscore (errors land in the mapping/superblock errseqs).
@@ -3675,7 +3681,7 @@ fn flush_for_memory() -> (usize, bool) {
 fn start_pcache_thread() {
     static STARTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
     if STARTED.swap(true, atomic::Ordering::AcqRel) { return; }
-    if sched::spawn(pcache_thread, 0).map(|p| sched::set_comm(p, b"f2fs-pcache")).is_none() {
+    if !kenv::start_thread(pcache_thread, b"f2fs-pcache") {
         dbg_str("[pcache] could not start the page-cache task\n");
     }
 }
@@ -6182,7 +6188,7 @@ struct FsSample {
 
 /// The end of the path open inode `ino` was opened by (fscore keeps the paths of open files). No f2fs lock held.
 fn open_path_tail(port: u32, ino: u32, out: &mut [u8]) -> usize {
-    fscore::serve::get(port).map_or(0, |sv| sv.open_path_tail(ino as u64, out))
+    kenv::serve::get(port).map_or(0, |sv| sv.open_path_tail(ino as u64, out))
 }
 
 fn fsync_record(x: &FsSample) {
@@ -6479,17 +6485,19 @@ static WB_KICK: sched::ksync::KSemaphore = sched::ksync::KSemaphore::new(0);
 static WB_KICKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static WB_THREAD: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
-fn wb_thread() -> ! {
+kenv::thread_fn! {
+fn wb_thread() {
     loop {
         let _ = WB_KICK.down_timeout(1_000_000_000);
         WB_KICKED.store(false, atomic::Ordering::Relaxed);
         writeback_scan();
     }
 }
+}
 
 fn start_wb_thread() {
     if WB_THREAD.swap(true, atomic::Ordering::AcqRel) { return; }
-    if sched::spawn(wb_thread, 0).map(|p| sched::set_comm(p, b"f2fs-wb")).is_none() {
+    if !kenv::start_thread(wb_thread, b"f2fs-wb") {
         WB_THREAD.store(false, atomic::Ordering::Release);
         dbg_str("[F2FS] could not start the write-back task; the I/O task does it\n");
     }
@@ -8332,7 +8340,15 @@ fn open_for_free(ms: &MountState, ino: u32) -> bool {
 fn ino_is_open(ms: &MountState, ino: u32) -> bool {
     ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino })
         || MMAP_PINS.lock().iter().any(|&(port, i)| port == ms.port && i == ino)
+        || mapped_unpinned(ms.port, ino)
 }
+
+/// The mappings of a module's volume are not pinned: the page cache counts them, from before the mmap returns.
+#[cfg(feature = "module")]
+fn mapped_unpinned(port: u32, ino: u32) -> bool { mm::pagecache::is_mapped(page_cache_key(port, ino)) }
+#[cfg(not(feature = "module"))]
+#[inline(always)]
+fn mapped_unpinned(_port: u32, _ino: u32) -> bool { false }
 
 /// Reclaim inode `ino` if its last name is gone and nothing holds it (with
 /// `ignore_pins`: no open descriptor; mappings ignored, for unmount/shutdown).
@@ -8431,7 +8447,7 @@ static MMAP_PINS: Mutex<alloc::vec::Vec<(u32, u32)>> = Mutex::new(alloc::vec::Ve
 pub fn page_cache_key(port: u32, ino: u32) -> u64 {
     // (superblock, inode) key shared by every filesystem; 0 (no cache) only before the VFS has
     // bound the mount's port, when no page can be cached yet.
-    fscore::fast::key_of_port(port, ino as u64).unwrap_or(0)
+    kenv::fast::key_of_port(port, ino as u64).unwrap_or(0)
 }
 
 /// Pin inode `ino` of the mount on `port` against reclaim (see MMAP_PINS).
@@ -9472,7 +9488,7 @@ pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], fl:
 }
 
 fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, share: Option<&[u8]>) -> MountRes {
-    if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
+    mm::shrink::register_once(&F2FS_SHRINKER_REG, &F2FS_SHRINKER);
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);
@@ -9505,7 +9521,8 @@ fn shared_outcome(_t: &vol::TableGuard, dev_idx: usize, fl: vfs_server::MountFla
         dbg_str("[F2FS] device already mounted with the opposite read-only state\n");
         return Some(MountRes::Busy);
     }
-    if mp == b"/" { return Some(MountRes::Busy); }
+    // (A mount namespace of its own shows the instance it made, no other one.)
+    if mp == b"/" || vfs_server::mnt::is_sb_path(mp) { return Some(MountRes::Busy); }
     // Where the volume is registered NOW: `mount_prefix` is the one it was mounted at, stale after a pivot_root (the root volume).
     let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
     if mp == src.as_bytes() { return Some(MountRes::Busy); }
@@ -9593,7 +9610,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         sched::kthread::msleep(5);
     };
     // A place in the mount table and the memory for the caches before the volume is touched.
-    let (slot, room, mem) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?, MountMem::take().ok_or(-12)?))) { Ok(x) => x, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
+    let (slot, room, mem) = match vfs_server::mount_slot().and_then(|s| Ok((s, kenv::serve::Room::take()?, MountMem::take().ok_or(-12)?))) { Ok(x) => x, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     // Test only: injected read failures hit the volume that is being mounted.
@@ -10212,7 +10229,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     fsimpl::attach(room, port, mount_point, read_only);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::F2FS);
     vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs", vfs_server::MountFlags { rdonly: read_only, ..fl });
-    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
+    if let Some(sb) = vfs_server::mount_sb_by_port(port) { kenv::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
     if let Some(mut ms) = lock_vol(port) {
         ms.mounting = false;
@@ -10277,7 +10294,7 @@ impl fscore::fast::FastFs for F2fsFast {
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
     // A page of a read-only mount never becomes writable (a mapping older than the switch): nobody would write it back.
     // Without a `Serve` the mount is being torn down. The blocks of a read-write one are allocated by the write-back.
-    fn page_mkwrite_gate(&self, port: u32, _ino: u64, _pgoff: u64) -> u8 { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) as u8 }
+    fn page_mkwrite_gate(&self, port: u32, _ino: u64, _pgoff: u64) -> u8 { kenv::serve::get(port).map_or(true, |sv| sv.is_ro()) as u8 }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -10301,7 +10318,7 @@ pub fn pread_ino_by_port(port: u32, ino: u32, dst: *mut u8, len: usize, pos: u64
 /// queued and applied by the next locker instead of spinning for the lock.
 pub fn close_by_port(port: u32, file_id: u64) {
     // A `Serve` descriptor: closing it releases the slot (`FileOps::release` -> `close_slot_raw`/`handle_close`).
-    if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); return; }
+    if let Some(sv) = kenv::serve::get(port) { sv.close(file_id); return; }
     close_slot_raw(port, file_id)
 }
 
@@ -10471,7 +10488,7 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
                 Some(mut m) => {
                     if m.mounting || shown_elsewhere(m.dev) { return Some(-16); }
                     m.unmounting = true;
-                    if _ends.is_none() { _ends = Some(fscore::detach::Finalizing::new(Some(m.dev))); }
+                    if _ends.is_none() { _ends = Some(kenv::detach::Finalizing::new(Some(m.dev))); }
                     Some((m.port, m.trim_lock.clone(), m.dio_running.clone()))
                 }
                 None => None,
@@ -10490,7 +10507,7 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     if shown_elsewhere(g.dev) {
         g.unmounting = false;
         drop(g);
-        if let Some(sv) = early_sv { fscore::serve::register(port, sv); }
+        if let Some(sv) = early_sv { kenv::serve::register(port, sv); }
         return Some(-16);
     }
     // `end` goes last: with it the volume's lock and its place.

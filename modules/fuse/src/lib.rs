@@ -30,7 +30,7 @@ impl FsType for FuseType {
     fn name(&self) -> &'static str { if self.blk { "fuseblk" } else { "fuse" } }
     // Without a block device the "source" is whatever the daemon calls it.
     fn flags(&self) -> FsTypeFlags { FsTypeFlags(if self.blk { FsTypeFlags::REQUIRES_DEV } else { FsTypeFlags::USERNS_MOUNT }) }
-    fn params(&self) -> &'static [FsParam] { &[] }
+    fn params(&self) -> &'static [FsParam] { mountapi::FUSE }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         // The kernel hands the data string over as words; the server parses the same string the built-in does.
         let mut data = String::new();

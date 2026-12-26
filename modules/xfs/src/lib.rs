@@ -23,7 +23,7 @@ impl FsType for XfsType {
     // Read-only by construction: the kernel refuses a read-write mount and fences the device.
     // `REQUIRES_DEV`: the kernel resolves the mount source to a block device.
     fn flags(&self) -> FsTypeFlags { FsTypeFlags(KFST_RDONLY_ONLY | FsTypeFlags::REQUIRES_DEV) }
-    fn params(&self) -> &'static [FsParam] { &[] }
+    fn params(&self) -> &'static [FsParam] { mountapi::XFS }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let dev = ctx.dev.ok_or(ENODEV)?;
         if !xfs_server::probe(dev) { return Err(EINVAL); }

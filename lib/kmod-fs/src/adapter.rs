@@ -243,6 +243,16 @@ impl SuperOps for ModFs {
     fn sync_fs(&self, wait: bool) -> R<()> {
         match self.ops.sync_fs { None => Ok(()), Some(f) => match f(self.sb, wait as u32) { 0 => Ok(()), r => Err(e(r)) } }
     }
+    /// Only the wanted mode crosses: no mount options, no device.
+    fn reconfigure(&self, ctx: &FsContext) -> R<()> {
+        let f = self.ops.reconfigure.ok_or(EINVAL)?;
+        let kc = KFsCtx {
+            size: core::mem::size_of::<KFsCtx>() as u32, rdonly: ctx.rdonly as u32,
+            ro_req: match ctx.ro_req { Some(true) => 1, Some(false) => 0, None => -1 }, _pad: 0, dev: -1,
+            source: core::ptr::null(), source_len: 0, params: core::ptr::null(), nparams: 0, log_ctx: 0, log: None,
+        };
+        match f(self.sb, &kc) { 0 => Ok(()), r => Err(e(r)) }
+    }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let f = self.ops.iget.ok_or(EOPNOTSUPP)?;
         let mut a = Attr::default();
