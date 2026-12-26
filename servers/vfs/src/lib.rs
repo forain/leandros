@@ -9390,6 +9390,21 @@ fn inotify_real_name((port, fid): (u32, u32), path: &[u8], flags: u32, pid: u32)
     if real == path || inotify::on_name(path) && !inotify::on_name(&real) { None } else { Some(real) }
 }
 
+/// Is the file of a mount that descriptor `fd` has with the description `ofd` the one at `path`?
+fn inotify_fd_is_at(pid: u32, fd: usize, ofd: u32, path: &[u8]) -> bool {
+    let file = {
+        let (mut tbls, mut own) = (TblSlot::new(), None);
+        match entry_of(pid, fd, None, &mut tbls, &mut own) {
+            Some(e) if e.ofd == ofd => match e.kind { VnodeKind::MountedFile { port, file_id } => Some((port, file_id)), _ => None },
+            _ => None,
+        }
+    };
+    let Some((port, fid)) = file else { return false };
+    if find_mount_port(path) != Some(port) { return false; }
+    let Some(node) = fscore::serve::get(port).and_then(|sv| sv.node_of_file(fid as u64)) else { return false };
+    inotify_id(path).is_some_and(|id| id.1 == node)
+}
+
 /// Descriptor `fd` was opened by the name `path` and has the description `ofd`: remember the name. `renames`: `inotify::renames()`
 /// from before the open. `link`: the name with a link in it that the open was asked for, when `path` is another one.
 fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8], link: Option<&[u8]>, isdir: bool, mut renames: Option<u32>) {
@@ -9406,11 +9421,20 @@ fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8]
         // A rename from here on finds the note. One since the open may not have: then the file's name now counts.
         let now = inotify::renames();
         if now.is_some() && now == renames { return; }
-        renames = now;
+        let before = core::mem::replace(&mut renames, now);
         let Some(p) = inotify_fd_path(pid, fd) else { return };
         let same = inotify_fd_ofd(pid, fd, None).is_some_and(|(o, _)| o == ofd);
-        // (The descriptor has the name it was opened by: the link's says nothing of the file's.)
-        if !same || p == name || link == Some(&p[..]) || p.ends_with(b" (deleted)") { return; }
+        if !same || p.ends_with(b" (deleted)") { return; }
+        // The name it was opened by says nothing: a mount enters it for the file after its walk, and a rename in between does not
+        // find it there. (Nor does the link's.) Then the renames themselves tell, if the file is where they lead.
+        let p = if p == path || link == Some(&p[..]) {
+            let (Some(before), Some(now)) = (before, now) else { return };
+            match inotify::moved_since(name, before, now) {
+                Some(q) if inotify_fd_is_at(pid, fd, ofd, &q) && !inotify_fd_is_at(pid, fd, ofd, name) => q,
+                _ => return,
+            }
+        } else { p };
+        if p == name { return; }
         moved = Some(p);
     }
 }
