@@ -3187,6 +3187,111 @@ static void sysfs_net(void) {
     CHECK("sysfs_net", wait_child(c) == 0);
 }
 
+/* One UDP socket that asks servers behind two interfaces, as a resolver does: each datagram leaves by the
+ * interface of its own destination, each answer is heard and names the interface it came in on, and a server
+ * nobody answers for holds up none of the others. */
+#define UL_PORT 27671
+static struct sockaddr_in6 ul_to(const char *ip, int scope) {
+    struct sockaddr_in6 a; memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6; a.sin6_port = htons(UL_PORT); a.sin6_scope_id = scope;
+    inet_pton(AF_INET6, ip, &a.sin6_addr);
+    return a;
+}
+static int udp_links_body(void) {
+    int s = nl_sock(), a = link_get(s, "eth0", NULL, NULL), b = link_get(s, "eth1", NULL, NULL);
+    if (!a || !b || addr_add(s, a, "10.71.0.2", 24) || addr_add(s, b, "10.72.0.2", 24)) return 1;
+    if (addr6_add(s, a, "fe80::71:2", 64) || addr6_add(s, b, "fe80::72:2", 64)) return 2;
+    if (link_set_up(s, a) || link_set_up(s, b)) return 3;
+    /* A socket for each address: an answer from a wildcard socket may carry the link's automatic address. */
+    struct sockaddr_in6 at[4] = { ul_to("::ffff:10.71.0.2", 0), ul_to("::ffff:10.72.0.2", 0), ul_to("fe80::71:2", a), ul_to("fe80::72:2", b) };
+    struct pollfd p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i] = (struct pollfd){ socket(AF_INET6, SOCK_DGRAM, 0), POLLIN, 0 };
+        long end = mono_ms() + 10000; /* duplicate address detection has to end first */
+        while (bind(p[i].fd, (struct sockaddr *)&at[i], sizeof at[i])) { if (mono_ms() > end) return 4; usleep(20000); }
+    }
+    char ch = 'r'; write(done_[1], &ch, 1);
+    for (;;) {
+        if (poll(p, 4, 15000) <= 0) return 5;
+        for (int i = 0; i < 4; i++) {
+            if (!p[i].revents) continue;
+            char m[64]; struct sockaddr_in6 f; socklen_t fl = sizeof f;
+            ssize_t n = recvfrom(p[i].fd, m, sizeof m, MSG_DONTWAIT, (struct sockaddr *)&f, &fl);
+            if (n > 0 && m[0] == 'q') return 0;
+            if (n > 0) sendto(p[i].fd, m, n, 0, (struct sockaddr *)&f, fl);
+        }
+    }
+}
+/* Ask all of `to` from one new socket; the bits of those whose answer came within 1.5 s, from exactly that address. */
+static int ul_ask(const struct sockaddr_in6 *to, int n) {
+    int u = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0), got = 0, zero = 0;
+    setsockopt(u, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+    struct sockaddr_in6 any = { .sin6_family = AF_INET6 };
+    bind(u, (struct sockaddr *)&any, sizeof any);
+    for (int i = 0; i < n; i++) {
+        char m[2] = { 'a', (char)i };
+        if (sendto(u, m, 2, MSG_NOSIGNAL, (const struct sockaddr *)&to[i], sizeof to[i]) != 2) printf("udp_two_links: send %d errno %d\n", i, errno);
+    }
+    for (long end = mono_ms() + 1500; mono_ms() < end;) {
+        struct pollfd p = { u, POLLIN, 0 };
+        if (poll(&p, 1, (int)(end - mono_ms()) + 1) <= 0) break;
+        char m[8]; struct sockaddr_in6 f; memset(&f, 0, sizeof f); socklen_t fl = sizeof f;
+        if (recvfrom(u, m, sizeof m, 0, (struct sockaddr *)&f, &fl) != 2 || m[1] < 0 || m[1] >= n) continue;
+        const struct sockaddr_in6 *t = &to[(int)m[1]];
+        if (f.sin6_port == t->sin6_port && f.sin6_scope_id == t->sin6_scope_id && !memcmp(&f.sin6_addr, &t->sin6_addr, 16)) got |= 1 << m[1];
+        else {
+            char x[INET6_ADDRSTRLEN]; inet_ntop(AF_INET6, &f.sin6_addr, x, sizeof x);
+            printf("udp_two_links: answer %d from %s scope %u, asked scope %u\n", m[1], x, f.sin6_scope_id, t->sin6_scope_id);
+        }
+    }
+    close(u);
+    return got;
+}
+static void udp_two_links(void) {
+    int s = nl_sock();
+    pid_t c = spawn_ns(udp_links_body);
+    int nsfd = netns_fd_of(c);
+    int e = veth_new(s, "vethL1", "eth0", nsfd) || veth_new(s, "vethL2", "eth1", nsfd);
+    close(nsfd);
+    int a = link_get(s, "vethL1", NULL, NULL), b = link_get(s, "vethL2", NULL, NULL);
+    CHECK("udp_two_links: two links to the server", !e && a && b
+        && !addr_add(s, a, "10.71.0.1", 24) && !addr_add(s, b, "10.72.0.1", 24)
+        && !addr6_add(s, a, "fe80::71:1", 64) && !addr6_add(s, b, "fe80::72:1", 64)
+        && !link_set_up(s, a) && !link_set_up(s, b));
+    write(ctl[1], "g", 1);
+    char ch;
+    CHECK("udp_two_links: server ready", rd_to(done_[0], &ch) == 1);
+    /* carrier and neighbours first, so that the timed part measures the socket */
+    struct sockaddr_in6 l1 = ul_to("::ffff:10.71.0.2", 0), l2 = ul_to("::ffff:10.72.0.2", 0);
+    for (int i = 0; i < 8 && !(ul_ask(&l1, 1) && ul_ask(&l2, 1)); i++) ;
+    struct sockaddr_in6 v4[2] = { l1, l2 };
+    int g = ul_ask(v4, 2);
+    printf("udp_two_links: v4 answers %#x\n", g);
+    CHECK("udp_two_links: one socket hears the servers of both links", g == 3);
+    struct sockaddr_in6 ll[3] = { l1, ul_to("fe80::72:2", b), ul_to("fe80::71:2", a) };
+    g = ul_ask(ll, 3);
+    printf("udp_two_links: link-local answers %#x\n", g);
+    CHECK("udp_two_links: a link-local server is asked on the link its scope names", g == 7);
+    /* The first server is on the NIC's network (which has the default route) and nobody answers for it. */
+    char gw[64] = "", dead[80];
+    fwd_gateway(gw);
+    char *dot = strrchr(gw, '.');
+    if (dot) {
+        *dot = 0;
+        snprintf(dead, sizeof dead, "::ffff:%s.77", gw);
+        struct sockaddr_in6 d[3] = { ul_to(dead, 0), l2, ul_to("fe80::72:2", b) };
+        g = ul_ask(d, 3);
+        printf("udp_two_links: answers beside a dead server %#x\n", g);
+        CHECK("udp_two_links: a dead server on another link holds up nobody", (g & 6) == 6);
+    }
+    int q = socket(AF_INET6, SOCK_DGRAM, 0);
+    sendto(q, "q", 1, 0, (struct sockaddr *)&l1, sizeof l1);
+    close(q);
+    CHECK("udp_two_links: server ended", wait_child(c) == 0);
+    close(ctl[1]); close(done_[0]);
+    close(s);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") && i + 1 < argc) g_http = argv[++i];
@@ -3200,6 +3305,7 @@ int main(int argc, char **argv) {
     if (want("veth_listen_reap")) veth_listen_reap();
     if (want("veth_ping")) veth_ping();
     if (want("veth6")) veth6();
+    if (want("udp_two_links")) udp_two_links();
     if (want("bridge6")) bridge6();
     if (want("veth6gw")) veth6gw();
     if (want("veth_dellink")) veth_dellink();

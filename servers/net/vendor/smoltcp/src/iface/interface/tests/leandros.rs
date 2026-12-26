@@ -402,3 +402,207 @@ fn test_tcp_dup_syn_prefers_connection_over_listener() {
 pub(super) fn deliver_to(iface: &mut Interface, sockets: &mut SocketSet, dport: u16, payload: &[u8]) {
     deliver(iface, sockets, PEER, 7, ME, dport, payload);
 }
+
+const ME6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+const PEER6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+
+/// An interface with ME6/64 and nothing in its neighbor cache.
+fn setup6<'a>() -> (Interface, SocketSet<'a>, crate::tests::TestingDevice) {
+    let (mut iface, sockets, device) = setup(Medium::Ethernet);
+    iface.update_ip_addrs(|v| {
+        v.clear();
+        v.push(IpCidr::new(ME6.into(), 64)).unwrap();
+    });
+    (iface, sockets, device)
+}
+
+fn know(iface: &mut Interface, a: Ipv6Address, now: Instant) {
+    let mac = HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, a.0[15]]));
+    iface.inner.neighbor_cache.fill(a.into(), mac, now);
+}
+
+#[test]
+fn test_tcp_syn_sent_ends_on_icmpv6_error() {
+    let quoted = Ipv6Repr {
+        src_addr: ME6,
+        dst_addr: PEER6,
+        next_header: IpProtocol::Tcp,
+        payload_len: 1000,
+        hop_limit: 64,
+    };
+    type Make = for<'a> fn(Ipv6Repr, &'a [u8]) -> Icmpv6Repr<'a>;
+    let cases: [(Make, u8); 4] = [
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::NoRoute, header, data }, 101),
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::AddrUnreachable, header, data }, 113),
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::PortUnreachable, header, data }, 111),
+        (|header, data| Icmpv6Repr::TimeExceeded { reason: Icmpv6TimeExceeded::HopLimitExceeded, header, data }, 113),
+    ];
+    for (make, errno) in cases {
+        let (mut iface, mut sockets, mut device) = setup6();
+        know(&mut iface, PEER6, Instant::ZERO);
+        let mut t = tcp_socket();
+        t.connect(iface.context(), (IpAddress::Ipv6(PEER6), 80), 49500).unwrap();
+        let h = sockets.add(t);
+        let _ = iface.socket_egress(&mut device, &mut sockets);
+        let (rx, _tx) = device.receive(Instant::ZERO).expect("a SYN");
+        let syn: std::vec::Vec<u8> = rx.consume(|f| f.to_vec());
+        let head = &syn[14 + 40..14 + 40 + 8];
+        let mut wrong = [0u8; 8];
+        wrong.copy_from_slice(head);
+        wrong[7] ^= 0x55;
+        for (data, state, error) in [(&wrong[..], tcp::State::SynSent, 0), (head, tcp::State::Closed, errno)] {
+            let repr = make(quoted, data);
+            let mut bytes = vec![0u8; repr.buffer_len()];
+            repr.emit(
+                &PEER6.into(),
+                &ME6.into(),
+                &mut Icmpv6Packet::new_unchecked(&mut bytes[..]),
+                &ChecksumCapabilities::default(),
+            );
+            let outer = IpRepr::Ipv6(Ipv6Repr {
+                src_addr: PEER6,
+                dst_addr: ME6,
+                next_header: IpProtocol::Icmpv6,
+                payload_len: bytes.len(),
+                hop_limit: 64,
+            });
+            let _ = iface.inner.process_icmpv6(&mut sockets, outer, &bytes);
+            let t = sockets.get::<tcp::Socket>(h);
+            assert_eq!((t.state(), t.error()), (state, error));
+        }
+    }
+}
+
+/// An Ethernet device that keeps what was sent and receives nothing.
+#[derive(Default)]
+struct Wire(std::vec::Vec<std::vec::Vec<u8>>);
+struct WireTx<'a>(&'a mut Wire);
+
+impl crate::phy::TxToken for WireTx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut b = vec![0; len];
+        let r = f(&mut b);
+        self.0 .0.push(b);
+        r
+    }
+}
+
+impl Device for Wire {
+    type RxToken<'a> = crate::tests::RxToken;
+    type TxToken<'a> = WireTx<'a>;
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            medium: Medium::Ethernet,
+            max_transmission_unit: 1514,
+            ..DeviceCapabilities::default()
+        }
+    }
+    fn receive(&mut self, _: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        None
+    }
+    fn transmit(&mut self, _: Instant) -> Option<Self::TxToken<'_>> {
+        Some(WireTx(self))
+    }
+}
+
+/// What a poll every 100 ms sent from `from` to `to` (ms), as (time, frame).
+fn run(iface: &mut Interface, sockets: &mut SocketSet, from: i64, to: i64) -> std::vec::Vec<(i64, std::vec::Vec<u8>)> {
+    let mut out = vec![];
+    let mut t = from;
+    while t < to {
+        let mut wire = Wire::default();
+        let _ = iface.poll(Instant::from_millis(t), &mut wire, sockets);
+        out.extend(wire.0.into_iter().map(|f| (t, f)));
+        t += 100;
+    }
+    out
+}
+
+/// The target and the Ethernet destination of a frame that is a Neighbor Solicitation.
+fn solicited(f: &[u8]) -> Option<(Ipv6Address, [u8; 6])> {
+    (f.len() >= 78 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] == 135)
+        .then(|| (Ipv6Address::from_bytes(&f[62..78]), f[..6].try_into().unwrap()))
+}
+
+fn connect(iface: &mut Interface, sockets: &mut SocketSet, to: impl Into<IpAddress>, port: u16) -> SocketHandle {
+    let mut t = tcp_socket();
+    t.connect(iface.context(), (to.into(), 80), port).unwrap();
+    sockets.add(t)
+}
+
+fn state(sockets: &SocketSet, h: SocketHandle) -> (tcp::State, u8) {
+    let t = sockets.get::<tcp::Socket>(h);
+    (t.state(), t.error())
+}
+
+/// Every attempt through a next hop that does not answer ends with
+/// EHOSTUNREACH after three requests a second apart; the others go on.
+#[test]
+fn test_tcp_connect_fails_with_its_neighbor() {
+    const ROUTER6: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 7);
+    const FAR6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 1);
+    let (mut iface, mut sockets, _) = setup6();
+    iface.update_ip_addrs(|v| {
+        v.push(IpCidr::new(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into(), 64)).unwrap();
+        v.push(IpCidr::new(IpAddress::Ipv4(ME), 24)).unwrap();
+    });
+    iface.routes_mut().add_default_ipv6_route(ROUTER6).unwrap();
+    know(&mut iface, PEER6, Instant::ZERO);
+    let a = connect(&mut iface, &mut sockets, FAR6, 49500);
+    let b = connect(&mut iface, &mut sockets, FAR6, 49501);
+    let v4 = connect(&mut iface, &mut sockets, PEER, 49502);
+    let alive = connect(&mut iface, &mut sockets, PEER6, 49503);
+
+    let sent = run(&mut iface, &mut sockets, 0, 2900);
+    let asked: std::vec::Vec<i64> = sent.iter().filter(|(_, f)| solicited(f).is_some_and(|s| s.0 == ROUTER6)).map(|x| x.0).collect();
+    assert_eq!(asked, [0, 1000, 2000]);
+    // The other neighbors were asked for and written to at once.
+    let arp: std::vec::Vec<i64> = sent.iter().filter(|(_, f)| f[12..14] == [8, 6]).map(|x| x.0).collect();
+    assert_eq!(arp, [0, 1000, 2000]);
+    assert!(sent.iter().any(|(t, f)| *t == 0 && f[12..14] == [0x86, 0xdd] && f[20] == 6));
+    for h in [a, b, v4, alive] {
+        assert_eq!(state(&sockets, h), (tcp::State::SynSent, 0));
+    }
+    assert!(!iface.neighbor_dead(ROUTER6.into()));
+
+    run(&mut iface, &mut sockets, 2900, 3200);
+    for h in [a, b, v4] {
+        assert_eq!(state(&sockets, h), (tcp::State::Closed, 113));
+    }
+    assert_eq!(state(&sockets, alive), (tcp::State::SynSent, 0));
+    assert!(iface.neighbor_dead(ROUTER6.into()));
+    iface.neighbor_heard(ROUTER6.into());
+    assert!(!iface.neighbor_dead(ROUTER6.into()));
+}
+
+/// An IPv6 entry past its lifetime is used while its neighbor is asked, at
+/// the address it had; without an answer it goes.
+#[test]
+fn test_stale_ipv6_neighbor_used_while_refreshing() {
+    let (mut iface, mut sockets, _) = setup6();
+    know(&mut iface, PEER6, Instant::ZERO);
+    let mac = [2, 0, 0, 0, 0, 2];
+    let u = sockets.add(udp_socket(4096));
+    let send = |sockets: &mut SocketSet| {
+        let s = sockets.get_mut::<udp::Socket>(u);
+        if !s.is_open() { s.bind(4000).unwrap(); }
+        s.send_slice(b"x", (IpAddress::Ipv6(PEER6), 9)).unwrap();
+    };
+    let is_udp = |f: &[u8]| f[20] == 17;
+    let mut all = vec![];
+    for i in 0..5 {
+        send(&mut sockets);
+        let t = 60_500 + i * 1000;
+        all.extend(run(&mut iface, &mut sockets, t, t + 1000));
+    }
+    let at = |want_udp: bool| -> std::vec::Vec<(i64, [u8; 6])> {
+        all.iter().filter(|(_, f)| if want_udp { is_udp(f) } else { solicited(f).is_some() })
+            .map(|(t, f)| (*t, f[..6].try_into().unwrap())).collect()
+    };
+    assert_eq!(at(true)[..3], [(60_500, mac), (61_500, mac), (62_500, mac)]);
+    assert_eq!(at(true).len(), 3);
+    // Three to the neighbor itself, then the question goes to all.
+    assert_eq!(at(false)[..3], [(60_500, mac), (61_500, mac), (62_500, mac)]);
+    assert_eq!(at(false)[3].1[..2], [0x33, 0x33]);
+}

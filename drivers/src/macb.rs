@@ -59,7 +59,10 @@ pub struct Rp1Gem {
 }
 
 
-const NUM_RX: usize = 256;
+/// As Linux macb (DEFAULT_RX_RING_SIZE): about 6 ms of full frames at 1 Gbit/s. The descriptors take RX_DESC_ORDER pages.
+const NUM_RX: usize = 512;
+const RX_DESC_ORDER: usize = 1;
+const _: () = assert!(NUM_RX * hw::DESC_SIZE == PAGE << RX_DESC_ORDER);
 const NUM_TX: usize = 256;
 const BUF_SIZE: usize = 2048;
 const MAX_FRAME: usize = 1514;
@@ -463,37 +466,42 @@ fn ring_selfcheck(ring: *mut Desc, phys: usize) {
           got1, A, got2, B, if ok { "agree" } else { "DISAGREE (the ring alias is not the memory the GEM sees)" });
 }
 
-fn zeroed_page() -> Option<usize> {
-    let p = mm::buddy::alloc_below(0, 1 << 32)?;
+fn zeroed_page() -> Option<usize> { zeroed_pages(0) }
+
+/// 2^order pages in one piece.
+fn zeroed_pages(order: usize) -> Option<usize> {
+    let p = mm::buddy::alloc_below(order, 1 << 32)?;
     let va = mm::phys_to_virt(p);
-    unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE); }
-    buf_for_device(va, PAGE);
+    unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE << order); }
+    buf_for_device(va, PAGE << order);
     Some(p)
 }
 
-/// A descriptor page: zeroed, cleaned out of the cache, then (non-coherent)
-/// mapped Normal Non-cacheable. Returns (CPU pointer, physical address).
-fn desc_page() -> Option<(*mut Desc, usize)> {
-    let p = zeroed_page()?;
-    // The Normal Non-cacheable alias must not find lines of this page in the
-    // cache: zeroed_page only cleaned them, and an NC access that hits a line
+/// 2^order descriptor pages: zeroed, cleaned out of the cache, then
+/// (non-coherent) mapped Normal Non-cacheable. Returns (CPU pointer, physical
+/// address).
+fn desc_pages(order: usize) -> Option<(*mut Desc, usize)> {
+    let p = zeroed_pages(order)?;
+    // The Normal Non-cacheable alias must not find lines of these pages in the
+    // cache: zeroed_pages only cleaned them, and an NC access that hits a line
     // left by the cacheable linear alias reads (and writes) the stale cached
     // copy, never memory. Clean + invalidate, as Linux arch_dma_prep_coherent.
-    buf_for_cpu(mm::phys_to_virt(p), PAGE);
+    buf_for_cpu(mm::phys_to_virt(p), PAGE << order);
+    let pages: alloc::vec::Vec<u64> = (0..1usize << order).map(|i| (p + i * PAGE) as u64).collect();
     let va = match dma_mode() {
-        DmaMode::Nc => mm::kva::vmap(&[p as u64], mm::kva::CacheMode::WriteCombining)?,
-        DmaMode::Dev => mm::kva::vmap(&[p as u64], mm::kva::CacheMode::Uncached)?,
+        DmaMode::Nc => mm::kva::vmap(&pages, mm::kva::CacheMode::WriteCombining)?,
+        DmaMode::Dev => mm::kva::vmap(&pages, mm::kva::CacheMode::Uncached)?,
         DmaMode::Cmo => mm::phys_to_virt(p),
         DmaMode::Coh if mm::dma_cache::coherent() => mm::phys_to_virt(p),
-        DmaMode::Coh => mm::kva::vmap(&[p as u64], mm::kva::CacheMode::WriteCombining)?,
+        DmaMode::Coh => mm::kva::vmap(&pages, mm::kva::CacheMode::WriteCombining)?,
     };
     Some((va as *mut Desc, p))
 }
 
 fn alloc_rings(off: u64) -> Option<(Rings, u64, u64, u64)> {
-    let (rxd, rxp) = desc_page()?;
-    let (txd, txp) = desc_page()?;
-    let (dmy, dmyp) = desc_page()?;
+    let (rxd, rxp) = desc_pages(RX_DESC_ORDER)?;
+    let (txd, txp) = desc_pages(0)?;
+    let (dmy, dmyp) = desc_pages(0)?;
     unsafe {
         core::ptr::write_volatile(dmy, Desc { addr: 0, ctrl: hw::TX_USED | hw::TX_WRAP, addr_hi: 0, rsvd: 0 });
         core::ptr::write_volatile(dmy.add(1), Desc { addr: hw::RX_USED | hw::RX_WRAP, ctrl: 0, addr_hi: 0, rsvd: 0 });

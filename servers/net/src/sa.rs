@@ -123,8 +123,18 @@ pub fn encode(domain: usize, ip: IpAddress, port: u16, scope: u32) -> ([u8; SIN6
 
 /// Store the sockaddr for `ep` and its length. `addrlen_ptr` is in/out: its
 /// incoming value caps the bytes written, it always gets the full length.
-pub fn write(domain: usize, addr_ptr: usize, addrlen_ptr: usize, ep: IpEndpoint) -> bool {
-    let (sa, n) = encode(domain, ep.addr, ep.port, 0);
+pub fn write(domain: usize, addr_ptr: usize, addrlen_ptr: usize, ep: IpEndpoint) -> bool { write_on(domain, addr_ptr, addrlen_ptr, ep, crate::LO) }
+
+/// The scope id of `ip` seen on stack `sid`: that interface for a link-local address, 0 for any other
+/// (and on the loopback, where `encode` looks for the interface that has the address).
+pub fn scope_on(ip: IpAddress, sid: crate::iface::Sid) -> u32 {
+    if crate::iface::is_lo0(sid) || !crate::ip6::needs_scope(ip) { 0 } else { crate::vif::ifindex(sid) }
+}
+
+/// [`write`] for an address seen on stack `sid`. A caller compares the scope id of an answer with the one it sent to
+/// (a resolver with a link-local server), so it has to be the interface the packet came in on.
+pub fn write_on(domain: usize, addr_ptr: usize, addrlen_ptr: usize, ep: IpEndpoint, sid: crate::iface::Sid) -> bool {
+    let (sa, n) = encode(domain, ep.addr, ep.port, scope_on(ep.addr, sid));
     let cap = match sched::uaccess::read_user::<u32>(addrlen_ptr) { Some(c) => c as usize, None => return false };
     crate::ucopy_out(addr_ptr, &sa[..cap.min(n)]) && sched::uaccess::write_user(addrlen_ptr, n as u32)
 }

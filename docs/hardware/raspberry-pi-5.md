@@ -687,7 +687,8 @@ How the bring-up works and why it looks the way it does:
 - **AKM 6 / MFP.** The AP's RSN element is decoded at join. The auto choice is AKM 6 (SHA-256 KDF, AES-CMAC
   MIC, key descriptor v3, `wpa_auth` `0x8000`) if offered, else AKM 2 with MFPC if the AP and firmware
   both support it. IGTK is installed at key index 4/5. Knobs (all on `join`): `akm=auto|2|6`,
-  `mfpc=auto|0|1`, `mfpr=auto|0|1`, `msg2ie=auto|ours|fw`, `wpaie=late|early|0`.
+  `mfpc=auto|0|1`, `mfpr=auto|0|1`, `msg2ie=auto|ours|fw`, `wpaie=late|early|0`,
+  `pm=auto|0|1|2` (power save; auto leaves the firmware's own, `fw_settings` shows it).
 - **Message 2 echoes the RSN IE the firmware actually put in the association request**
   (`assoc_info` / `assoc_req_ies`). The firmware sets the PTKSA-counter bits itself, so an IE built from
   the profile differed and the AP rejected the handshake. Reading `assoc_info` into 8 bytes had returned

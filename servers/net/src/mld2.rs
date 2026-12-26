@@ -116,6 +116,18 @@ pub(crate) fn changed(sid: Sid, group: A6, new: Option<State<A6>>) {
     drivers::netdev::kick();
 }
 
+/// The link of `sid` came up: whatever snoops there may be another switch or access point that has
+/// heard none of our reports, so every group is reported again (Linux `ipv6_mc_up` on NETDEV_CHANGE).
+pub(crate) fn link_up(sid: Sid) {
+    let mut v = V6.lock();
+    let Some(st) = v.get_mut(&sid) else { return };
+    for (g, state) in &st.cur {
+        st.changes.retain(|c| c.rec.group != *g);
+        for rec in igmp3::diff(None, Some(state), *g) { st.changes.push(Change { rec, left: ROBUSTNESS }); }
+    }
+    if !st.changes.is_empty() { st.next_change = 0; }
+}
+
 /// ICMPv6 checksum of `m` between `src` and `dst`.
 fn icmp_csum(src: &A6, dst: &A6, m: &[u8]) -> u16 {
     let mut b = Vec::with_capacity(40 + m.len()); // bounded: a message of one frame

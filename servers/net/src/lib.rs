@@ -28,6 +28,7 @@ mod nfnl;
 mod iface;
 mod ip6;
 mod raopt;
+mod rtrlist;
 mod dhcp6;
 mod dhcp6time;
 mod vifsel;
@@ -4945,6 +4946,7 @@ fn track_carrier(nif: drivers::netdev::Netif, t: &mut NicTrack, now: u64) {
         } else {
             drivers::netdev::LinkEvent::Down
         });
+        if up { mld2::link_up(iface::sid_of(nif.id)); }
         iface::notify(nif.id);
     }
     if !t.carrier && now.saturating_sub(t.down_since) >= CARRIER_GRACE_NS && iface::rt(nif.id).cfg.is_some() {
@@ -6350,7 +6352,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         s.socket_set.get_mut::<tcp::Socket>(established).remote_endpoint())
                 };
                 if let Some(endpoint) = peer {
-                    if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint) {
+                    if !sa::write_on(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint, from) {
                         // Linux drops the connection with the call.
                         let _ = handle_close(pid, new_slot + SOCK_FD_BASE, false);
                         return err_reply(-14);
@@ -6557,6 +6559,31 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     drop(tbls);
     // Its pollers parked on the old socket's key, which nothing wakes now.
     sock_state_moved(&old_keys);
+    true
+}
+
+/// Give the unconnected client `handle` on stack `sid` a socket on every
+/// other stack too, as a wildcard server has (`udpany`): each datagram then
+/// leaves through the interface of its destination, and what one interface
+/// cannot deliver holds up none of the others. False: the socket changed
+/// meanwhile, has a peer, an address or an interface, or keeps an error queue
+/// (`udp_recv_err` reads one socket).
+fn udp_spread(pid: u32, slot: usize, handle: SocketHandle, sid: Sid) -> bool {
+    let tbls = SOCK_TABLES.lock();
+    let Some(e) = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|e| e.in_use) else { return false };
+    let SockState::InetConnected { socket_handle, remote_endpoint: None, sid: s } = e.state else { return false };
+    if socket_handle != handle || s != sid { return false; }
+    // Another thread was first: the caller looks again.
+    if udpany::is_server(e.ofd) { return true; }
+    let o = sock_opts(e.ofd);
+    if e.ofd == 0 || o.dev != 0 || o.recv & RECV_ERR != 0 || o.recv6 & RECV6_ERR != 0 { return false; }
+    let Some((ep, fam)) = stack_for(sid).as_ref().and_then(|s| s.socket_set.try_get::<udp::Socket>(handle)).map(|u| (u.endpoint(), u.family())) else { return false };
+    if ep.addr.is_some() || ep.port == 0 { return false; }
+    udpany::create(e.netns(), e.ofd, sid, handle, ep.port, fam);
+    let keys = [inet_key(sid, handle), sock_state_key(e.ofd)];
+    drop(tbls);
+    // Its pollers wait on the one socket: they look at all of them now.
+    sock_state_moved(&keys);
     true
 }
 
@@ -7537,10 +7564,12 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // the stream path never dereferenced `addr_ptr` and sys_sendto does not
             // validate it, so it must stay untouched there. Kept as an Option so the
             // EDESTADDRREQ/ENETDOWN precedence stays exactly as it was.
+            let mut dscope = 0;
             let dest = if sock_type == SOCK_STREAM as u8 {
                 None
             } else if addr_ptr != 0 && addrlen >= 8 {
                 let sa = match sa::parse_dest(sock_domain, addr_ptr, addrlen, true) { Ok(a) => a, Err(e) => return err_reply(e) };
+                dscope = sa.scope;
                 let ep = IpEndpoint::new(sa.ip, sa.port);
                 Some(if sock_type == SOCK_DGRAM as u8 { nft_output_dnat(pid, fd, slot, sa.ip, ep).1 } else { ep })
             } else {
@@ -7570,14 +7599,33 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             }
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
             let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
+            // A link-local destination is on the interface its scope id names (0: none named, as before).
+            let scoped = match dest {
+                Some(ep) if sock_type == SOCK_DGRAM as u8 && !to_dev && remote_endpoint.is_none() && dscope != 0 && ip6::needs_scope(ep.addr) =>
+                    match ip6::scope_sid(sock_netns(pid, slot), dscope) { Ok(s) => Some(s), Err(e) => return err_reply(e) },
+                _ => None,
+            };
             // A wildcard UDP server answers from the stack the destination
             // routes through (its source address is that interface's).
             let mirrors = if sock_type == SOCK_DGRAM as u8 { udpany::of(ofd) } else { None };
             let (sid, socket_handle) = match (&mirrors, dest, mc_sid) {
                 (Some(hs), Some(_), Some(m)) if hs[m as usize].is_some() => (m, hs[m as usize].unwrap()),
+                (Some(hs), ..) if scoped.is_some_and(|m| hs[m as usize].is_some()) => scoped.and_then(|m| Some((m, hs[m as usize]?))).unwrap_or((sid, socket_handle)),
                 (Some(hs), Some(ep), _) => udpany::send_via(sock_netns(pid, slot), hs, (sid, socket_handle), ep.addr),
                 _ => (sid, socket_handle),
             };
+            // An unconnected client whose next destination is behind another
+            // interface (a resolver asking the servers of two networks): the
+            // datagram leaves there, and answers are heard on both.
+            if let (true, None, false, None, None, Some(ep)) = (sock_type == SOCK_DGRAM as u8, &mirrors, to_dev, remote_endpoint, mc_sid, dest) {
+                if !ep.addr.is_multicast() && !iface::is_broadcast(ep.addr) && !(iface::is_lo0(sid) && is_loopback_addr(ep.addr)) {
+                    let to = scoped.or_else(|| iface::route_select(sock_netns(pid, slot), ep.addr));
+                    if to.is_some_and(|t| t != sid) && udp_spread(pid, slot, socket_handle, sid) {
+                        let Some(d) = try_copy(data) else { return err_reply(-105) };
+                        return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d));
+                    }
+                }
+            }
             // A UDP socket whose interface can no longer reach `dest` (it lost
             // its address or carrier) moves to the stack the route lookup
             // picks now, keeping its port — unless it is bound to an address.
@@ -8225,20 +8273,20 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             // smoltcp's packet buffer (no Vec); anything else takes the general path.
             let direct = if !peek { udp_recv_direct(ofd, (sid, socket_handle), buf_ptr, len) } else { None };
             let r = match direct {
-                Some(Ok((n, full, from))) => Ok((n, full, nft_unorig(pid, fd, from))),
+                Some(Ok((n, full, from, on))) => Ok((n, full, nft_unorig(pid, fd, from), on)),
                 Some(Err(e)) => Err(e),
                 None => match udp_recv_k(pid, fd, len, peek, false) {
                     Ok((data, full, m)) => {
                         let n = data.len();
                         if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
-                        Ok((n, full, m.from))
+                        Ok((n, full, m.from, m.sid))
                     }
                     Err(e) => Err(e),
                 },
             };
             match r {
-                Ok((n, full, endpoint)) => {
-                    if addr_ptr != 0 && addrlen_ptr != 0 && !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint) {
+                Ok((n, full, endpoint, on)) => {
+                    if addr_ptr != 0 && addrlen_ptr != 0 && !sa::write_on(sock_dom(pid, fd), addr_ptr, addrlen_ptr, endpoint, on) {
                         return err_reply(-14);
                     }
                     val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64)
@@ -9169,7 +9217,7 @@ const UDP_DIRECT_MAX: usize = 2048;
 /// stack) and nothing was consumed, the caller runs the general path.
 /// `Some(Err)`: the receive's answer (EAGAIN, a pending ICMP error, EFAULT).
 fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usize)
-    -> Option<Result<(usize, usize, IpEndpoint), i32>>
+    -> Option<Result<(usize, usize, IpEndpoint, Sid), i32>>
 {
     if sock_opts(ofd).recv & RECV_GRO != 0 { return None; }
     let wild = udpany::rx_socks(ofd);
@@ -9203,7 +9251,7 @@ fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usi
         let from = m.endpoint;
         drop(stack);
         if let Some(socks) = &wild { udpany::rx_took(ofd, socks, sid); }
-        return Some(Ok((n, full, from)));
+        return Some(Ok((n, full, from, sid)));
     }
     if wild.is_some() { Some(Err(-11)) } else { None }
 }
@@ -9493,7 +9541,7 @@ fn handle_recvmsg(pid: u32, fd: usize, msghdr_ptr: usize, flags: usize, syn: Opt
             off += k;
         }
         let from = meta.from;
-        if name_ptr != 0 && !sa::write(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, from) { return err_reply(-14); }
+        if name_ptr != 0 && !sa::write_on(sock_dom(pid, fd), name_ptr, msghdr_ptr + 8, from, meta.sid) { return err_reply(-14); }
         let truncated = full > data.len();
         // IP_PKTINFO / IP_RECVTTL / IP_RECVTOS / UDP_GRO: whole control
         // messages that fit, MSG_CTRUNC for the rest (Linux put_cmsg).
@@ -9917,10 +9965,15 @@ fn handle_getsockname(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     // Endpoint resolved first; user memory is written with no lock held.
     let endpoint = inet_local_endpoint(pid, fd);
     match endpoint {
-        Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
+        Some(ep) => if !sa::write_on(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep, inet_sid(pid, fd)) { return err_reply(-14); },
         None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, unix_bound_name(pid, fd).get()) { return err_reply(-14); },
     }
     ok_reply()
+}
+
+/// The stack the smoltcp socket of `fd` is on, `LO` without one.
+fn inet_sid(pid: u32, fd: usize) -> Sid {
+    match sock_entry(pid, fd).map(|e| e.state) { Some(SockState::InetConnected { sid, .. }) => sid, _ => LO }
 }
 
 /// The length getsockname and getpeername read before they write: a readable int (EFAULT) that isn't negative (EINVAL).
@@ -9978,7 +10031,7 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
     if endpoint.is_none() && unix.is_none() { return err_reply(-107); }
     if let Err(e) = room { return err_reply(e); }
     let told = match (endpoint, unix) {
-        (Some(ep), _) => sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep),
+        (Some(ep), _) => sa::write_on(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep, inet_sid(pid, fd)),
         (None, peer) => put_sockaddr_un(addr_ptr, addrlen_ptr, peer.unwrap_or(UnixName::NONE).get()),
     };
     if !told { return err_reply(-14); }

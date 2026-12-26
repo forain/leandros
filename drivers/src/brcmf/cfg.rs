@@ -35,6 +35,10 @@ pub mod cmd {
     pub const SET_SSID: u32 = 26;
     pub const SET_PASSIVE_SCAN: u32 = 49;
     pub const DISASSOC: u32 = 52;
+    pub const GET_BCNPRD: u32 = 75;
+    pub const GET_DTIMPRD: u32 = 77;
+    pub const GET_PM: u32 = 85;
+    pub const SET_PM: u32 = 86;
     pub const SET_SCB_AUTHORIZE: u32 = 121;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
@@ -451,6 +455,8 @@ pub struct JoinOpts {
     pub msg2ie: Msg2Ie,
     /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up. PMKSA reuse only: 2048 keep SAE auth, 4096 also WLC_SET_WSEC_PMK with the PMK, 8192 also put the PMKID in the wpaie (the default leaves it out).
     pub sae: u32,
+    /// Power save set after each join (WLC_SET_PM: 0 off, 1 max, 2 fast as Linux); None leaves the firmware's own.
+    pub pm: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,7 +533,7 @@ pub fn parse_ap_rsn(ie: &[u8]) -> Option<ApRsn> {
 impl Default for JoinOpts {
     fn default() -> Self {
         JoinOpts { method: JoinMethod::Auto, sup: SupMode::Auto, pmk: PmkForm::Auto, sec: SecPath::Auto, mfp: None, wpaie: true, wpaie_late: true,
-                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0 }
+                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0, pm: None }
     }
 }
 
@@ -563,6 +569,8 @@ impl JoinOpts {
                 ("akm", "6") => { self.akm = Some(6); true }
                 ("akm", "8") => { self.akm = Some(8); true }
                 ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 32768 => { self.sae = n; true } _ => false },
+                ("pm", "auto") => { self.pm = None; true }
+                ("pm", n) => match n.parse::<u32>() { Ok(n) if n <= 2 => { self.pm = Some(n); true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -588,8 +596,9 @@ impl JoinOpts {
         let ob = |v: Option<bool>| match v { None => "auto", Some(true) => "1", Some(false) => "0" };
         let a = match self.akm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) };
         let i = match self.msg2ie { Msg2Ie::Auto => "auto", Msg2Ie::Ours => "ours", Msg2Ie::Fw => "fw" };
-        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={}",
-                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i, self.sae)
+        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={} pm={}",
+                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i, self.sae,
+                       match self.pm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) })
     }
 }
 
@@ -1950,6 +1959,32 @@ impl<F: Fwil> Brcmf<F> {
             Ok(()) => { self.stats.tx_frames += 1; Ok(()) }
             Err(e) => { self.stats.tx_errors += 1; Err(e) }
         }
+    }
+
+    /// After a join: apply the `pm` knob, then read back what decides whether group-addressed frames
+    /// reach the host: power save, beacon and DTIM period, multicast filter, offloads, Bluetooth
+    /// coexistence. "-" is a value the firmware does not give.
+    pub fn rx_settings(&mut self) -> alloc::string::String {
+        use core::fmt::Write;
+        if let Some(n) = self.opts.pm {
+            if let Err(e) = self.set_u32(cmd::SET_PM, n) { self.log(&alloc::format!("pm {} refused: {:?}", n, e)); }
+        }
+        let mut s = alloc::string::String::new();
+        let mut put = |k: &str, r: Result<usize, FwError>, b: &[u8; 4]| {
+            let _ = match r { Ok(n) if n >= 4 => write!(s, "{}={} ", k, le32(b, 0)), _ => write!(s, "{}=- ", k) };
+        };
+        for (k, c) in [("pm", cmd::GET_PM), ("beacon", cmd::GET_BCNPRD), ("dtim", cmd::GET_DTIMPRD)] {
+            let mut b = [0u8; 4];
+            let r = self.fw.cmd_get(c, &mut b);
+            put(k, r, &b);
+        }
+        for k in ["allmulti", "arpoe", "arp_ol", "ndoe", "btc_mode", "bcn_timeout", "roam_off"] {
+            let mut b = [0u8; 4];
+            let r = self.fw.iovar_get(k, &mut b);
+            put(k, r, &b);
+        }
+        s.truncate(s.trim_end().len());
+        s
     }
 
     /// Next received data frame.

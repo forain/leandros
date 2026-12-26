@@ -47,6 +47,11 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6")]
             EthernetProtocol::Ipv6 => {
                 let ipv6_packet = check!(Ipv6Packet::new_checked(eth_frame.payload()));
+                // LEANDROS: as for IPv4.
+                if eth_frame.src_addr().is_unicast() {
+                    self.neighbor_cache
+                        .refresh(HardwareAddress::Ethernet(eth_frame.src_addr()), self.now);
+                }
                 self.process_ipv6(sockets, meta, &ipv6_packet, fragments)
                     .map(EthernetPacket::Ip)
             }

@@ -703,6 +703,11 @@ impl<'a> Socket<'a> {
         self.family = family;
     }
 
+    /// LEANDROS: the family the socket is held to (`set_family`).
+    pub fn family(&self) -> Option<IpVersion> {
+        self.family
+    }
+
     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
         self.score(cx, ip_repr, repr).is_some()
     }

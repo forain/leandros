@@ -1467,13 +1467,19 @@ impl<'a> Socket<'a> {
         errno: u8,
     ) -> bool {
         let Some(t) = self.tuple else { return false };
-        if t.local != local || t.remote != remote || self.state != State::SynSent {
+        if t.local != local || t.remote != remote || seq != self.local_seq_no {
             return false;
         }
-        if seq != self.local_seq_no {
+        self.fail_connect(errno)
+    }
+
+    /// LEANDROS: end a connection attempt still in SYN-SENT with `errno` as
+    /// its error. False in any other state.
+    pub(crate) fn fail_connect(&mut self, errno: u8) -> bool {
+        if self.state != State::SynSent {
             return false;
         }
-        tcp_trace!("icmp error {} in SYN-SENT: closing", errno);
+        tcp_trace!("error {} in SYN-SENT: closing", errno);
         self.reset();
         self.error = errno;
         true
