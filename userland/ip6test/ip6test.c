@@ -148,14 +148,20 @@ static void test_unreach6(void) {
     int e = errno;
     close(s);
     int t = socket(AF_INET6, SOCK_STREAM, 0); tmo(t, 1);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     int r2 = connect(t, (struct sockaddr *)&a, sizeof a);
     int e2 = errno;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     close(t);
-    printf("  unreach6: udp %d/%d tcp %d/%d\n", r, e, r2, e2);
+    printf("  unreach6: udp %d/%d tcp %d/%d after %ld ms\n", r, e, r2, e2,
+           (long)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
     /* With a SLAAC router the route exists (Linux: connect succeeds); without
-     * one it is ENETUNREACH. Anything else is a bug. */
+     * one it is ENETUNREACH. The router may answer the SYN with an ICMPv6 error: no route (ENETUNREACH)
+     * or address unreachable (EHOSTUNREACH), which slirp picks by what the host's own connect() said.
+     * Anything else is a bug. */
     CHECK("unreach6", (r == 0 || e == ENETUNREACH || e == ENETDOWN) &&
-                      (r2 == 0 || e2 == ENETUNREACH || e2 == ENETDOWN || e2 == EINPROGRESS || e2 == ETIMEDOUT || e2 == EAGAIN));
+                      (r2 == 0 || e2 == ENETUNREACH || e2 == ENETDOWN || e2 == EHOSTUNREACH || e2 == EINPROGRESS || e2 == ETIMEDOUT || e2 == EAGAIN));
 }
 
 static void test_bad_len6(void) {
@@ -1384,19 +1390,38 @@ static int eth0_ll(unsigned char *a) {
     for (int i = 0; i < 16; i++) { unsigned v; sscanf(l + 2 * i, "%2x", &v); a[i] = v; }
     return 1;
 }
-static unsigned char g_cid_mac[6];   /* ClientID MAC of d6_send when a custom DUID is in force */
-static int g_cid_mac_set;
+#define DUID_SYSCTL "/proc/sys/net/ipv6/dhcp6_duid"
+#define DUID_FILE "/var/lib/dhcp6/duid"
+static int slurp_line(const char *path, char *out, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    out[0] = 0;
+    char *r = fgets(out, n, f);
+    fclose(f);
+    if (!r) return 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return 1;
+}
+/* The client DUID in force, as octets; its length, 0 when there is none. It need not hold eth0's MAC: it
+ * is kept on the root disk, which may have been booted with another card before. */
+static int duid_in_force(unsigned char *out, int cap) {
+    char h[300];
+    int n = 0;
+    if (!slurp_line(DUID_SYSCTL, h, sizeof h)) return 0;
+    for (unsigned v; n < cap && sscanf(h + 2 * n, "%2x", &v) == 1; n++) out[n] = v;
+    return n;
+}
 /* A DHCPv6 message from the router to eth0: header, ClientID, ServerID, `extra` options. */
 static int d6_send(int type, const char *xid, const unsigned char *extra, int en) {
-    unsigned char mac[6], ll[16], msg[600], p[700];
-    if (!eth0_mac(mac) || !eth0_ll(ll)) return -1;
+    unsigned char ll[16], msg[600], p[700], duid[130];
+    int dn = duid_in_force(duid, sizeof duid);
+    if (!dn || !eth0_ll(ll)) return -1;
     struct sockaddr_in6 r = router_ll();
     int n = 4;
     msg[0] = type;
     for (int i = 0; i < 3; i++) { unsigned v; sscanf(xid + 2 * i, "%2x", &v); msg[1 + i] = v; }
-    unsigned char cid[14] = { 0, 1, 0, 10, 0, 3, 0, 1 }; memcpy(cid + 8, g_cid_mac_set ? g_cid_mac : mac, 6);
     unsigned char sid[14] = { 0, 2, 0, 10, 0, 3, 0, 1 }; memcpy(sid + 8, FAKE_MAC, 6);
-    memcpy(msg + n, cid, 14); n += 14;
+    put16(msg + n, 1); put16(msg + n + 2, dn); memcpy(msg + n + 4, duid, dn); n += 4 + dn;
     memcpy(msg + n, sid, 14); n += 14;
     memcpy(msg + n, extra, en); n += en;
     put16(p, 547); put16(p + 2, 546); put16(p + 4, 8 + n); p[6] = p[7] = 0;
@@ -1837,18 +1862,6 @@ static int d6_addrs_line_has(const char *h1, const char *h2) {
 /* DHCPv6 client DUID persistence (lane duid): one DUID per host in /proc/sys/net/ipv6/dhcp6_duid,
  * restored from /var/lib/dhcp6/duid at boot by `netctl duid`, which saves the generated DUID-LL
  * when there is no file. */
-#define DUID_SYSCTL "/proc/sys/net/ipv6/dhcp6_duid"
-#define DUID_FILE "/var/lib/dhcp6/duid"
-static int slurp_line(const char *path, char *out, size_t n) {
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    out[0] = 0;
-    char *r = fgets(out, n, f);
-    fclose(f);
-    if (!r) return 0;
-    out[strcspn(out, "\r\n")] = 0;
-    return 1;
-}
 static int duid_put(const char *path, const char *hex) {
     FILE *f = fopen(path, "w");
     if (!f) return 0;
@@ -1881,17 +1894,20 @@ static void test_dhcp6_duid(void) {
     unsigned char mac[6]; char gen[64], cur[300], fl[300], det[300];
     if (!eth0_mac(mac)) { CHECK("dhcp6_duid_generated_ll", 0); return; }
     snprintf(gen, sizeof gen, "00030001%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    int ok = slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, gen);
+    /* Made from eth0 at the first boot of this disk and kept since (RFC 8415 11): after a boot with another
+     * card it names that one. dhcp6_duid_stable_restart below is the check of what is generated for this card. */
+    int ok = slurp_line(DUID_SYSCTL, cur, sizeof cur) && strlen(cur) == strlen(gen) && !strncmp(cur, gen, 8);
     CHECK("dhcp6_duid_generated_ll", ok);
-    ok = d6_duid(det, sizeof det) && !strcmp(det, gen);
+    if (ok && strcmp(cur, gen)) printf("  note: the disk keeps the DUID %s of an earlier boot, this card's is %s\n", cur, gen);
+    ok = ok && d6_duid(det, sizeof det) && !strcmp(det, cur);
     CHECK("dhcp6_duid_client_uses_it", ok);
     /* The boot step saved it (0644, no stray tmp file). */
     ok = 0;
-    for (int i = 0; i < 100 && !ok; i++) { ok = slurp_line(DUID_FILE, fl, sizeof fl) && !strcmp(fl, gen); if (!ok) usleep(100000); }
+    for (int i = 0; i < 100 && !ok; i++) { ok = slurp_line(DUID_FILE, fl, sizeof fl) && !strcmp(fl, cur); if (!ok) usleep(100000); }
     struct stat sb;
     CHECK("dhcp6_duid_saved_boot", ok && stat(DUID_FILE, &sb) == 0 && (sb.st_mode & 0777) == 0644 && stat(DUID_FILE ".tmp", &sb) != 0);
 
-    /* Restart without a file: clear the net server's DUID, run the boot step; same DUID, saved again. */
+    /* Restart without a file: clear the net server's DUID, run the boot step; the DUID of eth0, saved again. */
     unlink(DUID_FILE);
     ok = duid_put(DUID_SYSCTL, "") && run_netctl_duid() == 0;
     ok = ok && slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, gen) && slurp_line(DUID_FILE, fl, sizeof fl) && !strcmp(fl, gen);
@@ -1910,12 +1926,9 @@ static void test_dhcp6_duid(void) {
     unsigned char ia[] = { 0, 3, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 5, 0, 24, 0x20, 0x01, 0x0d, 0xb8, 0, 0xd6, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x35,
         0, 0, 0x0e, 0x10, 0, 0, 0x1c, 0x20 };
-    /* the custom DUID's MAC is 02:11:22:33:44:55 */
-    memcpy(g_cid_mac, (unsigned char[]){ 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }, 6);
-    g_cid_mac_set = 1;
+    /* d6_send answers to the DUID in force: the custom one, as just checked. */
     r = ok ? d6_send(2, x, ia, sizeof ia) : -1;
     CHECK("dhcp6_duid_on_the_wire", ok && r == 0 && d6_wait("request"));
-    g_cid_mac_set = 0;
 
     /* Back to the generated one, saved, for whatever runs next. */
     unlink(DUID_FILE);
