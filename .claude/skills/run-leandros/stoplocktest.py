@@ -398,7 +398,7 @@ def keptlog(name, arch):
         verdict(f"{name} cold boot finds none", KEPT_NONE in log())
         m = size()
         send("reboot", arch, scale)
-        wait_for(lambda: re.search(r"\[klog\.keep\][\s\S]*login:", log(m)), 150 * scale)
+        wait_for(lambda: re.search(r"\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log(m)), 150 * scale)
         rec = kept(log(m), "shutdown")
         want = [w for w in ("device-shutdown: ", "[POWER] phase 6") if w not in rec]
         if not verdict(f"{name} reboot in the next boot", rec and not want, "" if rec and not want else f"missing {want}" + tail(log(m))):
@@ -411,7 +411,7 @@ def keptlog(name, arch):
         if not kexec(name, arch, "", "panic.test=60000 panic=3"):
             return
         verdict(f"{name} read only once", KEPT_NONE in log(m))
-        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*login:", log(m)), 300 * scale)
+        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log(m)), 300 * scale)
         panicked(f"{name} panic", log(m), "panic.test: deliberate late panic")
         if login(scale):
             keptfiles(name + " panic", arch, scale, "panic", "panic.test: deliberate late panic")
@@ -429,7 +429,7 @@ def panicked(name, text, what):
 def keptpanic(name, arch, what, line, extra):
     with Vm(arch, f"klog.keep=1 {what}.test=60000 panic=3 {extra}"):
         scale = driver.wait_scale(arch, "uefi")
-        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*login:", log()), 420 * scale)
+        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log()), 420 * scale)
         t = log()
         panicked(name, t, line)
         if "stop.test_hold" in extra:
