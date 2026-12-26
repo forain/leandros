@@ -25040,9 +25040,9 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     // or an unreadable name. It used to be read a byte at a time straight
     // from the user pointer, so a bad one killed the caller. Only a prefix
     // goes into the node name, and a '/' in it is not a directory.
-    const MFD_NAME_MAX: usize = 249;
-    let name = match copy_user_str(name_ptr, MFD_NAME_MAX + 1) {
-        Ok(v) => v,
+    use fscore::fast::MEMFD_NAME_MAX;
+    let name = match copy_user_str(name_ptr, MEMFD_NAME_MAX + 1) {
+        Ok(v) => alloc::sync::Arc::new(v),
         Err(-36) => return -22, // EINVAL: name too long
         Err(e) => return e,
     };
@@ -25055,7 +25055,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, mode]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd >= 0 {
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], b"", seals);
+            vfs::mark_memfd(pid, fd as usize, Some(name), b"", seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
@@ -25094,7 +25094,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         if fd >= 0 {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], &path[b"/tmp/".len()..plen], seals);
+            vfs::mark_memfd(pid, fd as usize, Some(name), &path[b"/tmp/".len()..plen], seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also

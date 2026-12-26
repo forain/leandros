@@ -91,11 +91,34 @@ pub trait FastFs: Sync {
     /// F_SEAL_FUTURE_WRITE).
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
-    fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
+    fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<MemfdName> { None }
     /// Name a new anonymous file and give it its first seals (memfd_create). Nothing happens to any other file.
-    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8], _seals: u32) {}
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: MemfdName, _seals: u32) {}
     /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
     fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
+}
+
+/// The longest name memfd_create takes (Linux: NAME_MAX less "memfd:").
+pub const MEMFD_NAME_MAX: usize = 249;
+/// The name a memfd was made with: shared, so that its inode holds one pointer. None: it has none (yet).
+pub type MemfdName = Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>;
+
+/// `/memfd:<name> (deleted)`, what a link and a mapping of a memfd read as, into `out`: the bytes written.
+pub fn memfd_path(name: &MemfdName, out: &mut [u8]) -> usize {
+    let name = name.as_deref().map_or(&[][..], |n| n.as_slice());
+    let mut n = 0;
+    for part in [&b"/memfd:"[..], name, b" (deleted)"] {
+        let k = part.len().min(out.len() - n);
+        out[n..n + k].copy_from_slice(&part[..k]);
+        n += k;
+    }
+    n
+}
+
+/// Linux `shmem_fallocate`: do `seals` refuse a fallocate that ends at byte `end` of a file of `size` bytes? A hole needs
+/// neither F_SEAL_WRITE nor F_SEAL_FUTURE_WRITE; anything else may not pass the size under F_SEAL_GROW, also with KEEP_SIZE.
+pub fn seals_deny_fallocate(seals: u32, punch: bool, end: u64, size: u64) -> bool {
+    if punch { seals & (8 | 0x10) != 0 } else { seals & 4 != 0 && end > size }
 }
 
 /// The seals of the contents of a memfd: F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE and F_SEAL_FUTURE_WRITE.
