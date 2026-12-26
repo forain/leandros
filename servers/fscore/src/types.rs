@@ -83,6 +83,9 @@ pub const ATTR_IMMUTABLE: u64 = 1 << 59;
 /// `Attr::attributes` bit (internal, never reported): the inode is append-only (chattr +a): writes only through an `O_APPEND`
 /// description, no truncate, no punch/zero/collapse/insert.
 pub const ATTR_APPEND: u64 = 1 << 58;
+/// `Attr::attributes` bit (internal, never reported): the gate alone decides who searches and opens this directory, the owner/mode check
+/// is skipped (`/proc/<pid>/fd`: a process may always look into its own).
+pub const ATTR_GATE_ALL: u64 = 1 << 57;
 /// What a descriptor-based modification asks of `Serve::kill_priv_g`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModGate {

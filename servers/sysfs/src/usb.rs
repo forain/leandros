@@ -83,7 +83,7 @@ pub fn remove_attr(d: &Dev) -> Spec {
         let r = (unsafe { core::mem::transmute::<usize, RemoveFn>(p) })(bus, port, route, address);
         if r < 0 { Err(fscore::Errno(-r)) } else { Ok(data.len()) }
     });
-    Spec { kind: Kind::Attr { show: None, store: Some(store), size: 4096 }, mode: 0o200, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 }
+    Spec { kind: Kind::Attr { show: None, store: Some(store), size: 4096 }, mode: 0o200, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 }
 }
 
 pub fn devices() -> Vec<Dev> {

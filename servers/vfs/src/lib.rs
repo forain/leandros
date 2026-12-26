@@ -3321,7 +3321,7 @@ const PROC_SELF_FD_DIR: &[u8] = b"/proc/self/fd";
 /// `N` of a "/proc/self/fd/N" path.
 fn proc_self_fd_number(path: &[u8]) -> Option<usize> {
     let digits = path.strip_prefix(b"/proc/self/fd/")?;
-    if digits.is_empty() || digits.len() > 7 { return None; }
+    if digits.is_empty() || digits.len() > 7 || (digits.len() > 1 && digits[0] == b'0') { return None; }
     let mut n = 0usize;
     for &d in digits {
         if !d.is_ascii_digit() { return None; }
@@ -4176,6 +4176,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
 pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static str, claim: fn(&[u8]) -> bool) -> bool {
     let r = reg().add_claim(prefix.as_bytes(), port, fstype, 0, claim);
     fscore::fast::bind(port, r.id);
+    if prefix == "/proc" { PROC_PORT.store(port, atomic::Ordering::Release); }
     true
 }
 
@@ -4342,7 +4343,70 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
-fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) }
+fn proc_moved_file(f: &[u8]) -> bool {
+    proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) || (f == b"fd" && proc_links_synth(PROC_FD)) || (f == b"ns" && proc_links_synth(PROC_NS))
+}
+/// `procfs.fd=1`: the list `/proc/<pid>/fd`, and what lstat and readlink say of the links in it, come from the synth tree. Off by default until
+/// its speed is measured. The mount claims only the list: whoever follows a link needs the open file itself (a deleted file, a pipe,
+/// a file of another mount namespace), which its text does not name, so that stays with the code that has the descriptor table.
+pub const PROC_FD: u32 = 1;
+/// `procfs.ns=1`: the same for `/proc/<pid>/ns`.
+pub const PROC_NS: u32 = 2;
+/// `procfs.exe=1`: lstat and readlink of `/proc/<pid>/exe`.
+pub const PROC_EXE: u32 = 4;
+/// `procfs.cwd=1`: lstat and readlink of `/proc/<pid>/cwd`.
+pub const PROC_CWD: u32 = 8;
+/// `procfs.root=1`: lstat and readlink of `/proc/<pid>/root`.
+pub const PROC_ROOT: u32 = 16;
+static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+pub(crate) fn set_proc_links(bit: u32, on: bool) {
+    if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
+}
+pub fn proc_links_synth(bit: u32) -> bool { PROC_LINKS_SYNTH.load(atomic::Ordering::Relaxed) & bit != 0 }
+
+/// A link of a process directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize), Exe, Cwd, Root }
+impl ProcLink {
+    /// The size that lstat reports, on Linux too.
+    pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, _ => 0 } }
+    /// The option that moves it to the synth tree.
+    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD, ProcLink::Root => PROC_ROOT } }
+}
+/// The port of the mount at /proc.
+static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
+fn proc_link_port(what: ProcLink) -> Option<u32> {
+    if !proc_links_synth(what.bit()) { return None; }
+    Some(PROC_PORT.load(atomic::Ordering::Acquire)).filter(|&p| p != u32::MAX)
+}
+/// lstat of the link `what` at the path `path_ptr`, by the synth tree. None: the link is not on it.
+pub fn proc_link_stat(what: ProcLink, path_ptr: usize, stat_ptr: usize) -> Option<i64> {
+    let port = proc_link_port(what)?;
+    let mut src = DevSrc::Keep;
+    let r = reply_val(&stat_mount_call(port, path_ptr, stat_ptr, false, &mut src)) as i64;
+    if r == 0 { fill_stat_dev(stat_ptr, src, &[], None); }
+    Some(r)
+}
+/// readlink of the link `what` at the path `path_ptr`, by the synth tree. None: the link is not on it.
+pub fn proc_link_read(what: ProcLink, path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
+    let port = proc_link_port(what)?;
+    let mut m = Message::empty();
+    m.tag = VFS_READLINK;
+    for (i, v) in [path_ptr, buf_ptr, len].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&(v as u64).to_le_bytes()); }
+    Some(reply_val(&call_port(port, m)) as i64)
+}
+/// Makes the text of a link of task `tid` for the calling task, after the check of its rights. The kernel's: it knows the sockets, the
+/// programs and the caller's view of a path. Set once at boot.
+static PROC_LINK_TEXT: spin::Once<fn(u32, ProcLink) -> Result<Vec<u8>, i32>> = spin::Once::new();
+pub fn set_proc_link_text(f: fn(u32, ProcLink) -> Result<Vec<u8>, i32>) { PROC_LINK_TEXT.call_once(|| f); }
+/// The text of the link `what` of `/proc/<vname>[/task/<tname>]`, appended to `out`.
+pub fn proc_link_show(vname: &[u8], tname: Option<&[u8]>, what: ProcLink, out: &mut Vec<u8>) -> Result<(), i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    let s = PROC_LINK_TEXT.get().ok_or(-2)?(t, what)?;
+    out.try_reserve(s.len()).map_err(|_| -12)?;
+    out.extend_from_slice(&s);
+    Ok(())
+}
 /// `procfs.fdinfo=1`: `fdinfo` and what is in it are on the synth tree too. Off by default until its speed is measured.
 static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
 pub(crate) fn set_proc_fdinfo(on: bool) { PROC_FDINFO_SYNTH.store(on, atomic::Ordering::Relaxed); }
@@ -4355,7 +4419,7 @@ fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is
 /// Real pid behind `/proc/<vname>`, when it is alive. The same whoever asks.
 fn proc_vname_pid(vname: &[u8]) -> Option<u32> { proc_in_ns(vname, proc_ns_pid) }
 fn proc_ns_pid(ns: sched::ns::NsId, vname: &[u8]) -> Option<u32> {
-    if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
+    if !proc_name_syntax(vname) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
     let gen = sched::task_gen();
@@ -4415,13 +4479,13 @@ fn proc_below_pid_claim(f: &[u8]) -> bool {
         None => proc_name_syntax(t),
     }
 }
-/// 1-9 decimal digits: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
-#[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n.iter().all(|b| b.is_ascii_digit()) }
+/// 1-9 decimal digits without a zero in front: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
+#[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n[0] != b'0' && n.iter().all(|b| b.is_ascii_digit()) }
 
 /// The kernel tid `/proc/<vname>/task/<tname>` names: `tname` must be a live thread of the group of `vname`.
 pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
     let pid = proc_vname_pid(vname)?;
-    if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
+    if !proc_name_syntax(tname) { return None; }
     let mut v = 0u32;
     for &d in tname { v = v * 10 + (d - b'0') as u32; }
     proc_in_ns(vname, |ns, _| {
@@ -4619,10 +4683,13 @@ pub fn proc_mnt_version(tok: u64) -> u64 {
     sched::ns::mnt_events(ns)
 }
 
-/// Run `f` on the descriptor table that `/proc/<vname>[/task/<tname>]/fdinfo` shows: the calling thread's own (perhaps private) one
-/// for its own directory, else that of the process. None: no such task, or a leader that has exited.
-fn fdinfo_tbl<R>(vname: &[u8], tname: Option<&[u8]>, mut f: impl FnMut(&mut ProcFdTable) -> R) -> Option<R> {
-    let t = proc_family_tid(vname, tname)?;
+/// [`task_fd_tbl`] of the task `/proc/<vname>[/task/<tname>]`.
+fn fdinfo_tbl<R>(vname: &[u8], tname: Option<&[u8]>, f: impl FnMut(&mut ProcFdTable) -> R) -> Option<R> {
+    task_fd_tbl(proc_family_tid(vname, tname)?, f)
+}
+/// Run `f` on the descriptor table that the `fd` and `fdinfo` of task `t` show: the calling thread's own (perhaps private) one
+/// for its own directory, else that of the process. None: a leader that has exited.
+fn task_fd_tbl<R>(t: u32, mut f: impl FnMut(&mut ProcFdTable) -> R) -> Option<R> {
     if sched::leaderless(t) { return None; }
     if t == sched::current_pid() { return with_tbl(sched::tgid_of(t), f); }
     let tg = sched::tgid_of(t);
@@ -4631,6 +4698,41 @@ fn fdinfo_tbl<R>(vname: &[u8], tname: Option<&[u8]>, mut f: impl FnMut(&mut Proc
         let r = with_tbl_raw(key, &mut f);
         if leader_key(tg) == key { return r; } // as in `find_tbl`
     }
+}
+/// The permission bits of the link in /proc/<pid>/fd: how the descriptor is open. None of them for O_PATH, as on Linux.
+fn fd_link_mode(e: &FdEntry) -> u32 {
+    match e.kind {
+        VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } | VnodeKind::DevStdio { .. } => 0o700,
+        // Linux opens these O_RDWR; the entry keeps only the flags that the caller gave.
+        VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::PidFd { .. } => 0o700,
+        _ if e.flags & O_PATH != 0 => 0,
+        _ => [0o500, 0o300, 0o700, 0][e.flags as usize & 3],
+    }
+}
+/// The mode of the link `fd` in the `fd` of task `tid`. None: not open there. 0-2 without an entry are the console, which is open.
+pub fn proc_fd_link_mode(tid: u32, fd: usize) -> Option<u32> {
+    task_fd_tbl(tid, |t| match t.fds.get(fd) { Some(e) => Some(fd_link_mode(e)), None => t.fds.implicit_console(fd).then_some(0o700) }).flatten()
+}
+/// The descriptors of task `tid` at or above `from` with the modes of their links, ascending, as many as fit; how many.
+pub fn proc_fd_links(tid: u32, from: usize, out: &mut [(usize, u32); 64]) -> usize {
+    let mut fds = [0usize; 64];
+    task_fd_tbl(tid, |t| {
+        let mut n = t.fds.used_fds_from(from, &mut fds[..61]);
+        for c in from..3 { if t.fds.implicit_console(c) { fds[n] = c; n += 1; } }
+        fds[..n].sort_unstable();
+        for (o, &fd) in out.iter_mut().zip(&fds[..n]) { *o = (fd, t.fds.get(fd).map_or(0o700, fd_link_mode)); }
+        n
+    }).unwrap_or(0)
+}
+/// The gate of the directory `/proc/<vname>[/task/<tname>]/fd` for `caller`.
+pub fn proc_fd_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    if proc_fd_list_allowed(caller, t) { Ok(0) } else { Err(-13) }
+}
+/// The gate of the directory `/proc/<vname>[/task/<tname>]/ns` for an open by `caller` with `flags`.
+pub fn proc_ns_open(vname: &[u8], tname: Option<&[u8]>, flags: u32, caller: u32) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    if flags & O_PATH != 0 || proc_ns_list_allowed(caller, t) { Ok(0) } else { Err(-13) }
 }
 /// Is descriptor `fd` in `/proc/<vname>[/task/<tname>]/fdinfo`? 0-2 without an entry are the console, which is open.
 pub fn proc_fdinfo_has(vname: &[u8], tname: Option<&[u8]>, fd: usize) -> bool {
@@ -13359,7 +13461,7 @@ fn gen_proc_ns_dir(pid: u32) -> Option<VnodeKind> {
 }
 
 fn proc_parse_num(s: &[u8]) -> Option<u32> {
-    if s.is_empty() || s.len() > 9 || !s.iter().all(|b| b.is_ascii_digit()) { return None; }
+    if !proc_name_syntax(s) { return None; }
     let mut v = 0u32;
     for &d in s { v = v * 10 + (d - b'0') as u32; }
     pv_in(v)
@@ -13533,10 +13635,18 @@ fn proc_ns_grab(caller: u32, target: u32, k: usize) -> Result<sched::ns::NsId, i
 /// Is the target of a [`proc_ptrace_gate`] token still there, with the same image?
 pub fn proc_token_live(tok: u64) -> bool { proc_tok_target(tok).is_some() }
 
-/// May `caller` list /proc/<target>/fd? Mode 0500: the own process, the owner that stat shows, or the capabilities for it.
-fn proc_fd_list_allowed(caller: u32, target: u32) -> bool {
+/// May `caller` list /proc/<target>/fd, or look up a name in it? Mode 0500: the own process, the owner that stat shows, or the
+/// capabilities for it.
+pub fn proc_fd_list_allowed(caller: u32, target: u32) -> bool {
     const CAP_DAC_READ_SEARCH: u32 = 2;
     sched::cred::proc_owner_or_self(caller, sched::fsuid_of(caller), target)
+        || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
+}
+
+/// May `caller` list /proc/<target>/ns? Mode 0511: the owner that stat shows, or the capabilities for it. (Whoever knows a name in it finds it.)
+fn proc_ns_list_allowed(caller: u32, target: u32) -> bool {
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    sched::cred::proc_dump_owner(target).0 == sched::fsuid_of(caller)
         || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
 }
 
@@ -13551,6 +13661,26 @@ fn proc_tok_target(tok: u64) -> Option<u32> {
 fn proc_folder_mode(path: &[u8]) -> u32 {
     let path = strip_trailing_slash(path);
     if path.ends_with(b"/fd") { 0o500 } else if path.ends_with(b"/ns") { 0o511 } else { 0o555 }
+}
+
+/// `st_mode` of what [`proc_stat_kind`] found at `path`.
+fn proc_kind_mode(path: &[u8], dir: bool, name: &[u8]) -> u32 {
+    if dir { return 0o040000 | proc_folder_mode(path); }
+    let rw = [&b"comm"[..], b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"].contains(&name);
+    if rw { 0o100644 } else { 0o100444 }
+}
+
+/// access(2) of a per-process procfs path by the owner and mode that stat shows. `None`: not one, or it names nothing.
+fn proc_access(pid: u32, path: &[u8], amode: u32, eaccess: bool) -> Option<Message> {
+    let (dir, owner, name) = proc_stat_kind(path)??;
+    if amode & 7 == 0 { return Some(ok_reply()); }
+    // A process always gets into its own fd, whoever owns it (Linux proc_fd_permission).
+    if dir && strip_trailing_slash(path).ends_with(b"/fd") && sched::tgid_of(owner) == sched::tgid_of(pid) { return Some(ok_reply()); }
+    let (uid, gid) = sched::cred::proc_dump_owner(owner);
+    let meta = xattr::FileMeta { mode: proc_kind_mode(path, dir, name) as u16, uid, gid };
+    let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+    let ok = xattr::access_check(&meta, &cred, None, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
+    Some(if ok { ok_reply() } else { err_reply(-13) })
 }
 
 /// stat of a per-process procfs path: `None` not one; `Some(None)` it names
@@ -13758,12 +13888,7 @@ fn proc_pid_root_split(path: &[u8]) -> Option<(bool, &[u8])> {
     if who == b"self" {
         return Some((root_is_host(sched::current_tgid()), tail));
     }
-    if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut pid = 0u32;
-    for &d in who { pid = pid * 10 + (d - b'0') as u32; }
-    let pid = pv_in(pid)?;
+    let pid = proc_parse_num(who)?;
     Some((sched::proc_stat_of(pid).is_some() && root_is_host(pid), tail))
 }
 
@@ -13782,13 +13907,7 @@ fn root_is_host(pid: u32) -> bool {
 /// `/proc/<digits>` or `/proc/<digits>/` → that pid (the directory itself).
 fn proc_pid_dir(path: &[u8]) -> Option<u32> {
     let rest = path.strip_prefix(b"/proc/")?;
-    let digits = rest.strip_suffix(b"/").unwrap_or(rest);
-    if digits.is_empty() || digits.len() > 9 || !digits.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut pid = 0u32;
-    for &d in digits { pid = pid * 10 + (d - b'0') as u32; }
-    pv_in(pid)
+    proc_parse_num(rest.strip_suffix(b"/").unwrap_or(rest))
 }
 
 /// The path the kernel substitutes for the root of a task that chroots into
@@ -13856,15 +13975,10 @@ fn proc_pid_path(path: &[u8]) -> Option<u32> {
     let rest = path.strip_prefix(b"/proc/")?;
     let slash = rest.iter().position(|&b| b == b'/')?;
     let (digits, tail) = (&rest[..slash], &rest[slash..]);
-    if digits.is_empty() || digits.len() > 9 || !digits.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
     if !PROC_PID_FILES.iter().any(|f| &tail[1..] == *f) {
         return None;
     }
-    let mut pid = 0u32;
-    for &d in digits { pid = pid * 10 + (d - b'0') as u32; }
-    pv_in(pid)
+    proc_parse_num(digits)
 }
 
 fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) -> Option<usize> {
@@ -14657,6 +14771,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             // /proc/<pid>/ns: the directory of namespace links.
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-21); } // EISDIR for write opens
+            if flags as u32 & O_PATH == 0 && !proc_ns_list_allowed(pid, tpid) { return err_reply(-13); }
             match gen_proc_ns_dir(tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23), // ENFILE: pool full
@@ -17749,6 +17864,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
 
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
+    if ent.flags & O_PATH != 0 { return err_reply(-9); } // it names the directory, and was opened without the right to list it
 
     // A tmpfs directory's path is not `'static` (it lives in the TMP_FILES
     // pool and can be rmdir'd), so copy it into a frame-local buffer and
@@ -23232,6 +23348,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
                                      amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
         return if ok { ok_reply() } else { err_reply(-13) };
     }
+    if let Some(m) = proc_access(pid, raw, amode, eaccess) { return m; }
     // procfs is synthesized here, not stored on the root mount: proxying
     // would ask the root filesystem, which answers ENOENT, so `[ -r
     // /proc/meminfo ]` failed while `cat` worked. The kernel's stat-based
@@ -24333,8 +24450,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(r) = proc_ns_file(path, sched::current_pid()) {
         let Some((pid, k)) = r else { return err_reply(-2) };
         if sched::proc_stat_of(pid).is_none() { return err_reply(-2); }
+        // Through the link: with the rights an open of it needs (Linux proc_ns_get_link).
+        let ino = match proc_gated(sched::current_pid(), pid, |still| {
+            let ino = sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k));
+            if still() { Ok(ino) } else { Err(PROC_STALE) }
+        }) { Ok(i) => i, Err(e) => return err_reply(e) };
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
-        write_stat_full(stat_ptr, 0o100444, 1, 0, sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k)), u, g);
+        write_stat_full(stat_ptr, 0o100444, 1, 0, ino, u, g);
         return ok_reply();
     }
     if let Some(k) = proc_stat_kind(path) {
@@ -24345,8 +24467,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             let mut st = [0u8; STAT_SIZE];
             if let Some(port) = find_mount_port(path) { let _ = stat_mount_call(port, path_ptr, st.as_mut_ptr() as usize, follow, &mut DevSrc::Path); }
         }
-        let mode = if dir { 0o040000 | proc_folder_mode(path) } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
-        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
+        write_stat_full(stat_ptr, proc_kind_mode(path, dir, name), if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
@@ -24620,9 +24741,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::RamFile { data, is_dir: true, .. } => FdInfo::Static(data),
             VnodeKind::RamFile { data, .. } => FdInfo::RamData(data.as_ptr()),
             VnodeKind::TmpFile { idx, .. } => FdInfo::TmpIdx(*idx),
-            VnodeKind::EventFd { .. } => FdInfo::Static(b"eventfd"),
+            VnodeKind::EventFd { .. } => FdInfo::Static(b"anon_inode:[eventfd]"),
             VnodeKind::Mq { .. } => FdInfo::Static(b"mqueue"),
-            VnodeKind::TimerFd { .. } => FdInfo::Static(b"timerfd"),
+            VnodeKind::TimerFd { .. } => FdInfo::Static(b"anon_inode:[timerfd]"),
             VnodeKind::PidFd { .. } => FdInfo::Static(b"anon_inode:[pidfd]"),
             VnodeKind::BpfProg { .. } => FdInfo::Static(b"anon_inode:bpf-prog"),
             VnodeKind::FsCtx { .. } => FdInfo::Static(b"anon_inode:[fscontext]"),
