@@ -18,6 +18,7 @@ use leandros_libc::{
 };
 #[path = "../../../lib/utmpx/utmpx.rs"]
 mod utmpx;
+mod memguard;
 mod rootspec;
 #[path = "../../../lib/batpolicy/batpolicy.rs"]
 mod batpolicy;
@@ -753,26 +754,6 @@ const DM_LOG_OLD3: &[u8] = b"/var/log/greetd.log.3\0";
 /// A cosmic-panel spinning on a dead Wayland connection (virgl, 2026-09-25)
 /// wrote 8.4 M lines, over a gigabyte, before the guest died.
 const DM_LOG_CAP: usize = 4 << 20;
-/// Memory-pressure guard (`mem_guard`): when MemAvailable stays below this
-/// floor for `MEM_GUARD_PERSIST_MS`, init kills the largest process on the
-/// graphical side (see `mem_guard`), as systemd-oomd does. The floor is the
-/// larger of a fixed minimum and a fraction of RAM.
-const MEM_GUARD_MIN_KIB: u64 = 96 * 1024;
-const MEM_GUARD_DIVISOR: u64 = 10;
-/// Sampling period while memory is plentiful and not falling fast.
-const MEM_GUARD_PERIOD_MS: u64 = 2000;
-/// Sampling period once MemAvailable is near/below the floor or falling fast
-/// enough to reach it within `MEM_GUARD_HORIZON_MS` — the supervisor loop's
-/// own tick, so it costs no extra wakeups.
-const MEM_GUARD_FAST_MS: u64 = 250;
-const MEM_GUARD_HORIZON_MS: u64 = 2 * MEM_GUARD_PERIOD_MS + 1000;
-/// How long MemAvailable must stay below the floor before a kill, unless it
-/// is falling so fast that it would be gone within `MEM_GUARD_URGENT_MS`.
-const MEM_GUARD_PERSIST_MS: u64 = 1000;
-const MEM_GUARD_URGENT_MS: u64 = 2000;
-/// After a kill, give the victim's teardown this long to return its memory
-/// before judging again.
-const MEM_GUARD_GRACE_MS: u64 = 2000;
 const DM_PID_FILE: &[u8] = b"/run/greetd-init.pid\0";
 /// Respawn spacing and ceiling. A greeter chain that dies at once (a missing
 /// library, a compositor that cannot open the GPU) must not become a fork
@@ -922,8 +903,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     let _ = usb_summary();
     let mut login_pid: i32 = spawn_login();
     for i in 0..VT_LOGINS { start_vt_login(i); }
-    let mut guard = MemGuard { last_ms: 0, last_avail: 0, below_since: 0, fast: false,
-                               grace_until: 0, victims: 0 };
+    let mut guard = memguard::MemGuard::new();
     // Power-off/reboot requests (`/run/user/initctl`, see `initctl_poll`). Ctrl-
     // Alt-Del goes to init as SIGINT from now on, as every Linux init asks.
     let ctl = initctl_listen();
@@ -2221,22 +2201,6 @@ unsafe fn run_dm_logger(rfd: i32) -> ! {
     exit(0);
 }
 
-/// State of the memory-pressure guard between supervisor iterations.
-struct MemGuard {
-    /// Time (monotonic ms) and MemAvailable (KiB) of the previous sample.
-    last_ms: u64,
-    last_avail: u64,
-    /// When MemAvailable first went below the floor (0: it is not).
-    below_since: u64,
-    /// Sample every `MEM_GUARD_FAST_MS` instead of `MEM_GUARD_PERIOD_MS`.
-    fast: bool,
-    /// No action before this time (a victim is still being torn down).
-    grace_until: u64,
-    /// Single processes killed in the current low-memory episode (reset once
-    /// MemAvailable is back above the floor).
-    victims: u32,
-}
-
 /// Single-process kills per low-memory episode before the guard gives up on
 /// picking and kills the whole graphical login.
 const MEM_GUARD_MAX_VICTIMS: u32 = 3;
@@ -2253,9 +2217,9 @@ const MEM_GUARD_SHELL_KIB: u64 = 64 << 10;
 /// Relieve memory pressure before the kernel's allocator fails under
 /// everything, the way the kernel OOM killer and systemd-oomd do.
 ///
-/// When MemAvailable stays below the floor for `MEM_GUARD_PERSIST_MS`,
+/// When MemAvailable stays below the floor for a second (`memguard`),
 /// the guard SIGKILLs the one process with the largest resident set
-/// (`/proc/<pid>/statm`) among those that belong to the graphical side:
+/// (`/proc/<pid>/statm`) and page tables among those that belong to the graphical side:
 /// everything except init, the serial and VT logins' sessions, the log writer,
 /// sshd and the shells it starts, and greetd itself, with the compositor and greetd's session worker taken
 /// only if nothing else is left. It names the victim on the console and in
@@ -2267,40 +2231,16 @@ const MEM_GUARD_SHELL_KIB: u64 = 64 << 10;
 /// Until 2026-09-26 the fallback was the only action: `/proc/<pid>/status`
 /// reported a constant VmRSS, so there was no way to choose a victim.
 ///
-/// Sampling is adaptive: every `MEM_GUARD_PERIOD_MS` while memory is
-/// plentiful, every `MEM_GUARD_FAST_MS` once MemAvailable is within reach of
+/// Sampling is adaptive: every 2 s while memory is
+/// plentiful, every 250 ms once MemAvailable is within reach of
 /// the floor at the rate it last fell. A fixed 2 s x 2 checks let a hog
 /// allocating ~160 MiB/s exhaust the guest before the second check (x86_64
 /// and aarch64 alike), which is what the fast mode is for.
-unsafe fn mem_guard(g: &mut MemGuard, dm_pid: i32, login_pid: i32, logger_pid: i32) {
+unsafe fn mem_guard(g: &mut memguard::MemGuard, dm_pid: i32, login_pid: i32, logger_pid: i32) {
     let now = monotonic_ms();
-    let period = if g.fast { MEM_GUARD_FAST_MS } else { MEM_GUARD_PERIOD_MS };
-    if now < g.last_ms + period { return; }
+    if !g.due(now) { return; }
     let (total, avail) = match meminfo_kib() { Some(v) => v, None => return };
-    let dt = now - g.last_ms;
-    // Rate MemAvailable fell since the last sample, KiB/s (0 if it rose).
-    let falling = if g.last_ms != 0 && g.last_avail > avail && dt > 0 {
-        (g.last_avail - avail) * 1000 / dt
-    } else { 0 };
-    g.last_ms = now;
-    g.last_avail = avail;
-    let floor = core::cmp::max(MEM_GUARD_MIN_KIB, total / MEM_GUARD_DIVISOR);
-    if avail >= floor {
-        g.below_since = 0;
-        g.victims = 0;
-        // Near the floor, or heading there before two slow samples could
-        // confirm it: watch closely.
-        g.fast = avail < floor + floor / 4
-            || (falling > 0 && (avail - floor) * 1000 / falling < MEM_GUARD_HORIZON_MS);
-        return;
-    }
-    g.fast = true;
-    if g.below_since == 0 { g.below_since = now; }
-    if now < g.grace_until { return; }
-    let urgent = falling > 0 && avail * 1000 / falling < MEM_GUARD_URGENT_MS;
-    if !urgent && now - g.below_since < MEM_GUARD_PERSIST_MS { return; }
-    g.below_since = 0;
-    g.grace_until = now + MEM_GUARD_GRACE_MS;
+    let memguard::Low { floor, falling } = match g.sample(now, total, avail, || kernel_oom_kills()) { Some(l) => l, None => return };
 
     let mut line = [0u8; 224];
     let mut p = 0;
@@ -2334,7 +2274,13 @@ unsafe fn mem_guard(g: &mut MemGuard, dm_pid: i32, login_pid: i32, logger_pid: i
             put(&mut line, &mut p, &v.comm[..v.comm_len]);
             put(&mut line, &mut p, b"), RSS ");
             let n = fmt_u32(&mut num, (v.rss_kib / 1024) as u32); put(&mut line, &mut p, &num[..n]);
-            put(&mut line, &mut p, b" MiB, the largest in the graphical session\n");
+            put(&mut line, &mut p, b" MiB");
+            if v.tables_kib >= 1024 {
+                put(&mut line, &mut p, b" + page tables ");
+                let n = fmt_u32(&mut num, (v.tables_kib / 1024) as u32); put(&mut line, &mut p, &num[..n]);
+                put(&mut line, &mut p, b" MiB");
+            }
+            put(&mut line, &mut p, b", the largest outside the text logins\n");
             syscall2(nr::KILL, v.pid as usize, 9);
         }
         None => {
@@ -2357,9 +2303,9 @@ unsafe fn mem_guard(g: &mut MemGuard, dm_pid: i32, login_pid: i32, logger_pid: i
     }
 }
 
-struct Victim { pid: u32, rss_kib: u64, comm: [u8; 16], comm_len: usize }
+struct Victim { pid: u32, rss_kib: u64, tables_kib: u64, comm: [u8; 16], comm_len: usize }
 
-/// The largest-RSS process on the graphical side (see `mem_guard`), with
+/// The process with the most resident memory and page tables on the graphical side (see `mem_guard`), with
 /// `MEM_GUARD_LAST` executables considered only when nothing else is.
 unsafe fn pick_victim(dm_pid: i32, login_pid: i32, logger_pid: i32) -> Option<Victim> {
     let me = getpid() as u32;
@@ -2378,11 +2324,11 @@ unsafe fn pick_victim(dm_pid: i32, login_pid: i32, logger_pid: i32) -> Option<Vi
         if state == b'Z' || login_sid == Some(sid) || is_vt_session(sid) { continue; }
         let rss_kib = match proc_rss_kib(cur) { Some(r) if r > 0 => r, _ => continue };
         if spared_for_sshd(cur, ppid, rss_kib) { continue; }
-        let mut v = Victim { pid: cur, rss_kib, comm: [0; 16], comm_len: 0 };
+        let mut v = Victim { pid: cur, rss_kib, tables_kib: proc_status_num(cur, b"VmPTE:").unwrap_or(0) as u64, comm: [0; 16], comm_len: 0 };
         v.comm_len = proc_comm(cur, &mut v.comm);
         let is_last = MEM_GUARD_LAST.iter().any(|n| &v.comm[..v.comm_len] == *n) && is_system_program(cur);
         let slot = if is_last { &mut best_last } else { &mut best };
-        if slot.as_ref().map_or(true, |b| rss_kib > b.rss_kib) { *slot = Some(v); }
+        if slot.as_ref().map_or(true, |b| v.rss_kib + v.tables_kib > b.rss_kib + b.tables_kib) { *slot = Some(v); }
     }
     best.or(best_last)
 }
@@ -2425,16 +2371,27 @@ unsafe fn proc_exe(pid: u32, out: &mut [u8]) -> usize {
 }
 
 /// The real uid from `/proc/<pid>/status` (`Uid:`).
-unsafe fn proc_ruid(pid: u32) -> Option<u32> {
+unsafe fn proc_ruid(pid: u32) -> Option<u32> { proc_status_num(pid, b"Uid:") }
+
+/// The first number of the line `key` of `/proc/<pid>/status`.
+unsafe fn proc_status_num(pid: u32, key: &[u8]) -> Option<u32> {
     let mut path = [0u8; 32];
     let mut p = 0;
     for &b in b"/proc/" { path[p] = b; p += 1; }
     p += fmt_u32(&mut path[p..], pid);
     for &b in b"/status\0" { path[p] = b; p += 1; }
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 2048];
     let n = read_file(&path[..p], &mut buf);
-    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"Uid:"))?;
-    parse_u32(line[4..].split(|&b| b == b' ' || b == b'\t').find(|f| !f.is_empty())?)
+    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(key))?;
+    parse_u32(line[key.len()..].split(|&b| b == b' ' || b == b'\t').find(|f| !f.is_empty())?)
+}
+
+/// How many processes the kernel has ended for memory since boot: `oom_kills`, among the first lines of `/proc/kmemstat`.
+unsafe fn kernel_oom_kills() -> Option<u64> {
+    let mut buf = [0u8; 1024];
+    let n = read_file(b"/proc/kmemstat\0", &mut buf);
+    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"oom_kills "))?;
+    Some(parse_u32(&line[10..])? as u64)
 }
 
 /// Resident set of `pid` in KiB (`/proc/<pid>/statm` field 2, pages).
