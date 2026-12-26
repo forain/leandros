@@ -65,7 +65,7 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU64, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 use crate::buddy::PAGE_SIZE;
 
@@ -426,6 +426,20 @@ pub(crate) fn clean_for_exec(phys: usize, off: usize, len: usize) {
 pub(crate) fn invalidate_icache() {
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb"); }
+}
+
+/// How many pages were marked `F_EXEC` so far; changes under the cache lock.
+static EXEC_MARKS: AtomicU64 = AtomicU64::new(0);
+
+/// The page (of the locked cache) is about to be mapped executable for the first time, or again. Comes before
+/// [`clean_first_exec`]: the count and the fence are visible before the first clean, so a writer whose bytes that clean
+/// may have missed finds the count changed after its own fence ([`wt_run`]).
+#[inline]
+fn mark_exec(p: &mut Page) {
+    if p.flags & F_EXEC != 0 { return; }
+    p.flags |= F_EXEC;
+    EXEC_MARKS.fetch_add(1, Ordering::Relaxed);
+    fence(Ordering::SeqCst);
 }
 
 /// The page is about to be mapped executable: write its bytes back unless that was done before. True: the caller must
@@ -884,7 +898,8 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     let p = c.files.get_mut(&key)?.pages.get_mut(&pgoff)?;
     if p.state != ST_UPTODATE || p.phys == 0 { return None; }
     if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
-    p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+    p.flags |= F_REF | F_MAPPED;
+    if exec { mark_exec(p); }
     if exec && clean_first_exec(p) { invalidate_icache(); }
     let phys = p.phys;
     crate::pageref::inc(phys);
@@ -923,7 +938,8 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
         if pg != pgoff + n as u64 || n == out.len() { break; }
         if p.state != ST_UPTODATE || p.phys == 0 { break; }
         if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
-        p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+        p.flags |= F_REF | F_MAPPED;
+        if exec { mark_exec(p); }
         if exec { stale |= clean_first_exec(p); }
         out[n] = p.phys;
         n += 1;
@@ -1224,12 +1240,18 @@ const WT_RUN: usize = 32;
 /// into the write to `dst`; it runs with the frame pinned and no lock held. Needs no memory: a write must not fail here.
 pub fn wt_update(key: u64, pos: u64, len: usize, mut copy: impl FnMut(usize, *mut u8, usize)) {
     if len == 0 { return; }
+    let first = pos / PAGE_SIZE as u64;
+    // Most writes lie in one page: no table of `WT_RUN` pins to clear for them.
+    if first == (pos + len as u64 - 1) / PAGE_SIZE as u64 { wt_run::<1>(key, pos, len, &mut copy) } else { wt_run::<WT_RUN>(key, pos, len, &mut copy) }
+}
+
+fn wt_run<const RUN: usize>(key: u64, pos: u64, len: usize, copy: &mut impl FnMut(usize, *mut u8, usize)) {
     let end = pos + len as u64;
     let last = (end - 1) / PAGE_SIZE as u64;
     let mut from = pos / PAGE_SIZE as u64;
     while from <= last {
-        let mut pins = [Pinned { pgoff: 0, phys: 0, exec: false }; WT_RUN];
-        let n = wt_pin(key, from, last, &mut pins);
+        let mut pins = [Pinned { pgoff: 0, phys: 0, exec: false }; RUN];
+        let (n, marks) = wt_pin(key, from, last, &mut pins);
         for p in &pins[..n] {
             let pstart = p.pgoff * PAGE_SIZE as u64;
             let lo = pos.max(pstart);
@@ -1238,21 +1260,31 @@ pub fn wt_update(key: u64, pos: u64, len: usize, mut copy: impl FnMut(usize, *mu
             copy((lo - pos) as usize, (crate::phys_to_virt(p.phys) + off) as *mut u8, n);
             // The new bytes must be visible to instruction fetch. A fault that made the page executable during the copy
             // synced only what had landed by then.
-            if p.exec || (cfg!(target_arch = "aarch64") && mapped_exec(key, p)) { sync_icache(p.phys, off, n); }
+            if p.exec || (cfg!(target_arch = "aarch64") && marked_since(marks) && mapped_exec(key, p)) { sync_icache(p.phys, off, n); }
             crate::pageref::unref_or_free(p.phys, 0);
         }
         if n != 0 { bump(&COUNTERS.wrote_through, n); }
-        if n < WT_RUN { return; }
+        if n < RUN { return; }
         from = pins[n - 1].pgoff + 1;
     }
 }
 
-/// Pin the first cached pages of `[first, last]`, as many as `out` holds; fewer: there are no more.
-fn wt_pin(key: u64, first: u64, last: u64, out: &mut [Pinned; WT_RUN]) -> usize {
+/// Was any page marked executable since the count was `marks`? The fence puts the caller's stores to a page before the look:
+/// either the clean of [`mark_exec`]'s caller saw them, or the count has changed here.
+#[inline]
+fn marked_since(marks: u64) -> bool {
+    fence(Ordering::SeqCst);
+    EXEC_MARKS.load(Ordering::Relaxed) != marks
+}
+
+/// Pin the first cached pages of `[first, last]`, as many as `out` holds; fewer: there are no more. Also `EXEC_MARKS` as it
+/// was when their `exec` was read.
+fn wt_pin<const RUN: usize>(key: u64, first: u64, last: u64, out: &mut [Pinned; RUN]) -> (usize, u64) {
     let mut c = cache_lock();
-    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let marks = EXEC_MARKS.load(Ordering::Relaxed);
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return (0, marks) };
     fe.atime_ok = 0;
-    let mut phys = [0usize; WT_RUN];
+    let mut phys = [0usize; RUN];
     let mut n = 0usize;
     for (&pg, p) in fe.pages.range_mut(first..=last) {
         if p.state == ST_FILLING { p.flags |= F_STALE; continue; }
@@ -1260,10 +1292,10 @@ fn wt_pin(key: u64, first: u64, last: u64, out: &mut [Pinned; WT_RUN]) -> usize 
         out[n] = Pinned { pgoff: pg, phys: p.phys, exec: p.flags & F_EXEC != 0 };
         phys[n] = p.phys;
         n += 1;
-        if n == WT_RUN { break; }
+        if n == RUN { break; }
     }
     crate::pageref::inc_many(&phys[..n]);
-    n
+    (n, marks)
 }
 
 /// Is the pinned frame still the cached page, and has it been mapped executable?
