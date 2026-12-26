@@ -3191,29 +3191,36 @@ static void sysfs_net(void) {
  * interface of its own destination, each answer is heard and names the interface it came in on, and a server
  * nobody answers for holds up none of the others. */
 #define UL_PORT 27671
-static int udp_links_body(void) {
-    int s = nl_sock(), a = link_get(s, "eth0", NULL, NULL), b = link_get(s, "eth1", NULL, NULL);
-    if (!a || !b || addr_add(s, a, "10.71.0.2", 24) || addr_add(s, b, "10.72.0.2", 24)) return 1;
-    if (addr6_add(s, a, "fe80::71:2", 64) || addr6_add(s, b, "fe80::72:2", 64)) return 2;
-    if (link_set_up(s, a) || link_set_up(s, b)) return 3;
-    int u = socket(AF_INET6, SOCK_DGRAM, 0);
-    struct sockaddr_in6 any = { .sin6_family = AF_INET6, .sin6_port = htons(UL_PORT) };
-    if (bind(u, (struct sockaddr *)&any, sizeof any)) return 4;
-    char ch = 'r'; write(done_[1], &ch, 1);
-    for (;;) {
-        struct pollfd p = { u, POLLIN, 0 };
-        if (poll(&p, 1, 15000) <= 0) return 5;
-        char m[64]; struct sockaddr_in6 f; socklen_t fl = sizeof f;
-        ssize_t n = recvfrom(u, m, sizeof m, 0, (struct sockaddr *)&f, &fl);
-        if (n > 0 && m[0] == 'q') return 0;
-        if (n > 0) sendto(u, m, n, 0, (struct sockaddr *)&f, fl);
-    }
-}
 static struct sockaddr_in6 ul_to(const char *ip, int scope) {
     struct sockaddr_in6 a; memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6; a.sin6_port = htons(UL_PORT); a.sin6_scope_id = scope;
     inet_pton(AF_INET6, ip, &a.sin6_addr);
     return a;
+}
+static int udp_links_body(void) {
+    int s = nl_sock(), a = link_get(s, "eth0", NULL, NULL), b = link_get(s, "eth1", NULL, NULL);
+    if (!a || !b || addr_add(s, a, "10.71.0.2", 24) || addr_add(s, b, "10.72.0.2", 24)) return 1;
+    if (addr6_add(s, a, "fe80::71:2", 64) || addr6_add(s, b, "fe80::72:2", 64)) return 2;
+    if (link_set_up(s, a) || link_set_up(s, b)) return 3;
+    /* A socket for each address: an answer from a wildcard socket may carry the link's automatic address. */
+    struct sockaddr_in6 at[4] = { ul_to("::ffff:10.71.0.2", 0), ul_to("::ffff:10.72.0.2", 0), ul_to("fe80::71:2", a), ul_to("fe80::72:2", b) };
+    struct pollfd p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i] = (struct pollfd){ socket(AF_INET6, SOCK_DGRAM, 0), POLLIN, 0 };
+        long end = mono_ms() + 10000; /* duplicate address detection has to end first */
+        while (bind(p[i].fd, (struct sockaddr *)&at[i], sizeof at[i])) { if (mono_ms() > end) return 4; usleep(20000); }
+    }
+    char ch = 'r'; write(done_[1], &ch, 1);
+    for (;;) {
+        if (poll(p, 4, 15000) <= 0) return 5;
+        for (int i = 0; i < 4; i++) {
+            if (!p[i].revents) continue;
+            char m[64]; struct sockaddr_in6 f; socklen_t fl = sizeof f;
+            ssize_t n = recvfrom(p[i].fd, m, sizeof m, MSG_DONTWAIT, (struct sockaddr *)&f, &fl);
+            if (n > 0 && m[0] == 'q') return 0;
+            if (n > 0) sendto(p[i].fd, m, n, 0, (struct sockaddr *)&f, fl);
+        }
+    }
 }
 /* Ask all of `to` from one new socket; the bits of those whose answer came within 1.5 s, from exactly that address. */
 static int ul_ask(const struct sockaddr_in6 *to, int n) {
@@ -3232,7 +3239,10 @@ static int ul_ask(const struct sockaddr_in6 *to, int n) {
         if (recvfrom(u, m, sizeof m, 0, (struct sockaddr *)&f, &fl) != 2 || m[1] < 0 || m[1] >= n) continue;
         const struct sockaddr_in6 *t = &to[(int)m[1]];
         if (f.sin6_port == t->sin6_port && f.sin6_scope_id == t->sin6_scope_id && !memcmp(&f.sin6_addr, &t->sin6_addr, 16)) got |= 1 << m[1];
-        else printf("udp_two_links: answer %d has scope %u, not %u\n", m[1], f.sin6_scope_id, t->sin6_scope_id);
+        else {
+            char x[INET6_ADDRSTRLEN]; inet_ntop(AF_INET6, &f.sin6_addr, x, sizeof x);
+            printf("udp_two_links: answer %d from %s scope %u, asked scope %u\n", m[1], x, f.sin6_scope_id, t->sin6_scope_id);
+        }
     }
     close(u);
     return got;
