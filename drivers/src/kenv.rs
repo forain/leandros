@@ -296,7 +296,7 @@ pub mod hevc {
     ///
     /// # Safety
     /// As `rpi_mailbox::property_call`.
-    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<&'static [u32], crate::rpi_mailbox::MboxError> {
+    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<[u32; 64], crate::rpi_mailbox::MboxError> {
         crate::rpi_mailbox::property_call(hhdm, words)
     }
 }
@@ -318,8 +318,8 @@ pub mod v3d {
     /// One firmware property-tag call (`kapi_mbox_property`).
     ///
     /// # Safety
-    /// Boot CPU only, nothing else touching the mailbox; `hhdm` as for `rpi_mailbox::property_call`.
-    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<&'static [u32], crate::rpi_mailbox::MboxError> {
+    /// As `rpi_mailbox::property_call`.
+    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<[u32; 64], crate::rpi_mailbox::MboxError> {
         crate::rpi_mailbox::property_call(hhdm, words)
     }
     /// Record the ioremapped mailbox window (`kapi_mbox_property` owns it in the module build).

@@ -3,7 +3,6 @@
 pub fn sleep_until(ns: u64) { kmod_kapi::sys_common::sleep_until(ns) }
 pub mod v3d {
     use alloc::vec::Vec;
-    use core::cell::UnsafeCell;
     use kmod_kapi::v3d as sys;
     pub use kmod_kapi::irq::{IrqReturn, IrqSource};
     pub use kmod_kapi::pci::serial_debug;
@@ -18,18 +17,11 @@ pub mod v3d {
     #[derive(Debug, Clone, Copy)]
     pub enum MboxError { Err(#[allow(dead_code)] i64) } // only printed
 
-    struct Reply(UnsafeCell<[u32; 36]>);
-    unsafe impl Sync for Reply {}
-    static REPLY: Reply = Reply(UnsafeCell::new([0; 36]));
-    static REPLY_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-
-    /// Firmware call through `kapi_mbox_property` (the kernel's lock); `hhdm` is unused. The returned
-    /// slice is a static buffer: callers use it before the next call (probe is single-threaded).
-    pub unsafe fn mbox_property(_hhdm: usize, words: &[u32]) -> Result<&'static [u32], MboxError> {
-        let _g = REPLY_LOCK.lock();
-        let buf = &mut *REPLY.0.get();
-        match sys::mbox_property(words, buf) {
-            n if n >= 0 => Ok(&buf[..(n as usize).min(buf.len())]),
+    /// Firmware call through `kapi_mbox_property` (the kernel's lock); `hhdm` is unused.
+    pub unsafe fn mbox_property(_hhdm: usize, words: &[u32]) -> Result<[u32; 36], MboxError> {
+        let mut buf = [0u32; 36];
+        match sys::mbox_property(words, &mut buf) {
+            n if n >= 0 => Ok(buf),
             e => Err(MboxError::Err(e)),
         }
     }

@@ -827,6 +827,11 @@ hypervisor on the real board. The kernel is not built that way by default (the K
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).
+- **Firmware that stops answering** (`mboxdead`). All property calls go through `rpi_mailbox`: one message at a time, each with its
+  own buffer, a 1 s limit that a task spends asleep (or with interrupt windows if it holds a spin lock). The first timeout logs one
+  `[MBOX] firmware stopped answering` line; from then on calls fail at once and a harmless probe goes out at most every 1 to 60 s, until
+  `[MBOX] firmware answers again`. Test hook, off by default: `mbox.dead=<start s>[,<length s>][,take]` makes the firmware seem to stop
+  that long after boot; its messages are delivered afterwards, or lost with `take`.
 - **Panic reset** (`piwdtpanic`). A panic used to leave the watchdog fed (the panicking CPU kept ticking).
   The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (or Linux' `panic=<s>`; default 5; 0 =
   halt). `wdog.selftest=1|2` exercises the stuck-CPU and countdown paths.

@@ -296,6 +296,8 @@ pub mod sdhci;
 pub mod rpi_mailbox;
 /// Pi 5 SoC housekeeping: RNG, firmware RTC, PM watchdog, thermal, ARM clock (lane pimisc).
 pub mod rpi_misc_logic;
+/// Property mailbox state: timeouts, late replies, a firmware that stopped (lane mboxdead).
+pub mod rpi_mailbox_logic;
 pub mod flush_logic;
 /// AMD FCH hardware watchdog (Linux sp5100_tco, EFCH-MMIO): register sequence + policy, host-testable (lane fchwdt).
 pub mod fch_wdt_logic;
