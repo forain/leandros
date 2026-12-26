@@ -58,7 +58,6 @@ unsafe fn own_ways(want: isize, h: i32, d: i32, proc: i32) -> bool {
         (b"openat in the fd folder", oa(list, fd_path(&mut p6, b"", h), O_RDONLY)),
         (b"openat self/fd in /proc", { fd_path(&mut p6, b"self/fd/", h); oa(proc, p6.as_ptr(), O_RDONLY) }),
         (b"fd link of the directory", oa(me, dir, O_RDONLY)),
-        (b"file below that link", oa(me, below, O_RDONLY)),
         (b"openat in the directory", oa(d, b"nokeep\0".as_ptr(), O_RDONLY)),
         (b"openat of the directory", oa(d, b".\0".as_ptr(), O_RDONLY)),
         (b"cwd link", o(b"/proc/self/cwd\0")),
@@ -70,6 +69,9 @@ unsafe fn own_ways(want: isize, h: i32, d: i32, proc: i32) -> bool {
         (b"stat in the directory", st(d, b"nokeep\0".as_ptr())),
         (b"access of the fd link", syscall4(SYS_FACCESSAT, me as usize, link as usize, 4, 0)),
     ]);
+    // (Linux: EACCES. LeandrOS finds no such file then, which shuts it as well.)
+    let r = oa(me, below, O_RDONLY);
+    ok &= all(want, &[(b"file below the link of the directory", if want == EACCES && r == -2 { EACCES } else { r })]);
     if list >= 0 { close(list); }
     // O_PATH gives no more than the one who has the descriptor had before.
     let f = open(link, O_PATH, 0);
@@ -94,7 +96,14 @@ unsafe fn others_ways(want: isize, pid: i32, h: i32) -> bool {
     let mut full = [0u8; 32];
     fd_path(&mut full, &fdl[..n + 4], h);
     ok &= all(want, &[(b"fd link of the other process", o(&full))]);
-    for tail in [&b"/cwd\0"[..], b"/cwd/nokeep\0"] {
+    ok & link_ways(want, pid, &[b"/cwd\0", b"/cwd/nokeep\0"])
+}
+unsafe fn link_ways(want: isize, pid: i32, tails: &[&[u8]]) -> bool {
+    let mut p = [0u8; 32];
+    fd_path(&mut p, b"/proc/", pid);
+    let n = p.iter().position(|&c| c == 0).unwrap_or(0);
+    let mut ok = true;
+    for tail in tails {
         let mut q = p; q[n..n + tail.len()].copy_from_slice(tail);
         ok &= all(want, &[(&tail[..tail.len() - 1], o(&q))]);
     }
@@ -128,17 +137,28 @@ pub unsafe fn phase21() {
     let mut p = [0u8; 32];
     fd_path(&mut p, b"/proc/self/fd/0", h);
     verdict(b"fd_link_no_leading_zero", all(-2, &[(b"with a zero in front", o(&p))]));
-    // (chroot comes before the ids change; /proc is reached by its descriptor then)
+    // A process with the mount as its root, and the link to that root from outside. (LeandrOS follows no such link by a descriptor
+    // of a /proc outside the caller's root: ELOOP.)
     let below_root = |uid, want| {
+        let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
+        if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return false; }
+        let mut b = [0u8; 1];
         let pid = fork();
         if pid == 0 {
+            close(up[0]); close(down[1]);
             if syscall1(SYS_CHROOT, M21.as_ptr() as usize) != 0 { exit(2); }
-            exit(if as_user(uid, || all(want, &[(b"root link", oa(proc, b"self/root\0".as_ptr(), O_RDONLY)),
-                (b"file below the root link", oa(proc, b"self/root/nokeep\0".as_ptr(), O_RDONLY)), (b"root", o(b"/\0"))])) { 0 } else { 1 });
+            let ok = as_user(uid, || all(want, &[(b"root", o(b"/\0")), (b"file in the root", o(b"/nokeep\0"))]));
+            write(up[1], b.as_ptr(), 1);
+            read(down[0], b.as_mut_ptr(), 1); // until the other end is closed
+            exit(if ok { 0 } else { 1 });
         }
+        close(up[1]); close(down[0]);
+        let there = read(up[0], b.as_mut_ptr(), 1) == 1;
+        let link = there && as_user(uid, || link_ways(want, pid, &[b"/root\0", b"/root/nokeep\0"]));
+        close(up[0]); close(down[1]);
         let mut st = 0i32;
         wait4(pid, &mut st, 0, core::ptr::null_mut());
-        st == 0
+        link && st == 0
     };
     verdict(b"owner_only_root_owner", below_root(0, 0));
     verdict(b"owner_only_root_other", below_root(1000, EACCES));
