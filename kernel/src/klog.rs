@@ -233,7 +233,7 @@ const fn crc_table() -> [u32; 256] {
 static CRC_T: [u32; 256] = crc_table();
 
 /// Incremental CRC-32 (zlib); `crc` is the running value (start 0).
-fn crc_update(crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     for &b in data { c = CRC_T[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8); }
     !c

@@ -17,6 +17,7 @@ mod kvm_slot;
 mod kvm_gicdt;
 mod klog;
 mod klogpos;
+mod keptlog;
 mod kmsg;
 mod iostat;
 mod hungtask;
@@ -1156,16 +1157,17 @@ fn console_diag_bytes(bytes: &[u8]) {
 /// on (so lines stay in order with the pieces around them); before that, the
 /// old locked direct write.
 fn console_print_bytes(bytes: &[u8]) {
-    kexec::prevlog::tee(bytes);
+    let keep = kexec::prevlog::tee(bytes);
     if !bytes.is_empty() { note_line_route(false, false); }
     if let Some(cpu) = stage_cpu() {
         stage_bytes(cpu, bytes, false);
-        return;
+    } else {
+        with_console_lock(|| {
+            let _batch = drivers::framebuffer::FlushBatch::new();
+            for &b in bytes { serial_write_byte(b); }
+        });
     }
-    with_console_lock(|| {
-        let _batch = drivers::framebuffer::FlushBatch::new();
-        for &b in bytes { serial_write_byte(b); }
-    });
+    if keep { kexec::prevlog::save(keptlog::Kind::Shutdown); }
 }
 
 pub fn serial_print_hex(n: usize) {
@@ -2690,7 +2692,7 @@ enum FatalStep {
     Board,
     #[cfg(target_arch = "x86_64")]
     Guest,
-    EarlyText, Screen, StopCpus, Console, Staging, Header, Report, NestedHeader, SaveLog,
+    EarlyText, Screen, StopCpus, Console, Staging, Header, Report, NestedHeader, KeepLog, SaveLog,
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     End,
     Restart,
@@ -2775,11 +2777,14 @@ fn fatal_take_console() {
         serial_print_hex(missing);
         serial_print_str("\n");
     }
+    // Should the report never end, at least what led here is kept.
+    kexec::prevlog::save(keptlog::Kind::Panic);
 }
 
 /// The report is out: save the log, then the screen, then the board's reset policy.
 fn fatal_finish() -> ! {
     serial_print_str("\n--------------------\n");
+    if fatal_step(FatalStep::KeepLog) { kexec::prevlog::save(keptlog::Kind::Panic); } // before the disk, which may hang
     if fatal_step(FatalStep::SaveLog) { klog::flush_panic(); }
     // Last on purpose: sending the text to a virtio-gpu host allocates, and a
     // stopped CPU may hold the allocator. Serial and the log are complete here.
@@ -2798,6 +2803,7 @@ fn fatal_nested(second: Option<(extern "C" fn(*const ()), *const ())>) -> ! {
     fatal_first_report();
     if let Some((report, ctx)) = second { report(ctx); }
     if fatal_step(FatalStep::NestedHeader) { serial_print_str("\n--- NESTED KERNEL PANIC ---\n"); }
+    if fatal_step(FatalStep::KeepLog) { kexec::prevlog::save(keptlog::Kind::Panic); }
     if fatal_step(FatalStep::SaveLog) { klog::flush_panic(); }
     fatal_end()
 }

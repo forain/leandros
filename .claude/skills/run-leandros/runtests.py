@@ -88,6 +88,7 @@ Options:
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
+                             keptlog  host:stoplocktest.py --only keptlog alone (klog.keep=1: panic and shutdown text in the next boot after a reset)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
@@ -612,6 +613,7 @@ SPLIT_PARTS = [
     # The shares of these are estimates (boots and fixed waits of the cases) until the parts have been run.
     ("host:stoplocktest.py", [
         ("host:stoplocktest.py --only gpu,all,cross,resetlog", 0.12),
+        ("host:stoplocktest.py --only keptlog", 0.2),
         ("host:stoplocktest.py --only fiq", 0.05),  # by itself: a skip of its own where there is no GICv3
         ("host:stoplocktest.py --only panic", 0.2),
         ("host:stoplocktest.py --only fault", 0.22),
@@ -1583,6 +1585,7 @@ SUITES = {
     "reboot": ["host:reboottest.py"],
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": [*PARTS["host:stoplocktest.py"]],
+    "keptlog": ["host:stoplocktest.py --only keptlog"],  # klog.keep=1: the end of the kernel log survives a reset (own boots)
     "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).

@@ -10,7 +10,12 @@
  * one append plus one fdatasync. The file rotates at 1 MiB to klog.persist.1;
  * the previous boot's file is kept as klog.persist.prev. Files are 0600 (the
  * log holds the kernel command line). Only complete lines are taken (the ring
- * head races the reader); SIGTERM does a final flush. */
+ * head races the reader); SIGTERM does a final flush.
+ *
+ * What came after the last round (a panic, the end of a shutdown) can only come
+ * from the kernel: with klog.keep=1 it keeps the end of its log in RAM over a
+ * reset and shows it to the next boot in /proc/klog_prev. That becomes
+ * klog.persist.reset here, which stays until a reset leaves a newer one. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <signal.h>
@@ -22,6 +27,7 @@
 #define LOG "/var/log/klog.persist"
 #define LOG1 "/var/log/klog.persist.1"
 #define LOGP "/var/log/klog.persist.prev"
+#define LOGR "/var/log/klog.persist.reset"
 #define ROTATE (1 << 20)
 #define BUF (320 * 1024)
 #define ANCHOR 256
@@ -106,6 +112,21 @@ static void round_once(void)
     if (alen) memcpy(anchor, buf + n - alen, alen);
 }
 
+/* Again after a restart of this daemon: the same text, so nothing is lost. */
+static void save_reset(void)
+{
+    size_t n = slurp("/proc/klog_prev");
+    int f, ok;
+    if (n == 0) return;
+    unlink(LOGR ".new");
+    f = open(LOGR ".new", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (f < 0) return;
+    ok = write(f, buf, n) == (ssize_t)n && fdatasync(f) == 0;
+    close(f);
+    if (ok) rename(LOGR ".new", LOGR);
+    else unlink(LOGR ".new");
+}
+
 int main(void)
 {
     struct sigaction sa;
@@ -116,6 +137,7 @@ int main(void)
     }
     mkdir("/var", 0755);
     mkdir("/var/log", 0755);
+    save_reset();
     rename(LOG, LOGP);
     fd = open_log(1);
     memset(&sa, 0, sizeof sa);

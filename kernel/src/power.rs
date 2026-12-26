@@ -770,6 +770,7 @@ fn kernel_restart() -> ! {
 
 /// The arch's reset, nothing before it (Linux `machine_restart`).
 fn machine_restart(cfg: &RebootCfg) -> ! {
+    crate::kexec::prevlog::save(crate::keptlog::Kind::Shutdown);
     #[cfg(target_arch = "aarch64")]
     let _ = cfg;
     #[cfg(target_arch = "x86_64")]

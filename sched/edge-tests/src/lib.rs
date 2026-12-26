@@ -1,9 +1,13 @@
-//! Host tests: `edge.rs`, and `klogpos.rs` and `pauses.rs` (the kernel) and memtest's `teardown.rs` included verbatim.
+//! Host tests: `edge.rs`, and `klogpos.rs`, `keptlog.rs` and `pauses.rs` (the kernel) and memtest's `teardown.rs` included verbatim.
 extern crate alloc;
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[path = "../../../kernel/src/klogpos.rs"]
 pub mod klogpos;
+#[path = "../../../kernel/src/keptlog.rs"]
+pub mod keptlog;
+#[cfg(test)]
+mod keptlog_tests;
 #[path = "../../../kernel/src/pauses.rs"]
 pub mod pauses;
 #[cfg(test)]

@@ -560,7 +560,7 @@ fn region_start(r: &boot::MemoryRegion) -> usize {
 }
 
 /// True if the page-aligned block [addr, addr + size) touches any reserved range.
-fn overlaps_reserved(addr: usize, size: usize) -> bool {
+pub fn overlaps_reserved(addr: usize, size: usize) -> bool {
     let (bs, be) = (BITMAP_PHYS.load(Ordering::Relaxed), BITMAP_PHYS_END.load(Ordering::Relaxed));
     if bs != be && addr < be && bs < addr + size { return true; }
     let n = RES_N.load(Ordering::Acquire);

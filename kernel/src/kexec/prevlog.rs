@@ -26,8 +26,14 @@
 //! `[prevreset] ...`. Every line is written back to RAM at once, so a restart
 //! that hangs until the watchdog ends it shows how far it came. A power cut, or
 //! another system booted in between, loses them.
+//!
+//! `klog.keep=1` puts something better at that address: the last 32 KiB of the kernel log itself ([`save`], record format in
+//! `keptlog.rs`), after a panic too. The next boot reads it once ([`take_kept`]), wipes the RAM and shows the text in
+//! `/proc/klog_prev`, for root; `klogpersist` makes `/var/log/klog.persist.reset` of it.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::keptlog::{self, Kind};
+use crate::klog;
 
 /// Buffer size (an order-2 buddy block).
 pub const SIZE: usize = 16 * 1024;
@@ -51,6 +57,7 @@ pub fn start(phys: u64) {
         core::ptr::write_volatile((va + 8) as *mut u32, 0);
         core::ptr::write_volatile((va + 12) as *mut u32, CAP as u32);
     }
+    KEEP_LINES.store(false, Ordering::Relaxed);
     POS.store(0, Ordering::Relaxed);
     VA.store(va, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
@@ -66,11 +73,21 @@ static RESET_PHYS: AtomicU64 = AtomicU64::new(0);
 /// machines nobody promises that the firmware leaves an address alone.
 fn reset_area() -> u64 {
     crate::cmdline_knob("ramlog").and_then(crate::parse_num)
-        .unwrap_or(if cfg!(feature = "rpi5") { 0x0b00_0000 } else { 0 })
+        .unwrap_or(if cfg!(feature = "rpi5") { 0x0b00_0000 } else if !keep_on() { 0 }
+            // Between the images and initrds that a direct boot and a kexec place, on every machine we know.
+            else if cfg!(target_arch = "x86_64") { 0x0b00_0000 } else { 0x4700_0000 })
 }
+
+/// `klog.keep=1`.
+fn keep_on() -> bool { crate::cmdline_knob("klog.keep") == Some("1") }
 
 /// A restart, power-off or halt begins: capture into the reset area.
 pub fn start_reset() {
+    if keeping() {
+        KEEP_LINES.store(true, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Release);
+        return;
+    }
     let p = RESET_PHYS.load(Ordering::Acquire);
     if p == 0 { return; }
     TO_RAM.store(true, Ordering::Relaxed);
@@ -98,13 +115,14 @@ fn clean(va: usize, n: usize) {
 pub fn cancel() { ACTIVE.store(false, Ordering::Release); }
 
 /// Copy console bytes while capturing. Lock-free (any CPU, any context);
-/// bytes past the capacity are dropped.
+/// bytes past the capacity are dropped. True: [`save`] once these bytes are in the kernel log.
 #[inline]
-pub fn tee(b: &[u8]) {
-    if !ACTIVE.load(Ordering::Relaxed) || b.is_empty() { return; }
+pub fn tee(b: &[u8]) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) || b.is_empty() { return false; }
+    if KEEP_LINES.load(Ordering::Relaxed) { return b.contains(&b'\n'); }
     let va = VA.load(Ordering::Acquire);
     let p = POS.fetch_add(b.len(), Ordering::Relaxed);
-    if p >= CAP { return; }
+    if p >= CAP { return false; }
     let n = b.len().min(CAP - p);
     unsafe {
         core::ptr::copy_nonoverlapping(b.as_ptr(), (va + HDR + p) as *mut u8, n);
@@ -115,6 +133,7 @@ pub fn tee(b: &[u8]) {
         clean(va + HDR + p, n);
         clean(va, HDR);
     }
+    false
 }
 
 /// Last thing before the purgatory jump (one CPU left): stop, write the
@@ -126,6 +145,108 @@ pub fn seal() {
     let len = POS.load(Ordering::Relaxed).min(CAP);
     unsafe { core::ptr::write_volatile((va + 8) as *mut u32, len as u32); }
     clean(va, SIZE);
+}
+
+// ── klog.keep=1 ─────────────────────────────────────────────────────────────
+
+/// The area this boot has reserved, not read yet; 0 = none.
+static KEPT_PHYS: AtomicU64 = AtomicU64::new(0);
+/// The area once it was read and wiped: from here on it is ours to write.
+static KEPT_VA: AtomicUsize = AtomicUsize::new(0);
+static KEPT_SEQ: AtomicU32 = AtomicU32::new(0);
+/// A shutdown saves after every line ([`tee`]).
+static KEEP_LINES: AtomicBool = AtomicBool::new(false);
+/// What the boot before left, behind a line about it.
+static KEPT_TEXT: spin::Once<alloc::vec::Vec<u8>> = spin::Once::new();
+
+pub fn keeping() -> bool { KEPT_VA.load(Ordering::Acquire) != 0 }
+
+/// The end of the kernel log goes into the area's older slot and from the caches to RAM. No lock, no allocation, any context.
+/// Does nothing without `klog.keep=1`.
+pub fn save(kind: Kind) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static PANIC: AtomicBool = AtomicBool::new(false);
+    static PANIC_BUSY: AtomicBool = AtomicBool::new(false);
+    let va = KEPT_VA.load(Ordering::Acquire);
+    if va == 0 { return; }
+    // Two at a time would write into one slot in the end. A panic does not wait for a CPU that was stopped in here; it leaves
+    // only when this is what faulted.
+    let busy = if kind == Kind::Panic {
+        PANIC.store(true, Ordering::SeqCst);
+        &PANIC_BUSY
+    } else {
+        if PANIC.load(Ordering::SeqCst) { return; }
+        &BUSY
+    };
+    if busy.swap(true, Ordering::AcqRel) { return; }
+    let seq = KEPT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    // SAFETY: the area is reserved, mapped and used by nothing else.
+    let slot = unsafe {
+        core::slice::from_raw_parts_mut((va + (seq as usize & 1) * keptlog::SLOT) as *mut u8, keptlog::SLOT)
+    };
+    let at = slot.as_ptr() as usize;
+    keptlog::open(slot);
+    to_ram(at, keptlog::HDR);
+    // `head`, not `stable_head`: a CPU that was stopped inside a write must not hide what came after it.
+    let head = klog::head();
+    let n = head.min(keptlog::CAP);
+    klog::copy_at(head - n, &mut slot[keptlog::HDR..keptlog::HDR + n]);
+    keptlog::seal(slot, seq, kind, n, klog::crc_update);
+    to_ram(at, keptlog::HDR + n);
+    busy.store(false, Ordering::Release);
+}
+
+/// [`clean`], on x86 too: a real reset there may drop what is only in the caches.
+fn to_ram(va: usize, n: usize) {
+    clean(va, n);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut p = va & !63;
+        while p < va + n {
+            core::arch::asm!("clflush [{}]", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
+/// `/proc/klog_prev`.
+pub fn kept_text(f: &mut dyn FnMut(&[u8]) -> bool) -> bool { KEPT_TEXT.get().map_or(true, |t| f(t)) }
+
+/// Once memory is up: what did the boot before leave? Its text goes to [`KEPT_TEXT`], the end of it to the console and the log.
+/// Then the area is wiped, whatever was in it.
+fn take_kept() {
+    /// So much of it is printed: the report of a panic.
+    const SHOWN: usize = 4096;
+    let phys = KEPT_PHYS.load(Ordering::Acquire);
+    if phys == 0 { return; }
+    let va = mm::phys_to_virt(phys as usize);
+    // SAFETY: reserved for us before the allocator started, and in the map as RAM.
+    let area = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, keptlog::AREA) };
+    let mut v = alloc::vec::Vec::new();
+    match keptlog::newest(area, klog::crc_update) {
+        Some(r) => {
+            // A full record begins inside a line.
+            let from = if r.text.len() < keptlog::CAP { 0 } else { r.text.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1) };
+            let text = &r.text[from..];
+            let head = alloc::format!("[klog.keep] {}, record {}: the last {} bytes of the kernel log before the reset\n",
+                if r.kind == Kind::Panic { "panic" } else { "shutdown" }, r.seq, text.len());
+            crate::serial_print_str("[prevreset] ");
+            crate::serial_print_str(&head);
+            let tail = &text[text.len().saturating_sub(SHOWN)..];
+            for l in tail.split(|&b| b == b'\n') { if !l.is_empty() { print_line("[prevreset] ", l); } }
+            print_line("[prevreset] ", b"end");
+            if v.try_reserve_exact(head.len() + text.len()).is_ok() {
+                v.extend_from_slice(head.as_bytes());
+                v.extend(text.iter().map(|&b| keptlog::printable(b)));
+            }
+        }
+        None => crate::serial_print_str("[prevreset] [klog.keep] no record\n"),
+    }
+    area.fill(0);
+    to_ram(va, keptlog::AREA);
+    KEPT_TEXT.call_once(|| v);
+    KEPT_VA.store(va, Ordering::Release);
 }
 
 // ── the new kernel ──────────────────────────────────────────────────────────
@@ -155,7 +276,17 @@ pub(super) fn in_available_union(bi: &boot::BootInfo, s: u64, e: u64) -> bool {
 
 pub fn reserve_early(bi: &boot::BootInfo) {
     let r = reset_area();
-    if r != 0 {
+    if r != 0 && keep_on() {
+        let size = keptlog::AREA;
+        // The map alone does not say it: a direct boot reserves its image, device tree and initrd with the allocator only.
+        if r & 0xfff == 0 && r.checked_add(size as u64).map_or(false, |e| in_available_union(bi, r, e))
+            && !mm::buddy::overlaps_reserved(r as usize, size) {
+            mm::buddy::reserve_range(r as usize, r as usize + size);
+            KEPT_PHYS.store(r, Ordering::Release);
+        } else {
+            crate::serial_print_str("[early] klog.keep: ramlog= is not page-aligned free RAM, off\n");
+        }
+    } else if r != 0 {
         if r & 0xfff == 0 && r.checked_add(SIZE as u64).map_or(false, |e| in_available_union(bi, r, e)) {
             mm::buddy::reserve_range(r as usize, r as usize + SIZE);
             RESET_PHYS.store(r, Ordering::Release);
@@ -205,6 +336,7 @@ fn print_buffer(tag: &str, va: usize, size: usize, what: &str) -> bool {
 /// or `[prevreset] ...` (console + kernel log, so they reach the persistent
 /// log). The kexec buffer then goes to the allocator, the reset area stays.
 pub fn replay() {
+    take_kept();
     let r = RESET_PHYS.load(Ordering::Acquire);
     if r != 0 {
         let va = mm::phys_to_virt(r as usize);

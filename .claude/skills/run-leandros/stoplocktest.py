@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog,fiq] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog,keptlog,fiq] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -25,6 +25,9 @@ right before the stop. Own boots, each on a clone of the images:
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
   resetlog  ramlog=<free RAM>:      after `reboot` the next boot prints the device hooks' lines as `[prevreset]`, once only
+  keptlog  klog.keep=1:             the end of the kernel log is in the next boot's /proc/klog_prev (0400) and in
+         /var/log/klog.persist.reset (0600) after a `reboot` and after a panic, and a cold boot and a kexec find none.
+         A panic with every lock held by a stopped CPU, and a fault while the panic reports, are kept too
 
 Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
@@ -55,7 +58,7 @@ PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port
 ALL = "gpu,fb,console,heap"
 KEPT = os.path.splitext(driver.SERIAL_FULL_LOG)[0] + "-failed-"  # + the case + ".log"
 RES = []
-CASES = ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog", "fiq"]
+CASES = ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog", "keptlog", "fiq"]
 SKIPPED = []
 
 
@@ -192,14 +195,14 @@ def poweroff(name, arch, hold, scale):
     return verdict(f"{name} poweroff", gone and not why, why if gone else "QEMU still runs; " + why + tail(t))
 
 
-def kexec(name, arch, hold):
+def kexec(name, arch, hold, append=""):
     env = dict(os.environ, LEANDROS_PI_SERIAL="unix:" + driver.SERIAL_SOCK, LEANDROS_PI_LOGIN="root:root")
 
     def push(*a):
         r = subprocess.run(PUSH + list(a), capture_output=True, text=True, errors="replace", env=env)
         return r.returncode, r.stdout + r.stderr
     rc, out = push("--timeout", "120", "--cmd",
-                   f"/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --reuse-cmdline --append='kexec.gen=1 stop.test_hold={hold}'")
+                   f"/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --reuse-cmdline --append='kexec.gen=1 {append or 'stop.test_hold=' + hold}'")
     if rc != 0:
         return verdict(f"{name} kexec", False, "load: " + out.strip()[-200:])
     m = size()
@@ -366,6 +369,74 @@ def resetlog(name, arch):
         verdict(f"{name} hooks in the next boot", bool(ok), "" if ok else tail(t))
 
 
+def kept(text, kind):
+    """The lines of the record that this boot found, without the tag; "" when there is none of this kind."""
+    m = re.search(r"\[prevreset\] \[klog\.keep\] " + kind + r", record \d+: .*?\[prevreset\] end\r?\n", text, re.S)
+    return "\n".join(l.split("[prevreset] ", 1)[1] for l in m.group(0).splitlines() if "[prevreset] " in l) if m else ""
+
+
+KEPT_NONE = "[prevreset] [klog.keep] no record"
+KEPT_FILE = "/var/log/klog.persist.reset"
+
+
+def keptfiles(name, arch, scale, kind, line):
+    """The record as root finds it after the login: the kernel's file and the copy on the disk."""
+    r = driver.serial_run(f"for i in $(seq 30); do grep -q 'klog.keep. {kind}' {KEPT_FILE} && break; sleep 1; done; "
+                          f"ls -l /proc/klog_prev {KEPT_FILE}; [ \"$(cat /proc/klog_prev)\" = \"$(cat {KEPT_FILE})\" ] && echo SAME; "
+                          f"echo LINES=$(grep -c '{line}' {KEPT_FILE})", timeout=60 * scale, arch=arch)
+    o = r["output"]
+    ok = "-r--------" in o and "-rw-------" in o and "SAME" in o and re.search(r"LINES=[1-9]", o)
+    return verdict(f"{name} in both files", ok, "" if ok else f"{r['status']}: {o[-400:]}")
+
+
+def keptlog(name, arch):
+    """The kernel log's end over a reset, one machine all the way: reboot, kexec, panic (kernel/src/keptlog.rs)."""
+    with Vm(arch, "klog.keep=1 klog.persist=1") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        verdict(f"{name} cold boot finds none", KEPT_NONE in log())
+        m = size()
+        send("reboot", arch, scale)
+        wait_for(lambda: re.search(r"\[klog\.keep\][\s\S]*login:", log(m)), 150 * scale)
+        rec = kept(log(m), "shutdown")
+        want = [w for w in ("device-shutdown: ", "[POWER] phase 6") if w not in rec]
+        if not verdict(f"{name} reboot in the next boot", rec and not want, "" if rec and not want else f"missing {want}" + tail(log(m))):
+            return
+        if not login(scale):
+            verdict(f"{name} login after the reboot", False)
+            return
+        keptfiles(name + " reboot", arch, scale, "shutdown", "device-shutdown: ")
+        m = size()
+        if not kexec(name, arch, "", "panic.test=60000 panic=3"):
+            return
+        verdict(f"{name} read only once", KEPT_NONE in log(m))
+        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*login:", log(m)), 300 * scale)
+        panicked(f"{name} panic", log(m), "panic.test: deliberate late panic")
+        if login(scale):
+            keptfiles(name + " panic", arch, scale, "panic", "panic.test: deliberate late panic")
+        else:
+            verdict(f"{name} login after the panic", False)
+
+
+def panicked(name, text, what):
+    """The boot after the panic shows its report, whole."""
+    rec = kept(text.split("[PANIC] restarting", 1)[-1], "panic")
+    ok = "--- KERNEL PANIC ---" in rec and what in rec and ("NESTED" in what or re.search(r"bt:( [0-9a-f]{16})+", rec))
+    verdict(f"{name} in the next boot", ok, "" if ok else tail(rec or text))
+
+
+def keptpanic(name, arch, what, line, extra):
+    with Vm(arch, f"klog.keep=1 {what}.test=60000 panic=3 {extra}"):
+        scale = driver.wait_scale(arch, "uefi")
+        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*login:", log()), 420 * scale)
+        t = log()
+        panicked(name, t, line)
+        if "stop.test_hold" in extra:
+            why = missing(t, ALL)
+            verdict(f"{name} locks were held", not why, why)
+
+
 def main(argv):
     arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), [c for c in CASES if c != "fiq"]
     it = iter(argv)
@@ -408,6 +479,10 @@ def main(argv):
         cross("cross", arch)
     if "resetlog" in only:
         resetlog("resetlog", arch)
+    if "keptlog" in only:
+        keptlog("keptlog", arch)
+        keptpanic("keptlog all", arch, "panic", "panic.test: deliberate late panic", f"stop.test_hold={ALL}")
+        keptpanic("keptlog nested", arch, "fault", "--- NESTED KERNEL PANIC ---", "stop.test_fault=report")
     if only == ["fiq"] and arch != "aarch64":
         print(f"SKIP stoplocktest.py --only fiq: aarch64 only (this run is {arch})")
         return 0

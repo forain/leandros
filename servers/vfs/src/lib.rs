@@ -12598,6 +12598,13 @@ pub fn set_proc_klog_ram(f: fn() -> bool) {
     PROC_KLOG_RAM.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// `/proc/klog_prev`: the end of the kernel log before the last reset (`klog.keep=1`). Not there without the option.
+static PROC_KLOG_PREV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_klog_prev(f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool) {
+    PROC_KLOG_PREV.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
 /// `kernel.dmesg_restrict`: 1 = reading the kernel log needs CAP_SYSLOG, 0 = everybody may. Kernel command line `dmesg_restrict=`.
 static DMESG_RESTRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn klog_cmdline(cmdline: &str) {
@@ -12633,11 +12640,13 @@ fn gen_klog_ram() -> Option<VnodeKind> {
 
 /// ENOENT when unregistered, ENOMEM when the snapshot pages or a slot could not be had.
 /// The ring goes into the snapshot page by page: no contiguous kernel buffer.
-fn gen_klog() -> Result<VnodeKind, i64> {
-    let f = PROC_KLOG.load(core::sync::atomic::Ordering::Acquire);
+fn gen_klog() -> Result<VnodeKind, i64> { gen_log(&PROC_KLOG, b"/tmp/.klog") }
+fn gen_klog_prev() -> Result<VnodeKind, i64> { gen_log(&PROC_KLOG_PREV, b"/tmp/.klog_prev") }
+fn gen_log(source: &core::sync::atomic::AtomicUsize, fake: &[u8]) -> Result<VnodeKind, i64> {
+    let f = source.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return Err(-2); }
     let f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool = unsafe { core::mem::transmute(f) };
-    proc_snapshot_pieces(b"/tmp/.klog", f).ok_or(-12)
+    proc_snapshot_pieces(fake, f).ok_or(-12)
 }
 
 /// `/proc/v3d_headless` (status line) and `/proc/v3d_headless_fb` (raw surface) source, set by
@@ -13923,10 +13932,10 @@ fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_prev", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
 /// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
-const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
+const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/klog_prev", b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
                                     b"/proc/rqhold", b"/proc/pcsample", b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/vtstat", b"/proc/vtgrid",
                                     b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/leandros_shrink", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/syscall_trace_pid",
                                     b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
@@ -15026,6 +15035,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         } else if lookup_path == b"/proc/klog" {
             if !klog_may_read(pid) { return err_reply(-1); }
             match gen_klog() {
+                Ok(v)  => v,
+                Err(e) => return err_reply(e as i32),
+            }
+        } else if lookup_path == b"/proc/klog_prev" {
+            match gen_klog_prev() {
                 Ok(v)  => v,
                 Err(e) => return err_reply(e as i32),
             }
@@ -24557,7 +24571,8 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     // without this, stat and access(2) said ENOENT while open worked.
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
-        && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
+        && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0)
+        && (strip_trailing_slash(path) != b"/proc/klog_prev" || PROC_KLOG_PREV.load(core::sync::atomic::Ordering::Acquire) != 0) {
         write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) || strip_trailing_slash(path) == b"/proc/kmsg" { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
