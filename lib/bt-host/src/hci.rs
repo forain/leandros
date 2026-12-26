@@ -27,6 +27,7 @@ pub mod op {
     pub const USER_CONFIRM_REPLY: u16 = 0x042c;
     pub const USER_CONFIRM_NEG_REPLY: u16 = 0x042d;
     pub const USER_PASSKEY_NEG_REPLY: u16 = 0x042f;
+    pub const WRITE_DEFAULT_LINK_POLICY: u16 = 0x080f;
     pub const SET_EVENT_MASK: u16 = 0x0c01;
     pub const RESET: u16 = 0x0c03;
     pub const WRITE_LOCAL_NAME: u16 = 0x0c13;
@@ -60,7 +61,9 @@ pub mod ev {
     pub const CMD_COMPLETE: u8 = 0x0e;
     pub const CMD_STATUS: u8 = 0x0f;
     pub const HW_ERROR: u8 = 0x10;
+    pub const ROLE_CHANGE: u8 = 0x12;
     pub const NUM_COMPLETED: u8 = 0x13;
+    pub const MODE_CHANGE: u8 = 0x14;
     pub const PIN_REQUEST: u8 = 0x16;
     pub const LINK_KEY_REQUEST: u8 = 0x17;
     pub const LINK_KEY_NOTIFY: u8 = 0x18;

@@ -10,7 +10,7 @@ by hand, `btd &` as root once `/dev/hci0` exists. Without a controller btd print
 `[btd] no controller: /dev/hci0: errno N` and exits 1. Test hooks: `btd --fd N` (controller on an
 inherited fd, any byte stream), `--sock PATH`, `--keys PATH`. Other flags: `--idle-ms N` (idle ACL
 disconnect, default 5 s), `--grace-ms N` (grace for incoming links from bonded devices, default 20 s),
-`--accept-peripheral` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
+`--accept-peripheral`, `--no-link-policy` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
 `btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off`
 is the command-line client.
 
@@ -278,6 +278,13 @@ The lanes `pibtreconn`, `pibtacl` and `pibtrole` made this reliable enough to re
   block. The rules are in the [next section](#h-security-rules).
 - **Role.** `ACCEPT_CONN` now accepts as **central** (role `0x00`) by default; `--accept-peripheral`,
   `BTD_ACCEPT_PERIPHERAL=1` or `/etc/btd.accept-peripheral` select the old peripheral role.
+- **Connections we make.** btd does what Linux does here: the default link policy lets a device use sniff mode and
+  switch roles (as far as the controller can; after a reset it refuses both), an L2CAP Information Request goes out
+  before the first channel (4 s at most for the answer), and inquiry and LE scan stop while a connection, pairing
+  or channel is being set up and go on 3 s later. `--no-link-policy`, `BTD_NO_LINK_POLICY=1` or
+  `/etc/btd.no-link-policy` keep the policy at 0, to compare. The log shows role changes (`we are central`) and each link's
+  first six mode changes (`mode sniff … interval N`, in 0.625 ms). Added because input devices were silent on
+  connections made from the Pi and worked on their own; not yet confirmed there.
 - **ACL robustness.** A new `CONN_COMPLETE` drops an older Up link for the same address (stale link), and a
   channel timeout with `acl_avail == 0` and no outstanding credits logs `ACL credit leak, restoring N` and
   resets the pool. `BTD_TRACE=1` or `/etc/btd.trace` (or `--trace`) logs `acl<`/`acl>`/`ncp`/`sig` lines, frames

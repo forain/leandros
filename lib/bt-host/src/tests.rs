@@ -36,12 +36,20 @@ struct Vc {
     next_peer_cid: u16,
     ident: u8,
     commands: Vec<u16>,
+    /// The controller refuses a page during an inquiry, and the device accepts
+    /// channels and sends reports only on a link as Linux makes it.
+    strict: bool,
+    policy: u16,
+    inquiry: bool,
+    le_scan: bool,
+    asked: bool,
 }
 
 impl Vc {
     fn new() -> Vc {
         Vc { acl_mtu: 1021, peer_has_key: false, key_size: 16, ktype: 4, peer_psms: vec![0x11, 0x13], handle: 0x000b, rx: HashMap::new(),
-             chans: HashMap::new(), next_peer_cid: 0x70, ident: 0x80, commands: vec![] }
+             chans: HashMap::new(), next_peer_cid: 0x70, ident: 0x80, commands: vec![],
+             strict: false, policy: 0, inquiry: false, le_scan: false, asked: false }
     }
     fn cc(o: u16, ret: &[u8]) -> Vec<u8> {
         let mut p = vec![1];
@@ -74,7 +82,15 @@ impl Vc {
         if let Some(o) = opcode(pkt) {
             self.commands.push(o);
             let p = &pkt[4..];
+            match o {
+                op::WRITE_DEFAULT_LINK_POLICY => self.policy = le16(p, 0),
+                op::INQUIRY => self.inquiry = true,
+                op::INQUIRY_CANCEL => self.inquiry = false,
+                op::LE_SET_SCAN_ENABLE => self.le_scan = p[0] == 1,
+                _ => {}
+            }
             return match o {
+                op::CREATE_CONN if self.strict && self.inquiry => vec![cs_status(o, 0x0c)],
                 op::READ_LOCAL_VERSION => vec![Self::cc(o, &hx("00 09 00 00 09 0f 00 19 61"))],
                 op::READ_LOCAL_FEATURES => vec![Self::cc(o, &hx("00 bf fe cf fe db ff 7b 87"))],
                 op::READ_BD_ADDR => { let mut r = vec![0]; r.extend(CTRL.0); vec![Self::cc(o, &r)] }
@@ -131,7 +147,7 @@ impl Vc {
         match code {
             0x02 => {
                 let (psm, scid) = (le16(&d, 0), le16(&d, 2));
-                if !self.peer_psms.contains(&psm) {
+                if !self.peer_psms.contains(&psm) || (self.strict && !self.asked) {
                     let mut r = vec![0, 0];
                     r.extend(scid.to_le_bytes());
                     r.extend([2, 0, 0, 0]);
@@ -165,9 +181,19 @@ impl Vc {
                 r.extend(scid.to_le_bytes());
                 resp.push(self.sig(0x07, id, &r));
             }
+            0x0a => {
+                self.asked = true;
+                resp.push(self.sig(0x0b, id, &[d[0], d[1], 0, 0, 0x80, 0, 0, 0]));
+            }
             _ => {}
         }
         resp
+    }
+
+    /// An input report of the device; a strict one is silent unless it may sniff and the radio is free.
+    fn report(&mut self, host_cid: u16) -> Option<Vec<u8>> {
+        if self.strict && (self.policy & 4 == 0 || self.inquiry || self.le_scan) { return None; }
+        Some(self.l2(host_cid, &[0xa1, 1, 0]))
     }
 
     /// Runs the host <-> controller loop until both sides are quiet.
@@ -284,16 +310,19 @@ fn trace_connect_ssp_l2cap() {
     assert_eq!(outs(&mut h), vec![hx("01 08 14 02 0b 00")], "key size before any channel");
     feed(&mut h, "04 0e 07 01 08 14 00 0b 00 10");
     assert_eq!(evs(&mut h), vec![(1, Msg::Result { op: aop::PAIR, status: 0 })]);
+    // < ACL: L2CAP Information Request, extended features; > Response
+    assert_eq!(outs(&mut h), vec![hx("02 0b 20 0a 00 06 00 01 00 0a 01 02 00 02 00")]);
+    feed(&mut h, "02 0b 20 10 00 0c 00 01 00 0b 01 08 00 02 00 00 00 80 00 00 00");
     // < ACL: L2CAP Connection Request psm 0x0011 scid 0x0040
-    assert_eq!(outs(&mut h), vec![hx("02 0b 20 0c 00 08 00 01 00 02 01 04 00 11 00 40 00")]);
+    assert_eq!(outs(&mut h), vec![hx("02 0b 20 0c 00 08 00 01 00 02 02 04 00 11 00 40 00")]);
     // > L2CAP Connection Response dcid 0x0050 scid 0x0040 success
-    feed(&mut h, "02 0b 20 10 00 0c 00 01 00 03 01 08 00 50 00 40 00 00 00 00 00");
-    assert_eq!(outs(&mut h), vec![hx("02 0b 20 0c 00 08 00 01 00 04 02 04 00 50 00 00 00")]);
+    feed(&mut h, "02 0b 20 10 00 0c 00 01 00 03 02 08 00 50 00 40 00 00 00 00 00");
+    assert_eq!(outs(&mut h), vec![hx("02 0b 20 0c 00 08 00 01 00 04 03 04 00 50 00 00 00")]);
     // > L2CAP Configure Request dcid 0x0040 MTU 185
     feed(&mut h, "02 0b 20 10 00 0c 00 01 00 04 05 08 00 40 00 00 00 01 02 b9 00");
     assert_eq!(outs(&mut h), vec![hx("02 0b 20 0e 00 0a 00 01 00 05 05 06 00 50 00 00 00 00 00")]);
     assert!(evs(&mut h).is_empty(), "not open until our config is accepted");
-    feed(&mut h, "02 0b 20 0e 00 0a 00 01 00 05 02 06 00 40 00 00 00 00 00");
+    feed(&mut h, "02 0b 20 0e 00 0a 00 01 00 05 03 06 00 40 00 00 00 00 00");
     assert_eq!(evs(&mut h), vec![(1, Msg::ConnectResult { req: 7, status: 0, cid: 0x40, peer_mtu: 185 })]);
     feed(&mut h, "02 0b 20 07 00 03 00 40 00 a1 01 00");
     assert_eq!(evs(&mut h), vec![(1, Msg::Recv { cid: 0x40, data: vec![0xa1, 0x01, 0x00] })]);
@@ -383,6 +412,87 @@ fn reports_arrive_on_channels_opened_right_after_pairing_and_sdp() {
         assert_eq!(got, vec![(3, Msg::Recv { cid: intr, data: report }); 2], "late {}", late);
         assert_eq!(h.channel_count(), 2);
     }
+}
+
+/// Pairing and connecting from here while the settings page scans, with a
+/// device and a controller that insist on what Linux does.
+#[test]
+fn strict_device_sends_reports_on_a_connection_we_make() {
+    let mut vc = Vc::new();
+    vc.strict = true;
+    vc.peer_psms.push(1);
+    let mut h = ready(&mut vc, KeyStore::default());
+    assert_eq!(vc.policy, 0x0005, "role switch and sniff; this controller has neither hold nor park");
+    h.request(8, Msg::Scan { secs: 30 });
+    vc.run(&mut h);
+    assert!(vc.inquiry && vc.le_scan);
+    h.request(3, Msg::Pair { addr: PAD });
+    vc.run(&mut h);
+    assert_eq!(evs(&mut h), vec![(3, Msg::Result { op: aop::PAIR, status: 0 })]);
+    let mut cid = 0;
+    for psm in [1, 0x11, 0x13] {
+        h.request(3, Msg::Connect { req: psm, addr: PAD, psm });
+        vc.run(&mut h);
+        let e = evs(&mut h);
+        let Some((3, Msg::ConnectResult { status: 0, cid: c, .. })) = e.last() else { panic!("psm {}: {:?}", psm, e) };
+        cid = *c;
+    }
+    let p = vc.report(cid).expect("the device is silent");
+    h.on_packet(&p);
+    assert_eq!(evs(&mut h), vec![(3, Msg::Recv { cid, data: vec![0xa1, 1, 0] })]);
+    // The scan goes on afterwards and ends at its time.
+    h.tick(2_000);
+    vc.run(&mut h);
+    assert!(!vc.inquiry && !vc.le_scan);
+    h.tick(5_000);
+    vc.run(&mut h);
+    assert!(vc.inquiry && vc.le_scan);
+    h.tick(30_001);
+    vc.run(&mut h);
+    h.tick(30_002);
+    assert!(!vc.inquiry && !vc.le_scan);
+    assert!(evs(&mut h).contains(&(8, Msg::Result { op: aop::SCAN, status: status::OK })));
+}
+
+#[test]
+fn a_device_that_ignores_the_information_request_is_connected_after_four_seconds() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    loop {
+        let o = outs(&mut h);
+        if o.is_empty() { break; }
+        for r in o.iter().flat_map(|p| vc.handle(p)) {
+            if !(r[0] == hci::H4_ACL && r[9] == 0x0b) { h.on_packet(&r); }
+        }
+    }
+    assert!(vc.asked && evs(&mut h).is_empty());
+    h.tick(3_999);
+    assert!(acl_out(&mut h, 0x0b).is_empty());
+    h.tick(4_000);
+    vc.run(&mut h);
+    assert!(has_connect_ok(&evs(&mut h)));
+}
+
+#[test]
+fn link_policy_knob_and_role_and_mode_in_the_log() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = Host::with_settings("LeandrOS", bonded(), Default::default(), 0);
+    h.link_policy = false;
+    vc.run(&mut h);
+    assert!(vc.commands.contains(&op::WRITE_DEFAULT_LINK_POLICY) && vc.policy == 0);
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    while h.take_log().is_some() {}
+    feed(&mut h, "04 12 08 00 01 02 03 04 05 06 01");
+    feed(&mut h, "04 12 08 21 01 02 03 04 05 06 00");
+    for _ in 0..10 { feed(&mut h, "04 14 06 00 0b 00 02 12 00"); }
+    let l: Vec<String> = std::iter::from_fn(|| h.take_log()).collect();
+    assert_eq!(l.len(), 8);
+    assert!(l[0].ends_with("we are peripheral") && l[1].ends_with("role switch failed status 0x21"));
+    assert!(l[2].ends_with("mode sniff status 0x00 interval 18"));
 }
 
 #[test]
