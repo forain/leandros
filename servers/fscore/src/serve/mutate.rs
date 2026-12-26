@@ -345,10 +345,17 @@ impl Serve {
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
-        self.mutate_x(host, msg, c, cx, false)
+        let mut left = self.stale_tries().max(1);
+        loop {
+            let m = self.mutate_once(host, msg, c, cx)?;
+            // A file was gone between the walk and the change: the path is walked again, as on Linux.
+            let by_path = || matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
+                | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_TRUNCATE);
+            if left == 0 || !is_stale(&m) || !by_path() { return Some(m); }
+            left -= 1;
+        }
     }
-    /// `again`: the second try, after a file was gone between the walk and the change (ESTALE; Linux walks again too).
-    fn mutate_x(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, again: bool) -> Option<Message> {
+    fn mutate_once(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
         let a = |n| arg(msg, n);
         let cut = core::cell::Cell::new(0u64);
         let r: Result<i64, Wr> = match msg.tag {
@@ -732,9 +739,6 @@ impl Serve {
             }),
             _ => return None,
         };
-        let by_path = matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
-            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_TRUNCATE);
-        if !again && by_path && matches!(&r, Err(Wr::E(e)) if *e == ESTALE) { return self.mutate_x(host, msg, c, cx, true); }
         let mut m = self.fin(host, r);
         if msg.tag == VFS_TRUNCATE { m.data[8..16].copy_from_slice(&cut.get().to_le_bytes()); }
         Some(m)
@@ -768,8 +772,15 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let r = self.tmpfile_in(|| self.walk_for(host, self.rl(full), full, true, c, cx, None, None, true), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
-        match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
+        let mut left = self.stale_tries();
+        loop {
+            let r = self.tmpfile_in(|| self.walk_for(host, self.rl(full), full, true, c, cx, None, None, true), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
+            match r {
+                Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                Ok(v) => return reply(v),
+                Err(w) => return self.wr(host, w),
+            }
+        }
     }
     /// The same in the directory `dir`, which is called `path`.
     pub(super) fn tmpfile_in(&self, dir: impl FnOnce() -> Result<Node, Wr>, mut path: Vec<u8>, flags: u64, mode: u32, c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
@@ -803,7 +814,9 @@ impl Serve {
         // O_CREAT through a dangling symlink creates its target; O_CREAT|O_EXCL and O_NOFOLLOW never follow one.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let mut target: Option<Vec<u8>> = None;
-        let r: Result<Option<i64>, Wr> = (|| {
+        // The directory or the link was gone at the next step, and nothing is made yet.
+        let lost = core::cell::Cell::new(false);
+        let mut once = || -> Result<Option<i64>, Wr> {
             let _ch = self.changing().ok_or(Wr::E(EROFS))?;
             let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
             if trailing { return Err(Wr::E(EISDIR)); }
@@ -812,7 +825,7 @@ impl Serve {
                 if let Ok(l) = self.lookup_child(host, p.ino, &name, cx) {
                     if l.v.attr.kind() == S_IFLNK {
                         let mut t = Vec::new();
-                        self.link_target(l.ino, &mut t)?;
+                        self.link_target(l.ino, &mut t).inspect_err(|e| lost.set(*e == ESTALE))?;
                         if t.first() == Some(&b'/') { host.redirect(&normalize(full), &t); return Err(Wr::Redirect); }
                         let mut nf = full[..full.len() - name.len()].to_vec();
                         nf.extend_from_slice(&t);
@@ -824,7 +837,11 @@ impl Serve {
             self.dir_wx(c, &p)?;
             let (sq, iq, ep) = self.seed_pre(p.ino, &name);
             let g0 = self.ig_now(p.ino);
-            let pin = match self.pin(&p) { Err(e) if e == ESTALE && budget > 0 => return Ok(None), r => r? };
+            let pin = match self.pin(&p) {
+                Err(e) if e == ESTALE && self.stale_tries() > 0 => { lost.set(true); return Err(Wr::E(e)); }
+                Err(e) if e == ESTALE && budget > 0 => return Ok(None),
+                r => r?,
+            };
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             drop(pin);
             self.name_made(host, p.ino, &name, g0, (sq, iq, ep), res.as_ref().ok().and_then(|r| r.2.dir), res.as_ref().ok().map(|r| &r.0));
@@ -849,7 +866,13 @@ impl Serve {
                 Ok(slot) => Ok(Some(slot as i64)),
                 Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
             }
-        })();
+        };
+        let mut left = self.stale_tries();
+        let r = loop {
+            let r = once();
+            if left == 0 || !lost.take() { break r; }
+            left -= 1;
+        };
         match r {
             Ok(Some(v)) => reply(v),
             Ok(None) => self.open_x(host, msg, target.as_deref().unwrap_or(full), c, cx, budget - 1),

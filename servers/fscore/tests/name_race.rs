@@ -25,10 +25,17 @@ fn call(sv: &Serve, tag: u64, args: &[u64]) -> i64 {
 }
 
 type Step = Box<dyn FnOnce() + Send>;
-/// A RamFs that waits in the middle of three calls: before it makes a name, after it removed one, and before it reads a link. Each once.
-struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>>, reading: Mutex<Option<Step>>,
+/// A RamFs that waits in the middle of four calls: before it makes a name, after it removed one, before it reads a link, and after
+/// it renamed. Each once.
+struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>>, reading: Mutex<Option<Step>>, renamed: Mutex<Option<Step>>,
     /// The number of a removed link that a regular file has by now.
     reused: Arc<AtomicU64> }
+impl Late {
+    fn new() -> Late {
+        let none = || Mutex::new(None);
+        Late { ram: RamFs::new(), making: none(), removed: none(), reading: none(), renamed: none(), reused: Default::default() }
+    }
+}
 fn step(s: &Mutex<Option<Step>>) { let f = s.lock().unwrap().take(); if let Some(f) = f { f(); } }
 impl SuperOps for Late {
     fn info(&self) -> FsInfo { self.ram.info() }
@@ -58,7 +65,11 @@ impl InodeOps for Late {
         step(&self.removed);
         Ok(())
     }
-    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.ram.rename(od, on, nd, nn, f, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
+        self.ram.rename(od, on, nd, nn, f, cx)?;
+        step(&self.renamed);
+        Ok(())
+    }
 }
 impl FileOps for Late { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.ram.fsync(i, f, d) } }
 impl AddressSpaceOps for Late {}
@@ -75,7 +86,7 @@ fn a_name_made_again_during_its_removal_is_found() {
     };
     for (rmdir, how) in [(false, VFS_OPEN), (false, VFS_LINK), (false, VFS_MKDIR), (true, VFS_MKDIR), (true, VFS_OPEN)] {
         let what = format!("rmdir {rmdir}, made again by {how:#x}");
-        let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None), reading: Mutex::new(None), reused: Default::default() });
+        let fs = Arc::new(Late::new());
         let sv = Serve::new(fs.clone(), "/mnt");
         assert_eq!(make(&sv, VFS_OPEN, yp), 0);
         let ((at_make, wait_make), (at_removal, wait_removal), (made, wait_made)) = (channel(), channel(), channel());
@@ -102,7 +113,7 @@ fn a_link_replaced_while_it_is_read_gives_the_new_target() {
     let c = |s: &str| std::ffi::CString::new(s).unwrap();
     let (x, y, old, new) = (c("/mnt/x"), c("/mnt/y"), c("old"), c("newer"));
     let (xp, yp) = (x.as_ptr() as u64, y.as_ptr() as u64);
-    let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None), reading: Mutex::new(None), reused: Default::default() });
+    let fs = Arc::new(Late::new());
     let sv = Serve::new(fs.clone(), "/mnt");
     assert_eq!(call(&sv, VFS_SYMLINK, &[old.as_ptr() as u64, xp]), 0);
     assert_eq!(call(&sv, VFS_SYMLINK, &[new.as_ptr() as u64, yp]), 0);
@@ -132,7 +143,7 @@ fn a_link_whose_number_went_to_another_file_is_looked_up_again() {
     let bp = b.as_mut_ptr() as u64;
     // The name is another link by then, or a file, which has no target.
     for (tag, link) in [(VFS_READLINK, true), (VFS_READLINK, false), (VFS_STAT, true)] {
-        let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None), reading: Mutex::new(None), reused: Default::default() });
+        let fs = Arc::new(Late::new());
         let sv = Serve::new(fs.clone(), "/mnt");
         assert_eq!(call(&sv, VFS_SYMLINK, &[old.as_ptr() as u64, xp]), 0);
         if link { assert_eq!(call(&sv, VFS_SYMLINK, &[new.as_ptr() as u64, yp]), 0); }
@@ -149,4 +160,63 @@ fn a_link_whose_number_went_to_another_file_is_looked_up_again() {
         let want = match (tag, link) { (VFS_STAT, _) => -2, (_, true) => 5, _ => -22 };
         assert_eq!(call(&sv, tag, &[xp, bp, 16]), want);
     }
+}
+
+/// A rename that has changed the file system and is held up before it tells the caches: every call by a path through the replaced
+/// name works on what the name is now, and none gives ESTALE.
+#[test]
+fn a_name_replaced_by_a_rename_still_under_way_is_found() {
+    const O_TMPFILE: u64 = 0o20200000;
+    type Try = fn(&Serve, &dyn Fn(&str) -> u64) -> i64;
+    let opened = |sv: &Serve, fd: i64| if fd < 0 { fd } else { call(sv, VFS_CLOSE, &[fd as u64]) };
+    // `link` leads to `file`, `dlink` to `sub`, `gone` to a missing name; `dir` is a directory with `in`.
+    let tries: &[(&str, &str, Try)] = &[
+        ("open", "link", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/link"), 0, 0])),
+        ("open to create", "link", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/link"), 0o102, 0o644])),
+        ("open_direct", "link", |sv, _| sv.open_direct(&H, b"/mnt/link", 0, 1).unwrap_or(-4096)),
+        ("stat_direct", "link", |sv, _| sv.stat_direct(&H, b"/mnt/link", true, 1, 0).unwrap_or(-4096)),
+        ("stat", "link", |sv, p| { let mut st = [0u8; 256]; call(sv, VFS_STAT, &[p("/mnt/link"), st.as_mut_ptr() as u64]) }),
+        ("chmod", "link", |sv, p| call(sv, VFS_CHMOD, &[p("/mnt/link"), 0o600])),
+        ("truncate", "link", |sv, p| call(sv, VFS_TRUNCATE, &[p("/mnt/link"), 0])),
+        ("getxattr", "link", |sv, p| { let r = call(sv, VFS_GETXATTR, &[p("/mnt/link"), p("user.none"), 0, 0]); if r == -116 { r } else { 0 } }),
+        ("open below a link", "dlink", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/dlink/in"), 0, 0])),
+        ("O_TMPFILE below a link", "dlink", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/dlink"), O_TMPFILE | 2, 0o600])),
+        ("resolve_dir", "dlink", |sv, _| match sv.resolve_dir(&H, b"/mnt/dlink", 1) { Ok(_) => 0, Err(e) => e.map_or(-4096, |e| -(e.0 as i64)) }),
+        ("create through a link", "gone", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/gone"), 0o102, 0o644])),
+        ("open in a directory", "dir", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/dir/in"), 0, 0])),
+        ("create in a directory", "dir", |sv, p| call(sv, VFS_OPEN, &[p("/mnt/dir/new"), 0o302, 0o644])),
+        ("mkdir in a directory", "dir", |sv, p| call(sv, VFS_MKDIR, &[p("/mnt/dir/new"), 0o755])),
+        ("open_direct in a directory", "dir", |sv, _| sv.open_direct(&H, b"/mnt/dir/in", 0, 1).unwrap_or(-4096)),
+    ];
+    let mut bad = Vec::new();
+    for &(what, name, f) in tries {
+        let keep = std::cell::RefCell::new(Vec::new());
+        let p = |s: &str| { let c = std::ffi::CString::new(s).unwrap(); let a = c.as_ptr() as u64; keep.borrow_mut().push(c); a };
+        let fs = Arc::new(Late::new());
+        let sv = Serve::new(fs.clone(), "/mnt");
+        let file = |n: &str| assert_eq!(opened(&sv, call(&sv, VFS_OPEN, &[p(n), 0o302, 0o644])), 0);
+        file("/mnt/file");
+        for d in ["/mnt/sub", "/mnt/dir", "/mnt/dir2"] { assert_eq!(call(&sv, VFS_MKDIR, &[p(d), 0o755]), 0); }
+        file("/mnt/sub/in");
+        file("/mnt/dir2/in");
+        for (l, t) in [("link", "file"), ("dlink", "sub"), ("gone", "missing")] {
+            for l in [format!("/mnt/{l}"), format!("/mnt/{l}2")] { assert_eq!(call(&sv, VFS_SYMLINK, &[p(t), p(&l)]), 0); }
+        }
+        // In the caches before the rename.
+        let mut st = [0u8; 256];
+        let full = format!("/mnt/{name}");
+        for _ in 0..3 { for tag in [VFS_LSTAT, VFS_STAT] { call(&sv, tag, &[p(&full), st.as_mut_ptr() as u64]); } }
+        let got = Arc::new(Mutex::new(None));
+        let (other, g) = (sv.clone(), got.clone());
+        *fs.renamed.lock().unwrap() = Some(Box::new(move || {
+            let keep = std::cell::RefCell::new(Vec::new());
+            let r = f(&other, &|s| { let c = std::ffi::CString::new(s).unwrap(); let a = c.as_ptr() as u64; keep.borrow_mut().push(c); a });
+            *g.lock().unwrap() = Some(r);
+        }));
+        assert_eq!(call(&sv, VFS_RENAME, &[p(&format!("{full}2")), p(&full)]), 0, "{what}");
+        let r = got.lock().unwrap().take().unwrap();
+        // (-4096: a direct call leaves it to the message)
+        if r < 0 && r != -4096 { bad.push((what, r)); }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
 }

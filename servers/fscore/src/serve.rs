@@ -865,6 +865,7 @@ fn erv(e: Errno) -> i64 { e.neg() }
 fn rv(v: i64) -> i64 { v }
 #[inline(always)]
 fn er(e: Errno) -> Message { reply(e.neg()) }
+fn is_stale(m: &Message) -> bool { m.data[..8] == ESTALE.neg().to_le_bytes() }
 
 /// Requests that change the namespace or data of a filesystem.
 pub fn is_mutating(tag: u64) -> bool {
@@ -1528,7 +1529,7 @@ impl Serve {
         if let Some(r) = self.lc_child(dir, name).filter(|r| r.is_ok() || !own()) { return r; }
         if own() && !self.dexp_forever(dir, name) {
             let at = (self.epoch(), self.inval_seq.load(SeqCst));
-            return match self.fs.lookup2(Ino(dir), name, cx)? {
+            return match self.fs.lookup2(Ino(dir), name, cx).map_err(|e| self.gone(dir, e))? {
                 Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview_found(host, &ent, (dir, name), at)? }),
                 Lookup::Neg(_) => Err(ENOENT),
             };
@@ -1571,7 +1572,7 @@ impl Serve {
                 self.dput_x(dir, name, (0, 0), true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep, Some((seq, host.now_ns(), true, sh)), Some(made));
                 Err(ENOENT)
             }
-            Err(e) => Err(e),
+            Err(e) => Err(self.gone(dir, e)),
         }
     }
 
@@ -1690,6 +1691,8 @@ impl Serve {
                             }
                         }
                     }
+                    // The directory is gone: the general walk's callers look again.
+                    if e == ESTALE && self.stale_tries() > 0 { return None; }
                     return Some(Err(Wr::E(e)));
                 }
             };
@@ -1775,6 +1778,13 @@ impl Serve {
     /// How often a name is looked up again when its inode was gone at the next step: another file has got the name meanwhile, which
     /// may happen again and again. (On Linux the walk holds the inode.) A remote file system means something else by ESTALE.
     fn stale_tries(&self) -> u32 { if crate::fast::remote(self.port.load(Relaxed)) { 0 } else { 100 } }
+    /// The error `e` of a call on `ino`, which a name has just led to. When the inode is gone, its attributes are dropped, so that
+    /// the next try asks the file system for the name. Without that, all tries find the same cached name while a rename or unlink
+    /// that has changed the file system already is held up before it tells the caches.
+    fn gone(&self, ino: u64, e: Errno) -> Errno {
+        if e == ESTALE && self.stale_tries() > 0 { self.drop_inode(ino); }
+        e
+    }
     /// The target of `ino`, which the walk has just found to be a link. ESTALE when it is none any more: the number went to a file
     /// of another kind meanwhile, so the name is looked up again as for any inode that is gone.
     fn link_target(&self, ino: u64, t: &mut Vec<u8>) -> R<()> {
@@ -1783,7 +1793,7 @@ impl Serve {
                 self.drop_inode(ino);
                 Err(ESTALE)
             }
-            r => r,
+            r => r.map_err(|e| self.gone(ino, e)),
         }
     }
 
@@ -1939,11 +1949,19 @@ impl Serve {
     pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         let n = self.walk_for(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut(), true)?;
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
-        let mut chain = Vec::new();
-        let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon, true)?;
-        let d = match host.file_mount_dir(full) {
-            None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2])?)),
-            d => d,
+        let (mut chain, mut left) = (Vec::new(), self.stale_tries());
+        let (n, d) = loop {
+            let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon.as_deref_mut(), true)?;
+            break (n, match host.file_mount_dir(full) {
+                None if chain.len() >= 2 => {
+                    let dir = chain[chain.len() - 2];
+                    match self.iview(host, dir).map_err(|e| self.gone(dir, e)) {
+                        Err(e) if e == ESTALE && left > 0 => { left -= 1; continue; }
+                        v => Some(Self::meta(&v?)),
+                    }
+                }
+                d => d,
+            });
         };
         if let Some(d) = d {
             if xattr::create_open_denied(&d, &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
@@ -1955,8 +1973,13 @@ impl Serve {
     pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<(Vec<u8>, u32), Option<Errno>> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let mut links = host.links_used(full);
-        let r = self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links);
+        let (mut links, mut left) = (host.links_used(full), self.stale_tries());
+        let r = loop {
+            match self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links) {
+                Err(Wr::E(e)) if e == ESTALE && left > 0 => { left -= 1; links = host.links_used(full); }
+                r => break r,
+            }
+        };
         let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
         if n.v.attr.attributes & ATTR_GATE_ALL == 0 && !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
@@ -2936,7 +2959,11 @@ impl Serve {
                             let mut t = Vec::new();
                             // It appeared after the caller's links were resolved.
                             if host.strict_links() { return er(Errno(4100)); }
-                            if let Err(e) = self.link_target(l.ino, &mut t) { return er(e); }
+                            match self.link_target(l.ino, &mut t) {
+                                Err(e) if e == ESTALE && self.stale_tries() > 0 => return self.open_x(host, msg, full, c, cx, budget - 1),
+                                Err(e) => return er(e),
+                                Ok(()) => {}
+                            }
                             if t.first() == Some(&b'/') {
                                 host.redirect_after(&normalize(full), &t, host.links_used(full) + 1);
                                 return reply(LINK_REDIRECT_ERR);
@@ -3170,6 +3197,14 @@ impl Serve {
     }
 
     fn xattr_read(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
+        let mut left = if matches!(msg.tag, VFS_FGETXATTR | VFS_FLISTXATTR) { 0 } else { self.stale_tries() };
+        loop {
+            let m = self.xattr_read_once(host, msg, c, cx);
+            if left == 0 || !is_stale(&m) { return m; }
+            left -= 1;
+        }
+    }
+    fn xattr_read_once(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
         let a = |n| arg(msg, n);
         let fform = matches!(msg.tag, VFS_FGETXATTR | VFS_FLISTXATTR);
         let follow = matches!(msg.tag, VFS_GETXATTR | VFS_LISTXATTR);
@@ -3197,7 +3232,7 @@ impl Serve {
                 };
                 let mut v = Vec::new();
                 if let Err(e) = self.fs.xattr_get(Ino(node.ino), ns, name, &mut v) {
-                    return er(if e == EOPNOTSUPP && idx != xattr::IDX_USER { ENODATA } else { e });
+                    return er(if e == EOPNOTSUPP && idx != xattr::IDX_USER { ENODATA } else { self.gone(node.ino, e) });
                 }
                 if matches!(idx, xattr::IDX_ACL_ACCESS | xattr::IDX_ACL_DEFAULT) && v.len() <= xattr::ACL_INHERIT_MAX {
                     let mut o = [0u8; xattr::ACL_INHERIT_MAX];
@@ -3211,7 +3246,7 @@ impl Serve {
             _ => {
                 let size = a(2) as usize;
                 let mut raw = Vec::new();
-                if let Err(e) = self.fs.xattr_list(Ino(node.ino), &mut raw) { return er(e); }
+                if let Err(e) = self.fs.xattr_list(Ino(node.ino), &mut raw) { return er(self.gone(node.ino, e)); }
                 let mut list = Vec::new();
                 for n in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
                     if n.starts_with(b"trusted.") && !c.host_sysadmin() { continue; }
