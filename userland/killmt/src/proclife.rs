@@ -36,9 +36,13 @@
 //!                 tgkill() at it, or racing its raw SYS_exit; then many
 //!                 rounds of a sibling's tgkill() at the thread while it runs
 //!                 into SYS_exit, so that some find it in the kernel but not
-//!                 marked as exiting yet (it must pass the signal on). The thread
-//!                 exiting must not swallow the signal: the process must die
-//!                 by SIGKILL.
+//!                 marked as exiting yet (it must pass the signal on); then
+//!                 a tgkill() at a held thread that is gone before the sender
+//!                 wakes the others (`killgone` of /proc/leandros_asfree). The
+//!                 thread exiting must not swallow the signal: the process
+//!                 must die by SIGKILL. Stricter than Linux on purpose, which
+//!                 lets a tgkill() at an exiting thread go with 0
+//!                 (docs/kernel/signals.md).
 use super::*;
 
 extern "C" {
@@ -1404,6 +1408,7 @@ fn exit_tgkill_child(round: usize) -> ! {
     sleep_forever()
 }
 
+/// Linux fails this one: the same rounds there left the process alive in 285 of 300, tgkill() having returned 0.
 /// Returns how many rounds came too late.
 fn exit_tgkill_race() -> Result<usize, String> {
     let mut late = 0;
@@ -1424,6 +1429,89 @@ fn exit_tgkill_race() -> Result<usize, String> {
     }
     if late == TGKILL_ROUNDS { return Err("tgkill race: every kill came too late".to_string()); }
     Ok(late)
+}
+
+/// The leader and a thread sleep. A second thread runs into SYS_exit when `go` closes; with `inside` a third one then
+/// sends it SIGKILL.
+fn exit_gone_child(res: i32, go: i32, inside: bool) -> ! {
+    let tid = Arc::new(AtomicUsize::new(0));
+    let t = tid.clone();
+    thread::spawn(|| sleep_forever());
+    thread::spawn(move || {
+        let me = unsafe { syscall1(SYS_GETTID as u64, 0) };
+        let line = format!("{}\n", me);
+        let mut b = 0u8;
+        unsafe {
+            write(res, line.as_ptr(), line.len());
+            close(res);
+            read(go, &mut b, 1);
+        }
+        t.store(me as usize, Ordering::SeqCst);
+        unsafe { syscall1(SYS_EXIT_THREAD, 0); }
+        loop {}
+    });
+    if inside {
+        thread::spawn(move || {
+            while tid.load(Ordering::SeqCst) == 0 { thread::sleep(Duration::from_millis(1)); }
+            spin_for(Duration::from_millis(50));        // the thread is held now
+            unsafe { syscall4(pnr::TGKILL, getpid() as u64, tid.load(Ordering::SeqCst) as u64, SIGKILL as u64, 0); }
+            sleep_forever()
+        });
+    }
+    sleep_forever()
+}
+
+/// How often a sender found its target gone between the mark and the wake.
+fn gone_hits() -> Option<u64> {
+    std::fs::read_to_string("/proc/leandros_asfree").ok()?
+        .lines().find_map(|l| l.strip_prefix("kill_gone_hits "))?.trim().parse().ok()
+}
+
+const GONE_ROUNDS: usize = 6;
+
+/// tgkill() from a sibling and from outside at a thread held in exit(). The sender goes on only when the thread has left the
+/// run queue; the others must be woken all the same.
+fn exit_gone_race() -> Result<(), String> {
+    // With `sched.killunwind=0` nobody is marked at send time and there is no such window.
+    let window = std::fs::read_to_string("/proc/leandros_killunwind").map_or(false, |t| t.starts_with("mode on"));
+    for round in 0..GONE_ROUNDS {
+        let inside = round % 2 == 0;
+        let mut rp = [0i32; 2];
+        unsafe { pipe(rp.as_mut_ptr()); }
+        let go = go_pipe();
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("gone {}: fork failed", round)); }
+        if pid == 0 {
+            unsafe { close(rp[0]); close(go[1]); }
+            exit_gone_child(rp[1], go[0], inside);
+        }
+        unsafe { close(rp[1]); close(go[0]); }
+        let (text, _) = drain(rp[0], Duration::from_secs(10));
+        unsafe { close(rp[0]); }
+        let give_up = |why: String| {
+            unsafe { kill(pid, SIGKILL); }
+            let gone = wait_bounded(pid, 0, Duration::from_secs(5)).is_some();
+            Err(format!("gone {} ({}): {} (a second SIGKILL ended it: {})", round, if inside { "sibling" } else { "outside" }, why, gone))
+        };
+        let Ok(tid) = text.trim().parse::<u64>() else { return give_up(format!("no thread id ({:?})", text)) };
+        let before = gone_hits();
+        for cmd in [format!("exithold {} {}", pid, EXIT_HOLD_US), format!("killgone {} 2000", pid)] {
+            if let Err(e) = std::fs::write("/proc/leandros_asfree", &cmd) { return give_up(format!("cannot arm {}: {}", cmd, e)); }
+        }
+        release(go[1]);
+        if !inside {
+            spin_for(Duration::from_millis(50));        // the thread is held now
+            let r = unsafe { syscall4(pnr::TGKILL, pid as u64, tid, SIGKILL as u64, 0) };
+            if r != 0 { return give_up(format!("the kill failed ({})", r)); }
+        }
+        match wait_bounded(pid, 0, Duration::from_secs(5)) {
+            Some(st) if wifsignaled(st) && wtermsig(st) == SIGKILL => {}
+            Some(st) => return Err(format!("gone {}: status 0x{:x}, want SIGKILL", round, st)),
+            None => return give_up("alive 5 s after SIGKILL, its threads were not woken".to_string()),
+        }
+        if window && gone_hits() == before { return Err(format!("gone {}: the window was not hit ({:?})", round, before)); }
+    }
+    Ok(())
 }
 
 fn exit_kill(iters: usize) -> Result<String, String> {
@@ -1478,5 +1566,6 @@ fn exit_kill(iters: usize) -> Result<String, String> {
         }
     }
     let late = exit_tgkill_race()?;
-    Ok(format!("{}/{}, tgkill race {} rounds, {} too late", iters, iters, TGKILL_ROUNDS, late))
+    exit_gone_race()?;
+    Ok(format!("{}/{}, tgkill race {} rounds, {} too late, target gone {}/{}", iters, iters, TGKILL_ROUNDS, late, GONE_ROUNDS, GONE_ROUNDS))
 }

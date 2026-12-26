@@ -2951,10 +2951,14 @@ fn same_thread(rq: &RunQueue, tgid: Pid, tid: Pid, start_ns: u64) -> bool {
 /// belong to somebody else by now.
 pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     let killed;
+    // Looked up in this hold: a thread inside `exit()` can be gone right after it, and its number then names no process. The
+    // others, marked as dying by `begin_fatal`, would sleep on for ever.
+    let tgid;
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
+        tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
         let mut r = post_signal_thread(&mut rq, pid, signo, info);
         if signo == signal::SIGKILL { r.1 |= coredump::wake_dumper(&mut rq, pid); }
         if r.1 { sync_flush(&mut rq); }
@@ -2963,12 +2967,15 @@ pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok:
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
-    if killed { wake_group(tgid_of(pid), Wake::Sender); }
+    if killed {
+        if asfree::any_armed() { killcheck::sender_gap(tgid, pid); }
+        wake_group(tgid, Wake::Sender);
+    }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
     // readiness edge for them (RUN_QUEUE is released above). Tagged, not a
     // broadcast — see `signal_wake_tag`.
-    wake_poll_key(signal_edge_key(tgid_of(pid)));
+    wake_poll_key(signal_edge_key(tgid));
     ret
 }
 
