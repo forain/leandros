@@ -286,6 +286,14 @@ check("module_race_judged", [_j(_race(116), _ctrl(80, 9000)), _j(_race(12000), _
 _loop = lambda n, secs: re.search(r"CTRL_DELTA_KB=-?\d+ CTRL_N=(\d+)\nCT_END", subprocess.run(
     ["bash", "-c", "kmodctl() { sleep 0.01; }; grep() { echo MemFree: 5 kB; }; " + modrace.control("fuse", n, secs)], capture_output=True, text=True, errors="replace").stdout)
 check("module_race_control_ends_by_itself", int(_loop(120, 600)[1]) == 120 and 0 < int(_loop(10**9, 2)[1]) < 10**9)
+_rl = lambda *kb: "".join(f"LR_AT={n} RAW_KB={k} CACHED=0 BUSY=0 WAITED=0 LR_DELTA_KB={k}\n" for n, k in zip(modrace.RELOADS, kb)) + "LR_END\n"
+check("module_reload_judged", [modrace.judge_reload(o)[0] for o in (_rl(-44, -28, -76), _rl(700, 710, 690), _rl(200, 400, 800), _rl(1100, 1100, 1100), _rl(0, 0), "")]
+      == [True, True, False, False, False, False])
+# The guest's command on a machine where every cycle keeps KB and the first 40 fill the cache of stacks: only the first is a leak.
+_reload = lambda kb, stacks: modrace.judge_reload(subprocess.run(["bash", "-c", f"n=0; kmodctl() {{ [ $1 = load ] && n=$((n+1)); return 0; }}; s() {{ echo $((n<40 ? n*{stacks} : 40*{stacks})); }}; "
+    f"grep() {{ case $1 in MemFree) echo MemFree: $((900000-n*{kb}-$(s)*128)) kB;; *cached*) echo cached $(s);; *) echo x 7;; esac; }}; "
+    + modrace.reload("fat").replace("/proc/sys/vm/drop_caches", "/dev/null")], capture_output=True, text=True, errors="replace").stdout)[0]
+check("module_reload_measured", [_reload(0, 0), _reload(0, 1), _reload(4, 0), _reload(4, 1)] == [True, True, False, False])
 def _busy(*a, **k):
     raise subprocess.TimeoutExpired("driver.py", 1)
 check("a_busy_shell_is_no_traceback", "busy" in modrace.run(_busy, "true", 5))

@@ -7,7 +7,7 @@ Private CONFIG_MODULES=y CONFIG_EXT4_FS=m variant of the tree. Two blank virtio 
   EBUSY          rmmod while mounted; after `umount -l` with an open fd; module stays Live each time
   unload         once the holder is gone the detached mount dies and rmmod works; types gone from /proc/filesystems
   reload x3      load / mount / hash / umount / rmmod, three times, same hash
-  race           200x mount/read/umount of both types, memory back; then 50x load/rmmod
+  race           200x mount/read/umount of both types, memory back; then 200x load/rmmod
   blacklist      second boot with modules.blacklist=ext4: mount is ENODEV, nothing loaded
   whole run      no panic / oops / data abort / Zombie in the console log
 Then ext4rotest.py runs on the same variant tree.
@@ -27,6 +27,7 @@ arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH"
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = os.environ.get("EXT4MOD_VAR") or f"{REPO}-ext4modvar-{arch}-{os.getpid()}"
 KEEP = bool(os.environ.get("EXT4MOD_KEEP"))  # debugging: keep the variant tree; EXT4MOD_VAR=<dir> reuses a kept one
+import modrace  # noqa: E402
 import vartree  # noqa: E402
 vartree.guard(VAR, REPO, arch, keep=KEEP)
 fails = []
@@ -183,9 +184,8 @@ def main():
                 f"mount -t ext2 -o ro {xdev} /mnt/x; ls /mnt/x >/dev/null; umount /mnt/x; done; m1=$(memfree); echo MNT_DELTA_KB=$((m0-m1)); echo MN_END", 600)
         dm = re.search(r"MNT_DELTA_KB=(-?\d+)", o)
         check("200x mount/read/umount of both types with the module loaded: memory back (< 2 MiB)", dm is not None and int(dm.group(1)) < 2048, dm.group(0) if dm else o.strip()[-100:])
-        o = run(f"{MEMFN}; kmodctl rmmod ext4; m0=$(memfree); i=0; while [ $i -lt 50 ]; do i=$((i+1)); kmodctl load ext4 || break; kmodctl rmmod ext4 || break; done; m1=$(memfree); echo LR_CYC=$i; echo LR_DELTA_KB=$((m0-m1)); echo LR_END", 300)
-        dm = re.search(r"LR_DELTA_KB=(-?\d+)", o)
-        check("50x load/rmmod: memory back (< 1 MiB)", "LR_CYC=50" in o and dm is not None and int(dm.group(1)) < 1024, o.strip()[-100:])
+        good, why = modrace.judge_reload(run(modrace.reload("ext4"), 600))
+        check("200x load/rmmod: memory back (< 1 MiB, and < 512 KB from cycle 50 to 200)", good, why)
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
         rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=ext4"], capture_output=True, text=True, errors="replace")
