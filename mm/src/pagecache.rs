@@ -402,7 +402,7 @@ fn note_gone(p: &Page, fe: &mut FileEnt) {
 
 /// Make the bytes of a frame that changed in place visible to instruction
 /// fetch (AArch64; x86 keeps the I-cache coherent).
-pub(crate) fn sync_icache(phys: usize, off: usize, len: usize) {
+pub fn sync_icache(phys: usize, off: usize, len: usize) {
     clean_for_exec(phys, off, len);
     invalidate_icache();
 }
@@ -440,6 +440,30 @@ fn mark_exec(p: &mut Page) {
     p.flags |= F_EXEC;
     EXEC_MARKS.fetch_add(1, Ordering::Relaxed);
     fence(Ordering::SeqCst);
+}
+
+/// Frames that are mapped already are about to become executable (mprotect): `frames` names the page and the frame of each. Those
+/// that are the cached page still are marked as in [`mark_exec`]; the others (a private copy, a truncated page) no write reaches.
+/// The caller then cleans all of them, whatever `F_ICLEAN` says (the process may have stored through a mapping since), and
+/// invalidates, before the first executable PTE.
+///
+/// No write can stay unseen by instruction fetch. One under the cache lock ([`write_copy`], [`write_with`]) and one that says
+/// so under it after its copy ([`mark_dirty`]) comes either before the mark, then its bytes are there before the clean, or
+/// after it, then it finds `F_EXEC` and synchronizes by itself. For one that copies with no lock ([`wt_run`]) the count and the
+/// fences decide the same.
+pub(crate) fn mark_exec_mapped(key: u64, frames: &[(u64, usize)]) {
+    if key == 0 || frames.is_empty() { return; }
+    let mut c = cache_lock();
+    let Some(fe) = c.files.get_mut(&key) else { return };
+    for &(pgoff, phys) in frames {
+        if let Some(p) = fe.pages.get_mut(&pgoff).filter(|p| p.state == ST_UPTODATE && p.phys == phys) { mark_exec(p); }
+    }
+}
+
+/// Bytes of the page (of the locked cache) changed in place: a page that is mapped executable, or was, is synchronized at once.
+#[inline]
+fn sync_if_exec(p: &Page, off: usize, len: usize) {
+    if cfg!(target_arch = "aarch64") && p.flags & F_EXEC != 0 && len != 0 { sync_icache(p.phys, off, len); }
 }
 
 /// The page is about to be mapped executable: write its bytes back unless that was done before. True: the caller must
@@ -953,8 +977,8 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     n
 }
 
-/// A shared mapping is about to write (`key`, `pgoff`): it must be written
-/// back. False if the page is not the cached frame `phys` (anymore).
+/// A shared mapping is about to write (`key`, `pgoff`), or the kernel wrote into its pinned frame: it must be written
+/// back, and instruction fetch must see what the kernel wrote. False if the page is not the cached frame `phys` (anymore).
 pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
@@ -962,6 +986,7 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     if p.state != ST_UPTODATE || p.phys != phys { return false; }
     p.seq = p.seq.wrapping_add(1);
     p.flags &= !F_ICLEAN;
+    sync_if_exec(p, 0, PAGE_SIZE);
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
         fe.note_dirty();
@@ -1040,6 +1065,7 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (crate::phys_to_virt(p.phys) + poff) as *mut u8, src.len()); }
     p.seq = p.seq.wrapping_add(1);
     p.flags &= !F_ICLEAN;
+    sync_if_exec(p, poff, src.len());
     p.flags |= F_REF;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
@@ -1059,6 +1085,7 @@ pub fn write_with(key: u64, pgoff: u64, poff: usize, len: usize, copy: impl FnOn
     let n = copy((crate::phys_to_virt(p.phys) + poff) as *mut u8);
     p.seq = p.seq.wrapping_add(1);
     p.flags &= !F_ICLEAN;
+    sync_if_exec(p, poff, len);
     p.flags |= F_REF;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;

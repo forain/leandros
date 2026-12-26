@@ -841,6 +841,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
+    mm::vmm::set_vmo_exec_hook(vfs::vmo_mark_exec);
     mm::vmm::set_file_name_hook(exec_file_name);
 }
 

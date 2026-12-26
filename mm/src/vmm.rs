@@ -1001,6 +1001,23 @@ pub fn set_vmo_ref_hooks(retain: VmoRefFn, release: VmoRefFn) {
     VMO_RELEASE_HOOK.store(release as usize, Ordering::Release);
 }
 
+/// The pages of tmpfs/memfd object `vmo` are about to be mapped executable: from now on the VFS synchronizes what it writes into
+/// them. Takes the VFS's leaf lock of the objects, which every write holds: one that came before has its bytes in place for
+/// the clean that follows the call, one that comes later finds the mark.
+pub type VmoExecFn = fn(vmo: u64);
+static VMO_EXEC_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_vmo_exec_hook(f: VmoExecFn) { VMO_EXEC_HOOK.store(f as usize, Ordering::Release); }
+
+/// Before the clean and the first executable PTE. AArch64 only.
+fn vmo_mark_exec(vmo: u64) {
+    if !cfg!(target_arch = "aarch64") || vmo == 0 { return; }
+    let f = VMO_EXEC_HOOK.load(Ordering::Acquire);
+    if f == 0 { return; }
+    let f: VmoExecFn = unsafe { core::mem::transmute(f) };
+    f(vmo)
+}
+
 pub fn vmo_retain(vmo: u64, map_flags: u32) {
     if vmo == 0 { return; }
     let f = VMO_RETAIN_HOOK.load(Ordering::Acquire);
@@ -2182,6 +2199,7 @@ impl AddressSpace {
         }
         if region.flags.contains(PageFlags::EXECUTE) {
             // An executable page (a tmpfs exec image) holds bytes written through the data side.
+            vmo_mark_exec(region.vmo);
             for (i, &phys) in frames.iter().enumerate() {
                 if region.lazy_pages[base_idx + i] == 0 { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
             }
@@ -4585,13 +4603,26 @@ impl AddressSpace {
     /// resident pages visible to instruction fetch, before any executable PTE exists. The kernel wrote them through the
     /// data side (the copy of a tmpfs file, a page read from a file, a copied-on-write page), and only mappings that
     /// are executable from the start were synced then. Linux does it in `set_pte` for a page not known to be clean.
-    /// Pages that fault in later are synced by the fault path. AArch64 only.
+    /// Pages that fault in later are synced by the fault path. Pages of a file, which a write(2) can still change, are marked
+    /// before they are cleaned, so that the write takes care of what comes after (`pagecache::mark_exec_mapped`). AArch64 only.
     fn sync_new_exec(&self, addr: usize, end: usize) {
         if !cfg!(target_arch = "aarch64") { return; }
         let mut any = false;
         for r in self.overlapping(addr, end) {
             if r.start < addr || r.end > end || r.flags.contains(PageFlags::EXECUTE) || r.file_cap == usize::MAX { continue; }
+            vmo_mark_exec(r.vmo);
             if r.lazy {
+                let key = if r.vmo == 0 { file_key(r.file_cap) } else { 0 };
+                if key != 0 {
+                    let (mut run, mut n) = ([(0u64, 0usize); 32], 0);
+                    for (idx, phys) in r.lazy_pages.present() {
+                        let Some(pg) = r.cache_pgoff(idx) else { continue };
+                        run[n] = (pg, phys);
+                        n += 1;
+                        if n == run.len() { crate::pagecache::mark_exec_mapped(key, &run); n = 0; }
+                    }
+                    crate::pagecache::mark_exec_mapped(key, &run[..n]);
+                }
                 for (_, phys) in r.lazy_pages.present() {
                     crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE);
                     any = true;

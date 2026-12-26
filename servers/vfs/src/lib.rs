@@ -451,6 +451,8 @@ struct TmpVmo {
     maps: u32,
     /// Those of `maps` that were made through a descriptor open for writing.
     wmaps: u32,
+    /// Its pages are mapped executable, or were: what is written into them is synchronized for instruction fetch.
+    exec: bool,
     /// Its place in `TMP_ZOMBIES`, there since it has an `id`: the last name goes under locks where nothing may be allocated.
     grave: Option<alloc::boxed::Box<Grave>>,
 }
@@ -599,7 +601,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: None,
-                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, grave: None }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, exec: false, grave: None }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -684,6 +686,7 @@ unsafe fn vmo_copy_in(vmo: &mut TmpVmo, off: usize, src: *const u8, n: usize,
         };
         let dst = (mm::phys_to_virt(phys) + poff) as *mut u8;
         let left = sched::uaccess::copy_raw_nofault(dst, src.add(done), cnt);
+        if vmo.exec { mm::pagecache::sync_icache(phys, poff, cnt); }
         done += cnt - left;
         if left != 0 { return if done > 0 { Ok(done) } else { Err(-14) }; }
     }
@@ -878,6 +881,7 @@ fn vmo_zero_range(vmo: &mut TmpVmo, from: usize, to: usize) {
         let phys = vmo.pages[page];
         if phys != 0 {
             unsafe { ((mm::phys_to_virt(phys) + poff) as *mut u8).write_bytes(0, cnt); }
+            if vmo.exec { mm::pagecache::sync_icache(phys, poff, cnt); }
         }
         pos += cnt;
     }
@@ -1109,6 +1113,11 @@ pub fn vmo_retain(id: u64, writer: bool) {
         }
     }
     if let Some(v) = TMP_ZOMBIES.lock().find(id) { v.maps += 1; }
+}
+
+/// The pages of VMO `id` are about to be mapped executable (`mm::vmm::VmoExecFn`). A zombie is written by nobody.
+pub fn vmo_mark_exec(id: u64) {
+    if let Some(v) = TMP_VMOS.lock().get_mut(vmo_id_slot(id)).and_then(|v| v.as_mut()).filter(|v| v.id == id) { v.exec = true; }
 }
 
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
@@ -1452,7 +1461,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
             pages, len, seals: 0, is_memfd: true, mname: None,
-            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, grave: None,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, exec: false, grave: None,
         });
         // The descriptor's reference, before anybody can take the slot for one to collect.
         let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
