@@ -48,11 +48,18 @@ static int mode_err(int fd)
     if (pwrite(fd, b, 4096, 0) != 4096) { perror("pwrite"); return 2; }
     fsync(fd);
     long pins0 = meminfo("PinnedPages:"), free0 = meminfo("MemFree:");
-    int fails = 0;
-    for (int i = 0; i < 100; i++) if (pread(fd, b, 512 * 1024, 0) < 0) fails++;
-    long pins1 = meminfo("PinnedPages:"), free1 = meminfo("MemFree:");
-    printf("failed reads=%d PinnedPages %ld -> %ld MemFree %ld -> %ld kB\n", fails, pins0, pins1, free0, free1);
-    int fail = fails == 0 || pins1 != pins0 || free0 - free1 > 4096;
+    /* MemFree is the whole machine's: a service that starts meanwhile takes some of it, once. Reads that lose their
+     * pages lose them in every round (99 reads are 50 MiB), so one round without a loss is enough. The pins count in each. */
+    int fail = 1;
+    for (int round = 0; round < 5 && fail == 1; round++) {
+        int fails = 0;
+        for (int i = 0; i < 100; i++) if (pread(fd, b, 512 * 1024, 0) < 0) fails++;
+        long pins1 = meminfo("PinnedPages:"), free1 = meminfo("MemFree:");
+        printf("failed reads=%d PinnedPages %ld -> %ld MemFree %ld -> %ld kB\n", fails, pins0, pins1, free0, free1);
+        if (fails == 0 || pins1 != pins0) fail = 2;
+        else if (free0 - free1 <= 4096) fail = 0;
+        free0 = free1;
+    }
     puts(fail ? "FAIL blkzctest err" : "PASS blkzctest err");
     return fail;
 }
