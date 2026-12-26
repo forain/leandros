@@ -331,8 +331,10 @@ pub fn name_of(id: u32, out: &mut [u8]) -> usize {
     with_slot(id, |e| e.name.as_ref().map_or(0, |n| { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); n.len() })).unwrap_or(0)
 }
 
-/// The `wport` of a file no mount port serves (the built-in tmpfs).
+/// The `wport` of a file no mount port serves and that is not in the built-in tmpfs.
 pub const WPORT_VFS: u32 = u32::MAX;
+/// The `wport` of slot `i` of the built-in tmpfs is this `| i`. No port and no slot is that high.
+pub const WPORT_POOL: u32 = 1 << 31;
 
 /// [`alloc`] for an opened file. `wport`: 0, or for a file that is open for writing the port of its mount: remounting that one
 /// mount read-only asks for them.
@@ -613,6 +615,11 @@ pub fn writer_on_first(port: u32) -> bool {
 
 /// The same for a file of the file system on `port` that was opened through the bind or alias mount `mnt` of ns-0 below it.
 pub fn writer_on(port: u32, mnt: u32) -> bool { any_open(|e| e.wport == port && e.mns == u16::MAX && e.mnt == mnt) }
+
+/// Is a file of the built-in tmpfs open for writing whose slot `is` one of these?
+pub(crate) fn pool_writer(is: impl Fn(usize) -> bool) -> bool {
+    any_open(|e| e.wport & WPORT_POOL != 0 && e.wport != WPORT_VFS && is((e.wport & !WPORT_POOL) as usize))
+}
 
 /// Does `f` hold for an open description? The table can hold a million slots, so one block of slots is locked at a time.
 fn any_open(f: impl Fn(&Slot) -> bool) -> bool {

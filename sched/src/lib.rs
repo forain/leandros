@@ -2435,6 +2435,8 @@ pub fn zap_shm_all(id: u64, from: u64, to: u64) -> usize {
 /// writable)? A mount that goes read-only asks for its files. Also true when it cannot be told, because forks come without
 /// a break. Same locking rules as [`zap_backing_all`].
 pub fn shared_writable_in(lo: u64, hi: u64) -> bool { aswalk::any(|a| a.maps_maywrite_in(lo, hi)).unwrap_or(true) }
+/// The same for shared-memory objects that `f` accepts (files of the built-in tmpfs).
+pub fn shared_writable_vmo(f: &dyn Fn(u64) -> bool) -> bool { aswalk::any(|a| a.maps_maywrite_vmo(f)).unwrap_or(true) }
 
 /// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
 pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {

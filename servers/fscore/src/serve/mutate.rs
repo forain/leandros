@@ -178,6 +178,24 @@ impl Serve {
         self.dir_wx(c, p)
     }
 
+    /// What `msg`, a change by path, finds on a read-only mount: Linux looks its names up before it asks whether the mount can be
+    /// written, so a name that is there already is EEXIST (`mkdir -p` relies on it) and a path that leads nowhere is ENOENT.
+    pub(super) fn refused_ro(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
+        let r = (|| -> Result<(), Wr> {
+            let follow = matches!(msg.tag, VFS_CHMOD | VFS_CHOWN | VFS_UTIMENS | VFS_SETXATTR | VFS_REMOVEXATTR | VFS_TRUNCATE);
+            match msg.tag {
+                VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK => {
+                    let new = host.cstr(arg(msg, matches!(msg.tag, VFS_SYMLINK | VFS_LINK) as usize));
+                    let Pw { p, name, .. } = self.parent_walk(host, new, c, cx, true)?;
+                    if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
+                    match self.lookup_child(host, p.ino, &name, cx) { Ok(_) => Err(Wr::E(EEXIST)), Err(e) if e == ENOENT => Ok(()), Err(e) => Err(Wr::E(e)) }
+                }
+                _ => self.target(host, msg, c, cx, true, follow).map(|_| ()),
+            }
+        })();
+        match r { Ok(()) => er(EROFS), Err(w) => self.wr(host, w) }
+    }
+
     fn dir_wx(&self, c: &xattr::Cred, p: &Node) -> Result<(), Wr> {
         if !self.mayf(c, &p.v, xattr::MAY_WRITE | xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
         Ok(())

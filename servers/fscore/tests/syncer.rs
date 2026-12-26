@@ -543,7 +543,10 @@ fn a_change_past_the_read_only_check_ends_before_finish() {
     assert_eq!(ram.probe.log.lock().clone(), vec!["mkdir", "sync(wait)", "finish"]);
     *ram.after_create.lock() = None;
     // from here on every change is refused, and refused ones do not leave the count raised
+    // (a name that is there already is found first, as on Linux)
     let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR;
+    assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EEXIST.neg());
+    m.tag = fscore::proto::VFS_UNLINK;
     assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EROFS.neg());
     assert_eq!(sv.umount_sync_with(&*st), Some(Ok(())));
 }

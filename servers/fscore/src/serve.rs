@@ -876,6 +876,12 @@ pub fn is_mutating(tag: u64) -> bool {
         | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS | VFS_COPY_RANGE | VFS_TRUNCATE)
 }
 
+/// The changes by path whose lookup has an answer of its own before "read-only" ([`Serve::handle`]).
+fn looks_up_first(tag: u64) -> bool {
+    matches!(tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_SETXATTR
+        | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_UTIMENS | VFS_LUTIMENS | VFS_TRUNCATE)
+}
+
 /// The memory of a [`Serve`], its caches included. A mount takes it before it makes anything: later nothing is refused.
 pub struct Room {
     me: Arc<core::mem::MaybeUninit<Serve>>,
@@ -2545,7 +2551,9 @@ impl Serve {
     }
 
     pub fn handle(&self, host: &dyn Host, msg: &Message, caller: u32) -> Message {
-        let _ch = if is_mutating(msg.tag) { match self.changing() { Some(c) => Some(c), None => return er(EROFS) } } else { None };
+        let ch = if is_mutating(msg.tag) { self.changing() } else { None };
+        let refused = ch.is_none() && is_mutating(msg.tag);
+        if refused && !looks_up_first(msg.tag) { return er(EROFS); }
         // A close needs no credentials: it is not subject to the owner gate and no `mutate` arm takes it.
         if msg.tag == VFS_CLOSE {
             if self.file(arg(msg, 0)).is_none() { return er(EBADF); }
@@ -2576,6 +2584,7 @@ impl Serve {
         let c = host.cred(caller);
         if !crate::proto::open_file_io(msg.tag) && !self.lets_in(host, caller, &c) { return er(EACCES); }
         let cx = mkcx(caller, &c);
+        if refused { return self.refused_ro(host, msg, &c, &cx); }
         let a = |n| arg(msg, n);
         if self.fs.trait_mutations() {
             if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }

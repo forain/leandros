@@ -13285,6 +13285,11 @@ fn do_mount(
             // change; anything else is not a mount point.
             None => {
                 let Some(id) = own else { return -22 }; // EINVAL: not a mount point
+                // A tmpfs of the pool, or a directory of any tmpfs: without MS_BIND the file system changes for all its mounts.
+                if let Some(sb) = vfs::alias::source_by_id(id).and_then(|s| vfs::mnt::ns0::tmpfs_inst_of(&s)) {
+                    let r = tmpfs_sb_remount(sb, flags & MS_RDONLY != 0, None, &data);
+                    if r != 0 { return r; }
+                }
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
                 vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
                 set_own_suid(id, flags);
@@ -13550,7 +13555,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     match kpath_is_dir(target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
-    let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
+    let r = vfs::alias::add(mp, &root, "tmpfs", if c.source.is_empty() { b"none" } else { c.source.as_bytes() });
     if r.is_ok() && ns0_mnt_flags(flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(flags)); }
     if r.is_ok() && flags & 2 == 0 { vfs::alias::set_suid(mp, true); } // MS_NOSUID
     vfs::mnt::sb_put(sb);
@@ -14719,8 +14724,9 @@ fn fsctx_owner() -> vfs::fsctx::Owner {
 
 /// What a mount takes from its caller beyond the strings: the user namespace that maps
 /// ids in its options, and (mount API) the file objects pinned by FSCONFIG_SET_FD.
-pub(crate) struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind>, euid: u32, egid: u32 }
-impl MountExtra { fn current() -> MountExtra { MountExtra { userns: sched::ns::current_userns(), pin: None, euid: sched::current_euid(), egid: sched::current_egid() } } }
+/// `fs_rw`: MS_RDONLY is for the mount alone (MOUNT_ATTR_RDONLY of fsmount(2) without `ro` of the file system; tmpfs asks).
+pub(crate) struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind>, euid: u32, egid: u32, fs_rw: bool }
+impl MountExtra { fn current() -> MountExtra { MountExtra { userns: sched::ns::current_userns(), pin: None, euid: sched::current_euid(), egid: sched::current_egid(), fs_rw: false } } }
 
 fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
     const FSOPEN_CLOEXEC: usize = 1;
@@ -14908,6 +14914,12 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             volume_at(mns, &target).and_then(|(e, _)| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.and_then(|f| f(e.prefix, &data)))).unwrap_or(0)
         }
         None => 0,
+        // A tmpfs: the file system alone, not the mount it was picked by.
+        Some(ro) if mns != 0 && tmpfs_at(mns, &target).is_some() => {
+            let Some(sb) = tmpfs_at(mns, &target) else { return -22 };
+            if !vfs::mnt::sb_admin(sb) { return -1; }
+            tmpfs_sb_remount(sb, ro, None, &|| Ok(mdata.clone()))
+        }
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
             if let Some((e, true)) = volume_at(mns, &target) {
@@ -14927,7 +14939,10 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
                     let data = || Ok(mdata.clone());
                     crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))).unwrap_or(-95)
                 }
-                None => 0,
+                None => match id.and_then(vfs::alias::source_by_id).and_then(|s| vfs::mnt::ns0::tmpfs_inst_of(&s)) {
+                    Some(sb) => tmpfs_sb_remount(sb, ro, None, &|| Ok(mdata.clone())),
+                    None => 0,
+                },
             };
             if let (0, Some(id)) = (r, id) {
                 let fl = vfs::alias::shown_flags_of(id);
@@ -15004,7 +15019,9 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
     let fstype: Option<&'static str> = if mns != 0 {
         vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
     } else {
-        ns0_picked(&target).and_then(|(fs, _)| fs.map(|e| e.fstype).or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0)))
+        // (A bind of a tmpfs is listed as "none" there.)
+        let tmpfs = |id: Option<u32>| id.and_then(vfs::alias::source_by_id).and_then(|s| vfs::mnt::ns0::tmpfs_inst_of(&s)).map(|_| "tmpfs");
+        ns0_picked(&target).and_then(|(fs, id)| fs.map(|e| e.fstype).or_else(|| tmpfs(id)).or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0)))
     };
     let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };
     let id = match vfs::fsctx::create(ty, fstype.as_bytes(), vfs::fsctx::Phase::Reconfig, target, fsctx_owner()) { Ok(i) => i, Err(e) => return e as isize };
@@ -15044,6 +15061,7 @@ fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, flags: usize) -> isize {
     let mut ex = MountExtra::current();
     ex.userns = owner.userns; ex.euid = owner.uid; ex.egid = owner.gid;
     ex.pin = pin;
+    ex.fs_rw = cx.ro_req != Some(true);
     let r = do_mount(MStr::Kernel(&src), MStr::Kernel(&to), MStr::Kernel(&name), mflags, MStr::Kernel(&data), &ex);
     vfs::fsctx::with(cid, |c| { c.phase = if r == 0 { Phase::Attached } else { Phase::Mount }; if r == 0 { c.at_ns = mns; c.at_id = vfs::mnt::mount_id_at(mns, &to).unwrap_or(0); } });
     if let Some(k) = pin { vfs::fsctx::drop_pins([k]); }
@@ -15206,6 +15224,12 @@ fn kpath_is_dir(kp: &KPath) -> Result<bool, isize> {
 /// instance and records nosuid/nodev/noexec and the size limit. Returns the
 /// superblock id (zero references: the caller attaches it) and its root.
 fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u32, Vec<u8>), isize> {
+    let flags = if ex.fs_rw { flags & !1 } else { flags }; // MS_RDONLY
+    let (sb, root) = tmpfs_make(flags, data_m, ex)?;
+    vfs::mnt::sb_set_ro(sb, flags & 1 != 0);
+    Ok((sb, root))
+}
+fn tmpfs_make(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u32, Vec<u8>), isize> {
     let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
     let o = vfs::parse_tmpfs_opts(&data).map_err(|e| e as isize)?;
     let uid = match o.uid { Some(v) => sched::ns::to_k(0, ex.userns, v).ok_or(-22isize)?, None => ex.euid };
@@ -15227,6 +15251,25 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
     };
     if let Err(e) = vfs::tmpfs_instance_set_attr(sb, flags, o.size_pages) { vfs::mnt::sb_put(sb); return Err(e as isize); }
     Ok((sb, root))
+}
+
+/// Make the tmpfs of superblock `sb` itself read-only or writable, which counts for every mount of it: the one place for that. The
+/// flags of the mounts are the caller's. EBUSY while a file is open for writing or mapped so, through any mount.
+fn tmpfs_sb_remount(sb: u32, ro: bool, nodev: Option<bool>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> isize {
+    let ds = match data() { Ok(d) => d, Err(e) => return e };
+    let Some(root) = vfs::mnt::sb_root(sb) else { return -22 };
+    let Ok(prefix) = core::str::from_utf8(&root) else { return -22 };
+    let _stay = sched::ksync::must_finish(); // the file system and what is shown of it say the same afterwards
+    let r = if memfs_server::is_mounted(prefix) { memfs_server::remount(prefix, ro, nodev, &ds) } else {
+        vfs::parse_tmpfs_opts(ds.as_bytes()).and_then(|_| vfs::tmpfs_instance_set_ro(sb, ro)).map_or_else(|e| e as isize, |()| 0)
+    };
+    if r == 0 { vfs::mnt::sb_set_ro(sb, ro); }
+    r
+}
+/// The superblock of the tmpfs that the mount at exactly `target` of namespace `mns` shows. None for the built-in trees of the pool.
+fn tmpfs_at(mns: sched::ns::NsId, target: &[u8]) -> Option<u32> {
+    let (_, root, fs) = vfs::mnt::shown_by(mns, target)?;
+    if fs == "tmpfs" { vfs::mnt::ns0::tmpfs_inst_of(&root) } else { None }
 }
 
 fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: MStr, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
@@ -15256,24 +15299,32 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         let (set, clr) = vfs::ms_set_clear(flags);
         // Without MS_BIND the volume changes, too. (Linux asks for CAP_SYS_ADMIN over the user namespace that mounted it.)
         if flags & MS_BIND == 0 {
+            let data = || -> Result<alloc::string::String, isize> {
+                let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
+                let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
+            };
             if let Some((e, own)) = volume_at(mns, &target) {
                 if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; }
                 let _stay = sched::ksync::must_finish();
-                let data = || -> Result<alloc::string::String, isize> {
-                    let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
-                    let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-                    core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
-                };
                 let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount)
                     .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, if sched::ns::first_mntns() != 0 { None } else { Some(flags) }, &data)).unwrap_or(0);
                 if r != 0 { return r; }
                 if own { return volume_remounted(mns, &e, &target, set, clr); }
                 return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
             }
+            if let Some(sb) = tmpfs_at(mns, &target) {
+                if !vfs::mnt::sb_admin(sb) { return -1; }
+                let was = vfs::mnt::sb_ro(sb);
+                let r = tmpfs_sb_remount(sb, flags & 1 != 0, None, &data);
+                if r != 0 { return r; }
+                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+                // Refused for the mount (a locked flag): then the file system is as before.
+                if r != 0 { tmpfs_sb_remount(sb, was, None, &|| Ok(alloc::string::String::new())); }
+                return r;
+            }
         }
-        let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
-        if r == 0 && flags & MS_BIND == 0 { vfs::mnt::tmpfs_remounted(mns, &target, flags & 1 != 0); }
-        return r;
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
     let moves = flags & (MS_REMOUNT | MS_MOVE | MS_BIND) == MS_MOVE && sched::ns::first_mntns() != 0;
     if (flags & (MS_REMOUNT | MS_MOVE) != 0 && !moves) || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
@@ -15379,11 +15430,10 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     let of_fs = if sched::ns::first_mntns() == 0 { flags } else { flags & 1 | if ex.userns != 0 { MS_NODEV } else { 0 } };
     let of_fs = if vfs::tmpfs_always_nosuid(&tns) { of_fs | 2 } else { of_fs }; // MS_NOSUID
     let (sb, root) = match tmpfs_new_instance(of_fs, data_m, ex) { Ok(x) => x, Err(e) => return e };
-    vfs::mnt::sb_set_ro(sb, flags & 1 != 0);
-    let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
+    let r = source_m.short_or_none().and_then(|dev| vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", &dev, mflags0).map_err(|e| e as isize));
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
-    match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
+    match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e } }
 }
 
 /// mount(2) in a mount namespace of its own of the types that are for the administrator of the machine alone: those on a disk, NFS
@@ -16126,6 +16176,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
 
 pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     if !memfs_server::is_mounted(prefix) { return None; }
+    if let Some(sb) = vfs::mnt::ns0::tmpfs_inst_of(prefix.as_bytes()) { return Some(tmpfs_sb_remount(sb, ro, flags.map(|f| f & 4 != 0), data)); }
     let ds = match data() { Ok(d) => d, Err(e) => return Some(e) };
     let r = memfs_server::remount(prefix, ro, flags.map(|f| f & 4 != 0), &ds);
     Some(r)
@@ -19308,6 +19359,11 @@ impl<'a> MStr<'a> {
         }
     }
     fn short(&self) -> Result<Vec<u8>, isize> { self.copy(256) }
+    /// The source of a mount as /proc/mounts shows it: `none` for none.
+    fn short_or_none(&self) -> Result<Vec<u8>, isize> {
+        let v = if self.is_null() { Vec::new() } else { self.short()? };
+        Ok(if v.is_empty() { b"none".to_vec() } else { v })
+    }
 }
 
 /// [`copy_user_path`] with an explicit bound (`max` bytes, NUL included).

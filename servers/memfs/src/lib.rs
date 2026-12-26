@@ -1119,6 +1119,10 @@ impl AddressSpaceOps for MemFs {
 // ── mounts ──────────────────────────────────────────────────────────────────────────────────
 
 struct Mnt { port: u32, prefix: &'static str, fs: Arc<MemFs>, serve: Arc<fscore::serve::Serve>, sb: u32, outer: u32 }
+impl Mnt {
+    /// Read-only or not, for whoever changes something (`fs`) and whoever opens a file for writing or asks access(2) (`serve`).
+    fn set_ro(&self, ro: bool) { self.fs.ro.store(ro, Ordering::SeqCst); self.serve.set_ro(ro); }
+}
 static MOUNTS: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
 /// Lazily unmounted (MNT_DETACH) mounts: gone from the path tree, alive until their last handle and
 /// mapping goes.
@@ -1255,9 +1259,9 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_
     };
     let sv = fscore::serve::Serve::in_room(room, fs.clone(), prefix);
     fs.set_port(p);
-    fs.ro.store(fl.rdonly, Ordering::Relaxed);
     sv.set_direct(true);
     let m = Arc::new(Mnt { port: p, prefix, fs, serve: sv.clone(), sb, outer: outer.unwrap_or(0) });
+    if fl.rdonly { m.set_ro(true); }
     match fscore::room::lock_room(&MOUNTS, 1) {
         Ok(mut g) => g.push(m),
         Err(e) => { port::close(p); vfs_server::mnt::sb_put(sb); return e as isize; }
@@ -1284,12 +1288,17 @@ fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().rev().find(
 pub fn remount(prefix: &str, ro: bool, nodev: Option<bool>, data: &str) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let opts = if data.is_empty() { None } else { match parse_opts(data) { Ok(o) => Some(o), Err(e) => return e.neg() as isize } };
-    if ro && !m.fs.ro.load(Ordering::Relaxed) {
-        if m.serve.open_writers() > 0 { return -16; }
-        if fscore::fast::key_range_of_port(m.port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+    // Open for writing, or mapped shared and writable?
+    let written = || m.serve.open_writers() > 0 || fscore::fast::key_range_of_port(m.port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi));
+    let was = m.fs.ro.load(Ordering::Relaxed);
+    if ro && !was {
+        if written() { return -16; }
+        // Asked again once no new file can be opened for writing: one opened in between is found now.
+        m.set_ro(true);
+        if written() { m.set_ro(false); return -16; }
     }
-    if let Some(o) = &opts { if let Err(e) = m.fs.reconfigure_opts(o) { return e.neg() as isize; } }
-    m.fs.ro.store(ro, Ordering::Relaxed);
+    if let Some(o) = &opts { if let Err(e) = m.fs.reconfigure_opts(o) { if ro && !was { m.set_ro(false); } return e.neg() as isize; } }
+    if ro != m.fs.ro.load(Ordering::Relaxed) { m.set_ro(ro); }
     if let Some(nd) = nodev { m.serve.nodev.store(nd, Ordering::Relaxed); }
     vfs_server::set_mount_rdonly_by_port(m.port, ro);
     0
