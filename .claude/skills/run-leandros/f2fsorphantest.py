@@ -457,8 +457,15 @@ def main(argv):
     rc, o = fsck_out(img, strict=True)
     check("resvcount bad sector: fsck --strict-leaks", rc == 0, o.strip()[-300:])
 
-    # A replay that leaves the volume over-full with reservations still restores every name.
+    # A replay that leaves the volume over-full with reservations still restores every name. With the Linux chain on, an fsync
+    # takes a checkpoint before Linux would run out of room, so this state no longer arises there; it still does with
+    # f2fs.lxchain=0 and on volumes of older kernels. The crash is made that way, the replay runs with the defaults.
+    def cmdline(line):
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), cimg, line], check=True, stdout=subprocess.DEVNULL)
+
+    cmdline("f2fs.reservecheck=1 f2fs.lxchain=0")
     rsv_case("full", "SYNCED")
+    cmdline("f2fs.reservecheck=1")
     boot()
     base = len(dmesg().splitlines())
     check("rsvcut full: remount", "MOUNT_OK" in mount())
