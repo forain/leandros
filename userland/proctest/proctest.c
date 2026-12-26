@@ -4852,7 +4852,12 @@ static void ns_rights(void) {
             *strrchr(p, '/') = 0;
             if (stat(p, &st) || st.st_mode != (S_IFDIR | 0511)) _exit(5);
             if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(6);
-            if (open(p, O_PATH | O_DIRECTORY) < 0) _exit(7);
+            int d = open(p, O_PATH | O_DIRECTORY);
+            if (d < 0) _exit(7);
+            char l[512];
+            if (syscall(SYS_getdents64, d, l, sizeof l) >= 0 || errno != EBADF) _exit(9);
+            if (openat(d, ".", O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(10);
+            if (access(p, R_OK) == 0 || errno != EACCES || access(p, X_OK)) _exit(11);
             _exit(0);
         }
         waitpid(w, &s, 0);

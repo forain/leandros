@@ -2036,7 +2036,8 @@ impl Serve {
         if want != 0 && !self.mayf(c, &n.v, want as u8) {
             // (A gate that lets in more than the mode does so for reading and searching.)
             if want & 2 != 0 || n.v.attr.attributes & ATTR_GATE_ALL == 0 { return Err(EACCES); }
-            self.fs.gate(Ino(n.ino), Access::Search, cx)?;
+            // Reading a directory is listing it, which the gate may refuse to somebody who may search it.
+            self.fs.gate(Ino(n.ino), if want & 4 != 0 { Access::Open(0) } else { Access::Search }, cx)?;
         }
         // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
         if want != 0 && self.noperm { self.fs.remote_access(Ino(n.ino), want, cx)?; }

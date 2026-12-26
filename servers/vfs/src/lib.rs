@@ -4689,6 +4689,11 @@ pub fn proc_fd_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Result<u
     let t = proc_family_tid(vname, tname).ok_or(-2)?;
     if proc_fd_list_allowed(caller, t) { Ok(0) } else { Err(-13) }
 }
+/// The gate of the directory `/proc/<vname>[/task/<tname>]/ns` for an open by `caller` with `flags`.
+pub fn proc_ns_open(vname: &[u8], tname: Option<&[u8]>, flags: u32, caller: u32) -> Result<u64, i32> {
+    let t = proc_family_tid(vname, tname).ok_or(-2)?;
+    if flags & O_PATH != 0 || proc_ns_list_allowed(caller, t) { Ok(0) } else { Err(-13) }
+}
 /// Is descriptor `fd` in `/proc/<vname>[/task/<tname>]/fdinfo`? 0-2 without an entry are the console, which is open.
 pub fn proc_fdinfo_has(vname: &[u8], tname: Option<&[u8]>, fd: usize) -> bool {
     fdinfo_tbl(vname, tname, |t| t.fds.used(fd) || t.fds.implicit_console(fd)).unwrap_or(false)
@@ -17645,6 +17650,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
 
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
+    if ent.flags & O_PATH != 0 { return err_reply(-9); } // it names the directory, and was opened without the right to list it
 
     // A tmpfs directory's path is not `'static` (it lives in the TMP_FILES
     // pool and can be rmdir'd), so copy it into a frame-local buffer and

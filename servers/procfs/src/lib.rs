@@ -242,7 +242,13 @@ struct NsProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 impl NsProv {
     fn dir(vname: &[u8], tname: Option<&[u8]>) -> Option<Spec> {
         let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(vname, tname)?);
-        Some(Spec::dir_with(Arc::new(NsProv { vname: vname.to_vec(), tname: tname.map(<[u8]>::to_vec) })).with_mode(0o511).owned(u, g))
+        let (v, t) = (Nm::new(vname)?, match tname { Some(n) => Some(Nm::new(n)?), None => None });
+        // Everybody may search it, and hold it with O_PATH, which lists nothing.
+        let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+            fscore::types::Access::Open(fl) => vfs_server::proc_ns_open(v.s(), t.as_ref().map(Nm::s), fl, cx.pid).map_err(errno),
+            _ => Ok(0),
+        });
+        Some(Spec::dir_with(Arc::new(NsProv { vname: vname.to_vec(), tname: tname.map(<[u8]>::to_vec) })).with_mode(0o511).owned(u, g).gated(gate).gate_decides())
     }
     fn link(&self, k: usize) -> Option<Spec> {
         let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
