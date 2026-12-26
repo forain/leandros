@@ -15,6 +15,7 @@ pub mod ctx;
 pub mod mmu;
 pub mod irq;
 pub mod queue;
+pub mod timing;
 pub mod submit;
 pub mod selftest_cl;
 pub mod ops;

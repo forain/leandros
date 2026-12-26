@@ -888,3 +888,77 @@ fn the_buffers_named_by_queued_jobs_are_limited() {
     assert_eq!(*e.signalled.borrow(), (1..=f + 1).collect::<Vec<u64>>());
     assert!(q.has_room_for(&of(job(f + 2, false), 1, &many)), "finished jobs do not count");
 }
+
+/// Busy, gap and idle add up to the wall time, and every client gets its own share.
+#[test]
+fn job_times_split_the_wall_time() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let mut a = job(1, true);
+    a.client = 10;
+    q.push(a).unwrap();
+    q.service(&g, &e, 0);
+    let t0 = e.now.get();
+    e.adv(2_000_000);
+    q.service(&g, &e, INT_FLDONE);
+    e.adv(5_000_000);
+    // Queued while the first one renders: waits for it, and what follows its end is a gap, not idle time.
+    let mut b = job(2, false);
+    b.client = 20;
+    q.push(b).unwrap();
+    q.service(&g, &e, 0);
+    e.adv(1_000_000);
+    q.service(&g, &e, INT_FRDONE);
+    e.adv(3_000_000);
+    q.service(&g, &e, INT_FRDONE);
+    // Nothing queued for 7 ms.
+    e.adv(7_000_000);
+    q.push(job(3, false)).unwrap();
+    q.service(&g, &e, 0);
+    let s = q.timing.sum;
+    let ms = |ns: u64| (ns + 1000) / 1_000_000;
+    assert_eq!((s.count[0], s.count[1]), (1, 2));
+    assert_eq!((ms(s.busy_ns[0]), ms(s.busy_ns[1]), ms(s.max_ns[1])), (2, 9, 6));
+    assert_eq!((ms(s.idle_ns), ms(s.gap_ns)), (7, 0));
+    assert_eq!(ms(s.wait_ns), 1, "the second job waited for the end of the first");
+    let share = |t: u32| s.clients.iter().find(|c| c.tgid == t && c.jobs != 0).map(|c| (c.jobs, ms(c.busy_ns)));
+    assert_eq!((share(10), share(20)), (Some((1, 8)), Some((1, 3))));
+    let all = s.busy_ns.iter().sum::<u64>() + s.gap_ns + s.idle_ns;
+    assert!(e.now.get() - t0 - all < 100, "{all}");
+    assert_eq!(q.timing.recent().map(|r| r.client).collect::<Vec<_>>(), [10, 20]);
+}
+
+/// A queued job that waits for a fence while the hardware stands still is a gap.
+#[test]
+fn a_wait_for_a_fence_counts_as_gap() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.push(job(1, false)).unwrap();
+    q.service(&g, &e, 0);
+    let mut b = job(2, false);
+    b.bin_deps = vec![99];
+    q.push(b).unwrap();
+    q.service(&g, &e, INT_FRDONE);
+    e.adv(4_000_000);
+    e.done.borrow_mut().insert(99);
+    q.service(&g, &e, 0);
+    assert!(q.timing.sum.gap_ns >= 4_000_000 && q.timing.sum.gap_ns < 4_001_000 && q.timing.sum.idle_ns < 1000);
+}
+
+/// The ring and the client table stay bounded, and the text fits the buffer of the node.
+#[test]
+fn job_times_are_bounded() {
+    use crate::v3d::timing::{text, CLIENTS, RING};
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    for i in 0..300u64 {
+        let mut j = job(i + 1, true);
+        j.client = i as u32 % 20;
+        q.push(j).unwrap();
+        for bits in [0, INT_FLDONE, INT_FRDONE] { e.adv(900_000_000_000); q.service(&g, &e, bits); }
+        while q.take_retired().is_some() {}
+    }
+    assert_eq!((q.timing.recent().count(), q.timing.sum.clients.len()), (RING, CLIENTS));
+    assert!(q.timing.sum.clients.iter().any(|c| c.tgid == 19), "the last client has a place");
+    let mut s = String::new();
+    text(&mut s, e.now.get(), &q.timing.sum, &q.timing.recent().copied().collect::<Vec<_>>());
+    assert!(s.len() < 12_000, "{}", s.len());
+    assert_eq!(s.lines().filter(|l| l.starts_with("job ")).count(), RING);
+}

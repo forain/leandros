@@ -98,6 +98,7 @@ const SUBMIT_WAIT_NS: u64 = queue::DEP_TIMEOUT_NS + 2_000_000_000;
 
 /// Queues the job, then attaches its fence everywhere.
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
+    job.client = kenv::current_tgid();
     // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
     // submit, it never falls back to a shared table.
     job.ctx = match mmu::ctx_acquire(open_id) {
@@ -247,6 +248,12 @@ extern "C" fn submit_(nr: u32, arg: usize, open_id: u32) -> i64 {
 extern "C" fn reap_() { reap() }
 extern "C" fn tick() { submit::tick() }
 extern "C" fn fence_kick() { submit::fence_kick() }
+extern "C" fn stats(buf: *mut u8, cap: usize) -> usize {
+    let s = submit::timing_text();
+    let n = s.len().min(cap);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
+    n
+}
 extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
     let deadline = kenv::sched::monotonic_ns().saturating_add(timeout_ns);
     loop {
@@ -262,5 +269,5 @@ extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
 
 pub static TABLE: KV3dOps = KV3dOps {
     size: core::mem::size_of::<KV3dOps>(),
-    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo, fence_kick,
+    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo, fence_kick, stats,
 };

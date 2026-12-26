@@ -347,6 +347,8 @@ pub mod v3d {
         extern "C" { fn arch_irq_line_state(id: u32) -> u32; }
         unsafe { arch_irq_line_state(id) }
     }
+    /// The calling process (`kapi_current_tgid`).
+    pub fn current_tgid() -> u32 { ::sched::current_tgid() as u32 }
     pub fn alloc_fence_id() -> u64 { crate::drm_device_interface::v3d_alloc_fence_id() }
     pub fn fence_signalled(f: u64) -> bool { crate::drm_device_interface::v3d_fence_signalled(f) }
     pub fn syncobj_retire_fence(f: u64) { crate::drm_device_interface::syncobj_retire_fence(f) }

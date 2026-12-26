@@ -53,6 +53,7 @@ pub mod v3d {
     }
     pub fn irq_line_disable(id: u32) { sys::irq_line_disable(id) }
     pub fn irq_line_state(id: u32) -> u32 { sys::irq_line_state(id) }
+    pub fn current_tgid() -> u32 { kmod_kapi::nv::current_tgid() }
     pub fn alloc_fence_id() -> u64 { sys::fence_alloc() }
     pub fn fence_signalled(f: u64) -> bool { sys::fence_done(f) }
     pub fn syncobj_retire_fence(f: u64) { sys::fence_retire(f) }
