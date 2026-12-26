@@ -255,6 +255,9 @@ unsafe fn fuseblk_device() {
     }
 
     // sync(2) of others does not wait for a daemon that is silent in DESTROY, and its end frees the device
+    // What the cases before have left to write goes out first, with no limit: the timed sync below then has next to nothing to
+    // read and write, and a slow disk does not count against it.
+    syscall3(phase11::nr::SYNC, 0, 0, 0);
     let (dp, r) = mount10(M10, b'O', ALL, BLK, VDA);
     SH.add(8).write_volatile(600);
     let (taken, n) = (sh(10), sh(9));
@@ -266,6 +269,7 @@ unsafe fn fuseblk_device() {
     let synced = phase8::wait_ms(p, 25_000); // (a disk that stalls takes long, too)
     if synced == -1 { kill_child(p); }
     let silent = sh(9) == n;
+    say(b"  begun="); num(begun as i64); say(b" sync="); num(synced as i64); say(b" still silent="); num(silent as i64); say(b"\n");
     verdict(b"fuse10_sync_passes_silent_destroy", r == 0 && um == 0 && begun && synced == 0 && silent);
     if dp > 0 { kill_child(dp); }
     SH.add(8).write_volatile(0);

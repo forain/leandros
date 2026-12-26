@@ -372,6 +372,128 @@ fn volume_flags(t: &mut T, src: &str, dir: &str, ty: &str) {
         t.check(&format!("vf_{name}_taken_back"), r == 0 && has(dir, &["ro", "relatime"], &all[..6]) && look() == FREE, (r, info(dir), look()));
         um(dir);
     }
+    volume_below(t, src, dir, ty);
+    volume_private(t, src, dir, ty);
+}
+/// A mount namespace starts with what is mounted, also below other mounts: the same file systems, but mounts of its own. The same for
+/// the copy of a copy.
+fn copied_with_below(t: &mut T) {
+    let (a, b, m) = (d("a"), d("b"), d("m"));
+    let sub = format!("{m}/sub");
+    let own = || unsafe { unshare(0x20000) == 0 && mount(std::ptr::null(), cs("/").as_ptr(), std::ptr::null(), 0x44000, std::ptr::null()) == 0 };
+    for kind in ["overlay", "tmpfs"] { for on in ["overlay", "tmpfs", "bind"] {
+        let r = [&a, &b].map(|x| mnt2("none", x, "tmpfs", 0));
+        for x in [&a, &b] { for n in ["l", "u", "w"] { let _ = fs::create_dir(format!("{x}/{n}")); } }
+        let put = |ty: &str, at: &str, dir: &str| match ty {
+            "overlay" => mnt(&["-t", "overlay", "-o", &format!("lowerdir={at}/l,upperdir={at}/u,workdir={at}/w"), "overlay", dir]).0,
+            "bind" => mnt(&["--bind", &format!("{at}/l"), dir]).0,
+            _ => mnt2("none", dir, "tmpfs", 0),
+        };
+        let made = (r, put(kind, &a, &m), fs::create_dir(&sub).is_ok(), put(on, &b, &sub));
+        let name = format!("mo_copied_{kind}_{on}");
+        if made != ([0; 2], 0, true, 0) { println!("{name}: SKIP ({made:?})"); um_all(); continue; }
+        let (top, low) = (format!("{m}/top"), format!("{sub}/low"));
+        let ok = fs::write(&top, "T").is_ok() && fs::write(&low, "L").is_ok();
+        let same = |x: &str, y: &str| fs::read(&top).ok().as_deref() == Some(x.as_bytes()) && fs::read(&low).ok().as_deref() == Some(y.as_bytes());
+        let r = in_child(|| {
+            if !own() { return 1; }
+            if !same("T", "L") || info(&sub).is_none() { return 2; }
+            if um_err(&m) != 16 { return 3; }
+            if fs::write(&low, "L2").is_err() || fs::write(&top, "T2").is_err() { return 4; }
+            let r = in_child(|| {
+                if !own() { return 1; }
+                if !same("T2", "L2") { return 2; }
+                let e = um_err(&sub);
+                if e != 0 { println!("{name}: umount of the copy: {e}"); return 3; }
+                if !fs::metadata(&top).is_ok() { return 5; }
+                if fs::metadata(&low).is_ok() {
+                    // Known deviation (card ns0-covered-mounts): an overlay on another mount is served at its own path, which the walk
+                    // still finds below the parent. Only this step is let through, and only for a mount that is off the list. With
+                    // vfs.mnttree=1 it is a failure.
+                    let listed = info(&sub).is_some();
+                    let known = on == "overlay" && !listed && !tree_on();
+                    println!("{name}: still seen after umount, in mountinfo: {listed}{}", if known { " (known: ns0-covered-mounts)" } else { "" });
+                    if !known { return 6; }
+                }
+                if um_err(&m) != 0 || fs::metadata(&top).is_ok() { return 4; }
+                0
+            });
+            if r != 0 { return 10 + r; }
+            // The copy's umounts were its own.
+            if !same("T2", "L2") { return 5; }
+            if en(unsafe { umount2(cs(&m).as_ptr(), 2) }) != 0 || info(&sub).is_some() || info(&m).is_some() { return 6; }
+            0
+        });
+        let after = same("T2", "L2");
+        let e = (um_err(&m), um_err(&sub), um_err(&m), um_err(&b), um_err(&a));
+        t.check(&name, ok && r == 0 && after && e == (16, 0, 0, 0, 0), (ok, r, after, e));
+        um_all();
+    } }
+    // devtmpfs is the same one everywhere; a user namespace may not mount it, nor a disk.
+    let r = in_child(|| {
+        if !own() { return 100; }
+        let r = mnt2("dev", &m, "devtmpfs", 0);
+        if r != 0 { return r; }
+        if fs::metadata(format!("{m}/null")).is_err() || info(&m).is_none() { return 101; }
+        um_err(&m)
+    });
+    t.check("mo_ns_devtmpfs", r == 0 && info(&m).is_none(), r);
+    let r = in_child(|| {
+        if unsafe { unshare(0x10020000) } != 0 { return 100; }
+        let e = ["devtmpfs", "f2fs", "xfs", "vfat", "ext4"].map(|ty| mnt2("/dev/none", &m, ty, 1));
+        if e.iter().all(|&e| e == 1 || e == 19) && e[0] == 1 { 0 } else { println!("{e:?}"); 101 }
+    });
+    if r == 100 { println!("mo_ns_user_refused: SKIP"); } else { t.check("mo_ns_user_refused", r == 0, r); }
+}
+/// The volume in a mount namespace of its own: seen there only, and free again when the namespace ends.
+fn volume_private(t: &mut T, src: &str, dir: &str, ty: &str) {
+    let own = || unsafe { unshare(0x20000) == 0 && mount(std::ptr::null(), cs("/").as_ptr(), std::ptr::null(), 0x44000, std::ptr::null()) == 0 };
+    let f1 = format!("{dir}/f1");
+    let r = in_child(|| {
+        if !own() { return 1; }
+        if mnt2(src, dir, ty, 1 | 8) != 0 { return 2; }
+        if !has(dir, &["ro", "noexec"], &["nosuid"]) || run(&format!("{dir}/x")) != -13 { return 3; }
+        let Ok(f) = fs::File::open(&f1) else { return 4 };
+        if um_err(dir) != 16 { return 5; }
+        drop(f);
+        if um_err(dir) != 0 || fs::metadata(&f1).is_ok() { return 6; }
+        if mnt2(src, dir, ty, 1) != 0 || fs::metadata(&f1).is_err() { return 7; }
+        0
+    });
+    let outside = fs::metadata(&f1).is_ok();
+    // The namespace may end a moment after its last task.
+    let mut e = 16;
+    for _ in 0..200 { e = mnt2(src, dir, ty, 1); if e != 16 { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let read = fs::metadata(&f1).is_ok();
+    let u = um_err(dir);
+    t.check("vf_private", r == 0 && !outside && (e, read, u) == (0, true, 0), (r, outside, e, read, u));
+}
+/// The volume with a mount in it, and the volume mounted in a bind mount: the outer mount is busy, MNT_DETACH takes both.
+fn volume_below(t: &mut T, src: &str, dir: &str, ty: &str) {
+    let lazy = |p: &str| en(unsafe { umount2(cs(p).as_ptr(), 2) });
+    let (file, at) = (format!("{dir}.below"), format!("{dir}/f1"));
+    let (from, to, sub) = (format!("{dir}.from"), format!("{dir}.to"), format!("{dir}.to/sub"));
+    let made = fs::write(&file, "B").and_then(|_| fs::create_dir_all(format!("{from}/sub"))).and_then(|_| fs::create_dir_all(&to));
+    if made.is_err() { println!("vf_below: SKIP ({made:?})"); return; }
+    let inner = || (mnt2(src, dir, ty, 1), mnt(&["--bind", &file, &at]).0);
+    let r = (inner(), um_err(dir), fs::read(&at).ok());
+    t.check("vf_below_busy", r == ((0, 0), 16, Some(b"B".to_vec())), &r);
+    let r = (um_err(&at), um_err(dir));
+    t.check("vf_below_in_order", r == (0, 0), r);
+    let r = (inner(), lazy(dir), info(&at), info(dir));
+    t.check("vf_below_lazy", r == ((0, 0), 0, None, None), &r);
+    let outer = || (mnt(&["--bind", &from, &to]).0, mnt2(src, &sub, ty, 1));
+    let r = (outer(), um_err(&to), fs::metadata(format!("{sub}/f1")).is_ok());
+    t.check("vf_in_bind_busy", r == ((0, 0), 16, true), r);
+    let r = (um_err(&sub), um_err(&to));
+    t.check("vf_in_bind_in_order", r == (0, 0), r);
+    let r = (outer(), lazy(&to), info(&sub), info(&to), info(&format!("{from}/sub")));
+    t.check("vf_in_bind_lazy", r == ((0, 0), 0, None, None, None), &r);
+    // The volume is free again. One that is mounted by the name of the source does not count.
+    let r = (mnt(&["--bind", &from, &to]).0, mnt2(src, &format!("{from}/sub"), ty, 1), um_err(&to), um_err(&format!("{from}/sub")));
+    t.check("vf_by_the_source", r == (0, 0, 0, 0), r);
+    for p in [&at, dir, &sub, &to, &format!("{from}/sub")] { if info(p).is_some() { lazy(p); } }
+    let _ = (fs::remove_file(&file), fs::remove_dir_all(&from), fs::remove_dir(&to));
 }
 fn remount_raw(dir: &str, flags: c_ulong) -> c_int {
     unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
@@ -1509,7 +1631,9 @@ fn links_in_ns(t: &mut T) {
 
 /// What `f` answers in a mount namespace of its own, a copy of this one; None: there is none.
 fn copied_ns(f: impl FnOnce() -> bool) -> Option<bool> {
-    match in_child(|| if unsafe { unshare(0x20000) } != 0 { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
+    // (Private: `/` is shared, and a mount made in the copy would stay in the namespace it was made from.)
+    let own = || unsafe { unshare(0x20000) == 0 && mount(cs("none").as_ptr(), cs("/").as_ptr(), cs("none").as_ptr(), 0x4000 | 0x40000, std::ptr::null()) == 0 };
+    match in_child(|| if !own() { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
 }
 
 /// What `f` answers in a mount namespace whose root is an empty tmpfs: nothing that was open has a name there. Err: the step that failed.
@@ -1916,11 +2040,20 @@ fn links_lead(t: &mut T) {
         && ln(&format!("{c}/old"), "shut/out") && fs::set_permissions(format!("{a}/shut"), fs::Permissions::from_mode(0o700)).is_ok() && fs::set_permissions(format!("{c}/old"), fs::Permissions::from_mode(0o666)).is_ok();
     let w = [no(fs::write(format!("{b}/turn"), "1")), no(fs::write(format!("{b}/again"), "1")), no(fs::write(format!("{b}/long"), "1"))];
     t.check("mo_lead_ro_loop", ok && w == [Some(40), Some(40), None] && fs::metadata(format!("{c}/long")).is_ok(), (ok, w));
+    let own = fs::write(format!("{a}/own"), "").is_ok();
     let e = in_child(|| {
         if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { return 200; }
         fs::OpenOptions::new().write(true).open(format!("{b}/shut/out")).err().map_or(0, errno_of)
     });
     if e == 200 { println!("mo_lead_ro_search: SKIP (no other user)"); } else { t.check("mo_lead_ro_search", e == 13, e); }
+    // What is looked up before the mount is asked for write access.
+    if tree_on() {
+        let open = |p: &str, how: c_int| match unsafe { openat(-100, cs(&format!("{b}/{p}")).as_ptr(), how, 0o600) } { -1 => errno_of(std::io::Error::last_os_error()), h => { unsafe { close(h); } 0 } };
+        let w = [open("absent", 1), open("absent/x", 0o101), open("absent", 0o101), open("own/x", 1), open("stay", 1), open("stay", 0o101),
+            en(unsafe { chmod(cs(&format!("{b}/absent")).as_ptr(), 0o600) }), en(unsafe { linkat(-100, cs(&format!("{b}/absent")).as_ptr(), -100, cs(&format!("{b}/x")).as_ptr(), 0) })];
+        let v = [no(fs::remove_file(format!("{b}/absent"))), no(fs::remove_file(format!("{b}/absent/x"))), no(fs::create_dir(format!("{b}/absent/x"))), no(fs::rename(format!("{b}/absent"), format!("{b}/x")))];
+        t.check("mo_lead_ro_order", own && w == [2, 2, 30, 20, 21, 21, 2, 2] && v == [Some(30), Some(2), Some(2), Some(30)], (own, w, v));
+    }
     // Another user's link in a sticky directory for everybody is not followed, on none of the mounts.
     let ok = ln(&format!("{c}/file"), "theirs") && fs::set_permissions(&a, fs::Permissions::from_mode(0o1777)).is_ok();
     if std::os::unix::fs::lchown(format!("{a}/theirs"), Some(1000), Some(1000)).is_err() { println!("mo_lead_sticky: SKIP (no other user)"); }
@@ -2224,6 +2357,23 @@ fn umount_below(t: &mut T) {
         um_all();
         let _ = fs::remove_file(format!("{a}/f"));
     } }
+    // The same with a bind mount below, also one of a directory on itself. (What is mounted by the source's name is not in a bind mount.)
+    let _ = fs::create_dir_all(format!("{a}/sub"));
+    for (kind, on) in [("bind", &m), ("itself", &a)] { for inner in ["tmpfs", "bind"] {
+        let n = |x: &str| format!("mo_below_{kind}_{inner}_{x}");
+        let sub = format!("{on}/sub");
+        let make = || (mnt(&["--bind", &a, on]).0, if inner == "tmpfs" { mnt(&["-t", "tmpfs", "none", &sub]).0 } else { mnt(&["--bind", &b, &sub]).0 });
+        let r = (make(), um_err(on), info(&sub).is_some());
+        t.check(&n("busy"), r == ((0, 0), 16, true), r);
+        let r = (um_err(&sub), um_err(on));
+        t.check(&n("in_order"), r == (0, 0), r);
+        let r = (make(), en(unsafe { umount2(cs(on).as_ptr(), 2) }), info(&sub), info(on));
+        t.check(&n("lazy"), r == ((0, 0), 0, None, None), &r);
+        um_all();
+    } }
+    let r = (mnt(&["--bind", &a, &m]).0, mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, um_err(&m), um_err(&format!("{a}/sub")));
+    t.check("mo_below_by_the_source", r == (0, 0, 0, 0), r);
+    um_all();
     // One that was there before is covered, and does not count.
     let _ = fs::create_dir_all(format!("{a}/sub"));
     let r = (mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, mnt(&["-t", "tmpfs", "none", &a]).0);
@@ -2231,6 +2381,93 @@ fn umount_below(t: &mut T) {
     t.check("mo_below_covered", r == (0, 0) && e == 0 && um(&format!("{a}/sub")), (r, e));
     um_all();
     let _ = fs::remove_dir(format!("{a}/sub"));
+}
+
+/// `vfs.mnttree=1`: the first mount namespace has a tree of mounts, like the others.
+fn tree_on() -> bool { fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.mnttree=1") }
+
+/// A newer mount covers the older ones below it, and umount takes one copy of a mount that is there twice, or all of a shared one
+/// (`vfs.mnttree=1`).
+fn covered(t: &mut T) {
+    if !tree_on() { println!("mo_cover: SKIP (vfs.mnttree=1 is off)"); return; }
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let tmpfs = |at: &str| mnt(&["-t", "tmpfs", "none", at]).0 == 0;
+    let bind = |from: &str, at: &str| mnt(&["--bind", from, at]).0 == 0;
+    let is = |p: String, want: &str| fs::read_to_string(p).is_ok_and(|s| s == want);
+    let put = |p: String, s: &str| fs::write(p, s).is_ok();
+    let dir = |p: String| fs::create_dir_all(p).is_ok();
+    let dev = |p: &str| fs::metadata(p).map_or(0, |m| m.dev());
+    let home = "/home/.mountopt-cover";
+    let own_disk = dir(home.into()) && put(format!("{home}/f"), "disk");
+
+    // Each kind of mount at a/sub, then each kind over a.
+    let (from, sub) = (format!("{c}/from"), format!("{a}/sub"));
+    let ready = dir(from.clone()) && put(format!("{from}/f"), "bound") && dir(sub.clone());
+    t.check("mo_cover_ready", ready, ready);
+    let lower = |kind: usize| match kind { 0 => tmpfs(&sub) && put(format!("{sub}/f"), "tmpfs"), 1 => bind(&from, &sub), _ => bind(home, &sub) };
+    let text = ["tmpfs", "bound", "disk"];
+    for (k, name) in ["tmpfs", "bind", "disk"].iter().enumerate() {
+        if k == 2 && !own_disk { println!("mo_cover_disk: SKIP (/home is not writable)"); continue; }
+        let mut r = Vec::new();
+        for over_bind in [false, true] {
+            let below = lower(k) && is(format!("{sub}/f"), text[k]);
+            let over = if over_bind { bind(&b, &a) } else { tmpfs(&a) };
+            let hidden = fs::metadata(&sub).is_err();
+            // The directory that covers it can have one of the same name, which is no mount point.
+            let empty = dir(sub.clone()) && fs::metadata(format!("{sub}/f")).is_err() && dev(&sub) == dev(&a) && um_err(&sub) == 22;
+            let _ = fs::remove_dir(&sub);
+            let off = um_err(&a);
+            r.push((below, over, hidden, empty, off, is(format!("{sub}/f"), text[k]), um_err(&sub)));
+        }
+        t.check(&format!("mo_cover_{name}"), r == [(true, true, true, true, 0, true, 0); 2], r);
+        um_all();
+    }
+    // What is open below goes on, and does not keep the mount above busy.
+    let ready = tmpfs(&sub) && put(format!("{sub}/f"), "open");
+    let f = fs::File::open(format!("{sub}/f"));
+    let r = (ready, tmpfs(&a), um_err(&a), um_err(&sub));
+    t.check("mo_cover_open_below", f.is_ok() && r == (true, true, 0, 16), r);
+    drop(f);
+    um_all();
+    let _ = fs::remove_dir_all(home);
+
+    // x/m is there again as y/m.
+    let (x, y) = (format!("{b}/x"), format!("{b}/y"));
+    let (xm, ym) = (format!("{x}/m"), format!("{y}/m"));
+    let _ = (dir(x.clone()), dir(y.clone()));
+    let pair = |how: &str| tmpfs(&x) && mnt(&[how, &x]).0 == 0 && dir(xm.clone()) && tmpfs(&xm) && put(format!("{xm}/f"), "m") && mnt(&["--rbind", &x, &y]).0 == 0 && is(format!("{ym}/f"), "m");
+    let r = (pair("--make-private"), um_err(&ym), is(format!("{xm}/f"), "m"), fs::metadata(format!("{ym}/f")).is_err(), um_err(&xm));
+    t.check("mo_copy_private", r == (true, 0, true, true, 0), r);
+    um_all();
+    // Shared: both or none.
+    let ready = pair("--make-shared");
+    let f = fs::File::open(format!("{xm}/f"));
+    let busy = (um_err(&ym), is(format!("{ym}/f"), "m"));
+    drop(f);
+    let r = (ready, busy, um_err(&ym), fs::metadata(format!("{xm}/f")).is_err(), um_err(&xm));
+    t.check("mo_copy_shared", r == (true, (16, true), 0, true, 22), r);
+    // A new mount appears on both, and on a slave; one on the slave only there.
+    let slave = mnt(&["--make-slave", &y]).0 == 0;
+    let r = (slave, tmpfs(&xm) && put(format!("{xm}/f"), "new"), is(format!("{ym}/f"), "new"), um_err(&ym), is(format!("{xm}/f"), "new"), um_err(&xm));
+    t.check("mo_copy_slave", r == (true, true, true, 0, true, 0), r);
+    // Also in another mount namespace.
+    let pid = unsafe { fork() };
+    let (up, go) = (format!("{BASE}/up"), format!("{BASE}/go"));
+    let wait = |p: &str| (0..1000).any(|_| { let e = fs::metadata(p).is_ok(); if !e { std::thread::sleep(std::time::Duration::from_millis(10)); } e });
+    if pid == 0 {
+        let ok = unsafe { unshare(0x20000) } == 0 && put(up.clone(), "");
+        let r = ok && wait(&go) && is(format!("{xm}/f"), "ns");
+        unsafe { _exit(!r as c_int) }
+    }
+    let r = (wait(&up), tmpfs(&xm) && put(format!("{xm}/f"), "ns"));
+    let _ = put(go.clone(), "");
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_copy_other_ns", r == (true, true) && st == 0, (r, st));
+    for p in [&up, &go] { let _ = fs::remove_file(p); }
+    um_all();
+    for p in [&x, &y, &from] { let _ = fs::remove_dir(p); }
+    let _ = fs::remove_dir(&sub);
 }
 
 /// The home volume a second time: a further mount of a mounted f2fs volume has flags of its own.
@@ -2677,6 +2914,8 @@ fn main() {
     proc_flags(&mut t);
     overlay(&mut t);
     umount_below(&mut t);
+    copied_with_below(&mut t);
+    covered(&mut t);
     f2fs_again(&mut t);
     all(&mut t);
     codes(&mut t);

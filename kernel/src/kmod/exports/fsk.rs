@@ -100,6 +100,28 @@ extern "C" fn ks_oom_stall() -> u32 { KSTORE.oom_stall() as u32 }
 extern "C" fn ks_oom_hope() -> usize { KSTORE.oom_hope() }
 extern "C" fn ks_fatal() -> u32 { KSTORE.fatal() as u32 }
 
+extern "C" fn ks_wt_update(key: u64, pos: u64, len: usize, copy: KWtCopy, ctx: usize) {
+    mm::pagecache::wt_update(key, pos, len, |at, d, n| copy(ctx, at, d, n))
+}
+extern "C" fn ks_note_ctime(key: u64) { mm::pagecache::note_ctime(key) }
+extern "C" fn ks_atime_checked(key: u64, now: u64) { mm::pagecache::atime_checked(key, now) }
+extern "C" fn ks_atime_due(key: u64, now: u64, period: u64) -> u32 { mm::pagecache::atime_due(key, now, period) as u32 }
+extern "C" fn ks_set_orphan(key: u64) { mm::pagecache::set_orphan(key) }
+extern "C" fn ks_is_orphan(key: u64) -> u32 { mm::pagecache::is_orphan(key) as u32 }
+extern "C" fn ks_orphans(lo: u64, hi: u64, out: *mut u64, cap: usize) -> usize {
+    let mut v: Vec<u64> = Vec::new();
+    mm::pagecache::orphans(&mut v);
+    let mut n = 0;
+    for k in v.iter().filter(|k| (lo..=hi).contains(*k)).take(cap) { unsafe { *out.add(n) = *k; } n += 1; }
+    n
+}
+extern "C" fn ks_frames_from(key: u64, from: *mut u64, out: *mut usize, cap: usize) -> usize {
+    if cap == 0 { return 0; }
+    mm::pagecache::frames_from(key, unsafe { &mut *from }, unsafe { core::slice::from_raw_parts_mut(out, cap) })
+}
+extern "C" fn ks_buffer_account(delta: isize) { mm::pagecache::buffer_account(delta) }
+extern "C" fn ks_housekeep() { mm::pagecache::maybe_reclaim(); mm::pagecache::purge(); }
+
 static KSTORE_OPS: KStoreOps = KStoreOps {
     size: core::mem::size_of::<KStoreOps>() as u32, _pad: 0,
     read_cache_enabled: ks_read_cache_enabled, file_size: ks_file_size, set_size: ks_set_size, pin_run: ks_pin_run, unpin: ks_unpin,
@@ -114,10 +136,125 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     shrink_seq: ks_shrink_seq, set_size_if: ks_set_size_if, note_grown_if: ks_note_grown_if,
     users: ks_users, copy_raw_nofault: ks_copy_raw_nofault, dirty_run: ks_dirty_run, oom_hope: ks_oom_hope,
     end_fill_dirty: ks_end_fill_dirty,
+    wt_update: ks_wt_update, note_ctime: ks_note_ctime, atime_checked: ks_atime_checked, atime_due: ks_atime_due,
+    set_orphan: ks_set_orphan, is_orphan: ks_is_orphan, orphans: ks_orphans, frames_from: ks_frames_from,
+    buffer_account: ks_buffer_account, housekeep: ks_housekeep,
 };
 
 #[no_mangle]
 pub extern "C" fn kapi_kstore_ops() -> *const KStoreOps { &KSTORE_OPS }
+
+// ── user pages, shrinkers, the I/O lock ──────────────────────────────────────────────────────
+
+#[no_mangle]
+pub extern "C" fn kapi_user_pages_pin(ptr: usize, write: u32, out: *mut u64, n: usize) -> i32 {
+    if out.is_null() || n == 0 { return -22; }
+    // SAFETY: the module has room for `n` addresses at `out`.
+    if sched::pin_user_pages(ptr, write != 0, unsafe { core::slice::from_raw_parts_mut(out, n) }) { 0 } else { -14 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_user_pages_unpin(pages: *const u64, n: usize) {
+    if n != 0 && !pages.is_null() { sched::unpin_user_pages(unsafe { core::slice::from_raw_parts(pages, n) }) }
+}
+
+/// A module's shrinker. Never freed: `shrink_all` runs over a copy of the list; the gate refuses the calls after the unload.
+struct ModShrinker { name: &'static str, ops: crate::kmod::gate::ModFn<KShrinkOps>, levels: u32, order: u8, ctx: usize }
+static SHRINKERS: spin::Mutex<Vec<(i64, KmodId, mm::shrink::ShrinkId)>> = spin::Mutex::new(Vec::new());
+static SHRINKER_IDS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
+
+impl mm::shrink::Shrinker for ModShrinker {
+    fn name(&self) -> &'static str { self.name }
+    fn levels(&self) -> u32 { self.levels }
+    fn order(&self) -> u8 { self.order }
+    fn count(&self) -> usize { self.ops.with(|o| o.count.map_or(0, |f| f(self.ctx))).unwrap_or(0) }
+    fn scan(&self, c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        let k = KShrinkCtl { level: c.level, pressure: (c.reason == mm::shrink::Reason::Pressure) as u32, want: c.want };
+        let mut s = KShrinkStat::default();
+        self.ops.with(|o| if let Some(f) = o.scan { f(self.ctx, &k, &mut s) });
+        mm::shrink::ShrinkStat { freed_pages: s.freed_pages, objs: s.objs, kept: s.kept }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_shrinker_register(owner: KmodId, name: *const u8, nlen: usize, ops: *const KShrinkOps, ctx: usize) -> i64 {
+    if ops.is_null() || name.is_null() || nlen == 0 || nlen > 31 { return -22; }
+    let o = unsafe { *ops };
+    if (o.size as usize) < core::mem::size_of::<KShrinkOps>() || o.count.is_none() || o.scan.is_none() { return -22; }
+    if o.levels == 0 || o.levels & !(KSHRINK_PAGECACHE | KSHRINK_SLAB) != 0 || o.order > 3 { return -22; }
+    let Ok(nm) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name, nlen) }) else { return -22 };
+    let owner = crate::kmod::gate::owner(owner);
+    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    let s: &'static ModShrinker = Box::leak(Box::new(ModShrinker {
+        name: Box::leak(Box::<str>::from(nm)), ops: crate::kmod::gate::ModFn::new(gate, crate::kmod::gate::Class::Lower, o),
+        levels: o.levels, order: o.order as u8, ctx,
+    }));
+    let Some(sid) = mm::shrink::register(s) else {
+        // SAFETY: made above, and nobody else has seen it.
+        unsafe { drop(Box::from_raw(s.name as *const str as *mut str)); drop(Box::from_raw(s as *const ModShrinker as *mut ModShrinker)); }
+        return -28;
+    };
+    let id = SHRINKER_IDS.fetch_add(1, Ordering::Relaxed);
+    SHRINKERS.lock().push((id, owner, sid));
+    crate::kmod::registry::note_registration(owner, RegKind::SHRINKER, id as u64);
+    id
+}
+#[no_mangle]
+pub extern "C" fn kapi_shrinker_unregister(handle: i64) -> i32 {
+    let Some(owner) = shrinker_drop(handle) else { return -2 };
+    crate::kmod::registry::drop_registration(owner, RegKind::SHRINKER, handle as u64);
+    0
+}
+fn shrinker_drop(handle: i64) -> Option<KmodId> {
+    let (_, owner, sid) = { let mut g = SHRINKERS.lock(); let i = g.iter().position(|x| x.0 == handle)?; g.remove(i) };
+    mm::shrink::unregister(sid);
+    Some(owner)
+}
+pub fn shrinker_release(handle: u64) { shrinker_drop(handle as i64); }
+
+/// `name` is what the lock's reports print; it goes with the lock.
+struct IoLock { m: sched::iolock::IoMutex<()>, name: *mut str }
+fn iolock<'a>(h: usize) -> &'a sched::iolock::IoMutex<()> { unsafe { &(*(h as *const IoLock)).m } }
+
+#[no_mangle]
+pub extern "C" fn kapi_iolock_new(name: *const u8, nlen: usize, spin: u32) -> usize {
+    if name.is_null() || nlen > 31 { return 0; }
+    let nm = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name, nlen) }).unwrap_or("module lock");
+    let p = Box::into_raw(Box::<str>::from(nm));
+    let s: &'static str = unsafe { &*p };
+    let m = if spin != 0 { sched::iolock::IoMutex::new_spinning(0, s, ()) } else { sched::iolock::IoMutex::new(0, s, ()) };
+    Box::into_raw(Box::new(IoLock { m, name: p })) as usize
+}
+#[no_mangle]
+pub extern "C" fn kapi_iolock_free(h: usize) {
+    if h == 0 { return; }
+    let l = unsafe { Box::from_raw(h as *mut IoLock) };
+    let name = l.name;
+    drop(l);
+    drop(unsafe { Box::from_raw(name) });
+}
+#[no_mangle]
+pub extern "C" fn kapi_iolock_lock(h: usize, how: u32) -> i64 {
+    if h == 0 { return -22; }
+    let l = iolock(h);
+    let g = match how { 0 => Some(l.lock()), KIOL_NOWAIT => l.try_lock(), KIOL_BOUNDED => l.lock_bounded(), _ => return -22 };
+    g.map_or(-11, |g| sched::iolock::IoMutex::into_raw(g).min(i64::MAX as u64) as i64)
+}
+#[no_mangle]
+pub extern "C" fn kapi_iolock_unlock(h: usize, token: i64) { if h != 0 && token >= 0 { unsafe { iolock(h).unlock_raw(token as u64) } } }
+#[no_mangle]
+pub extern "C" fn kapi_iolock_stat(h: usize, window: u32, out: *mut KIoLockStat) {
+    if h == 0 || out.is_null() { return; }
+    let l = iolock(h);
+    let (_, held_ns) = l.holder();
+    let (n, oldest, oldest_ns) = l.waiters();
+    let (waits, wait_ns, wait_max_ns, hold_max_ns) = l.stats();
+    let w = if window != 0 { l.take_window() } else { Default::default() };
+    unsafe { *out = KIoLockStat {
+        owner: l.owner_pid(), waiters: n as u32, oldest, _pad: 0, held_ns, oldest_ns, waits, wait_ns, wait_max_ns, hold_max_ns,
+        win_acquires: w.acquires, win_waits: w.waits, win_wait_ns: w.wait_ns, win_wait_max_ns: w.wait_max_ns,
+        win_hold_ns: w.hold_ns, win_hold_max_ns: w.hold_max_ns,
+    } }
+}
 
 // ── copy, poll wait/wake, credentials ────────────────────────────────────────────────────────
 
@@ -501,13 +638,35 @@ pub fn chrdev_release(handle: u64) -> bool {
     match c { Some(c) => { if chr_busy(&c) { return false; } chrdev_take(&c); true } None => true }
 }
 
-/// Descriptor `fd` of the calling task as an open file description of device `handle`.
+/// Descriptors that a mount through the mount API has taken (FSCONFIG_SET_FD): the thread that mounts, the number, the open file.
+static MOUNT_FDS: spin::Mutex<Vec<(u32, i32, vfs_server::VnodeKind)>> = spin::Mutex::new(Vec::new());
+
+/// While this lives, [`kapi_fd_chrdev`] in this thread finds the open file that the mount has taken for its `fd` option, whatever the
+/// number means in the table of descriptors by now. The caller of the mount holds a reference on the file.
+pub struct MountFd(u32);
+impl MountFd {
+    pub fn new(fd: i32, k: vfs_server::VnodeKind) -> MountFd {
+        let me = sched::current_pid();
+        MOUNT_FDS.lock().push((me, fd, k));
+        MountFd(me)
+    }
+}
+impl Drop for MountFd {
+    fn drop(&mut self) {
+        let mut g = MOUNT_FDS.lock();
+        if let Some(i) = g.iter().rposition(|e| e.0 == self.0) { g.remove(i); }
+    }
+}
+
+/// Descriptor `fd` of the calling task (or of the mount it makes, [`MountFd`]) as an open file description of device `handle`.
 #[no_mangle]
 pub extern "C" fn kapi_fd_chrdev(fd: i32, handle: i64, out: *mut KChrFd) -> i32 {
     if out.is_null() { return -22; }
     if fd < 0 { return -9; }
     let Some(c) = CHRS.lock().iter().find(|c| c.handle == handle).cloned() else { return -19 };
-    match vfs_server::vfs_get_node_kind(sched::current_pid(), fd as usize) {
+    let me = sched::current_pid();
+    let taken = MOUNT_FDS.lock().iter().rev().find(|e| e.0 == me && e.1 == fd).map(|e| e.2);
+    match taken.or_else(|| vfs_server::vfs_get_node_kind(me, fd as usize)) {
         Some(vfs_server::VnodeKind::DynamicDevice { port, dev_id, open_id }) if port == c.port && dev_id == 0 && c.open.lock().contains(&open_id) => {
             unsafe { *out = KChrFd { open_id, _pad: 0, ctx: c.ctx }; }
             0

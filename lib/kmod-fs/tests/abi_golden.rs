@@ -47,7 +47,15 @@ fn render() -> String {
         make_room, begin_fill, alloc_run, free_run, end_fill, abort_fill, truncate, extend, note_size, update_cached, mark_dirty,
         take_dirty, still_dirty, mkclean, writeback_done, dirty_pages, dirty_in, invalidate_range, invalidate_clean_range,
         dirty_limit, drop_file, wait, copy_raw, flush, critical, oom_stall, fatal, wb_epoch, take_dirty_from,
-        shrink_seq, set_size_if, note_grown_if, users, copy_raw_nofault, dirty_run, oom_hope, end_fill_dirty);
+        shrink_seq, set_size_if, note_grown_if, users, copy_raw_nofault, dirty_run, oom_hope, end_fill_dirty,
+        wt_update, note_ctime, atime_checked, atime_due, set_orphan, is_orphan, orphans, frames_from, buffer_account, housekeep);
+    fields!(o, KBlkReq: off, buf, len);
+    fields!(o, KBlkDiscard: unit, first, max);
+    fields!(o, KShrinkOps: size, levels, order, _pad, count, scan);
+    fields!(o, KShrinkCtl: level, pressure, want);
+    fields!(o, KShrinkStat: freed_pages, objs, kept);
+    fields!(o, KIoLockStat: owner, waiters, oldest, _pad, held_ns, oldest_ns, waits, wait_ns, wait_max_ns, hold_max_ns,
+        win_acquires, win_waits, win_wait_ns, win_wait_max_ns, win_hold_ns, win_hold_max_ns);
     fields!(o, KChrOps: size, flags, open, read, write, poll, close, ioctl);
     fields!(o, KChrFd: open_id, _pad, ctx);
     fields!(o, KLayer: size, port, ops, sb, fs_id, root, ctx, read, notify, release, real, run_as, run_always);

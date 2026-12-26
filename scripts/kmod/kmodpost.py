@@ -21,7 +21,7 @@ NSLOTS = WINDOW_SIZE // SLOT
 RESERVED_FROM = NSLOTS - 2  # 1022-1023: ktest/testblob
 ALLOW_DEPS = {"nvidia-rm", "netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "kmod-gpu", "spin", "bitflags", "leandros-lib",
               "lock_api", "scopeguard", "kmod-fs", "fscore", "xattr",
-              "fscrc", "xfs-server", "xfs-core", "xfs-log", "fat-server", "fat-core", "ext4-server", "ext4-core", "fuse-server", "overlay-server", "hevcparse", "kvm"}
+              "fscrc", "xfs-server", "xfs-core", "xfs-log", "fat-server", "fat-core", "ext4-server", "ext4-core", "f2fs-server", "fuse-server", "overlay-server", "hevcparse", "kvm"}
 FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot", "ipc"]
 # fscore is linked into the kernel and into every file-system module. Its code may exist twice, its writable statics (mount
 # tables, hooks, counters) may not: the module's copy would silently differ from the kernel's.

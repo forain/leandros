@@ -220,7 +220,9 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
 /// watched (ENOMEM), or there can be no poller.
 pub fn watch(fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Box<dyn Watched>, bytes: usize, frame: usize) -> Result<(), (Box<dyn Watched>, isize)> {
     let Some(p) = mine(true) else { return Err((what, EOPNOTSUPP)) };
-    let Some(paid) = Charge::take(core::mem::size_of::<Watch>() + core::mem::size_of_val(&*what) + bytes) else { return Err((what, ENOMEM)) };
+    let n = core::mem::size_of::<Watch>() + core::mem::size_of_val(&*what) + bytes;
+    // A closed ring may still have its part: the close does not wait for it to come back.
+    let Some(paid) = Charge::take(n).or_else(|| if uring::end_closed() { Charge::take(n) } else { None }) else { return Err((what, ENOMEM)) };
     let mut s = loop {
         let mut s = p.st.lock();
         if s.made >> POLLER & 1 != 0 { break s; }
@@ -270,7 +272,7 @@ pub fn ring_gone(ring: u32) {
         i -= 1;
         let Some(p) = POOLS.lock().get(i).cloned() else { continue };
         loop {
-            let w = { let mut s = p.st.lock(); s.watched.iter().position(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
+            let w = { let mut s = p.st.lock(); s.watched.iter().rposition(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
             if w.is_none() { break; }
             p.taken();
         }

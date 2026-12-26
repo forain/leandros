@@ -168,6 +168,7 @@ pub fn all(o: &mut Out, dir: &str) {
     refused_early(o, &img);
     twice(o, &img, &outer, &inner);
     exclusive(o, &img, &outer);
+    private(o, &img, &outer, &inner);
 
     // Tasks killed in the middle of mount(2) keep nothing of the device.
     let mut stuck = 0;
@@ -195,6 +196,86 @@ pub fn all(o: &mut Out, dir: &str) {
     let end = free_again(n);
     o.say(end == ENXIO, "loop mount", "a failed mount keeps nothing", format!("status {end}"));
     let _ = (std::fs::remove_file(img), std::fs::remove_file(junk), std::fs::remove_dir(outer), std::fs::remove_dir(inner));
+}
+
+/// A volume mounted in a mount namespace of its own: only seen there, busy while it is in use, and the device is free when its last
+/// mount goes, also when that goes with the last task of the namespace. Each step in the child ends it with its number.
+fn private(o: &mut Out, img: &str, dir: &str, dir2: &str) {
+    extern "C" { fn unshare(flags: i32) -> i32; }
+    const NEWNS: i32 = 0x20000;
+    const REC_PRIVATE: u64 = 0x44000;
+    let own = || unsafe { unshare(NEWNS) == 0 && mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), REC_PRIVATE, std::ptr::null()) == 0 };
+    let child = |f: &dyn Fn() -> i32| unsafe {
+        let pid = fork();
+        if pid == 0 { _exit(f()); }
+        let mut st = -1;
+        waitpid(pid, &mut st, 0);
+        if st & 0x7f != 0 { 1000 + (st & 0x7f) } else { st >> 8 }
+    };
+    let file = |d: &str| std::fs::File::open(format!("{d}/inner.img"));
+    let run = |how: i32| {
+        let (n, fd) = attach(img);
+        let src = format!("/dev/loop{n}");
+        let r = child(&|| {
+            use std::os::unix::fs::MetadataExt;
+            if !own() { return 1; }
+            if mnt(&src, dir, "vfat") != 0 { return 2; }
+            // The number of the device, in stat and in the list of mounts.
+            let (Ok(m), Ok(dev)) = (std::fs::metadata(dir), std::fs::metadata(&src)) else { return 3 };
+            let shown = format!("{}:{}", (dev.rdev() >> 8) & 0xfff, dev.rdev() & 0xff);
+            let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let line = info.lines().find(|l| l.split(' ').nth(4) == Some(dir)).unwrap_or("");
+            if m.dev() != dev.rdev() || line.split(' ').nth(2) != Some(&shown) || !line.contains(&format!(" - vfat {src} ")) { println!("{line}"); return 4; }
+            let Ok(f) = file(dir) else { return 5 };
+            // Read-only as it was asked for.
+            if std::fs::write(format!("{dir}/new"), "x").map_err(|e| e.raw_os_error()) != Err(Some(30)) { return 6; }
+            if umnt(dir, 0) != EBUSY { return 7; }
+            match how {
+                0 => { drop(f); if umnt(dir, 0) != 0 { return 8; } if file(dir).is_ok() { return 9; } }
+                1 => {
+                    if umnt(dir, MNT_DETACH) != 0 { return 10; }
+                    let mut b = [0u8; 512];
+                    if std::os::unix::fs::FileExt::read_at(&f, &mut b, 0).ok() != Some(512) || b[510..] != [0x55, 0xaa] { return 11; }
+                }
+                // A copy of the namespace keeps the volume when the first one lets go of it.
+                2 => {
+                    drop(f);
+                    let mut p = [0i32; 2];
+                    let mut q = [0i32; 2];
+                    extern "C" { fn pipe(p: *mut i32) -> i32; }
+                    unsafe { pipe(p.as_mut_ptr()); pipe(q.as_mut_ptr()); }
+                    let pid = unsafe { fork() };
+                    let mut c = [0u8; 1];
+                    if pid == 0 {
+                        let ok = own() && file(dir).is_ok();
+                        unsafe { write(p[1], [ok as u8].as_ptr() as _, 1); read(q[0], c.as_mut_ptr() as _, 1); }
+                        unsafe { _exit(if ok && file(dir).is_ok() && umnt(dir, 0) == 0 && file(dir).is_err() { 0 } else { 1 }) }
+                    }
+                    unsafe { read(p[0], c.as_mut_ptr() as _, 1); }
+                    let e = umnt(dir, 0);
+                    let mut st = -1;
+                    unsafe { write(q[1], c.as_ptr() as _, 1); waitpid(pid, &mut st, 0); }
+                    if c[0] != 1 || e != 0 || st != 0 { return 12; }
+                }
+                // The namespace ends with the mount in it.
+                _ => {}
+            }
+            0
+        });
+        let outside = file(dir).is_ok();
+        unsafe { close(fd); }
+        (r, outside, free_again(n))
+    };
+    for (how, name) in ["umount", "lazy umount", "a copy of the namespace", "the end of the namespace"].iter().enumerate() {
+        let r = run(how as i32);
+        o.say(r == (0, false, ENXIO), "loop mount in a namespace", name, format!("step {}, seen outside: {}, status after it {}", r.0, r.1, r.2));
+    }
+    // A mount that is refused keeps nothing either.
+    let (n, fd) = attach(img);
+    let e = child(&|| if own() { mnt(&format!("/dev/loop{n}"), dir2, "f2fs") } else { 1000 });
+    unsafe { close(fd); }
+    let end = free_again(n);
+    o.say(e != 0 && e != 1000 && end == ENXIO, "loop mount in a namespace", "a refused mount", format!("errno {e}, status {end}"));
 }
 
 /// O_EXCL without O_CREAT on a block device: one open file at a time, and not together with a mount.

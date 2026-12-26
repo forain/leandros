@@ -236,6 +236,15 @@ pub extern "C" fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32 {
     0
 }
 
+#[no_mangle]
+pub extern "C" fn kapi_blk_path(dev: u64, out: *mut u8, cap: usize) -> isize {
+    if out.is_null() { return -22; }
+    if drivers::blkdev::describe(dev as usize).is_none() { return -6; }
+    let p = drivers::blkdev::dev_path(dev as usize).as_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), out, p.len().min(cap)); }
+    p.len() as isize
+}
+
 /// Free physical memory in bytes.
 #[no_mangle]
 pub extern "C" fn kapi_free_bytes() -> u64 { (mm::buddy::free_pages() as u64).saturating_mul(4096) }
@@ -272,15 +281,73 @@ pub extern "C" fn kapi_blk_fence_release(id: i64) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32 {
+pub extern "C" fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32 { kapi_blk_write_flags(dev, off, buf, len, 0, id) }
+
+/// The fence `id` of a module.
+fn fence_of(id: i64) -> Option<Arc<drivers::blkdev::FenceOwner>> { FENCES.lock().iter().find(|f| f.0 == id).map(|f| f.1.clone()) }
+
+fn write_errno(e: drivers::blkdev::RawWriteErr) -> i32 {
     use drivers::blkdev::RawWriteErr;
-    if buf.is_null() || len == 0 { return -22; }
-    let Some(o) = FENCES.lock().iter().find(|f| f.0 == id).map(|f| f.1.clone()) else { return -30 };
-    match drivers::blkdev::raw_write_flags(dev as usize, off, unsafe { core::slice::from_raw_parts(buf, len) }, 0, Some(&o)) {
+    match e {
+        RawWriteErr::Fenced | RawWriteErr::ReadOnly => -30,
+        RawWriteErr::Unaligned | RawWriteErr::BadFlags => -22,
+        _ => -5,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_write_flags(dev: u64, off: u64, buf: *const u8, len: usize, flags: u32, id: i64) -> i32 {
+    use drivers::blockdev::{WRITE_FUA, WRITE_PREFLUSH};
+    if buf.is_null() || len == 0 || flags & !(KBW_FUA | KBW_PREFLUSH) != 0 { return -22; }
+    let Some(o) = fence_of(id) else { return -30 };
+    let fl = if flags & KBW_FUA != 0 { WRITE_FUA } else { 0 } | if flags & KBW_PREFLUSH != 0 { WRITE_PREFLUSH } else { 0 };
+    drivers::blkdev::raw_write_flags(dev as usize, off, unsafe { core::slice::from_raw_parts(buf, len) }, fl, Some(&o)).map_or_else(write_errno, |()| 0)
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_write_batch(dev: u64, reqs: *const KBlkReq, n: usize, id: i64, failed: *mut usize) -> i32 {
+    use drivers::blkdev::RawWriteErr;
+    if n == 0 { return 0; }
+    if reqs.is_null() { return -22; }
+    let say = |i: usize, e: i32| { if !failed.is_null() { unsafe { *failed = i; } } e };
+    let reqs = unsafe { core::slice::from_raw_parts(reqs, n) };
+    // Nothing is written then.
+    if reqs.iter().any(|r| r.buf.is_null() || r.len == 0 || r.len % 4096 != 0 || r.off % 4096 != 0) { return say(0, -22); }
+    let Some(o) = fence_of(id) else { return say(0, -30) };
+    let it = reqs.iter().map(|r| (r.off / 4096, unsafe { core::slice::from_raw_parts(r.buf, r.len) }));
+    match drivers::blkdev::raw_write_batch(dev as usize, it, &o) {
         Ok(()) => 0,
-        Err(RawWriteErr::Fenced | RawWriteErr::ReadOnly) => -30,
-        Err(RawWriteErr::Unaligned) => -22,
-        Err(_) => -5,
+        Err((i, e)) => say(i, match e { RawWriteErr::OutOfRange => -22, RawWriteErr::NoDevice => -6, e => write_errno(e) }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_caps(dev: u64) -> u32 {
+    let d = dev as usize;
+    (if drivers::blkdev::queues(d) { KBC_QUEUES } else { 0 }) | (if drivers::blkdev::discard_info(d).is_some() { KBC_DISCARD } else { 0 })
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_discard_info(dev: u64, out: *mut KBlkDiscard) -> i32 {
+    if out.is_null() { return -22; }
+    let Some([unit, first, max]) = drivers::blkdev::discard_info(dev as usize) else { return -95 };
+    unsafe { *out = KBlkDiscard { unit, first, max }; }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_discard(dev: u64, off: u64, len: u64, id: i64, ask: Option<KBlkDiscardAsk>, ctx: usize) -> i32 {
+    use drivers::{blkdev::RawWriteErr, blockdev::BlkErr};
+    let Some(o) = fence_of(id) else { return -30 };
+    let no = core::cell::Cell::new(false);
+    let ok = |at, n| { let y = ask.map_or(true, |f| unsafe { f(ctx, at, n) } != 0); no.set(!y); y };
+    match drivers::blkdev::raw_discard_by(dev as usize, off, len, &ok, Some(&o)) {
+        Ok(()) => 0,
+        Err(RawWriteErr::Fenced) if no.get() => -13,
+        Err(RawWriteErr::Io(BlkErr::Unsupported)) => -95,
+        Err(RawWriteErr::OutOfRange) => -22,
+        Err(RawWriteErr::NoDevice) => -6,
+        Err(e) => write_errno(e),
     }
 }
 

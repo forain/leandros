@@ -2050,6 +2050,65 @@ static int ovlbench(void)
     close(fd); um(); umount("/mnt/ovlt"); return 0;
 }
 
+/* OVLBENCH=open: open(2) + close(2) by 1, 2 and 4 threads, of one file or of a file each, for reading and for writing, through the overlay
+ * (the files are copied up before) and in the directory of its upper layer. An open for writing holds the lock of its file, so those of
+ * one file take turns: what that costs is "same" against "each". Medians of five runs. */
+struct opener { pthread_t t; char p[256]; int flags, n, err; long worst; pthread_barrier_t *go; };
+static long now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000L + t.tv_nsec; }
+static void *opener(void *a)
+{
+    struct opener *o = a;
+    pthread_barrier_wait(o->go);
+    for (int i = 0; i < o->n; i++) {
+        long t = now_ns();
+        int fd = open(o->p, o->flags);
+        if (fd < 0) { o->err = errno; break; }
+        t = now_ns() - t; if (t > o->worst) o->worst = t;
+        close(fd);
+    }
+    pthread_barrier_wait(o->go);
+    return NULL;
+}
+static int cmp_long(const void *a, const void *b) { long x = *(const long *)a, y = *(const long *)b; return (x > y) - (x < y); }
+static int openbench(void)
+{
+    enum { RUNS = 5, OPENS = 20000 };
+    mkdir("/mnt/ovlt", 0755);
+    if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "")) return 1;
+    snprintf(B, sizeof B, "/mnt/ovlt/.ovlb"); UX = 0;
+    build_rw_tree();
+    char p[256];
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "L1/op%d", i); char q[256]; P(q, sizeof q, p);
+        int fd = open(q, O_CREAT | O_WRONLY, 0644); if (fd < 0 || write(fd, "x", 1) != 1) { printf("openbench: %s: %d\n", q, errno); return 1; }
+        close(fd);
+    }
+    if (rw_mount(0)) return 1;
+    for (int i = 0; i < 4; i++) { snprintf(p, sizeof p, "%s/op%d", MPT, i); int fd = open(p, O_WRONLY); if (fd < 0) { printf("openbench: copy-up: %d\n", errno); return 1; } close(fd); }
+    int bad = 0;
+    for (int ovl = 1; ovl >= 0; ovl--) for (int wr = 0; wr < 2; wr++) for (int each = 0; each < 2; each++) for (int th = 1; th <= 4; th *= 2) {
+        if (each && th == 1) continue;
+        long ns[RUNS], worst = 0;
+        for (int k = 0; k < RUNS; k++) {
+            pthread_barrier_t go; pthread_barrier_init(&go, NULL, th + 1);
+            struct opener o[4]; memset(o, 0, sizeof o);
+            for (int i = 0; i < th; i++) {
+                char u[128]; P(u, sizeof u, "U");
+                snprintf(o[i].p, sizeof o[i].p, "%s/op%d", ovl ? MPT : u, each ? i : 0);
+                o[i].flags = wr ? O_WRONLY : O_RDONLY; o[i].n = OPENS; o[i].go = &go;
+                if (pthread_create(&o[i].t, NULL, opener, &o[i])) { printf("openbench: no thread\n"); return 1; }
+            }
+            pthread_barrier_wait(&go); long t = now_ns();
+            pthread_barrier_wait(&go); ns[k] = (now_ns() - t) / ((long)OPENS * th);
+            for (int i = 0; i < th; i++) { pthread_join(o[i].t, NULL); if (o[i].err) { printf("openbench: %s: %d\n", o[i].p, o[i].err); bad = 1; } if (o[i].worst > worst) worst = o[i].worst; }
+            pthread_barrier_destroy(&go);
+        }
+        qsort(ns, RUNS, sizeof *ns, cmp_long);
+        printf("openbench %s %s %s threads=%d ns_per_open=%ld (%ld..%ld) worst_us=%ld\n", ovl ? "overlay" : "upper", wr ? "write" : "read", th == 1 ? "one" : each ? "each" : "same", th, ns[RUNS / 2], ns[0], ns[RUNS - 1], worst / 1000);
+    }
+    um(); umount("/mnt/ovlt"); return bad;
+}
+
 /* maphold FILE: map a file shared RW, close the fd, keep the mapping across a umount/rmmod done by the caller. */
 static int maphold(const char *path)
 {
@@ -2157,7 +2216,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 3 && !strcmp(argv[1], "maphold")) return maphold(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "noop")) return 0;
-    if (getenv("OVLBENCH")) return ovlbench();
+    if (getenv("OVLBENCH")) return !strcmp(getenv("OVLBENCH"), "open") ? openbench() : ovlbench();
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
 

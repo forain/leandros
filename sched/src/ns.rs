@@ -392,6 +392,17 @@ pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
     Err(-28)
 }
 
+/// The mount namespace with a tree that PID 1 entered at boot (`vfs.mnttree=1`); 0: none, PID 1 is in namespace 0. It never ends.
+static FIRST_MNT: AtomicU16 = AtomicU16::new(0);
+#[inline] pub fn first_mntns() -> NsId { FIRST_MNT.load(Acquire) }
+/// `n` is that namespace from now on.
+pub fn set_first_mntns(n: &NsRef) {
+    hold_raw(n.id());
+    FIRST_MNT.store(n.id(), Release);
+}
+/// The namespace that user space is shown for one in `id`: only kernel threads stay in namespace 0 when PID 1 has left it.
+#[inline] pub fn shown_mntns(id: NsId) -> NsId { if id == 0 { first_mntns() } else { id } }
+
 /// Move the calling thread into mount namespace `n`, returning the old
 /// reference (dropped by the caller outside any lock).
 pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
@@ -1041,6 +1052,7 @@ pub fn write_setgroups(opener: &Opener, writer: u32, data: &[u8]) -> isize {
 /// 6 cgroup,7 pid_for_children). Only the user namespace is per-task so far.
 pub fn ns_ino(kind: usize, id: NsId) -> u64 {
     let kind = if kind == 7 { 1 } else { kind };
+    let id = if kind == 4 && id == first_mntns() { 0 } else { id };
     if id != 0 { return 0xF000_0000 + id as u64 * 4 + (kind as u64 & 3); }
     match kind { 0 => 4026531837, 1 | 7 => 4026531836, 2 => 4026531840, 3 => 4026531839,
                  4 => 4026531841, 5 => 4026531838, _ => 4026531835 }
@@ -1055,7 +1067,7 @@ pub fn ns_id_of(pid: u32, kind: usize) -> NsId {
         0 => userns_of(pid), 2 => netns_of(pid), 3 => ipcns_of(pid),
         1 => crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.pidns.id()).unwrap_or(0),
         7 => crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.pidns_child.id()).unwrap_or(0),
-        4 => mntns_of(pid),
+        4 => shown_mntns(mntns_of(pid)),
         5 => utsns_of(pid),
         _ => 0,
     }
@@ -1124,7 +1136,7 @@ pub fn grab_ref(pid: u32, kind: usize) -> Option<NsRef> {
     let t = rq.find_pid(pid)?;
     let id = match kind {
         0 => t.userns.id(), 1 => t.pidns.id(), 2 => t.netns.id(), 3 => t.ipcns.id(),
-        7 => t.pidns_child.id(), 5 => t.utsns.id(), 4 => t.mntns.id(), 6 => t.cgns.id(), _ => 0,
+        7 => t.pidns_child.id(), 5 => t.utsns.id(), 4 => shown_mntns(t.mntns.id()), 6 => t.cgns.id(), _ => 0,
     };
     Some(NsRef::get(id))
 }

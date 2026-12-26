@@ -46,6 +46,9 @@ python3 scripts/speed-control.py x86_64 <base kernel> <new kernel> <checkout of 
 python3 scripts/speed-control.py --check <base kernel> <new kernel> <control kernel>
 ```
 
+The functions of `linkers/hot-order.txt` stay in front of the kernel's assembly, as in the new kernel. Code without an
+address in the new kernel follows the last function, and `.rodata`, `.data` and `.bss` lie behind it, moved by whole 2 MiB.
+
 The kernels are the unstripped files `target/final-<arch>/kernel`. What the new kernel loses to the base but not to the
 control comes from where the code lies. All three must be built on the same kind of host. Only the kernel of the disk image is
 placed, not the direct-boot kernel. The rewritten linker script is thrown away and never merged.

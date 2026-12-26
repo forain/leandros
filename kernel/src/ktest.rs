@@ -1215,6 +1215,53 @@ fn work_seeing_pauses(n: u32, pauses: &mut Vec<Span>) {
     }
 }
 
+/// For the report of a long wait: who has the lock while nobody gets on with it, and what the CPUs do meanwhile. An owner that is
+/// Ready while a CPU is idle is this kernel's fault; one that is Running while the clock goes on is the host's.
+#[derive(Clone, Copy)]
+struct Standstill {
+    at: u64,
+    /// How long the lock had not been taken by then.
+    lasted: u64,
+    owner: u32,
+    waiters: usize,
+    /// `slot::state_code`, CPU + 1 it runs on, CPU + 1 whose queue it is on, ns since it became ready.
+    place: Option<(u8, u32, u32, u64)>,
+    /// Of cpu0-3: the task there (0: none), how many wait in its queue, ns idle since boot.
+    cpus: [(u32, u32, u64); 4],
+    /// `sched::kwake_stats`: wake-ups put off to the next tick, and those of them that woke a task.
+    put_off: (u64, u64),
+}
+
+impl Standstill {
+    fn of(m: &sched::iolock::IoMutex<u64>, lasted: u64) -> Self {
+        use sched::{cpuq, slot::SCHED};
+        let r = Ordering::Relaxed;
+        let (at, owner, k) = (now(), m.owner_pid(), sched::kwake_stats());
+        Standstill {
+            at, lasted, owner, waiters: m.waiters().0,
+            place: (0..mm::tasktab::cap()).map(|i| &SCHED[i]).find(|s| owner != 0 && s.m_pid.load(r) == owner && s.state.load(r) != 0).map(|s| {
+                let since = s.ready_since.load(r);
+                (s.state.load(r), s.on_cpu.load(r), s.on_rq.load(r), if since == 0 { 0 } else { at.saturating_sub(since) })
+            }),
+            cpus: core::array::from_fn(|c| {
+                let on = cpuq::CURR[c].load(r) as usize;
+                (if on == 0 { 0 } else { SCHED[on - 1].m_pid.load(r) }, cpuq::NR_QUEUED[c].load(r), sched::cpu_idle_ns(c))
+            }),
+            put_off: (k.2, k.3),
+        }
+    }
+
+    fn text(&self) -> String {
+        let place = match self.place {
+            Some((state, on, queue, since)) => format!("{}, on cpu {}, in the queue of cpu {}, ready for {} us",
+                ["?", "Ready", "Running", "Blocked", "Stopped", "Zombie"].get(state as usize).unwrap_or(&"?"), on as i32 - 1, queue as i32 - 1, since / 1000),
+            None => String::from("no task"),
+        };
+        format!("[not taken for {} us: owner {} ({}), {} waiters; cpu0-3 (task, queued, idle us) {:?}; wake-ups put off {}, paid {}]",
+            self.lasted / 1000, self.owner, place, self.waiters, self.cpus.map(|c| (c.0, c.1, c.2 / 1000)), self.put_off.0, self.put_off.1)
+    }
+}
+
 struct SyncState {
     m: KMutex<u64>,
     inside: AtomicU32,
@@ -1356,14 +1403,26 @@ fn t_sync() -> T {
         }
         static LOOKS: KMutex<Vec<Look>> = KMutex::new(Vec::new());
         LOOKS.lock().clear();
+        static STILL: KMutex<Vec<Standstill>> = KMutex::new(Vec::new());
+        STILL.lock().clear();
         static TICKS: AtomicU32 = AtomicU32::new(0);
         TICKS.store(0, Ordering::Release);
         let watch = kthread::spawn("ktest-pause", move || {
             let (mut pauses, mut looks) = (Vec::with_capacity(2048), Vec::with_capacity(4096));
             let mut ticked = (usize::MAX, 0);
+            // When the lock was last seen to be taken, and how long a standstill must be for the next note of it.
+            let (mut still, mut moved, mut due) = (Vec::with_capacity(64), (0, now()), 20_000_000);
             let look = || Look { at: now(), took: CNT.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum(), withheld: core::array::from_fn(sched::cpu_steal_ns) };
             while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 {
-                if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() { looks.push(look()); }
+                if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() {
+                    let l = look();
+                    looks.push(l);
+                    if l.took != moved.0 { (moved, due) = ((l.took, l.at), 20_000_000); }
+                    if l.at - moved.1 >= due && still.len() < still.capacity() {
+                        still.push(Standstill::of(&IOM2, l.at - moved.1));
+                        due = (l.at - moved.1) * 2;
+                    }
+                }
                 work_seeing_pauses(40_000, &mut pauses);
                 // A kernel thread starts with interrupts masked: without this its CPU takes no tick, and no sleeper that
                 // waits for that CPU wakes up, until the thread ends.
@@ -1375,6 +1434,7 @@ fn t_sync() -> T {
             looks.push(look());
             SPANS.lock().1.append(&mut pauses);
             LOOKS.lock().append(&mut looks);
+            STILL.lock().append(&mut still);
         });
         let t1 = now();
         while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
@@ -1401,11 +1461,16 @@ fn t_sync() -> T {
             Some((Some((took, cpus)), looks, gap)) => format!("the others took it {} times during the longest wait, and the host kept cpu0-3 from running for {:?} us; the observer looked {} times in it, {} us apart at most", took, cpus.map(|n| n / 1000), looks, gap / 1000),
             _ => String::from("no wait of 10 ms was seen to its end"),
         };
+        let still = match waits.iter().max_by_key(|w| w.1 - w.0) {
+            Some(w) => STILL.lock().iter().filter(|s| s.at > w.0 && s.at < w.1).fold(String::new(), |t, s| t + " " + &s.text()),
+            None => String::new(),
+        };
         t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
-            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during));
+            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}{}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during, still));
 
         // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
         let mut own = 0;
+        let mut seen = None;
         for _ in 0..3 {
             let held = Arc::new(AtomicBool::new(false));
             let h = held.clone();
@@ -1416,18 +1481,30 @@ fn t_sync() -> T {
             let d = done.clone();
             let watch = kthread::spawn("ktest-pause", move || {
                 let mut pauses = Vec::with_capacity(2048);
-                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); kthread::cond_resched(); }
+                let mut still = None;
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 {
+                    if still.is_none() && IOM2.waiters().0 != 0 { still = Some(Standstill::of(&IOM2, 0)); }
+                    work_seeing_pauses(40_000, &mut pauses);
+                    kthread::cond_resched();
+                }
                 SPANS.lock().1.append(&mut pauses);
+                STILL.lock().extend(still);
             });
+            STILL.lock().clear();
+            let sleeper = IOM2.owner_pid();
             let a = now();
             drop(IOM2.lock());
             let wait = (a, now());
             done.store(true, Ordering::Release);
             for th in [holder, watch].into_iter().flatten() { th.join(); }
             own = pauses::longest(&[wait], core::mem::take(&mut *SPANS.lock()).1);
+            seen = STILL.lock().pop().map(|s| (s, sleeper));
             if own >= 100_000_000 { break; }
         }
         t.check(own >= 100_000_000, &format!("iolock: a wait of {} us for a sleeping holder is over the limit", own / 1000));
+        let blocked = sched::slot::state_code(sched::task::TaskState::Blocked);
+        t.check(seen.is_some_and(|(s, pid)| pid != 0 && s.owner == pid && s.place.is_some_and(|p| p.0 == blocked && p.1 == 0 && p.2 == 0)),
+            &format!("iolock: the report of a wait names the sleeping holder {}", seen.map_or(String::new(), |(s, _)| s.text())));
     }
 
     // RwLock: 3 concurrent readers, then a writer that must see none.
@@ -1875,17 +1952,26 @@ fn t_kvalow() -> T {
     let t_sq = now();
     let mut grabbed = 0usize;
     let mut head = 0usize; // intrusive list through the grabbed blocks: no heap use while squeezed
-    for order in [9usize, 0] {
-        while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
-            let Some(p) = mm::buddy::alloc(order) else { break };
-            grabbed += 1;
-            if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
-            let hv = mm::phys_to_virt(p) as *mut usize;
-            unsafe { hv.write(head); hv.add(1).write(order); }
-            head = p;
+    // The boot goes on beside the test and the number of free pages moves (memory given back by others, per-CPU
+    // lists refilled between the parts of the sum): one more look after the last block can read high. Take what came
+    // back and look again; the look that counts is the last one before the ioremap.
+    let (mut free, mut rounds) = (0, 0);
+    while rounds < 16 {
+        rounds += 1;
+        for order in [9usize, 0] {
+            while mm::buddy::free_pages() > res + if order == 0 { 0 } else { 2048 } {
+                let Some(p) = mm::buddy::alloc(order) else { break };
+                grabbed += 1;
+                if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+                let hv = mm::phys_to_virt(p) as *mut usize;
+                unsafe { hv.write(head); hv.add(1).write(order); }
+                head = p;
+            }
         }
+        free = mm::buddy::free_pages();
+        if free <= res + 1 { break; }
     }
-    let low = mm::buddy::free_pages() <= res + 1;
+    let low = free <= res + 1;
     let ms_sq = (now() - t_sq) / 1_000_000;
     let t_io = now();
     // 160 MiB: larger than any reusable range, so it needs fresh page tables (alloc_user under pressure).
@@ -1900,7 +1986,7 @@ fn t_kvalow() -> T {
     }
     kva::set_hold_parked(false);
     let ms_rel = (now() - t_rel) / 1_000_000;
-    t.check(low, &format!("free memory squeezed to the reserve (squeeze {} ms, ioremap {} ms, release {} ms)", ms_sq, ms_io, ms_rel));
+    t.check(low, &format!("free memory squeezed to the reserve (free {} pages, reserve {}, round {}, squeeze {} ms, ioremap {} ms, release {} ms)", free, res, rounds, ms_sq, ms_io, ms_rel));
     t.check(true, &format!("ioremap under memory pressure returned ({})", if big.is_some() { "mapped" } else { "refused" }));
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
@@ -2513,6 +2599,26 @@ fn t_kmodkapi() -> T {
         // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
         use crate::kmod::exports as x;
         t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let l = x::kapi_iolock_new(b"kt_io".as_ptr(), 5, 1);
+        let tok = x::kapi_iolock_lock(l, 0);
+        let mut st = kmod_fs::abi::KIoLockStat::default();
+        x::kapi_iolock_stat(l, 1, &mut st);
+        t.check(l != 0 && tok == 0 && st.owner == sched::current_pid() && st.waiters == 0 && st.win_acquires == 1, &format!("I/O lock held: token {} {:?}", tok, st));
+        t.check(x::kapi_iolock_lock(l, kmod_fs::abi::KIOL_NOWAIT) == -11 && x::kapi_iolock_lock(l, 9) == -22, "a held I/O lock is EAGAIN without a wait");
+        x::kapi_iolock_unlock(l, tok);
+        x::kapi_iolock_stat(l, 1, &mut st);
+        t.check(st.owner == 0 && st.win_acquires == 0, "I/O lock free, window started again");
+        let tok = x::kapi_iolock_lock(l, kmod_fs::abi::KIOL_NOWAIT);
+        x::kapi_iolock_unlock(l, tok);
+        t.check(tok == 0, "a free I/O lock is taken without a wait");
+        x::kapi_iolock_free(l);
+        let mut pa = [0u64; 2];
+        t.check(x::kapi_user_pages_pin(0x1001, 0, pa.as_mut_ptr(), 2) == -14 && x::kapi_user_pages_pin(0x1000, 0, pa.as_mut_ptr(), 0) == -22, "bad user pages are not pinned");
+        let ks = unsafe { &*x::kapi_kstore_ops() };
+        let (key, mut from) = (u64::MAX - 1, 0u64);
+        let mut fr = [0usize; 2];
+        t.check((ks.atime_due)(key, 5, 1) == 1 && (ks.is_orphan)(key) == 0 && (ks.frames_from)(key, &mut from, fr.as_mut_ptr(), 2) == 0
+            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0, "the page cache knows nothing of an unknown file");
         let pool = x::kapi_nofail_new(2);
         t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
         let tok = x::kapi_nofail_enter(pool, 1, 0);
@@ -3021,6 +3127,41 @@ fn t_kmodload() -> T {
     let mut live = false;
     kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_ok" && m.id == id && m.state == kmod::State::Live { live = true; } });
     t.check(live, "registry: kt_ok Live");
+    {
+        // A shrinker of a module: called through its gate, gone after its unregister.
+        use core::sync::atomic::Ordering::SeqCst;
+        use kmod_fs::abi::{KShrinkCtl, KShrinkOps, KShrinkStat, KSHRINK_SLAB};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(_: usize) -> usize { 0 }
+        extern "C" fn scan(ctx: usize, c: *const KShrinkCtl, out: *mut KShrinkStat) {
+            let c = unsafe { &*c };
+            if ctx == 77 && c.level == KSHRINK_SLAB && c.pressure == 0 { SEEN.fetch_add(1, SeqCst); }
+            unsafe { (*out).objs = 5; }
+        }
+        let mut o = KShrinkOps { size: core::mem::size_of::<KShrinkOps>() as u32, levels: KSHRINK_SLAB, order: 2, _pad: 0, count: Some(count), scan: Some(scan) };
+        let n0 = SEEN.load(SeqCst);
+        let run = || mm::shrink::shrink_all(mm::shrink::DROP_SLAB, mm::shrink::Reason::DropCaches, 0).objs;
+        let h = exports::kapi_shrinker_register(id, b"kt_ok".as_ptr(), 5, &o, 77);
+        let objs = run();
+        t.check(h > 0 && SEEN.load(SeqCst) == n0 + 1 && objs >= 5, "shrinker of a module runs");
+        t.check(exports::kapi_shrinker_unregister(h) == 0 && exports::kapi_shrinker_unregister(h) == -2, "shrinker unregisters once");
+        run();
+        t.check(SEEN.load(SeqCst) == n0 + 1, "and is not called again");
+        t.check(exports::kapi_shrinker_register(kmod_abi::KmodId(0), b"x".as_ptr(), 1, &o, 0) == -19, "shrinker without a module is ENODEV");
+        let mut hs = [0i64; 32];
+        let mut n = 0;
+        let full = loop {
+            let h = exports::kapi_shrinker_register(id, b"kt_ok".as_ptr(), 5, &o, 78);
+            if h <= 0 || n == hs.len() { break h; }
+            hs[n] = h;
+            n += 1;
+        };
+        t.check(full == -28 && n > 0, "shrinker for a full table is ENOSPC");
+        t.check(hs[..n].iter().all(|&h| exports::kapi_shrinker_unregister(h) == 0), "and those before it are registered");
+        o.levels = 4;
+        t.check(exports::kapi_shrinker_register(id, b"x".as_ptr(), 1, &o, 0) == -22, "shrinker with an unknown level is EINVAL");
+        t.check(registry::reg_count(id) == 0, "nothing stays registered");
+    }
     let hdr_init = kmod_abi::KmodHeader::from_bytes(unsafe { core::slice::from_raw_parts(slot_a as *const u8, 128) });
     let init_va = hdr_init.map_or(0, |h| h.init as usize);
     let f: extern "C" fn(*const kmod_abi::KmodCtx) -> i32 = unsafe { core::mem::transmute(init_va) };
@@ -4708,6 +4849,45 @@ fn t_blkbatch() -> T {
     t.check(blkdev::write_blocks_flags(idx, 6001, &fu, drivers::blockdev::WRITE_PREFLUSH | drivers::blockdev::WRITE_FUA), "PREFLUSH|FUA lone write");
     { let mut b = blkdev::Batch::new(idx).unwrap(); b.write(6002, &e2); t.check(b.finish().is_ok(), "post-FUA batch"); }
     verify(&mut t, 6000, 3, 4, "flush/FUA pattern");
+    // 4b. the same as a file-system module has it: as the owner of the fence, which refuses everybody else.
+    {
+        use crate::kmod::exports as x;
+        use kmod_fs::abi::{KBlkDiscard, KBlkReq, KBC_DISCARD, KBC_QUEUES, KBW_FUA, KBW_PREFLUSH};
+        let dev = idx as u64;
+        let at = |b: u64| b * B as u64;
+        let id = x::kapi_blk_fence_own(dev);
+        t.check(id > 0, "kapi: fence");
+        let bufs: Vec<Vec<u8>> = (0..64u64).map(|i| fill(7000 + i, 6)).collect();
+        let mut reqs: Vec<KBlkReq> = bufs.iter().enumerate().map(|(i, b)| KBlkReq { off: at(7000 + i as u64), buf: b.as_ptr(), len: B }).collect();
+        let mut bad = usize::MAX;
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), reqs.len(), id, &mut bad) == 0 && bad == usize::MAX, "kapi: batch");
+        verify(&mut t, 7000, 64, 6, "kapi batch");
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), 1, id + 1, &mut bad) == -30 && bad == 0, "kapi: batch without the fence is EROFS");
+        t.check(!blkdev::write_blocks(idx, 7000, &a), "kapi: nobody else writes");
+        reqs[5].off = at(u64::MAX / 8192 / 512);
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), reqs.len(), id, &mut bad) == -22 && bad == 5, "kapi: a write off the device is named");
+        let one = fill(7100, 6);
+        t.check(x::kapi_blk_write_flags(dev, at(7100), one.as_ptr(), B, KBW_FUA | KBW_PREFLUSH, id) == 0, "kapi: PREFLUSH|FUA");
+        t.check(x::kapi_blk_write_flags(dev, at(7100), one.as_ptr(), B, 4, id) == -22, "kapi: unknown flag is EINVAL");
+        verify(&mut t, 7100, 1, 6, "kapi FUA");
+        let caps = x::kapi_blk_caps(dev);
+        t.check(caps & KBC_QUEUES != 0, "kapi: the device queues");
+        let mut d = KBlkDiscard::default();
+        let info = x::kapi_blk_discard_info(dev, &mut d);
+        t.check((info == 0) == (caps & KBC_DISCARD != 0), "kapi: discard is told the same way twice");
+        if info == 0 {
+            unsafe extern "C" fn no(_: usize, _: u64, _: u64) -> i32 { 0 }
+            t.check(d.unit != 0 && d.max >= d.unit, "kapi: discard units");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id, Some(no), 0) == -13, "kapi: discard refused by the module");
+            verify(&mut t, 7000, 64, 6, "kapi refused discard");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id + 1, None, 0) == -30, "kapi: discard without the fence is EROFS");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id, None, 0) == 0, "kapi: discard");
+            verify(&mut t, 7000, 16, 6, "kapi before the discard");
+            verify(&mut t, 7032, 32, 6, "kapi behind the discard");
+        } else { say!("blkbatch: no discard on this device"); }
+        t.check(x::kapi_blk_fence_release(id) == 0, "kapi: fence gone");
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), 1, id, core::ptr::null_mut()) == -30, "kapi: nor does the old owner write");
+    }
     // 5. speed: 16 MiB of 4 KiB writes, serial vs batch (info + not slower than 0.8x).
     let n = 4096u64;
     let big: Vec<Vec<u8>> = (0..n).map(|i| fill(20000 + i, 5)).collect();

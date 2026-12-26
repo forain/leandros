@@ -38,8 +38,10 @@ Options:
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
                              fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
+                            sharedmnt host:sharedmnttest.py (fs.sharedmnt=1: one vfat/exfat volume at several mount points; EBUSY without it)
                              udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
+                             f2fsmod  host:f2fsmodtest.py (private F2FS_FS=m build: the root and a second volume on f2fs.ko, unload x3 in the initrd, refused while mounted, f2fstest, power cut + fsck)
                              ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
                              ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
@@ -323,7 +325,7 @@ _CA_TESTS = (
     ("icons", r"""dirs=; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for k in Directories ScaledDirectories; do l=$(grep -m 1 "^$k=" $x | tr -d '\r'); for sd in $(echo "${l#*=}" | tr , ' '); do [ -d $th/$sd ] && dirs="$dirs $th/$sd"; done; done; done; n=0; c=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(grep -m 1 '^Icon=' $d); i=${i#Icon=}; [ -n "$i" ] || continue; c=$((c+1)); case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for sd in $dirs /usr/share/pixmaps; do for e in svg png xpm; do [ -e $sd/$i.$e ] && { f=1; break 2; }; done; done; [ $f = 1 ] || { echo MISS $i; n=1; }; done; echo "$c icons checked"; test $n = 0 && test $c -ge 10"""),
     ("machine_id", r"""m=$(cat /etc/machine-id); echo "$m" | grep -Eq '^[0-9a-f]{32}$' && [ "$m" = "$(cat /var/lib/dbus/machine-id)" ]"""),
     ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
-    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|linux-pam-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|linux-pam-leandros|gvfs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
     ("audit", r"""o=$(apk audit 2>&1); r=$?; echo "$o" | tail -n 3; test $r = 0 && ! echo "$o" | grep -E '^[A-Za-z+-]+ (usr/share/zoneinfo/|(usr/)?bin/new[ug]idmap|usr/sbin/unix_chkpwd)'"""),
     ("pam_reinstall", r"""if apk info -e linux-pam-leandros >/dev/null; then apk fix --reinstall linux-pam-leandros && [ -u /usr/sbin/unix_chkpwd ] && [ -O /usr/sbin/unix_chkpwd ]; else echo "linux-pam-leandros is not in this image"; fi"""),
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
@@ -666,6 +668,7 @@ ALONENEW = [
                 "host:xfsrwdata.py",
                 "host:fatrotest.py",
                 "host:fatrwtest.py",
+                "host:sharedmnttest.py",
                 "host:fatmodtest.py",
                 "host:ext4rotest.py",
                 "host:ext4rwtest.py",
@@ -1246,6 +1249,8 @@ SUITES = {
     "mnt": ["/bin/mnttest", "/bin/mnttest reapkill", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Faults with a card are SKIP (known fault).
     "mountopt": ["/bin/mountopt"],
+    # The same and the mount namespaces with a mount tree for init (off by default): covered mounts, propagation.
+    "mnttree": ["host:suitetest.py mountopt --cmdline vfs.mnttree=1", "host:suitetest.py mnt --cmdline vfs.mnttree=1"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
@@ -1341,6 +1346,7 @@ SUITES = {
     "fatro": ["host:fatrotest.py"],
     # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
     "fatrw": ["host:fatrwtest.py"],
+    "sharedmnt": ["host:sharedmnttest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
     # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
@@ -1349,6 +1355,8 @@ SUITES = {
     "ext4rw": ["host:ext4rwtest.py"],
     # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
     "ext4mod": ["host:ext4modtest.py"],
+    # f2fs as the loadable module f2fs.ko, the root included (private F2FS_FS=m variant): unload x3 in the initrd, refused while mounted, f2fstest, power cut, poweroff.
+    "f2fsmod": ["host:f2fsmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
     # file data (xfs.rw_data=1): fsx, copies, a full volume, many attributes; a killed VM, then recovery on the disk (xfs.rw_recover=1).
@@ -1783,11 +1791,13 @@ HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
+HOST_TIMEOUTS["sharedmnttest.py"] = 1500
 HOST_TIMEOUTS["udiskstest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 7200
 HOST_TIMEOUTS["ext4rotest.py"] = 3600
 HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
+HOST_TIMEOUTS["f2fsmodtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
@@ -3050,6 +3060,7 @@ BY_HAND = {
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",

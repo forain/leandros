@@ -140,11 +140,12 @@ impl Rw {
     /// spin guard: `fscore::serve::with_*` clone the Arc). Known: a tmpfs write whose source is a mapping of a file of this mount
     /// faults under the tmpfs inode's `io` guard.
     pub(crate) fn locked<R>(&self, strict: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
-        self.locked_mode(strict, strict, f)
+        self.locked_mode(strict, strict, ENTER_WAIT_NS, f)
     }
 
-    /// `locked`, with `refuse` set separately: a caller that may not sleep gets EAGAIN instead of an unguarded hold.
-    fn locked_mode<R>(&self, strict: bool, refuse: bool, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
+    /// `locked`, with `refuse` set separately: a caller that may not sleep gets EAGAIN instead of an unguarded hold. `wait`: how
+    /// long to wait for a good pool.
+    fn locked_mode<R>(&self, strict: bool, refuse: bool, wait: u64, f: impl FnOnce(&mut Option<XLog<KDev>>) -> R) -> core::result::Result<R, i32> {
         if kenv::in_noscope() || !kenv::can_noscope() {
             if !kenv::in_noscope() {
                 static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -175,7 +176,7 @@ impl Rw {
                 None => {
                     drop(g);
                     self.refills.fetch_add(1, Ordering::Relaxed);
-                    if !refilled || waited >= ENTER_WAIT_NS { return Err(ENOMEM); }
+                    if !refilled || waited >= wait { return Err(ENOMEM); }
                     waited += kenv::nopool_coalesce(&self.pool, pause);
                     pause = (pause * 2).min(ENTER_PAUSE_MAX_MS);
                 }
@@ -203,7 +204,11 @@ impl Rw {
     }
     /// `with`; not `strict` for write-back.
     pub(crate) fn with_data<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
-        self.with_mode(strict, |xl| { let r = f(xl); self.names.note_change(); r })
+        self.with_mode(strict, ENTER_WAIT_NS, |xl| { let r = f(xl); self.names.note_change(); r })
+    }
+    /// `with` for a caller that holds what write-back needs: ENOMEM at once, since the wait could be for that write-back.
+    pub(crate) fn with_now<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.with_mode(true, 0, |xl| { let r = f(xl); self.names.note_change(); r })
     }
 
     /// File data to the device, without a transaction or the mutex. The metadata cache may keep an old copy of these blocks: what
@@ -213,9 +218,9 @@ impl Rw {
         Ok(())
     }
 
-    fn with_mode<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+    fn with_mode<R>(&self, strict: bool, wait: u64, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
         if self.state.is_shutdown() { return Err(EIO); }
-        self.locked(strict, |g| {
+        self.locked_mode(strict, strict, wait, |g| {
             let Some(xl) = g.as_mut() else { return Err(EIO) };
             if xl.is_shutdown() { return Err(EIO); }
             let r = f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e));
@@ -234,7 +239,7 @@ impl Rw {
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
         // (all that must become durable was committed, or written, before this)
         let before = self.forced.0.load(Ordering::SeqCst);
-        self.with_mode(false, |xl| {
+        self.with_mode(false, ENTER_WAIT_NS, |xl| {
             if self.forced.1.load(Ordering::SeqCst) > before { return Ok(()); }
             let mine = self.forced.0.fetch_add(1, Ordering::SeqCst) + 1;
             xl.log_force()?;
@@ -255,7 +260,7 @@ impl Rw {
 pub(crate) fn end(rw: &Rw) {
     let _whole = kenv::Finish::new();
     // Taken out under the scope, and the end runs inside it too: it writes the log and allocates like any transaction.
-    let _ = rw.locked_mode(false, true, |g| end_locked(rw, g.take()));
+    let _ = rw.locked_mode(false, true, ENTER_WAIT_NS, |g| end_locked(rw, g.take()));
 }
 
 fn end_locked(rw: &Rw, taken: Option<XLog<KDev>>) {

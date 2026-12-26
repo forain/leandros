@@ -242,7 +242,12 @@ fn random_operations_match_the_model() {
     let seeds = std::env::var("XFS_DATA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     for seed in 1..=seeds {
         let mut xl = random_run(&f, &sb, seed, 120, DBrk::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let any = (0..xl.sb.agcount).any(|ag| !AgView::read(&CacheDev(&xl), &xl.sb, ag).unwrap().refc.is_empty());
         xl.unmount().unwrap();
+        // the gate takes shared blocks only when it is asked to
+        let allow = xfs_log::rwgate::Allow { parent: false, reflink: true };
+        xfs_log::rwgate::rw_gate_with(&xl.dev, allow).unwrap_or_else(|e| panic!("seed {seed}: {}", e.message()));
+        assert_eq!(xfs_log::rwgate::rw_gate(&xl.dev).err().map(|e| e.rule), any.then_some("reflink-shared"), "seed {seed}");
         repair_clean(&xl, &p, &format!("reflink-{seed}"));
     }
 }
@@ -286,8 +291,8 @@ fn a_crash_never_changes_the_source() {
     let mut m = d.clone();
     m[2 * bs..5 * bs].copy_from_slice(&w);
     let log = (sb.fsb_daddr(sb.logstart), sb.fsb_daddr(sb.logstart) + sb.logblocks as u64 * (sb.blocksize as u64 / 512));
-    // (the gate refuses volumes with shared blocks; what recovery makes of them is the question here)
-    xfs_log::rwgate::set_gate_break(xfs_log::rwgate::GATE_BREAK_SHARED);
+    // (volumes with shared blocks pass the gate only so)
+    let allow = xfs_log::rwgate::Allow { parent: false, reflink: true };
     let mut cases = 0;
     for k in start..=xl.dev.journal.len() {
         for mode in 0..3u32 {
@@ -297,7 +302,7 @@ fn a_crash_never_changes_the_source() {
             // (at `done` nothing is in flight: the next change may be there otherwise)
             let j = if k == done { &xl.dev.journal[..k] } else { &xl.dev.journal[..] };
             dev.ov = crash_ov(j, k, mode, &mut rng, log, 8);
-            let mut x = match xfs_log::recover::plan(&dev, &Limits::default()).unwrap_or_else(|e| panic!("{what}: {}", e.message())) {
+            let mut x = match xfs_log::recover::plan_with(&dev, &Limits::default(), allow).unwrap_or_else(|e| panic!("{what}: {}", e.message())) {
                 Some(p) => p.run(dev).unwrap_or_else(|e| panic!("{what}: recovery: {e:?}")).0,
                 None => XLog::open(dev, sb.clone()).unwrap(),
             };

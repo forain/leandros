@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import kconfiglib  # noqa: E402
 
 # Kconfig symbol (lowercase, dashed) -> modules/<dir> when the two differ.
-KMOD_NAME_MAP = {"kmod-hello": "hello", "usb-video-class": "uvc", "xfs-fs": "xfs", "fat-fs": "fat", "ext4-fs": "ext4", "fuse-fs": "fuse", "overlay-fs": "overlay", "usb-devio": "usbfs", "sensors-coretemp": "coretemp", "sensors-k10temp": "k10temp"}
+KMOD_NAME_MAP = {"kmod-hello": "hello", "usb-video-class": "uvc", "xfs-fs": "xfs", "f2fs-fs": "f2fs", "fat-fs": "fat", "ext4-fs": "ext4", "fuse-fs": "fuse", "overlay-fs": "overlay", "usb-devio": "usbfs", "sensors-coretemp": "coretemp", "sensors-k10temp": "k10temp"}
 
 BOARD_FEATURES = {"BOARD_RPI5": "rpi5", "BOARD_RASPI4B": "raspi4b", "NVIDIA": "nvidia"}
 

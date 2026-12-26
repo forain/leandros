@@ -26,6 +26,25 @@ impl ModKStore {
         (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
     }
     /// The kernel's table (module side only: needs the `kapi_kstore_ops` symbol).
+    /// The kernel has the calls below (`wt_update` .. `housekeep`).
+    pub fn has_own_path(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, housekeep) + 8 }
+    /// Put a write that is being applied into the cached pages it overlaps; `copy(at, dst, n)` as `mm::pagecache::wt_update`.
+    pub fn wt_update<F: FnMut(usize, *mut u8, usize)>(&self, key: u64, pos: u64, len: usize, mut copy: F) {
+        extern "C" fn tramp<F: FnMut(usize, *mut u8, usize)>(ctx: usize, at: usize, dst: *mut u8, n: usize) {
+            // SAFETY: `ctx` is the closure below, which outlives the call; the kernel calls it from one thread.
+            unsafe { (*(ctx as *mut F))(at, dst, n) }
+        }
+        (self.ops.wt_update)(key, pos, len, tramp::<F>, &mut copy as *mut F as usize)
+    }
+    pub fn note_ctime(&self, key: u64) { (self.ops.note_ctime)(key) }
+    pub fn atime_checked(&self, key: u64, now: u64) { (self.ops.atime_checked)(key, now) }
+    pub fn atime_due(&self, key: u64, now: u64, period: u64) -> bool { (self.ops.atime_due)(key, now, period) != 0 }
+    pub fn set_orphan(&self, key: u64) { (self.ops.set_orphan)(key) }
+    pub fn is_orphan(&self, key: u64) -> bool { (self.ops.is_orphan)(key) != 0 }
+    pub fn orphans(&self, lo: u64, hi: u64, out: &mut [u64]) -> usize { (self.ops.orphans)(lo, hi, out.as_mut_ptr(), out.len()) }
+    pub fn frames_from(&self, key: u64, from: &mut u64, out: &mut [usize]) -> usize { (self.ops.frames_from)(key, from, out.as_mut_ptr(), out.len()) }
+    pub fn buffer_account(&self, delta: isize) { (self.ops.buffer_account)(delta) }
+    pub fn housekeep(&self) { (self.ops.housekeep)() }
     pub fn from_kernel() -> Self { ModKStore { ops: unsafe { &*crate::abi::sys_fsk::kapi_kstore_ops() } } }
 }
 

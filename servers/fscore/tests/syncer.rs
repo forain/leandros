@@ -233,6 +233,15 @@ fn remount_ro_preparation_keeps_the_mount_writable_on_error() {
     assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"]);
 }
 
+#[test]
+fn a_server_that_cannot_write_again_stays_read_only() {
+    let (_ram, sv, st) = serve_env();
+    assert_eq!(sv.back_to_rw_with(&st), Ok(()), "it is read-write");
+    sv.prepare_ro_with(&st).unwrap();
+    assert_eq!(sv.back_to_rw_with(&st), Err(EROFS));
+    assert!(sv.is_ro());
+}
+
 /// A store whose writer always has a fatal signal pending and whose `wait` can end a sync running elsewhere.
 #[test]
 fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {

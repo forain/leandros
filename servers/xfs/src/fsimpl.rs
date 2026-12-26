@@ -29,6 +29,8 @@ impl XfsFs {
     /// A file whose data can be written; EROFS on a mount that does not (`xfs.rw_data=0`).
     fn file(&self, ino: Ino) -> R<data::File<'_>> { data::File::new(&self.m, ino.0) }
     fn data(&self) -> bool { self.m.rw.as_ref().is_some_and(|rw| rw.data.is_some()) }
+    /// Files may share blocks (`xfs.rw_reflink=1`).
+    fn share(&self) -> bool { self.m.rw.as_ref().and_then(|rw| rw.data.as_ref()).is_some_and(|d| d.share) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
         // a read-write mount frees inodes and gives their numbers out again: only the snapshot cache follows that
         if self.m.rw.is_some() { return self.m.iget(ino.0).map_err(|e| Errno(-e)); }
@@ -178,6 +180,7 @@ impl fscore::SuperOps for XfsFs {
     }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
     fn direct_open(&self) -> bool { true }
+    fn remap(&self) -> Option<&dyn fscore::RemapOps> { if self.share() { Some(self) } else { None } }
     fn shutdown(&self) {
         if let Some(rw) = &self.m.rw {
             let _whole = kenv::Finish::new();
@@ -373,7 +376,32 @@ impl fscore::InodeOps for XfsFs {
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 
+impl fscore::RemapOps for XfsFs {
+    /// FICLONE and FICLONERANGE. The caller has checked both files and written nothing.
+    fn remap_range(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64, f: fscore::RemapFlags) -> R<u64> {
+        if f.0 != fscore::RemapFlags::CLONE { return Err(fscore::errno::EOPNOTSUPP); }
+        let (n, r) = self.file(d)?.clone_from(s.0, so, doff, len);
+        r.map(|_| n)
+    }
+    fn remap_check(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64) -> R<()> { self.file(d)?.clone_check(s.0, so, doff, len).map(|_| ()) }
+}
+
 impl fscore::FileOps for XfsFs {
+    /// The whole blocks of the range are shared; the caller copies the rest itself. EOPNOTSUPP: nothing was done, it copies all.
+    fn copy_file_range(&self, s: Ino, _: Fh, so: u64, d: Ino, _: Fh, doff: u64, len: u64, _: &Cx) -> R<u64> {
+        const NO: Errno = fscore::errno::EOPNOTSUPP;
+        if !self.share() { return Err(NO); }
+        let (ssize, dsize) = (fscore::InodeOps::getattr(self, s)?.size, fscore::InodeOps::getattr(self, d)?.size);
+        let mut n = len.min(ssize.saturating_sub(so));
+        // a part of a block only where both files end
+        if so + n < ssize || doff.saturating_add(n) < dsize { n -= n % BLOCK as u64; }
+        if n == 0 { return Err(NO); }
+        match self.file(d)?.clone_from(s.0, so, doff, n) {
+            (0, Err(e)) if e == fscore::errno::EINTR || e == fscore::EIO => Err(e),
+            (0, _) => Err(NO),
+            (n, _) => Ok(n),
+        }
+    }
     /// The generic layer has written the dirty pages. The size and the times follow, then the log is forced and the device flushed:
     /// what was acknowledged before this call is durable when it returns.
     fn fsync(&self, ino: Ino, _: fscore::Fh, datasync: bool) -> R<()> {

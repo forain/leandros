@@ -1,0 +1,15 @@
+[package]
+name = "kmod-f2fs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+kmod-rt    = { path = "../../lib/kmod-rt" }
+kmod-fs    = { path = "../../lib/kmod-fs" }
+f2fs-server = { path = "../../servers/f2fs", default-features = false, features = ["module"] }
+spin       = { workspace = true }

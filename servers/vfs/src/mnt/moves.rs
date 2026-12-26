@@ -796,6 +796,11 @@ fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId
             off = Some(take_off(gen, trees, new, dead));
             continue;
         }
+        // The peer groups of the mounts that go, which may end with them.
+        let mut was = Vec::new();
+        if prop::on() { for &(ns, id) in off.iter().filter(|_| !dead.is_empty()).flat_map(|o| &o.gone) {
+            if let Some(m) = g.get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)).filter(|m| m.group != 0) { try_push(&mut was, (m.group, m.master))?; }
+        } }
         // The tables of namespace 0 first: another mount there may have been made since the plan.
         let Some(d) = ns0::moved(plan0) else { return Err(-11) };
         *dead0 = d;
@@ -803,6 +808,7 @@ fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId
         if let Some(o) = off.filter(|_| !dead.is_empty()) {
             for (&ns, n) in g.iter_mut() { n.mnts.retain(|m| o.gone.binary_search(&(ns, m.id)).is_err()); }
             (*sbs, *left) = (o.sbs, o.left);
+            prop::end_groups(&mut g, &was);
         }
         bump_of(id);
         return Ok(());
@@ -914,6 +920,21 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     out.push(("move_late", noticed && !mine() && at(b"/mvt/a/e/m/f") == b"/srv/1/f" && at(b"/mvt/a/d/m/f") == b"/mvt/a/d/m/f"));
     late(pair(b"/mvt/x", b"/mvt/a/e/m"), false);
     out.push(("move_late_keeps_new", at(b"/mvt/a/e/m/f") == b"/srv/1/f"));
+    // The only member of a group goes with the directory it is on: its slave receives from the group above, or from nobody.
+    if prop::on() {
+        // Numbers that no real mount has.
+        const G: u32 = u32::MAX - 4;
+        let ends = |up: u32| {
+            let mut t = mk4();
+            (t[1].group, t[1].master, t[4].master) = (G, up, G);
+            NS.edit().insert(ns, MntNs { owner_user: 0, mnts: t, seq: 0 });
+            let r = begin(pair(b"/mvt/x", b"/mvt/a/d/m"), false).ok().flatten();
+            let ok = r.is_some();
+            if let Some(m) = r { m.finish(true); }
+            ok && NS.lock().get(&ns).is_some_and(|n| n.mnts.iter().all(|m| m.id != 2) && n.mnts.iter().any(|m| m.id == 5 && m.master == up))
+        };
+        out.push(("move_ends_group", ends(0) && ends(G + 1)));
+    }
     NS.edit().remove(&ns);
     // A mount and a rename that meet, from one thread: each sees the other's entry but its own.
     let r = renaming(&[b"/mvt/p", b"/mvt/q"], false);

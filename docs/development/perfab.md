@@ -92,8 +92,8 @@ FUSE and copies on xfs are groups of their own:
   binary in both guests over a tmpfs. The rows `fs_fuse/...` are the hot read rows and the write and copy rows, so their time is the kernel's
   side of FUSE plus the same server. `prepare` builds it with cargo for `<arch>-unknown-linux-musl`.
 * `--groups fsc`: `copy_rw`, `copy_file_range` and `reflink_64m` (FICLONE of a 64 MiB file and an fsync, ns per clone) on the xfs image,
-  mounted writable. The harness gives LeandrOS `xfs.rw=1 xfs.rw_data=1` and the image's fixed UUID. LeandrOS shares no
-  blocks on xfs, so its side of `reflink_64m` is an errno and that row has no score.
+  mounted writable. The harness gives LeandrOS `xfs.rw=1 xfs.rw_data=1` and the image's fixed UUID. LeandrOS shares
+  blocks on xfs only with `PERFAB_L_CMDLINE=xfs.rw_reflink=1`; without it its side of `reflink_64m` is an errno and that row has no score.
 
 Cold rows write 3 to `/proc/sys/vm/drop_caches` first (see below); `dropcheck` is the proof row (`pass` = 1
 when the drop emptied `Cached:` and the re-read went back to the device).

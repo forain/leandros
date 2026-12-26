@@ -142,10 +142,16 @@ const _: kmod_fs::abi::FsUnregisterFn = kapi_fs_unregister;
 const _: kmod_fs::abi::FsAbiFn = kapi_fs_abi;
 const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
 const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
+const _: kmod_fs::abi::BlkPathFn = kapi_blk_path;
 const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
 const _: kmod_fs::abi::BlkFenceOwnFn = kapi_blk_fence_own;
 const _: kmod_fs::abi::BlkFenceReleaseFn = kapi_blk_fence_release;
 const _: kmod_fs::abi::BlkWriteFn = kapi_blk_write;
+const _: kmod_fs::abi::BlkWriteFlagsFn = kapi_blk_write_flags;
+const _: kmod_fs::abi::BlkWriteBatchFn = kapi_blk_write_batch;
+const _: kmod_fs::abi::BlkCapsFn = kapi_blk_caps;
+const _: kmod_fs::abi::BlkDiscardInfoFn = kapi_blk_discard_info;
+const _: kmod_fs::abi::BlkDiscardFn = kapi_blk_discard;
 const _: kmod_fs::abi::BlkFlushFn = kapi_blk_flush;
 const _: kmod_fs::abi::NofailNewFn = kapi_nofail_new;
 const _: kmod_fs::abi::NofailFreeFn = kapi_nofail_free;
@@ -157,6 +163,15 @@ const _: kmod_fs::abi::NofailFreeFn = kapi_nofail_exit;
 const _: kmod_fs::abi::ServeWriteCachedFn = kapi_serve_write_cached;
 const _: kmod_fs::abi::ServeResizeCachedFn = kapi_serve_resize_cached;
 const _: kmod_fs::abi::KstoreOpsFn = kapi_kstore_ops;
+const _: kmod_fs::abi::UserPagesPinFn = kapi_user_pages_pin;
+const _: kmod_fs::abi::UserPagesUnpinFn = kapi_user_pages_unpin;
+const _: kmod_fs::abi::ShrinkerRegisterFn = kapi_shrinker_register;
+const _: kmod_fs::abi::ShrinkerUnregisterFn = kapi_shrinker_unregister;
+const _: kmod_fs::abi::IolockNewFn = kapi_iolock_new;
+const _: kmod_fs::abi::IolockFreeFn = kapi_iolock_free;
+const _: kmod_fs::abi::IolockLockFn = kapi_iolock_lock;
+const _: kmod_fs::abi::IolockUnlockFn = kapi_iolock_unlock;
+const _: kmod_fs::abi::IolockStatFn = kapi_iolock_stat;
 const _: kmod_fs::abi::CopyRawFn = kapi_copy_raw;
 const _: kmod_fs::abi::PollWakeFn = kapi_poll_wake;
 const _: kmod_fs::abi::PollPrepareFn = kapi_poll_prepare_until;
@@ -537,9 +552,15 @@ ksymtab! {
     sym!("kapi_fs_abi", kapi_fs_abi),
     sym!("kapi_blk_raw_read", kapi_blk_raw_read),
     sym!("kapi_blk_info", kapi_blk_info),
+    sym!("kapi_blk_path", kapi_blk_path),
     sym!("kapi_blk_fence_own", kapi_blk_fence_own),
     sym!("kapi_blk_fence_release", kapi_blk_fence_release),
     sym!("kapi_blk_write", kapi_blk_write),
+    sym!("kapi_blk_write_flags", kapi_blk_write_flags),
+    sym!("kapi_blk_write_batch", kapi_blk_write_batch),
+    sym!("kapi_blk_caps", kapi_blk_caps),
+    sym!("kapi_blk_discard_info", kapi_blk_discard_info),
+    sym!("kapi_blk_discard", kapi_blk_discard),
     sym!("kapi_blk_flush", kapi_blk_flush),
     sym!("kapi_nofail_new", kapi_nofail_new),
     sym!("kapi_nofail_free", kapi_nofail_free),
@@ -552,6 +573,15 @@ ksymtab! {
     sym!("kapi_serve_resize_cached", kapi_serve_resize_cached),
     sym!("kapi_free_bytes", kapi_free_bytes),
     sym!("kapi_kstore_ops", kapi_kstore_ops),
+    sym!("kapi_user_pages_pin", kapi_user_pages_pin),
+    sym!("kapi_user_pages_unpin", kapi_user_pages_unpin),
+    sym!("kapi_shrinker_register", kapi_shrinker_register),
+    sym!("kapi_shrinker_unregister", kapi_shrinker_unregister),
+    sym!("kapi_iolock_new", kapi_iolock_new),
+    sym!("kapi_iolock_free", kapi_iolock_free),
+    sym!("kapi_iolock_lock", kapi_iolock_lock),
+    sym!("kapi_iolock_unlock", kapi_iolock_unlock),
+    sym!("kapi_iolock_stat", kapi_iolock_stat),
     sym!("kapi_copy_raw", kapi_copy_raw),
     sym!("kapi_poll_wake", kapi_poll_wake),
     sym!("kapi_poll_wake_class", kapi_poll_wake_class),

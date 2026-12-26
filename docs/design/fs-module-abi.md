@@ -63,7 +63,17 @@ kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
 | `kapi_fs_unregister(handle) -> 0` | `-16` (EBUSY) while a superblock, mount or lookup of the type is live |
 | `kapi_blk_raw_read(dev, off, buf, len)` | read a block device by registry index (sector aligned) |
 | `kapi_blk_info(dev, *KBlkInfo)` | sector size, bytes, read-only, removable |
+| `kapi_blk_path(dev, buf, cap)` | the `/dev/...` name of the device; its length |
 | `kapi_free_bytes()` | free physical memory |
+| `kapi_user_pages_pin(ptr, write, *pa, n)`, `kapi_user_pages_unpin(*pa, n)` | user pages for device DMA (direct I/O) |
+| `kapi_shrinker_register(owner, name, nlen, *KShrinkOps, ctx) -> handle`, `kapi_shrinker_unregister(handle)` | a cache that `drop_caches` and a memory shortage reach; `-ENOSPC` when the table (12 places) is full |
+| `kapi_iolock_new/free/lock/unlock/stat` | the sleeping lock held across device I/O (`sched::iolock`), with its reports and counters |
+| `kapi_blk_fence_own(dev) -> id`, `kapi_blk_fence_release(id)` | the write fence of a type that writes; the calls below need its id |
+| `kapi_blk_write(dev, off, buf, len, id)`, `kapi_blk_flush(dev)` | write sectors, commit the device's cache |
+| `kapi_blk_write_flags(.., flags, id)` | the same with `KBW_FUA`, `KBW_PREFLUSH` |
+| `kapi_blk_write_batch(dev, *KBlkReq, n, id, *failed)` | writes of whole 4096-byte blocks that overlap in time, all ended on return |
+| `kapi_blk_caps(dev)` | `KBC_QUEUES`: a batch is worth it; `KBC_DISCARD` |
+| `kapi_blk_discard_info(dev, *KBlkDiscard)`, `kapi_blk_discard(dev, off, len, id, ask, ctx)` | discard; `ask` is called before every command |
 
 `RegKind::FSTYPE = 24` records the registration; `RegKind::BDEV = 25` is reserved for a block-device
 claim group (not used yet).
@@ -185,7 +195,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
 | `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EAGAIN ("device in use") while any open file description is live; unregister -16 |
-| `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs |
+| `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs. In a mount made through `fsconfig(FSCONFIG_SET_FD)` it is the open file taken there, also when the number is closed or used again |
 
 **Serve binding.** `fstype::serve_mount_pinned` calls `Fs::bind_serve(Weak<dyn Any>)` after `Serve::new`; `ModFs` records
 `sb -> Weak<Serve>` (`kmod_fs::adapter::bound_serve`) and calls the module's `serve_bound(sb)` slot, which the shim turns into
@@ -281,7 +291,7 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
 
-**Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
+**Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots. `reconfigure` with `ro_req` 0 and no options is the way back after `finish`: the module writes again, or answers -EINVAL (the default) and the mount stays read-only (EROFS).
 
 **Forced umount (appended after `page_mkwrite`).** `umount_begin(sb)` is `SuperOps::umount_begin`: umount(2) with MNT_FORCE calls it before it looks whether the mount is busy; the module ends the calls that wait for its server and must not wait itself. An empty slot has nobody to wait for.
 

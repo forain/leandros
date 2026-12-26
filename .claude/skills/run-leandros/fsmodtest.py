@@ -147,6 +147,9 @@ def main():
         check("read-write mount of the read-only xfs ends read-only (the type autoloaded)", "RW_RC=0" in o and "mounting read-only" in o and "\n1\n1\n" in o.replace("\r", "") and "RW_UM=0" in o, o.strip()[-160:])
         o = run("mount -t xfs -o ro,bogusopt %s /mnt/x; echo BAD_RC=$?; echo BAD_END" % dev)
         check("unknown option refused", re.search(r"BAD_RC=[1-9]", o) is not None, o.strip()[-120:])
+        o = run("/bin/fsmodhold fsopt xfs /mnt/x source=%s ro norecovery; ls /mnt/x | wc -l; umount /mnt/x; echo UM_RC=$?; /bin/fsmodhold fsopt xfs /mnt/x nosuchoption; echo OPT_END" % dev)
+        check("the mount API takes the module's options and refuses an unknown one", re.search(r"^FSOPT ok\s*\n[1-9]", o, re.M) is not None and "UM_RC=0" in o
+              and "FSOPT nosuchoption: Invalid argument" in o, o.strip()[-200:])
         o = run("kmodctl rmmod xfs; echo RM0_RC=$?; grep -c '^xfs ' /proc/modules; echo RM0_END")
         check("rmmod of the idle autoloaded module works", "RM0_RC=0" in o, o.strip()[-120:])
         o = run("mount -t xfs -o ro %s /mnt/x; echo MNT_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; grep xfs /proc/filesystems; ls /mnt/x | head -5 | tr '\\n' ' '; echo; echo MNT_END" % dev)

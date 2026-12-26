@@ -22,6 +22,7 @@
 //! (mode, owner, times), names, extended attributes and ACLs (`names.rs`); `fsync`, `syncfs` and `sync(2)` force the log.
 //! File data (`data.rs`) can be written with `xfs.rw_data=1` in addition; without it, opening a file for writing, O_TMPFILE,
 //! truncate and fallocate answer EROFS. `xfs.rw_parent=1` also admits volumes with parent pointers; without it the gate refuses them.
+//! `xfs.rw_reflink=1` does the same for volumes whose files share blocks, and lets files share them (FICLONE).
 #![no_std]
 
 extern crate alloc;
@@ -37,7 +38,7 @@ mod names;
 mod rw;
 /// Deliberate faults of the data path, for the negative controls of tests/data.rs.
 #[cfg(feature = "host")]
-pub use data::{holes_met, set_data_break, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_SIZE_PAST_DIRTY};
+pub use data::{holes_met, set_data_break, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_SIZE_PAST_DIRTY, DATA_BREAK_NO_UNSHARE};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -79,6 +80,8 @@ const S_IFMT: u16 = 0o170000;
 /// pass the gate; with 0 nothing changes: every mount is read-only exactly as before. `xfs.rw_data=1` (default 0) lets such a
 /// mount write file data too. `xfs.rw_recover=1` (default 0) lets it recover a dirty log to the disk first; without it such a
 /// volume is refused for writing. `xfs.rw_parent=1` (default 0) lets a volume with parent pointers pass the gate.
+/// `xfs.rw_reflink=1` (default 0, needs `xfs.rw_data=1`) lets a volume whose files share blocks pass it, and lets files share
+/// blocks (FICLONE, FICLONERANGE, copy_file_range). One way: once files share blocks, the volume is refused without it.
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
     pub mountro: bool,
@@ -97,10 +100,15 @@ pub struct Knobs {
     pub rw_recover: bool,
     /// `xfs.rw_parent=1`: a volume with parent pointers can be mounted read-write.
     pub rw_parent: bool,
+    /// `xfs.rw_reflink=1`: files share blocks (see [`Knobs::reflink`]).
+    pub rw_reflink: bool,
 }
 
 impl Knobs {
-    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0, rw_data: false, rw_recover: false, rw_parent: false };
+    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0, rw_data: false, rw_recover: false, rw_parent: false, rw_reflink: false };
+
+    /// Shared blocks are allowed: without file data nothing could separate them.
+    pub fn reflink(&self) -> bool { self.rw && self.rw_data && self.rw_reflink }
 
     /// Parse the `xfs.*` tokens of a kernel command line.
     pub fn from_cmdline(cmdline: &str) -> Knobs {
@@ -115,6 +123,7 @@ impl Knobs {
             }
             else if let Some(v) = t.strip_prefix("xfs.rw_recover=") { k.rw_recover = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw_parent=") { k.rw_parent = v == "1"; }
+            else if let Some(v) = t.strip_prefix("xfs.rw_reflink=") { k.rw_reflink = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw_data=") { k.rw_data = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw=") { k.rw = v == "1"; }
             else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = !v.split(',').any(|x| x == "none" || x == "-xfs"); }
@@ -468,13 +477,14 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
     let owner = Arc::new(kenv::fence_owned(dev_idx));
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     // A dirty log is only looked at here. It is recovered when nothing speaks against the mount any more.
+    let allow = xfs_log::rwgate::Allow { parent: knobs.rw_parent, reflink: knobs.reflink() };
     let gate = if knobs.rw_recover {
-        match xfs_log::recover::plan_with(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes()), knobs.rw_parent) {
+        match xfs_log::recover::plan_with(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes()), allow) {
             Ok(Some(p)) => Ok((p.sb.clone(), Some(p))),
-            Ok(None) => xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)),
+            Ok(None) => xfs_log::rwgate::rw_gate_with(&blk, allow).map(|sb| (sb, None)),
             Err(r) => Err(r),
         }
-    } else { xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)) };
+    } else { xfs_log::rwgate::rw_gate_with(&blk, allow).map(|sb| (sb, None)) };
     let (sb, plan) = match gate {
         Ok(g) => g,
         Err(r) => { kenv::log(&r.message()); kenv::log("\n"); kenv::fence_release(&owner); return Err(EROFS); }
@@ -522,8 +532,15 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: the unlinked lists cannot be processed\n");
         return Err(EROFS);
     }
+    // Blocks that a stopped mount had set aside for copies. Also with a clean log: a recovery that was cut late leaves them.
+    if knobs.reflink() {
+        match xfs_log::reflink::free_staging(&mut xl) {
+            Ok(n) if !xl.is_shutdown() => if n > 0 { kenv::log("[XFS] "); kenv::log_dec(n as u64); kenv::log(" extents set aside for copies given back\n"); },
+            _ => { kenv::log("[XFS] read-write mount refused: the blocks set aside for copies cannot be given back\n"); return Err(EROFS); }
+        }
+    }
     let data = if knobs.rw_data {
-        let Some(d) = data::Data::new(&xl) else {
+        let Some(d) = data::Data::new(&xl, knobs.reflink()) else {
             kenv::log("[XFS] read-write mount refused: no memory for the write-back buffer\n");
             return Err(ENOMEM);
         };
@@ -533,6 +550,8 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
     kenv::log("[XFS] mounted READ-WRITE (xfs.rw=1), ");
     kenv::log_dec(m.fs.sb.agcount as u64);
     kenv::log(if knobs.rw_data { " AGs, owned write fence up, file data writable (xfs.rw_data=1)\n" } else { " AGs, owned write fence up\n" });
+    if knobs.reflink() { kenv::log("[XFS] files may share blocks (xfs.rw_reflink=1)\n"); }
+    else if knobs.rw_reflink { kenv::log("[XFS] xfs.rw_reflink=1 has no effect without xfs.rw_data=1\n"); }
     Ok(Mounted { fs: Arc::new(fsimpl::XfsFs::new(&m)), ro: false, owns_fence: true })
 }
 

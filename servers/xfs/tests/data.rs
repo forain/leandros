@@ -2,14 +2,14 @@
 //! a byte model, many threads at once, a full disk, unnamed files, and a power loss at any request of a run.
 //!
 //! Needs an image that passes the read-write gate, as tests/names.rs does. It is only read. Run by tests/xfs/xfsdatasrv-test.sh.
-use fscore::{sa, Cx, Entry, Fh, Fs, Ino, NewNode, SetAttr};
+use fscore::{sa, Cx, Entry, Fh, Fs, Ino, NewNode, RemapFlags, SetAttr};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use xfs_server::{get_tree_ex, holes_met, host, set_data_break, Knobs, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_SIZE_PAST_DIRTY};
+use xfs_server::{get_tree_ex, holes_met, host, set_data_break, Knobs, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_NO_UNSHARE, DATA_BREAK_SIZE_PAST_DIRTY};
 
 const KEEP: u32 = 1;
 const PUNCH: u32 = 2;
@@ -26,20 +26,22 @@ fn image() -> Option<PathBuf> {
 }
 fn env(name: &str, or: usize) -> usize { std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or) }
 
-struct Mnt { fs: Arc<dyn Fs>, cache: Arc<host::Cache>, dev: usize, img: PathBuf }
+struct Mnt { fs: Arc<dyn Fs>, cache: Arc<host::Cache>, dev: usize, img: PathBuf, share: bool }
 
-fn mount_dev(dev: usize, img: PathBuf) -> Result<Mnt, i32> {
-    let mut k = Knobs { rw: true, n_rw_uuid: 1, rw_data: true, rw_recover: true, ..Knobs::DEFAULT };
+/// `share`: with `xfs.rw_reflink=1`.
+fn mount_dev(dev: usize, img: PathBuf, share: bool) -> Result<Mnt, i32> {
+    let mut k = Knobs { rw: true, n_rw_uuid: 1, rw_data: true, rw_recover: true, rw_reflink: share, ..Knobs::DEFAULT };
     File::open(&img).unwrap().read_exact_at(&mut k.rw_uuid[0], 32).unwrap();
     let m = get_tree_ex(dev, false, k)?;
     assert!(!m.ro);
     let cache = host::Cache::attach(&m.fs, 16384);
-    Ok(Mnt { fs: m.fs, cache, dev, img })
+    Ok(Mnt { fs: m.fs, cache, dev, img, share })
 }
-fn mount() -> Option<Mnt> {
+fn mount() -> Option<Mnt> { mount_as(false) }
+fn mount_as(share: bool) -> Option<Mnt> {
     let img = image()?;
     let dev = host::add_disk(File::open(&img).unwrap());
-    Some(mount_dev(dev, img).unwrap_or_else(|e| panic!("mount: {e}")))
+    Some(mount_dev(dev, img, share).unwrap_or_else(|e| panic!("mount: {e}")))
 }
 
 impl Mnt {
@@ -50,6 +52,11 @@ impl Mnt {
     fn write(&self, i: Ino, off: u64, d: &[u8]) -> Result<usize, i32> { self.fs.write_file(i, Fh(0), off, d.as_ptr(), d.len(), &Cx::root()).map_err(|e| e.0) }
     fn truncate(&self, i: Ino, size: u64) -> Result<(), i32> { self.fs.setattr(i, &SetAttr { mask: sa::SIZE, size, ..SetAttr::default() }, &Cx::root()).map(|_| ()).map_err(|e| e.0) }
     fn fallocate(&self, i: Ino, mode: u32, off: u64, len: u64) -> Result<(), i32> { self.fs.fallocate(i, mode, off, len).map_err(|e| e.0) }
+    fn clone(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64) -> Result<u64, i32> {
+        self.fs.remap().expect("the volume cannot share blocks").remap_range(s, so, d, doff, len, RemapFlags(RemapFlags::CLONE)).map_err(|e| e.0)
+    }
+    fn copy(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64) -> Result<u64, i32> { self.fs.copy_file_range(s, Fh(0), so, d, Fh(0), doff, len, &Cx::root()).map_err(|e| e.0) }
+    fn free(&self) -> u64 { self.fs.statfs().unwrap().bfree }
     fn read(&self, i: Ino) -> Vec<u8> {
         let size = self.size(i);
         let mut b = vec![0xa5u8; size as usize];
@@ -70,10 +77,10 @@ impl Mnt {
         self.cache.write_back(None).unwrap();
         self.fs.shutdown();
         assert_eq!(host::sections(), 0);
-        let (dev, img) = (self.dev, self.img.clone());
+        let (dev, img, share) = (self.dev, self.img.clone(), self.share);
         drop(self);
         repair(dev, &img).unwrap();
-        let m = mount_dev(dev, img).unwrap_or_else(|e| panic!("second mount: {e}"));
+        let m = mount_dev(dev, img, share).unwrap_or_else(|e| panic!("second mount: {e}"));
         for (n, w) in want {
             let e = m.fs.lookup(m.fs.root(), n.as_bytes(), &Cx::root()).unwrap_or_else(|e| panic!("{n}: {}", e.0));
             same(n, &m.read(e.ino), w);
@@ -172,6 +179,212 @@ fn random_changes_agree_with_a_model() {
         for f in &files { m.close(f.1); }
         m.end(&files.into_iter().map(|f| (f.0, f.2)).collect());
     }
+}
+
+/// File `k` gets a part of one of the files, on the same blocks, as FICLONERANGE or copy_file_range does it.
+fn clone_some(m: &Mnt, files: &[Ino], models: &mut [Vec<u8>], k: usize, r: &mut Rng) -> String {
+    let s = r.below(files.len() as u64) as usize;
+    let (ssize, dsize) = (models[s].len() as u64, models[k].len() as u64);
+    let so = r.below(ssize / 4096 + 1) * 4096;
+    let doff = r.below(dsize / 4096 + 4) * 4096;
+    let mut n = ssize.saturating_sub(so);
+    if r.below(2) == 0 { n = n.min((1 + r.below(40)) * 4096); }
+    // a part of a block only at the end of both
+    if n % 4096 != 0 && (so + n != ssize || doff + n < dsize) { n -= n % 4096; }
+    let whole = n.div_ceil(4096) * 4096;
+    if n == 0 || (s == k && so < doff + whole && doff < so + whole) { return String::from("nothing"); }
+    let got = if r.below(2) == 0 { m.clone(files[s], so, files[k], doff, n) } else { m.copy(files[s], so, files[k], doff, n) };
+    assert_eq!(got, Ok(n), "clone of {so}+{n} of file {s} to {doff} of file {k}");
+    let part = models[s][so as usize..(so + n) as usize].to_vec();
+    if models[k].len() < (doff + n) as usize { models[k].resize((doff + n) as usize, 0); }
+    models[k][doff as usize..(doff + n) as usize].copy_from_slice(&part);
+    format!("clone {so}+{n} of f{s} to {doff}")
+}
+
+/// Files that share blocks stay what each of them was made: every file is compared after every change of one.
+#[test]
+fn files_that_share_blocks() {
+    let _g = alone();
+    set_data_break(0);
+    for seed in 1..=env("XFS_DATA_SEEDS", 6) as u64 {
+        let Some(m) = mount_as(true) else { return };
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let names: Vec<String> = (0..4).map(|k| format!("f{k}")).collect();
+        let files: Vec<Ino> = names.iter().map(|n| m.create(n)).collect();
+        let mut models = vec![Vec::new(); 4];
+        for step in 0..env("XFS_DATA_STEPS", 400) {
+            let k = r.below(4) as usize;
+            let val = 1 + (step % 250) as u8;
+            let what = match r.below(6) {
+                0 | 1 => clone_some(&m, &files, &mut models, k, &mut r),
+                2 if !models[k].is_empty() => {
+                    let pg = r.below(models[k].len().div_ceil(4096) as u64);
+                    assert!(m.cache.store_mapped(files[k].0, models[k].len() as u64, pg, val));
+                    models[k][pg as usize * 4096] = val;
+                    format!("store to page {pg}")
+                }
+                _ => change(&m, files[k], &mut models[k], &mut r, val, 1 << 20),
+            };
+            match r.below(8) {
+                0 => m.fsync(files[k]).unwrap(),
+                1 => for i in &files { m.cache.write_back(Some(i.0)).unwrap(); m.cache.drop_clean(i.0); },
+                2 => m.fs.drop_block_caches(),
+                3 => m.fs.sync_fs(false).unwrap(),
+                4 => { m.close(files[k]); let e = m.fs.lookup(m.fs.root(), names[k].as_bytes(), &Cx::root()).unwrap(); m.open(&e); }
+                _ => {}
+            }
+            for j in 0..4 { same(&format!("seed {seed} step {step} f{k} {what}: f{j}"), &m.read(files[j]), &models[j]); }
+        }
+        for i in &files { m.close(*i); }
+        m.end(&names.into_iter().zip(models).collect());
+    }
+}
+
+/// A clone takes no space and a write to it takes what it writes. A volume with shared blocks is refused without the option. Writing
+/// shared blocks in place is noticed.
+#[test]
+fn a_clone_costs_nothing() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    let (a, b) = (m.create("a"), m.create("b"));
+    const MIB: usize = 1 << 20;
+    let data: Vec<u8> = (0..8 * MIB).map(|i| (i / 4096 % 251) as u8 + 1).collect();
+    assert_eq!(m.write(a, 0, &data), Ok(data.len()));
+    m.sync();
+    let free = m.free();
+    assert_eq!(m.clone(a, 0, b, 0, 0), Ok(data.len() as u64));
+    m.sync();
+    assert!(free - m.free() < 32, "the clone took {} blocks", free - m.free());
+    same("b", &m.read(b), &data);
+    // two blocks in the middle, one of them by half
+    let mut changed = data.clone();
+    changed[MIB..MIB + 6000].fill(0xff);
+    assert_eq!(m.write(b, MIB as u64, &[0xff; 6000]), Ok(6000));
+    m.sync();
+    assert!(free - m.free() < 40, "a write of two blocks took {}", free - m.free());
+    for i in [a, b] { m.cache.drop_clean(i.0); }
+    same("a", &m.read(a), &data);
+    same("b", &m.read(b), &changed);
+    // the rules
+    let blk = 4096;
+    let end = data.len() as u64;
+    assert_eq!(m.clone(a, 1, b, 0, blk), Err(22), "source offset");
+    assert_eq!(m.clone(a, 0, b, 1, blk), Err(22), "destination offset");
+    assert_eq!(m.clone(a, 0, b, 0, 100), Err(22), "a part of a block in the middle");
+    assert_eq!(m.clone(a, end - blk, b, 0, 2 * blk), Err(22), "past the end of the source");
+    assert_eq!(m.clone(a, end, b, 0, 0), Ok(0), "nothing at the end");
+    assert_eq!(m.clone(a, end + blk, b, 0, 0), Err(22), "behind the end");
+    assert_eq!(m.clone(a, 0, a, blk, 2 * blk), Err(22), "overlap");
+    assert_eq!(m.clone(a, 0, b, (i64::MAX as u64 / 4096) * 4096, 2 * blk), Err(27), "too large");
+    // a copy gets the whole blocks, never "0 bytes"
+    assert_eq!(m.copy(a, 0, b, 0, 100), Err(95));
+    assert_eq!(m.copy(a, 0, b, 0, 4196), Ok(4096));
+    assert_eq!(m.copy(a, 1, b, 0, 4196), Err(95));
+    changed[..4096].copy_from_slice(&data[..4096]);
+    // the source goes, the clone stays
+    m.truncate(a, 0).unwrap();
+    m.sync();
+    m.cache.drop_clean(b.0);
+    same("b alone", &m.read(b), &changed);
+    let c = m.create("c");
+    assert_eq!(m.clone(b, 0, c, 0, 0), Ok(end));
+    set_data_break(DATA_BREAK_NO_UNSHARE);
+    m.write(c, 0, &[0xfe; 4096]).unwrap();
+    m.sync();
+    set_data_break(0);
+    m.cache.drop_clean(b.0);
+    assert_eq!(m.read(b)[0], 0xfe, "a write in place was not noticed");
+    for i in [a, b, c] { m.close(i); }
+    m.fs.shutdown();
+    let (dev, img) = (m.dev, m.img.clone());
+    drop(m);
+    repair(dev, &img).unwrap();
+    assert!(mount_dev(dev, img, false).is_err(), "mounted without the option");
+    host::forget(dev);
+}
+
+/// Copies of shared blocks on a full disk: what does not fit is refused at the write, and what was accepted is written.
+#[test]
+fn shared_blocks_on_a_full_disk() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    let (a, b, f) = (m.create("a"), m.create("b"), m.create("filler"));
+    let data = vec![0x31u8; 32 << 20];
+    assert_eq!(m.write(a, 0, &data), Ok(data.len()));
+    m.sync();
+    let mut held = 0u64;
+    while m.fallocate(f, 0, held, 8 << 20).is_ok() { held += 8 << 20; }
+    m.truncate(f, held - (4 << 20)).unwrap();
+    m.sync();
+    assert_eq!(m.clone(a, 0, b, 0, 0), Ok(data.len() as u64));
+    // single blocks, then runs, until nothing goes any more
+    let mut want = data.clone();
+    let mut full = false;
+    for k in 0..data.len() as u64 / 8192 {
+        match m.write(b, k * 8192, &[0x44; 4096]) {
+            Ok(n) => want[k as usize * 8192..][..n].fill(0x44),
+            Err(e) => { assert_eq!(e, 28); full = true; break }
+        }
+    }
+    assert!(full, "the disk never became full");
+    for pg in 0..64 { if m.cache.store_mapped(b.0, want.len() as u64, 2 * pg + 1, 0x45) { want[(2 * pg as usize + 1) * 4096] = 0x45; } }
+    m.sync();
+    for i in [a, b] { m.cache.drop_clean(i.0); }
+    same("a", &m.read(a), &data);
+    same("b", &m.read(b), &want);
+    for i in [a, b, f] { m.close(i); }
+    m.end(&[("a".to_string(), data), ("b".to_string(), want)].into());
+}
+
+/// Clones back and forth while mappings store to both files and write-back runs: a store lands in one file only.
+#[test]
+fn clones_under_a_mapping() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    const PAGES: u64 = 16;
+    let files = [m.create("x"), m.create("y")];
+    for (i, v) in files.iter().zip([0x11u8, 0x21]) { m.write(*i, 0, &vec![v; PAGES as usize * 4096]).unwrap(); }
+    let stop = AtomicBool::new(false);
+    let stored = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|s| {
+        let (m, stop, stored, files) = (&m, &stop, &stored, &files);
+        for t in 0..2usize {
+            s.spawn(move || {
+                let mut r = Rng(0x5001 + 2 * t as u64);
+                while !stop.load(Ordering::Relaxed) {
+                    if m.cache.store_mapped(files[t].0, PAGES * 4096, r.below(PAGES), 0x30 + t as u8) { stored.fetch_add(1, Ordering::Relaxed); }
+                }
+            });
+        }
+        s.spawn(move || while !stop.load(Ordering::Relaxed) { m.cache.write_back(None).unwrap(); });
+        let p = s.spawn(move || {
+            let mut r = Rng(0x6003);
+            for step in 0..1500 {
+                if step % 4 == 0 { std::thread::sleep(std::time::Duration::from_micros(30)); }
+                let t = r.below(2) as usize;
+                let b = r.below(PAGES);
+                let n = 1 + r.below(PAGES - b);
+                assert_eq!(m.clone(files[t], b * 4096, files[1 - t], b * 4096, n * 4096), Ok(n * 4096));
+            }
+        }).join();
+        stop.store(true, Ordering::Relaxed);
+        assert!(p.is_ok(), "cloning failed");
+    });
+    assert!(stored.load(Ordering::Relaxed) > 100, "hardly a store went through");
+    // what each file shows is what it has on the disk, and a change of one is none of the other
+    m.sync();
+    let old = files.map(|i| m.read(i));
+    for i in files { m.cache.drop_clean(i.0); }
+    for (i, o) in files.iter().zip(&old) { same("from the disk", &m.read(*i), o); }
+    assert_eq!(m.write(files[0], 0, &vec![0x77; PAGES as usize * 4096]), Ok(PAGES as usize * 4096));
+    m.sync();
+    m.cache.drop_clean(files[1].0);
+    same("y", &m.read(files[1]), &old[1]);
+    for i in files { m.close(i); }
+    m.end(&[("x".to_string(), vec![0x77; PAGES as usize * 4096]), ("y".to_string(), old[1].clone())].into());
 }
 
 /// Files whose last block holds a few bytes are read from the disk: less than a sector, a whole one, and one byte to each side. In one
@@ -463,7 +676,8 @@ fn power_losses(m: Mnt, seed: u64, cuts: usize) -> Result<(), String> {
     for step in 0..80 {
         let k = r.below(FILES as u64) as usize;
         changes[k].push(host::events(m.dev));
-        change(&m, files[k], &mut models[k], &mut r, (k * 32 + 1 + step % 31) as u8, 600_000);
+        if m.share && r.below(2) == 0 { clone_some(&m, &files, &mut models, k, &mut r); }
+        else { change(&m, files[k], &mut models[k], &mut r, (k * 32 + 1 + step % 31) as u8, 600_000); }
         match r.below(5) {
             0 | 1 => { m.fsync(files[k]).unwrap(); points[k].push(Point { at: host::events(m.dev), content: models[k].clone() }); }
             2 => { m.sync(); for k in 0..FILES { points[k].push(Point { at: host::events(m.dev), content: models[k].clone() }); } }
@@ -478,11 +692,11 @@ fn power_losses(m: Mnt, seed: u64, cuts: usize) -> Result<(), String> {
         let mut luck = Rng(r.below(1 << 40) | 1);
         let d = host::power_loss(dev, from, cut, || match kind { 0 => true, 1 => false, _ => luck.below(2) == 0 });
         let at = |e: String| format!("seed {seed}, power loss after request {cut} of {n} (kind {kind}): {e}");
-        let m2 = mount_dev(d, img.clone()).map_err(|e| at(format!("mount: {e}")))?;
+        let m2 = mount_dev(d, img.clone(), m.share).map_err(|e| at(format!("mount: {e}")))?;
         for k in 0..FILES {
             let e = m2.fs.lookup(m2.fs.root(), format!("c{k}").as_bytes(), &Cx::root()).map_err(|e| at(format!("c{k}: {}", e.0)))?;
             let got = m2.read(e.ino);
-            if let Some(i) = got.iter().position(|x| *x != 0 && *x as usize / 32 != k) { return Err(at(format!("c{k} byte {i} is {:#x}: not its own", got[i]))); }
+            if let Some(i) = got.iter().position(|x| *x != 0 && if m.share { *x as usize / 32 >= FILES } else { *x as usize / 32 != k }) { return Err(at(format!("c{k} byte {i} is {:#x}: not its own", got[i]))); }
             let p = points[k].iter().rev().find(|p| p.at <= cut).unwrap();
             // (the request at the cut may have landed: it can be the first one of a change)
             if !changes[k].iter().any(|c| *c >= p.at && *c <= cut) && got != p.content {
@@ -511,6 +725,17 @@ fn power_loss_at_any_request() {
     }
 }
 
+/// The same with files that share blocks: a write to one, or the loss of it, never reaches another.
+#[test]
+fn power_loss_with_shared_blocks() {
+    let _g = alone();
+    set_data_break(0);
+    for seed in 1..=env("XFS_DATA_SEEDS", 6) as u64 {
+        let Some(m) = mount_as(true) else { return };
+        if let Err(e) = power_losses(m, seed, env("XFS_DATA_CUTS", 60)) { panic!("{e}"); }
+    }
+}
+
 /// A power loss at `cuts` places of a run that only made file `log` longer, never with zeros. `points`: what was synced (events so far,
 /// length). The file ends in data, and what was synced is all there.
 fn growing_file(m: &Mnt, from: usize, points: &[(usize, u64)], cuts: usize) -> Result<(), String> {
@@ -521,7 +746,7 @@ fn growing_file(m: &Mnt, from: usize, points: &[(usize, u64)], cuts: usize) -> R
         let mut luck = Rng(r.below(1 << 40) | 1);
         let d = host::power_loss(m.dev, from, cut, || c % 3 == 0 || (c % 3 == 2 && luck.below(2) == 0));
         let at = |e: String| format!("power loss after request {cut} of {n}: {e}");
-        let m2 = mount_dev(d, m.img.clone()).map_err(|e| at(format!("mount: {e}")))?;
+        let m2 = mount_dev(d, m.img.clone(), m.share).map_err(|e| at(format!("mount: {e}")))?;
         let e = m2.fs.lookup(m2.fs.root(), b"log", &Cx::root()).map_err(|e| at(format!("log: {}", e.0)))?;
         let got = m2.read(e.ino);
         let want = points.iter().filter(|p| p.0 <= cut).map(|p| p.1).max().unwrap_or(0);

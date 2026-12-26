@@ -158,8 +158,8 @@ it. This was measured — the first attempt keyed on it, and the uid-990 greeter
 
 ### Real Linux-PAM
 
-greetd authenticates through `pam-sys`, which links Alpine's real `libpam.so.0` (the locked
-`linux-pam` apk). greetd is a dynamic musl PIE and libpam `dlopen`s `pam_unix`, which checks
+greetd authenticates through `pam-sys`, which links the real `libpam.so.0` (the locked
+`linux-pam-leandros` apk: Alpine's Linux-PAM with a set-user-ID `unix_chkpwd`). greetd is a dynamic musl PIE and libpam `dlopen`s `pam_unix`, which checks
 `/etc/shadow` through the setuid `unix_chkpwd`. `/etc/pam.d/greetd` includes Alpine's `base-*`
 stacks. Two LeandrOS-side pieces keep it working:
 

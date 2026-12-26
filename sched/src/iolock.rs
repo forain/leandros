@@ -287,6 +287,15 @@ impl<T> IoMutex<T> {
     }
 }
 
+/// The lock of a kernel module (`kapi_iolock_*`), which cannot hold a guard of this crate.
+impl IoMutex<()> {
+    /// Keep the lock after the guard is gone; what comes back goes to [`Self::unlock_raw`].
+    pub fn into_raw(g: IoGuard<'_, ()>) -> u64 { let w = g.waited; core::mem::forget(g); w }
+    /// # Safety
+    /// The caller holds the lock, through one [`Self::into_raw`].
+    pub unsafe fn unlock_raw(&self, waited: u64) { drop(IoGuard { m: self, waited }) }
+}
+
 extern "C" { fn arch_serial_putc(c: u8); }
 fn s(m: &str) { for &b in m.as_bytes() { unsafe { arch_serial_putc(b) } } }
 fn n(v: u64) {

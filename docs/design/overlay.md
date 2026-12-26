@@ -162,6 +162,8 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * A rename holds `Node::cpl` of what it moves and of what it replaces, the smaller inode number first.
 * A change holds `Node::cpl` of its file while a layer works on it. A FUSE daemon that changes the same file through the overlay before it
   answers waits for itself, until one of the two threads is killed; other files go on (ovltest `_W_`).
+* Opens of one file for writing take turns for the same reason; those of different files and opens for reading do not. What that costs:
+  `OVLBENCH=open ovltest` (1, 2 and 4 threads, one file or one each, and the same in the upper directory without the overlay).
 * A directory takes the place of a whiteout or an empty directory with RENAME_EXCHANGE, in one step as on Linux. Where the upper
   file system refuses it (path-based layers, `VfsFs`; memfs and f2fs have it) what is replaced waits in the workdir until the change is done, and is put back when it
   fails; a crash between the two steps shows the lower directory again.

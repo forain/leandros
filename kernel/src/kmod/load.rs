@@ -126,6 +126,19 @@ pub fn load_image_with(img: &[u8], src: Source, args: &str) -> Result<KmodId, Km
         log("[kmod] refused: name already loaded\n");
         return Err(KmodErr::Exists);
     }
+    // As Linux: names the module does not have are ignored with a line in the log, a bad value of one it has is EINVAL.
+    let name = super::name_str(&hdr.name);
+    let params = match kmod_abi::params::check(name, params) {
+        Ok(c) => {
+            for n in &c.unknown { log(&alloc::format!("[kmod] {}: unknown parameter '{}' ignored\n", name, n)); }
+            c.known
+        }
+        Err((n, v)) => {
+            let v = if vfs_server::cmdline_redact::is_secret_key(&n) { "..." } else { &v };
+            log(&alloc::format!("[kmod] {} refused: '{}' invalid for parameter '{}'\n", name, v, n));
+            return Err(KmodErr::Init(-22));
+        }
+    };
     let (base, size) = (hdr.slot_base as usize, hdr.slot_size as usize);
     if !kmodwin::reserve(base, size) {
         log("[kmod] refused: slot busy\n");

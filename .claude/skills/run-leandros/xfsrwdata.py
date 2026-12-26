@@ -10,6 +10,8 @@
           replays it on a copy and has all of that (control: without the replay it has none of it), xfs_repair -n is clean.
   boot 2  without xfs.rw_recover a rw mount of B is refused; image unchanged.
   boot 3  with it, B mounts read-write, what was fsynced is there, more is written; umount. Host: as for A.
+  boot 4  with xfs.rw_reflink=1, on A: `f2fstest clone` (FICLONE, FICLONERANGE, copy_file_range), `f2fstest fsx`; umount.
+          Host: xfs_repair -n is clean, Linux reads the same and the clone has the blocks of its source.
 
 Image FILES only. Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwdata.py [aarch64|x86_64]
 """
@@ -72,6 +74,13 @@ def on_disk(img, name):
                 if fl == "1":
                     unw.add(int(off) + i)
     return blocks, unw
+
+
+def places(img, name):
+    """{block of the file: where it is in the image} by xfs_db."""
+    m = x.run(["xfs_db", "-r", "-c", f"path /{name}", "-c", "bmap", img]).stdout
+    return {int(off) + i: (int(ag), int(b) + i) for off, ag, b, n in re.findall(r"offset (\d+) startblock \d+ \((\d+)/(\d+)\) count (\d+)", m)
+            for i in range(int(n))}
 
 
 def what_differs(img, name, ref, size):
@@ -231,6 +240,26 @@ def main():
         check("B: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
         lx = x.linux_sh(b, tmp, "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) C=$(sha256sum < copy | cut -c1-64) && " + COUNT)
         check("B: Linux reads the same", f"K={ksum} C={ksum}" in lx and f"ND={NODES} NA={NATTRS}" in lx, lx)
+        # ---------------- boot 4: files that share blocks ----------------
+        if not x.boot(arch, tmp, "clone", knobs + " xfs.rw_reflink=1", [a]):
+            return 1
+        out = x.guest("M=/mnt/a; mkdir -p $M; mount -t xfs $(findl rda) $M; echo MNT=$?; /bin/f2fstest clone $M; echo CLONE=$?; "
+                      "/bin/f2fstest fsx $M 3000 9 >/tmp/fsx.out 2>&1; echo FSX=$?; cp $M/clone_dst $M/copy; "
+                      "for n in clone_src clone_dst clone_part copy; do echo G_$n=$(sha256sum < $M/$n | cut -c1-64); done; "
+                      "umount $M; echo UMNT=$?", timeout=600)
+        print(out.strip()[-1200:])
+        stop()
+        check("clones: FICLONE, FICLONERANGE and copy_file_range", x.val(out, "MNT") == "0" and x.val(out, "CLONE") == "0", out)
+        check("fsx with the option", x.val(out, "FSX") == "0" and x.val(out, "UMNT") == "0", out)
+        r = x.run(["xfs_repair", "-n", a])
+        check("A with clones: the log is clean, xfs_repair -n clean", is_clean(a) and r.returncode == 0, r.stdout + r.stderr)
+        two = [places(a, n) for n in ("clone_src", "clone_dst")]
+        lx = x.linux_sh(a, tmp, "cd /mnt/t && for n in clone_src clone_dst clone_part copy; do echo L_$n=$(sha256sum < $n | cut -c1-64); done")
+        names = ("clone_src", "clone_dst", "clone_part", "copy")
+        check("Linux reads the clones as the guest did", all(len(x.val(out, "G_" + n) or "") == 64 and x.val(out, "G_" + n) == x.val(lx, "L_" + n) for n in names), out + lx)
+        # block 7 was written in the clone, block 9 in the source
+        check("the clone has the blocks of the source but the written ones", len(two[0]) == len(two[1]) == 2048
+              and sorted(k for k in two[0] if two[0][k] != two[1][k]) == [7, 9], f"{len(two[0])} {len(two[1])}")
         if other(written, linux) or other(written, cold) or other(cold, killed):
             # B/kept is the source of the copies: what stands in A in its place?
             kept, _ = on_disk(b, "kept")

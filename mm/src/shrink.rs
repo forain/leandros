@@ -42,13 +42,18 @@ static PRESSURE_N: AtomicU64 = AtomicU64::new(0);
 /// `mm.kshrink=1`: the shrinkers run when memory stays short, too (off by default).
 pub static PRESSURE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-pub fn register(s: &'static dyn Shrinker) -> ShrinkId {
-    let id = NEXT_ID.fetch_add(1, Relaxed);
+/// None when the table is full: `s` is not called then.
+#[must_use]
+pub fn register(s: &'static dyn Shrinker) -> Option<ShrinkId> {
     let mut g = REG.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.is_none()) {
-        *e = Some(Slot { id, s, calls: 0, objs: 0, freed: 0, kept: 0, last_level: 0, last_ns: 0 });
-    }
-    ShrinkId(id)
+    let e = g.iter_mut().find(|e| e.is_none())?;
+    let id = NEXT_ID.fetch_add(1, Relaxed);
+    *e = Some(Slot { id, s, calls: 0, objs: 0, freed: 0, kept: 0, last_level: 0, last_ns: 0 });
+    Some(ShrinkId(id))
+}
+/// Register `s`, which stays for good, unless `done` says that it is. When the table is full the next call tries again.
+pub fn register_once(done: &core::sync::atomic::AtomicBool, s: &'static dyn Shrinker) {
+    if !done.swap(true, Relaxed) && register(s).is_none() { done.store(false, Relaxed); }
 }
 
 pub fn unregister(id: ShrinkId) { for e in REG.lock().iter_mut() { if e.as_ref().map_or(false, |x| x.id == id.0) { *e = None; } } }
@@ -108,6 +113,4 @@ impl Shrinker for PageCacheShrinker {
 static PAGECACHE_SHRINKER: PageCacheShrinker = PageCacheShrinker;
 static PC_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Register the built-in page-cache shrinker (idempotent).
-pub fn init() {
-    if !PC_INIT.swap(true, Relaxed) { register(&PAGECACHE_SHRINKER); }
-}
+pub fn init() { register_once(&PC_INIT, &PAGECACHE_SHRINKER); }

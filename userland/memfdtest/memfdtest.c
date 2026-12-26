@@ -318,6 +318,31 @@ int main(int argc, char **argv, char **envp)
         close(n);
     }
 
+    // 9: holes, by the descriptor and by a mapping, and the seal that forbids them.
+    {
+        int m = syscall(SYS_memfd_create, "hole", 2 /*MFD_ALLOW_SEALING*/);
+        ok("hole_setup", m >= 0 && ftruncate(m, 4 * 4096) == 0);
+        char link[64], name[128] = "";
+        snprintf(link, sizeof link, "/proc/self/fd/%d", m);
+        ok("hole_fd_name", readlink(link, name, sizeof name - 1) > 0 && strstr(name, "memfd:hole"));
+        char *p = mmap(0, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        ok("hole_mmap", p != MAP_FAILED);
+        if (p != MAP_FAILED) {
+            for (int i = 0; i < 4; i++) p[i * 4096] = 'a' + i;
+            ok("hole_by_fd", fallocate(m, 3 /*KEEP_SIZE | PUNCH_HOLE*/, 0, 4096) == 0 && p[0] == 0 && p[4096] == 'b');
+            ok("hole_by_mapping", madvise(p + 4096, 4096, 9 /*MADV_REMOVE*/) == 0 && p[4096] == 0 && p[8192] == 'c');
+            char c = 'x';
+            ok("hole_read", pread(m, &c, 1, 4096) == 1 && c == 0);
+            p[4096] = 'n';
+            ok("hole_filled_again", pread(m, &c, 1, 4096) == 1 && c == 'n');
+            ok("hole_seal", fcntl(m, F_ADD_SEALS, 0x10 /*F_SEAL_FUTURE_WRITE*/) == 0);
+            errno = 0;
+            ok("hole_sealed_EPERM", madvise(p + 8192, 4096, 9) < 0 && errno == EPERM && p[8192] == 'c');
+            munmap(p, 4 * 4096);
+        }
+        close(m);
+    }
+
     first_touch();
 
     printf(fails ? "memfdtest: %d FAILED\n" : "memfdtest: ALL PASS\n", fails);

@@ -37,12 +37,17 @@ const X_MORE: E = Errno(4095);
 
 
 pub(crate) struct F2fsFs {
-    port: u32,
+    pub(crate) port: u32,
     ro: bool,
     /// Per open file (`Fh` = slot): the errseq sample taken at open (writeback errors seen since).
     since: Mutex<alloc::collections::BTreeMap<u64, u32>>,
     /// Some `since` entry was ever stored: while false, an absent entry (= sample 0) is all there is and open/close skip the lock.
     since_used: core::sync::atomic::AtomicBool,
+    /// The device of the volume that ends with this object (`modfs`).
+    #[cfg(feature = "module")]
+    pub(crate) owns: Option<usize>,
+    #[cfg(feature = "module")]
+    pub(crate) ended: core::sync::atomic::AtomicBool,
 }
 
 impl F2fsFs {
@@ -52,7 +57,15 @@ impl F2fsFs {
         self.since_used.store(true, core::sync::atomic::Ordering::Release);
         self.since.lock().insert(fh, sample);
     }
-    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()), since_used: core::sync::atomic::AtomicBool::new(false) } }
+    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs {
+        F2fsFs {
+            port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()), since_used: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "module")]
+            owns: None,
+            #[cfg(feature = "module")]
+            ended: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
 
     /// A read-only request: the mount lock, no write-back policy. EIO when a block it needed could not be read.
     fn rd<T>(&self, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
@@ -569,6 +582,8 @@ impl fscore::SuperOps for F2fsFs {
     fn info(&self) -> FsInfo {
         let mut f = FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT;
         if self.ro { f |= FsFeatures::RDONLY; }
+        // Reads come through the open handle: O_DIRECT and the access time go by it.
+        if cfg!(feature = "module") { f |= FsFeatures::HANDLE_READ; }
         FsInfo {
             magic: vfs_server::F2FS_MAGIC as u32, name: "f2fs", features: FsFeatures(f),
             wpolicy: WritePolicy::Through, blksize: BLOCK_SIZE as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
@@ -602,6 +617,14 @@ impl fscore::SuperOps for F2fsFs {
     /// Messages `Serve` does not route to the traits (ioctls, FS_IOC_*, INO_PATH, ...): the old handlers,
     /// with descriptor ids translated to open-file slots.
     fn has_ioctl(&self) -> bool { true }
+    #[cfg(feature = "module")]
+    fn bind_kernel_serve(&self, sb: usize) { if !kenv::serve::bind(self.port, sb) { kenv::sched::conline::puts("[F2FS] no room for one more volume\n"); } }
+    #[cfg(feature = "module")]
+    fn finish(&self) -> R<()> { self.mod_finish() }
+    #[cfg(feature = "module")]
+    fn reconfigure(&self, ctx: &fscore::FsContext) -> R<()> { self.mod_reconfigure(ctx) }
+    #[cfg(feature = "module")]
+    fn shutdown(&self) { self.mod_end(); }
 }
 
 impl fscore::InodeOps for F2fsFs {
@@ -970,11 +993,26 @@ impl fscore::FileOps for F2fsFs {
         let slot = fh.0 as usize;
         let i = match slot_fast(port, slot) { Some(s) => s.ino.load(atomic::Ordering::Acquire), None => 0 };
         if i == 0 { return Err(X_EBADF); }
-        let r = if slot_is_dio(port, slot) { dio_read(port, slot, i, off, dst, len) } else {
+        let r = if by_slot(port, slot) { dio_read(port, slot, i, off, dst, len) } else {
             let r = pc_read(port, i, off, dst, len, PcMode::Read);
             if r > 0 { crate::fd_atime(port, slot, i); }
             r
         };
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    #[cfg(feature = "module")]
+    fn read_file_odirect(&self, _ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
+        let slot = fh.0 as usize;
+        let i = slot_fast(self.port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire));
+        if i == 0 { return Err(X_EBADF); }
+        let r = dio_read(self.port, slot, i, off, dst, len);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    #[cfg(feature = "module")]
+    fn write_file_odirect(&self, _ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let slot = fh.0 as usize;
+        if slot_fast(self.port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire)) == 0 { return Err(X_EBADF); }
+        let (r, _) = dio_write(self.port, slot, src as u64, len, WritePos::At(off), cx.pid);
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
@@ -992,10 +1030,15 @@ impl fscore::FileOps for F2fsFs {
     }
 }
 
+/// Does the open-file slot say O_DIRECT? The kernel tells a module with each request (`read_file_odirect`), and a slot of it does not
+/// learn of a later F_SETFL.
+#[inline(always)]
+fn by_slot(port: u32, slot: usize) -> bool { !cfg!(feature = "module") && slot_is_dio(port, slot) }
+
 fn write_slot(port: u32, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
     let slot = fh.0 as usize;
     if slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire)) == 0 { return (-9, 0); }
-    if slot_is_dio(port, slot) { dio_write(port, slot, src as u64, len, at, pid) }
+    if by_slot(port, slot) { dio_write(port, slot, src as u64, len, at, pid) }
     else { write_at(port, slot, src as u64, len, at, pid) }
 }
 
@@ -1007,7 +1050,7 @@ impl F2fsFs {
 
 /// remount(2) ro<->rw: `Serve`'s cached read-only state follows the volume's.
 pub(crate) fn remounted(port: u32, ro: bool) {
-    if let Some(sv) = fscore::serve::get(port) { sv.set_ro(ro); }
+    if let Some(sv) = kenv::serve::get(port) { sv.set_ro(ro); }
 }
 
 /// The volume is about to go read-only: from here on no page of it becomes dirty through a mapping. A write fault asks whether the
@@ -1015,18 +1058,18 @@ pub(crate) fn remounted(port: u32, ro: bool) {
 /// page once every address space was visited, and the write-back that follows finds it. No lock held.
 pub(crate) fn stop_stores(port: u32) {
     remounted(port, true);
-    fscore::filemap::PageStore::settle_faults(&fscore::kstore::KSTORE);
+    fscore::filemap::PageStore::settle_faults(kenv::page_store());
 }
 
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
 pub(crate) fn inode_changed(port: u32, ino: u32) {
-    if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
+    if let Some(sv) = kenv::serve::get(port) { sv.drop_inode(ino as u64); }
 }
 
 /// pwrite(2) of the `fscore::fast` path on a `Serve` descriptor: set-id bits dropped first, the
 /// cached attributes (size, mtime) dropped after. -EBADF if the mount is not on `Serve`.
 pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> isize {
-    let Some(sv) = fscore::serve::get(port) else { return -9 };
+    let Some(sv) = kenv::serve::get(port) else { return -9 };
     let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
     if dir { return -21; }
     if flags & 3 == 0 { return -9; }
@@ -1112,15 +1155,19 @@ fn maps_of(port: u32) -> &'static fscore::filemap::Mappings {
         LAST_PORT.store(port, atomic::Ordering::Release);
         return m;
     }
-    let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(fscore::filemap::Mappings::counted()));
+    #[cfg(not(feature = "module"))]
+    let new = fscore::filemap::Mappings::counted();
+    #[cfg(feature = "module")] // the kernel's counter is out of reach
+    let new = fscore::filemap::Mappings::new();
+    let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(new));
     g.insert(port, m);
     m
 }
 
 fn fm_of<'a>(port: u32, aops: &'a F2fsAs, policy: WritePolicy) -> fscore::filemap::Fm<'a> {
     fscore::filemap::Fm {
-        store: &fscore::kstore::KSTORE, aops, maps: maps_of(port),
-        sb: fscore::fast::sb_bound(port).unwrap_or(fscore::SbId(u32::MAX)), policy,
+        store: kenv::page_store(), aops, maps: maps_of(port),
+        sb: kenv::fast::sb_bound(port).unwrap_or(fscore::SbId(u32::MAX)), policy,
     }
 }
 
@@ -1192,7 +1239,15 @@ impl fscore::AddressSpaceOps for F2fsAs {
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {
+    #[cfg(not(feature = "module"))]
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
+    /// The kernel calls this slot for a fault of a mapping (`Serve::read_at`), and a shared one maps the frames of the page
+    /// cache: through the cache, as `fault_page` of the built-in version. The cache's own fills use `F2fsAs`.
+    #[cfg(feature = "module")]
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let r = pc_read(self.port, i32_of(ino)?, off, buf.as_mut_ptr(), buf.len(), PcMode::Fault);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { F2fsAs { port: self.port }.cur_size(ino) }
@@ -1200,7 +1255,7 @@ impl fscore::AddressSpaceOps for F2fsFs {
 
 /// Read through the shared filemap (every mount is on `Serve`; -EBADF if it is not attached).
 pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> isize {
-    if !fscore::serve::has(port) { return -9; }
+    if !kenv::serve::has(port) { return -9; }
     let key = page_cache_key(port, ino);
     let size = match mm::pagecache::file_size(key) {
         Some(s) => s,
@@ -1218,7 +1273,7 @@ pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, f
 /// msync(MS_SYNC) of one file's shared mappings: pages written through `writepages`, an error recorded
 /// during this call returned. -EBADF if the mount is not on `Serve`.
 pub(crate) fn fm_msync(port: u32, ino: u32) -> isize {
-    if !fscore::serve::has(port) { return -9; }
+    if !kenv::serve::has(port) { return -9; }
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
     let mut since = maps_of(port).get(Ino(ino as u64)).err.sample();
@@ -1241,7 +1296,7 @@ static SB_SINCE_USED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// holds. A failed page is marked clean with the error recorded in the mapping and superblock errseqs.
 /// Returns the pages written.
 pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) -> usize {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return 0 };
+    let Some((lo, hi)) = kenv::fast::key_range_of_port(port) else { return 0 };
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
     // One pass: what was dirty at entry, never a process that keeps dirtying a shared mapping.
@@ -1260,7 +1315,7 @@ pub(crate) fn flush_all(port: u32) -> R<()> {
 
 /// [`flush_all`], with what became of the pages.
 pub(crate) fn write_out(port: u32) -> fscore::filemap::Pass {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return Default::default() };
+    let Some((lo, hi)) = kenv::fast::key_range_of_port(port) else { return Default::default() };
     let aops = F2fsAs { port };
     fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false, true)
 }
@@ -1282,7 +1337,7 @@ pub(crate) fn flush_to_unmount(port: u32) -> bool {
 }
 
 pub(crate) fn has_dirty(port: u32) -> bool {
-    fscore::fast::key_range_of_port(port).map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0)
+    kenv::fast::key_range_of_port(port).map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0)
 }
 
 /// sync(2) / syncfs(2) of one mount: every dirty page (mapped too) through `writepages`, the commit, then for syncfs
@@ -1302,26 +1357,26 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
 }
 
 /// Build the `Serve` of a mount and register it for its port.
-pub(crate) fn attach(room: fscore::serve::Room, port: u32, mount_point: &'static str, ro: bool) {
+pub(crate) fn attach(room: kenv::serve::Room, port: u32, mount_point: &'static str, ro: bool) {
     let _ = maps_of(port); // created now: write-back, which may run without memory, only looks it up
-    let s = fscore::serve::Serve::in_room(room, Arc::new(F2fsFs::new(port, ro)), mount_point);
+    let s = kenv::serve::Serve::in_room(room, Arc::new(F2fsFs::new(port, ro)), mount_point);
     // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
     s.set_direct(true);
-    fscore::serve::register(port, s);
+    kenv::serve::register(port, s);
 }
 
 /// First half of the unmount's detach, run BEFORE F2FS_MOUNTS is taken: the mount leaves the fscore registry.
 /// An open in flight (`with_direct_open` -> `Serve::open_direct` -> `FileOps::open` -> `with_mount`) waits for F2FS_MOUNTS.
 /// It once held the registry's read lock meanwhile, and `unregister` (a writer) under F2FS_MOUNTS deadlocked against it. It
 /// holds only an Arc now; the order stays, so that no new open finds the mount once its teardown starts.
-pub(crate) fn unregister_early(port: u32) -> Option<Arc<fscore::serve::Serve>> {
-    let sv = fscore::serve::get(port)?;
-    fscore::serve::unregister(port);
+pub(crate) fn unregister_early(port: u32) -> Option<kenv::serve::Handle> {
+    let sv = kenv::serve::get(port)?;
+    kenv::serve::unregister(port);
     Some(sv)
 }
 
 /// Second half, under F2FS_MOUNTS: `sv` is what `unregister_early` returned.
-pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
+pub(crate) fn detach(port: u32, sv: Option<kenv::serve::Handle>) {
     if let Some(sv) = sv {
         sv.no_more_opens();
         sv.shutdown();
@@ -1340,7 +1395,7 @@ pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
 
 /// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.
 pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
-    match fscore::serve::get(port) {
+    match kenv::serve::get(port) {
         Some(sv) => sv.file_info(id).map(|f| f.2 .0),
         None => Some(id),
     }
@@ -1348,7 +1403,7 @@ pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
 
 /// Route one request through `Serve` when the mount is on it; None = the old path handles it.
 pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
-    let sv = fscore::serve::get(port)?;
+    let sv = kenv::serve::get(port)?;
     match msg.tag {
         // sync(2) / syncfs(2): writeback of the whole mount, the commit, and (syncfs) the per-mount errseq.
         VFS_FSYNC if arg(msg, 1) != FSYNC_KIND_FILE && arg(msg, 1) != FSYNC_KIND_DATA => {

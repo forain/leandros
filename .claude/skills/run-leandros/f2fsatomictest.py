@@ -23,16 +23,18 @@ GATE_CS = int(os.environ.get("F2FSATOMIC_GATE_CS", "50"))
 CMDLINE = "ktest=spinfw virtio_blk.slow_ms=900"
 
 # STEAL_CS is for the reader of a failure only, no gate uses it: how long the host kept the guest's CPUs (all together,
-# /proc/stat) from running during the worst probe. 0 with a long probe: there was no such pause, or the host does not tell.
+# /proc/stat) from running during the worst probe. 0 with a long probe: there was no such pause, or the host does not tell. Host page
+# faults and swapping do not count as such. AT_CS and CAT_CS: the uptime when that probe began, to find it among the serial log's
+# time stamps, and the part of it that `cat` took; the rest is `ls`.
 GUEST = (
     "rm -rf /root/atom; mkdir -p /root/atom; "
     f"(dd if=/dev/zero of=/root/atom/a bs=1M count={MB} 2>/dev/null; touch /root/atom/done) & "
-    "worst=0; n=0; stolen=0; "
+    "worst=0; n=0; stolen=0; at=0; cat=0; "
     "while [ ! -e /root/atom/done ]; do "
-    "read a _ < /proc/uptime; read -r _ _ _ _ _ _ _ _ s0 _ < /proc/stat; cat /etc/hostname > /dev/null; ls /root > /dev/null; "
+    "read a _ < /proc/uptime; read -r _ _ _ _ _ _ _ _ s0 _ < /proc/stat; cat /etc/hostname > /dev/null; read m _ < /proc/uptime; ls /root > /dev/null; "
     "read b _ < /proc/uptime; read -r _ _ _ _ _ _ _ _ s1 _ < /proc/stat; "
-    "d=$(( 10#${b/./} - 10#${a/./} )); [ $d -gt $worst ] && worst=$d && stolen=$((s1 - s0)); n=$((n+1)); sleep 1; done; "
-    "echo WORST_CS=$worst PROBES=$n STEAL_CS=$stolen"
+    "d=$(( 10#${b/./} - 10#${a/./} )); [ $d -gt $worst ] && worst=$d && stolen=$((s1 - s0)) && at=$((10#${a/./})) && cat=$(( 10#${m/./} - 10#${a/./} )); n=$((n+1)); sleep 1; done; "
+    "echo WORST_CS=$worst PROBES=$n STEAL_CS=$stolen AT_CS=$at CAT_CS=$cat"
 )
 
 
@@ -67,12 +69,12 @@ def main():
             print("FAIL: root login"); ok = False
         else:
             rc, o = drv("run", GUEST, "1500", arch, env=env, timeout=1600)
-            m = re.search(r"WORST_CS=(\d+) PROBES=(\d+) STEAL_CS=(\d+)", o)
+            m = re.search(r"WORST_CS=(\d+) PROBES=(\d+) STEAL_CS=(\d+) AT_CS=(\d+) CAT_CS=(\d+)", o)
             if not m:
                 ok = False; print("FAIL: no WORST_CS line\n" + o[-400:])
             else:
-                worst, n, stolen = (int(m.group(i)) for i in (1, 2, 3))
-                print(f"worst probe {worst * 10} ms over {n} probes (gate {GATE_CS * 10} ms); the host kept the CPUs from running for {stolen * 10} ms in it")
+                worst, n, stolen, at, cat = (int(g) for g in m.groups())
+                print(f"worst probe {worst * 10} ms over {n} probes (gate {GATE_CS * 10} ms); the host kept the CPUs from running for {stolen * 10} ms in it; it began at {at / 100:.2f} s of uptime, cat took {cat * 10} ms of it")
                 if worst >= GATE_CS or n < 3:
                     ok = False; print("FAIL: probe stall too long")
         log = open(LOG, "rb").read().decode("utf-8", "replace")

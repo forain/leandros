@@ -18,12 +18,18 @@
 //!
 //! Readers use the block map in `forks`, which goes in only under the transaction mutex and goes out before a change starts. `gen`
 //! moves after that, before blocks are taken away: a reader that sees it move after its read starts over.
+//!
+//! Files can share blocks (`xfs.rw_reflink=1`). A block that another mapping uses too is never written: whoever wants to write one
+//! gives the file a copy first (`unshare_with`), under `wb`. New sharing needs `io` of both files and `wb`, so a writer's `acc` stays
+//! true, and what write-back has looked at stays private until it is written.
 use super::*;
 use crate::rw::Rw;
 use fscore::{Cx, DirtyPage, Errno, R};
 use xfs_log::bmap::{load_ro, Ext, Fork};
 use xfs_log::ns::Now;
-use xfs_log::ops_data::{DataIo, DIFLAG_APPEND, DIFLAG_PREALLOC, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, MAX_FILE_SIZE};
+use xfs_log::reflink::{clone_piece, first_shared, unshare_with};
+use xfs_log::Resv;
+use xfs_log::ops_data::{DataIo, DIFLAG_APPEND, DIFLAG_PREALLOC, DIFLAG_REALTIME, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, MAX_FILE_SIZE};
 
 const IO_LOCKS: usize = 64;
 /// The bounce buffer: one device write carries at most this much.
@@ -37,6 +43,15 @@ const AHEAD_MIN: u64 = 16;
 const AHEAD_MAX: u64 = 2048;
 /// Blocks fallocate maps in one hold of the transaction mutex.
 const FALLOC_STEP: u64 = 1 << 15;
+/// Blocks a write to a file with shared blocks gets ready in one hold: what the bounce buffer carries.
+const UNSHARE_STEP: u64 = (BOUNCE / BLOCK) as u64;
+/// A hold of a clone: at most this many pieces, and blocks.
+const CLONE_HOLD: u32 = 32;
+const CLONE_STEP: u64 = 1 << 15;
+/// How often a clone writes pages back that a mapping keeps dirtying, before each hold.
+const CLONE_FLUSHES: u32 = 3;
+/// How long a caller that needs `wb` waits for memory in all, without it.
+const WB_WAIT_MS: u64 = 2000;
 const BS: u64 = BLOCK as u64;
 const ENOSPC: i32 = -28;
 const ALL: u64 = u64::MAX / 2;
@@ -55,7 +70,7 @@ struct FileSt {
     zeros: (u64, u64),
     /// The time of the last change of the data, not in the inode yet.
     stamp: Option<Now>,
-    /// Blocks for whose conversion space is set aside, as far as they are unwritten.
+    /// Blocks for whose conversion space is set aside, as far as they are unwritten. No other mapping uses the written ones.
     acc: (u64, u64),
     /// Blocks past the end may be there: given back when the file is closed.
     ahead: bool,
@@ -71,6 +86,8 @@ pub(crate) struct Data {
     /// Most recent last. Reserved at mount: nothing is allocated under the spin lock.
     forks: Mutex<Vec<(u64, Arc<Fork>)>>,
     gen: AtomicU64,
+    /// Files may share blocks (`xfs.rw_reflink=1`, on a volume with the feature).
+    pub share: bool,
 }
 
 #[cfg(feature = "host")]
@@ -84,6 +101,9 @@ pub const DATA_BREAK_NO_TAIL_ZERO: u32 = 2;
 /// The size is logged as it is in memory, whatever waits to be written.
 #[cfg(feature = "host")]
 pub const DATA_BREAK_SIZE_PAST_DIRTY: u32 = 4;
+/// Shared blocks are written in place.
+#[cfg(feature = "host")]
+pub const DATA_BREAK_NO_UNSHARE: u32 = 8;
 /// Holes that write-back found under dirty pages (there should be none).
 #[cfg(feature = "host")]
 static HOLES: AtomicU64 = AtomicU64::new(0);
@@ -97,13 +117,13 @@ fn broken(v: u32) -> bool { BREAK.load(Ordering::Relaxed) & v != 0 }
 fn blocks(bytes: u64) -> u64 { bytes.div_ceil(BS) }
 fn er(e: i32) -> Errno { Errno(-e) }
 
-/// Is every block of [b0, b1) mapped, and either written or in `acc`?
+/// Is every block of [b0, b1) mapped, and either written or in `acc`? One that may be shared must be in `acc`.
 fn ready(f: &Fork, b0: u64, b1: u64, acc: (u64, u64)) -> bool {
     let mut b = b0;
     while b < b1 {
         let Some(e) = f.lookup(b) else { return false };
         let to = e.end().min(b1);
-        if e.unw && !(acc.0 <= b && to <= acc.1) { return false; }
+        if (e.unw || f.reflink) && !(acc.0 <= b && to <= acc.1) { return false; }
         b = to;
     }
     true
@@ -129,7 +149,7 @@ fn next_ext(f: &Fork, b: u64) -> u64 { f.exts.get(f.exts.partition_point(|e| e.e
 
 impl Data {
     /// None: no memory.
-    pub(crate) fn new(xl: &XLog<rw::KDev>) -> Option<Data> {
+    pub(crate) fn new(xl: &XLog<rw::KDev>, share: bool) -> Option<Data> {
         let (mut b, mut forks) = (Vec::new(), Vec::new());
         b.try_reserve_exact(BOUNCE).ok()?;
         b.resize(BOUNCE, 0);
@@ -142,6 +162,7 @@ impl Data {
             any: AtomicUsize::new(0),
             forks: Mutex::new(forks),
             gen: AtomicU64::new(0),
+            share: share && xl.sb.features_ro_compat & xfs_core::feature::RO_COMPAT_REFLINK != 0,
         })
     }
     fn io(&self, ino: u64) -> &kenv::TxMutex<()> { &self.io[(ino ^ ino >> 6) as usize % IO_LOCKS] }
@@ -208,17 +229,43 @@ impl<'a> File<'a> {
 
     /// One hold of the transaction mutex that changes the inode. `strict` as in [`Rw::locked`].
     fn step<T>(&self, strict: bool, f: impl FnOnce(&mut XLog<rw::KDev>, &mut DataIo) -> core::result::Result<T, LogError>) -> core::result::Result<T, i32> {
-        self.rw.with_data(strict, |xl| {
-            self.d.fork_forget(self.ino);
-            self.m.cache_forget(self.ino);
-            let r = { let mut x = self.d.ext.lock(); x.now = kenv::realtime(); f(xl, &mut x) };
-            self.rw.publish(xl);
-            r
-        })
+        self.rw.with_data(strict, |xl| self.change(xl, f))
+    }
+    fn change<T>(&self, xl: &mut XLog<rw::KDev>, f: impl FnOnce(&mut XLog<rw::KDev>, &mut DataIo) -> core::result::Result<T, LogError>) -> core::result::Result<T, LogError> {
+        self.d.fork_forget(self.ino);
+        self.m.cache_forget(self.ino);
+        let r = { let mut x = self.d.ext.lock(); x.now = kenv::realtime(); f(xl, &mut x) };
+        self.rw.publish(xl);
+        r
     }
     /// [`step`](Self::step) that takes blocks away or makes them unwritten. The caller holds `wb`.
     fn step_away<T>(&self, f: impl FnOnce(&mut XLog<rw::KDev>, &mut DataIo) -> core::result::Result<T, LogError>) -> core::result::Result<T, i32> {
         self.step(false, |xl, x| { self.d.gen.fetch_add(1, Ordering::AcqRel); f(xl, x) })
+    }
+    /// `step_away` on behalf of a call that can fail: ENOMEM at once when memory is short ([`with_wb`](Self::with_wb) waits).
+    fn step_now<T>(&self, f: impl FnOnce(&mut XLog<rw::KDev>, &mut DataIo) -> core::result::Result<T, LogError>) -> core::result::Result<T, i32> {
+        self.rw.with_now(|xl| self.change(xl, |xl, x| { self.d.gen.fetch_add(1, Ordering::AcqRel); f(xl, x) }))
+    }
+    /// Run `f` under `wb`. While there is no memory it is run again, after a wait without the lock: write-back may be what frees some.
+    fn with_wb<T>(&self, mut f: impl FnMut(&mut [u8]) -> core::result::Result<T, i32>) -> core::result::Result<T, i32> {
+        let (mut waited, mut ms) = (0, 1);
+        loop {
+            let r = f(&mut self.d.wb.lock());
+            if !matches!(r, Err(ENOMEM)) || waited >= WB_WAIT_MS { return r; }
+            self.rw.wait_for_memory(ms);
+            waited += ms;
+            ms = (ms * 2).min(64);
+        }
+    }
+
+    /// Write-back is about to write [b0, b1) of a file that can have shared blocks: copies of those that are shared, except in `acc`.
+    /// The space comes from the reserve, the data was accepted long ago. The caller holds `wb`; `b`: its buffer.
+    fn unshare_late(&self, b0: u64, b1: u64, acc: (u64, u64), b: &mut [u8]) -> core::result::Result<(), i32> {
+        #[cfg(feature = "host")]
+        if broken(DATA_BREAK_NO_UNSHARE) { return Ok(()); }
+        if acc.0 <= b0 && b1 <= acc.1 { return Ok(()); }
+        let Some(at) = self.rw.read_mode(false, |xl| first_shared(xl, self.ino, b0, b1 - b0))? else { return Ok(()) };
+        self.step_away(|xl, _| unshare_with(xl, self.ino, at, b1 - at, b, Resv::Pool))
     }
 
     fn fork(&self, strict: bool) -> core::result::Result<Arc<Fork>, i32> {
@@ -309,6 +356,14 @@ impl<'a> File<'a> {
         let b = &mut b[..BLOCK];
         self.m.fs.dev().raw(byte, b).map_err(|_| fscore::EIO)?;
         if b[off..].iter().all(|x| *x == 0) { return Ok(()); }
+        let mut byte = byte;
+        if f.reflink {
+            // (the buffer holds the block again afterwards)
+            self.unshare_late(at / BS, at / BS + 1, (0, 0), b).map_err(er)?;
+            let f = self.fork(false).map_err(er)?;
+            let e = f.lookup(at / BS).ok_or(fscore::EIO)?;
+            byte = self.m.fs.sb.fsb_daddr(e.fsb + (at / BS - e.off)) * 512;
+        }
         b[off..].fill(0);
         self.rw.write_data(byte, b).map_err(er)
     }
@@ -386,6 +441,8 @@ impl<'a> File<'a> {
     /// Blocks for a write of [b0, b1), unwritten where there were none, and the space their conversion needs. Up to `ahead` more
     /// behind them when there is room. Returns the block up to which it worked, above `b0`.
     fn reserve(&self, b0: u64, b1: u64, ahead: u64) -> core::result::Result<u64, i32> {
+        // (it does not become one that shares meanwhile: that needs `io`)
+        if self.fork(true)?.reflink { return self.reserve_private(b0, b1); }
         let acc = self.d.state(self.ino).map_or((0, 0), |s| s.acc);
         let (to, all) = self.step(true, |xl, x| {
             let (m, e) = x.map_prefix(xl, self.ino, b0, b1 - b0, false);
@@ -408,15 +465,68 @@ impl<'a> File<'a> {
         Ok(to)
     }
 
+    /// `reserve` for a file that can have shared blocks: it gets copies of those in the range. The caller holds `io`, not `wb`.
+    fn reserve_private(&self, b0: u64, b1: u64) -> core::result::Result<u64, i32> {
+        let mut b = b0;
+        while b < b1 {
+            let to = b1.min(b + UNSHARE_STEP);
+            let acc = self.d.state(self.ino).map_or((0, 0), |s| s.acc);
+            match self.with_wb(|wb| self.step_now(|xl, x| self.private(xl, x, b, to, acc, wb))) {
+                Ok(end) => {
+                    self.update(|s| {
+                        s.acc = if s.acc.0 <= b && b <= s.acc.1 { (s.acc.0, s.acc.1.max(end)) } else { (b, end) };
+                        s.ahead |= end * BS > s.size;
+                    });
+                    b = end;
+                    if end < to { break; }
+                }
+                Err(e) if b == b0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(b)
+    }
+    /// Blocks for [b0, b1) that no other mapping uses, and what the conversion of the unwritten ones needs. Up to which block it
+    /// worked, above `b0`. In a hold that `gen` moved for.
+    fn private(&self, xl: &mut XLog<rw::KDev>, x: &mut DataIo, b0: u64, b1: u64, acc: (u64, u64), wb: &mut [u8]) -> core::result::Result<u64, LogError> {
+        let (m, e) = x.map_prefix(xl, self.ino, b0, b1 - b0, false);
+        if m == 0 { return Err(e.unwrap_or(LogError::NoSpace)); }
+        let mut to = b0 + m;
+        #[cfg(feature = "host")]
+        let skip = broken(DATA_BREAK_NO_UNSHARE);
+        #[cfg(not(feature = "host"))]
+        let skip = false;
+        if !skip {
+            match unshare_with(xl, self.ino, b0, m, wb, Resv::Normal) {
+                // as far as the space went
+                Err(LogError::NoSpace) => match first_shared(xl, self.ino, b0, m)? {
+                    Some(at) if at > b0 => to = at,
+                    Some(_) => return Err(LogError::NoSpace),
+                    None => {}
+                },
+                r => r?,
+            }
+        }
+        x.set_aside(xl, self.ino, unready(&load_ro(xl, self.ino)?.0, b0, to, acc))?;
+        Ok(to)
+    }
+
     /// A store to page `pg` through a shared mapping is about to happen: its block must be there. No lock is held.
     pub(crate) fn mkwrite(&self, pg: u64) -> R<()> {
         let once = || {
             if let Some(f) = self.d.fork_get(self.ino) { if ready(&f, pg, pg + 1, (0, 0)) { return Ok(()); } }
             let acc = self.d.state(self.ino).map_or((0, 0), |s| s.acc);
-            self.step(true, |xl, x| {
-                // the size as it is in this hold: a truncate frees the blocks behind it in a later one
+            // the size as it is in this hold: a truncate frees the blocks behind it in a later one
+            let inside = |xl: &XLog<rw::KDev>| {
                 let size = match self.d.state(self.ino) { Some(s) => s.size.max(s.wend), None => load_ro(xl, self.ino)?.1 };
-                if pg >= blocks(size) { return Err(LogError::Invalid("EFAULT")); }
+                if pg >= blocks(size) { Err(LogError::Invalid("EFAULT")) } else { Ok(()) }
+            };
+            if self.fork(true)?.reflink {
+                return self.with_wb(|wb| self.step_now(|xl, x| { inside(xl)?; self.private(xl, x, pg, pg + 1, acc, wb).map(|_| ()) }));
+            }
+            // (a clone that comes between has the block shared: write-back sees to it)
+            self.step(true, |xl, x| {
+                inside(xl)?;
                 let (m, e) = x.map_prefix(xl, self.ino, pg, 1, false);
                 if m == 0 { return Err(e.unwrap_or(LogError::NoSpace)); }
                 let f = load_ro(xl, self.ino)?.0;
@@ -509,6 +619,12 @@ impl<'a> File<'a> {
         let run = &run[..run.iter().position(|p| p.pgoff >= blocks(limit)).unwrap_or(run.len())];
         let Some(first) = run.first() else { return Ok(()) };
         let (b0, b1) = (first.pgoff, first.pgoff + run.len() as u64);
+        let mut f = self.fork(false)?;
+        if f.reflink {
+            // before the copy: this needs the buffer
+            self.unshare_late(b0, b1, seen.map_or((0, 0), |s| s.acc), bounce)?;
+            f = self.fork(false)?;
+        }
         for (i, p) in run.iter().enumerate() {
             let d = &mut bounce[i * BLOCK..(i + 1) * BLOCK];
             // what a mapping stored behind the end does not go to the disk
@@ -517,7 +633,6 @@ impl<'a> File<'a> {
             d[..n].copy_from_slice(unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, n) });
             d[n..].fill(0);
         }
-        let mut f = self.fork(false)?;
         if f.next_hole(b0, b1).is_some() {
             // Does not happen: a block goes only together with its page, both under `wb`, and a store that was allowed before that
             // finds its page gone and asks again. Should it happen all the same, the data is not lost while there is space.
@@ -694,6 +809,108 @@ impl<'a> File<'a> {
             self.rw.names.pages.resize(self.ino, old, end);
         }
         self.update(|s| s.stamp = Some(kenv::realtime()));
+        Ok(())
+    }
+
+    // ── shared blocks ──
+
+    /// Linux's rules for a clone of [soff, soff + len) of `src` to `doff` of this file; `len` 0: up to the end of `src`. The length in
+    /// bytes, 0: nothing to do.
+    pub(crate) fn clone_check(&self, src: u64, soff: u64, doff: u64, len: u64) -> R<u64> {
+        let other = File { ino: src, ..*self };
+        let ((ssize, srt), (dsize, drt)) = (other.shape()?, self.shape()?);
+        if srt || drt { return Err(fscore::errno::EOPNOTSUPP); }
+        if soff > ssize { return Err(fscore::EINVAL); }
+        let len = if len == 0 { ssize - soff } else { len };
+        if len == 0 { return Ok(0); }
+        let send = soff.checked_add(len).filter(|e| *e <= ssize).ok_or(fscore::EINVAL)?;
+        let dend = doff.checked_add(len).filter(|e| *e <= MAX_FILE_SIZE).ok_or(fscore::errno::EFBIG)?;
+        if soff % BS != 0 || doff % BS != 0 || (len % BS != 0 && (send != ssize || dend < dsize)) { return Err(fscore::EINVAL); }
+        let whole = blocks(len) * BS;
+        if src == self.ino && soff < doff + whole && doff < soff + whole { return Err(fscore::EINVAL); }
+        Ok(len)
+    }
+    /// The size, and whether the data is on a realtime device. EINVAL: no regular file.
+    fn shape(&self) -> R<(u64, bool)> {
+        let ip = self.m.iget(self.ino).map_err(er)?;
+        if !ip.d.is_reg() { return Err(fscore::EINVAL); }
+        Ok((self.d.state(self.ino).map_or(ip.d.size, |s| s.size), ip.d.flags & DIFLAG_REALTIME != 0))
+    }
+
+    /// [doff, doff + len) of this file becomes what `src` has at `soff`, on the same blocks (`clone_check` has the rules). The bytes
+    /// done, from the start, and why it is not all.
+    pub(crate) fn clone_from(&self, src: u64, soff: u64, doff: u64, len: u64) -> (u64, R<()>) {
+        let other = File { ino: src, ..*self };
+        let (a, b) = (self.d.io(self.ino.min(src)), self.d.io(self.ino.max(src)));
+        // by address: the two hash to any order, or to one lock
+        let (a, b) = if (a as *const _) <= (b as *const _) { (a, b) } else { (b, a) };
+        let _a = a.lock();
+        let _b = (!core::ptr::eq(a, b)).then(|| b.lock());
+        let len = match self.clone_check(src, soff, doff, len).and_then(|n| self.open_state().map(|s| (n, s.size))) {
+            Ok((0, _)) => return (0, Ok(())),
+            Ok((n, _)) => n,
+            Err(e) => return (0, Err(e)),
+        };
+        // what is shared is what is on the device
+        let pages = &self.rw.names.pages;
+        if !pages.write_back(src) || (src != self.ino && !pages.write_back(self.ino)) { return (0, Err(fscore::EIO)); }
+        let mut done = 0;
+        let r = self.clone_blocks(&other, soff / BS, doff, len, &mut done);
+        let old = self.d.state(self.ino).map_or(0, |s| s.size);
+        let bytes = (done * BS).min(len);
+        if bytes != 0 {
+            if doff + bytes > old {
+                self.grow(doff + bytes);
+                pages.resize(self.ino, old, doff + bytes);
+            }
+            self.update(|s| s.stamp = Some(kenv::realtime()));
+        }
+        // blocks of a part that did not end well can lie behind the end
+        if r.is_err() { self.update(|s| s.ahead = true); }
+        (bytes, r)
+    }
+
+    /// The blocks of a clone; `done` counts them. The caller holds `io` of both files.
+    fn clone_blocks(&self, src: &File, sfb: u64, doff: u64, len: u64, done: &mut u64) -> R<()> {
+        let (n, dfb, size) = (blocks(len), doff / BS, self.open_state()?.size);
+        let pages = &self.rw.names.pages;
+        let (mut clear, mut tried, mut flushed) = (doff + len > size, false, 0);
+        while *done < n {
+            if kenv::killed() { return Err(fscore::errno::EINTR); }
+            let (at, step) = (*done, (n - *done).min(CLONE_STEP));
+            let r = self.with_wb(|wb| {
+                if clear {
+                    self.clear_behind(wb, size, doff + len).map_err(|e| -e.0)?;
+                    clear = false;
+                }
+                // Stores through a mapping go on. They cannot be waited for: what comes after the last look may be missing in the copy.
+                if flushed < CLONE_FLUSHES && pages.first_dirty(src.ino, sfb + at).is_some_and(|p| p < sfb + at + step) { return Ok(false); }
+                src.update(|s| s.acc = (0, 0));
+                self.update(|s| s.acc = (0, 0));
+                let mut changed = false;
+                let r = self.step_now(|xl, _| {
+                    changed = true;
+                    self.d.fork_forget(src.ino);
+                    self.m.cache_forget(src.ino);
+                    let mut k = 0;
+                    while k < CLONE_HOLD && *done < at + step {
+                        *done += clone_piece(xl, src.ino, sfb + *done, self.ino, dfb + *done, at + step - *done)?;
+                        k += 1;
+                    }
+                    Ok(true)
+                });
+                // The pages after the blocks, as in fallocate. After an error a part of the next piece may be gone too.
+                let to = if r.is_ok() { *done } else { at + step };
+                if changed && to > at { pages.drop_range(self.ino, dfb + at, dfb + to - 1); }
+                r
+            });
+            match r {
+                Ok(true) => flushed = 0,
+                Ok(false) => { flushed += 1; if !pages.write_back(src.ino) { return Err(fscore::EIO); } }
+                Err(ENOSPC) if !tried && self.make_space() => tried = true,
+                Err(e) => return Err(er(e)),
+            }
+        }
         Ok(())
     }
 

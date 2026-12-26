@@ -767,7 +767,6 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
     if t.group_killed { futex::remove_waiter(t.pid); }
-    strict_gone(&t);
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -4152,10 +4151,7 @@ pub fn current_mntns() -> ns::NsId {
 /// True while the VFS marked the current call of the calling task as resolved (every path of a task in a non-initial mount
 /// namespace; in the initial one only paths below a directory of another namespace): filesystems must never follow a
 /// symlink on their own (D1, mntiso-strict).
-pub fn strict_links() -> bool {
-    if current_mntns() == 0 && STRICT_NS0.load(Ordering::Acquire) == 0 { return false; }
-    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
-}
+pub fn strict_links() -> bool { fsctx::strict() }
 
 
 /// Tasks inside the kernel's own exec open (a cheap "anyone at all" gate for the per-task flag).
@@ -4213,30 +4209,8 @@ pub fn exec_open_unreadable() {
     if let Some(t) = rq.find_pid_mut(pid) { if t.exec_open != 0 { t.exec_open |= 4; } }
 }
 
-/// Sticky: set by the first `set_strict_links(true)`, never cleared.
-static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Tasks of mount namespace 0 with the flag set: keeps [`strict_links`] free of a lock for all the others.
-static STRICT_NS0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// The reaped task `t` may have been killed while it slept in a call with the flag set.
-fn strict_gone(t: &Task) { if t.strict_links && t.mntns.id() == 0 { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
-
 /// Set the strict flag of the calling task; returns the previous value.
-pub fn set_strict_links(v: bool) -> bool {
-    // No task ever had the flag set: clearing is a no-op and the previous value is false (no hold).
-    if v { ANY_STRICT.store(true, Ordering::Release); } else if !ANY_STRICT.load(Ordering::Acquire) { return false; }
-    let pid = current_pid();
-    let mut rq = RUN_QUEUE.lock();
-    match rq.find_pid_mut(pid) {
-        Some(t) => {
-            let old = core::mem::replace(&mut t.strict_links, v);
-            if old != v && t.mntns.id() == 0 { if v { STRICT_NS0.fetch_add(1, Ordering::AcqRel); } else { STRICT_NS0.fetch_sub(1, Ordering::AcqRel); } }
-            old
-        }
-        None => false,
-    }
-}
+pub fn set_strict_links(v: bool) -> bool { fsctx::set_strict(v) }
 
 /// Copy `pid`'s chroot root (host-absolute) into `buf`, truncated to
 /// `max_len`. Returns its full length, or 0 when the task is not chrooted —
@@ -10698,7 +10672,6 @@ fn scheduler_run_loop() -> ! {
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
                 // kernel stack.  Dropping the Box releases the address space.
-                strict_gone(&t);
                 let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
                 if !hook_ptr.is_null() {
                     let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -11663,7 +11636,6 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     futex::owner_died(old_pid);
 
     if let Some(t) = reaped {
-        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -12335,7 +12307,6 @@ fn kill_next_group_member(exit_code: i32, skip: Pid) -> GroupKillStep {
     futex::remove_waiter(tpid);
 
     if let Some(t) = reaped {
-        strict_gone(&t);
         let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
         if !hook_ptr.is_null() {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
