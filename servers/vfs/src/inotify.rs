@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use fscore::room::{self, Long};
 use fscore::stock::{claim, map, Map, Need};
 use mm::hmap::{HMap, Key, Node};
-use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use spin::{Mutex, MutexGuard};
 
 pub const IN_ACCESS: u32 = 0x1;
@@ -852,10 +852,16 @@ impl<'a> Move<'a> {
     }
 }
 
+/// Counts the renames, each before it goes through the notes: a note that is put in after that sees another number.
+static RENAMES: AtomicU32 = AtomicU32::new(0);
+/// The number of renames so far. None while there is no watch: nobody counts them then.
+pub fn renames() -> Option<u32> { if armed() { Some(RENAMES.load(SeqCst)) } else { None } }
+
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
 /// below it keeps following (design §2.2), and so do the open-file notes.
 /// `exchange`: `new` became `old` in the same step.
 pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    RENAMES.fetch_add(1, SeqCst);
     let (old, new) = (&*crate::own_path(old), &*crate::own_path(new));
     notes_renamed(old, new, exchange);
     if !armed() { return; }
@@ -953,9 +959,12 @@ pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
-    // An entry that is there is changed in place, a new one is made before the lock.
-    let noted = fscore::room::copy(path).and_then(fscore::room::arc)
-        .is_ok_and(|path| mm::hmap::try_put(&NOTES, ofd, Note { path, id, hash, phash, writable, isdir, unlinked: false }).is_ok());
+    // An entry that is there is changed in place (that its file was removed stays), a new one is made before the lock.
+    let noted = fscore::room::copy(path).and_then(fscore::room::arc).is_ok_and(|path| {
+        let mut note = Note { path, id, hash, phash, writable, isdir, unlinked: false };
+        let there = NOTES.lock().get_mut(ofd).map(|n| { note.unlinked = n.unlinked; core::mem::swap(n, &mut note); }).is_some();
+        there || mm::hmap::try_put(&NOTES, ofd, note).is_ok()
+    });
     if !noted { lost(path, id, IN_DELETE_SELF | if writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }); }
 }
 
@@ -996,7 +1005,7 @@ fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
 
 /// Last reference to description `ofd` is gone: CLOSE event, and DELETE_SELF
 /// if its file was unlinked while open and nothing else holds it.
-fn note_closed(ofd: u32) {
+pub fn note_closed(ofd: u32) {
     let (note, still) = {
         let mut ns = NOTES.lock();
         let Some(note) = ns.remove(ofd) else { return };

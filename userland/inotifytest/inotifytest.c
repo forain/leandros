@@ -918,6 +918,82 @@ static void t_open_rename_race(void)
     rm("rs/f");
 }
 
+static void *open_for_writing(void *p) { return (void *)(long)open(p, O_WRONLY); }
+/* A file moves into a watched directory while another thread opens it by its old name: later events of the descriptor have the new
+ * name, however the two fall together. */
+static void t_note_rename_race(void)
+{
+    mkd("ns"); mkd("nr"); touch("ns/f");
+    char p[128]; path(p, "ns/f");
+    int ifd = inotify_init1(IN_NONBLOCK), opens = 0, good = 0, bad = 0;
+    int wd = watch(ifd, "nr", IN_MODIFY | IN_CLOSE_WRITE);
+    for (int i = 0; i < 200 && !bad; i++) {
+        pthread_t t;
+        void *r = (void *)-1L;
+        if (pthread_create(&t, NULL, open_for_writing, p)) { bad = 1; break; }
+        for (int k = i % 4; k > 0; k--) sched_yield();
+        ren("ns/f", "nr/f");
+        pthread_join(t, &r);
+        int fd = (int)(long)r;
+        /* (A rename that came first leaves nothing to open.) */
+        if (fd >= 0) {
+            struct got g[4];
+            opens++;
+            bad = write(fd, "x", 1) != 1;
+            close(fd);
+            int n = drain(ifd, g, 4);
+            good += n == 2 && g[0].wd == wd && g[0].mask == IN_MODIFY && !strcmp(g[0].name, "f")
+                && g[1].wd == wd && g[1].mask == IN_CLOSE_WRITE && !strcmp(g[1].name, "f");
+        }
+        ren("nr/f", "ns/f");
+    }
+    if (opens != good) printf("t_note_rename_race: %d of %d opens reported\n", good, opens);
+    report("t_note_rename_race", wd > 0 && !bad && good == opens);
+    close(ifd);
+    rm("ns/f");
+}
+
+struct reuse { int go, fd, other; };
+/* Gives the number that the next open gets to another file at once. */
+static void *take_number(void *a)
+{
+    struct reuse *r = a;
+    while (!__atomic_load_n(&r->go, __ATOMIC_ACQUIRE)) sched_yield();
+    while (fcntl(r->fd, F_GETFD) < 0) ;
+    dup2(r->other, r->fd);
+    return NULL;
+}
+/* Another thread puts file no onto the number of a new descriptor of nf while the open still runs: the open and the close are told of
+ * nf, and a write goes to the name of no. */
+static void t_note_number_race(void)
+{
+    mkd("nd"); touch("nd/nf"); touch("nd/no");
+    char pf[128], po[128]; path(pf, "nd/nf"); path(po, "nd/no");
+    int ifd = inotify_init1(IN_NONBLOCK), rounds = 0, good = 0;
+    int wd = watch(ifd, "nd", IN_MODIFY | IN_CLOSE);
+    for (int i = 0; i < 100; i++) {
+        struct got g[4];
+        int other = open(po, O_WRONLY), next = dup(other);
+        struct reuse r = { 0, next, other };
+        pthread_t t;
+        if (other < 0 || next < 0 || pthread_create(&t, NULL, take_number, &r)) break;
+        close(next);
+        __atomic_store_n(&r.go, 1, __ATOMIC_RELEASE);
+        int fd = open(pf, O_RDONLY);
+        pthread_join(t, NULL);
+        int n = drain(ifd, g, 4);
+        int ok = fd == next && n == 1 && g[0].wd == wd && g[0].mask == IN_CLOSE_NOWRITE && !strcmp(g[0].name, "nf");
+        ok &= write(fd, "x", 1) == 1;
+        close(fd); close(other);
+        n = drain(ifd, g, 4);
+        ok &= n == 2 && g[0].mask == IN_MODIFY && !strcmp(g[0].name, "no") && g[1].mask == IN_CLOSE_WRITE && !strcmp(g[1].name, "no");
+        rounds++; good += ok;
+    }
+    if (rounds != good) printf("t_note_number_race: %d of %d rounds good\n", good, rounds);
+    report("t_note_number_race", rounds == 100 && good == rounds);
+    close(ifd);
+}
+
 static void t_attrib_chmod(void)
 {
     touch("at");
@@ -2320,6 +2396,7 @@ static void l2_l3_cases(void)
     t_dir_events(); t_dir_follow();
     t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
     t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched(); t_open_rename_race();
+    t_note_rename_race(); t_note_number_race();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
