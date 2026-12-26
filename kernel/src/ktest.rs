@@ -2933,9 +2933,17 @@ fn kmodkapi_l7a(t: &mut T) {
         let tc = usb::class::tick_count();
         t.check(treg(owner, kt_tick, 3) == 0, "tick_register ok");
         t.check(usb::class::tick_count() == tc + 1, "tick count +1");
-        let b = KT_TICKS.load(Ordering::SeqCst);
-        usb::class::tick();
-        t.check(KT_TICKS.load(Ordering::SeqCst) == b + 3, "tick callback ran once with its ctx");
+        // The timer interrupt runs the same list: it can add a call of its own, or hold the list so that this call is
+        // skipped. A callback that runs twice per tick never shows a single 3.
+        let mut once = false;
+        for _ in 0..50 {
+            let b = KT_TICKS.load(Ordering::SeqCst);
+            usb::class::tick();
+            let d = KT_TICKS.load(Ordering::SeqCst) - b;
+            if d % 3 != 0 { break; }
+            if d == 3 { once = true; break; }
+        }
+        t.check(once, "tick callback ran once with its ctx");
 
         // usb class: argument checks, then a vendor-class driver that matches a synthetic config.
         let id = |bus, a, b, class, mask| KmodDevId { bus, a, b, c: 0, class, class_mask: mask };

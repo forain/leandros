@@ -551,11 +551,15 @@ unsafe fn gapcyc_window() {
     GAPCYC_LAST.store(ccnt(), core::sync::atomic::Ordering::Relaxed);
 }
 
-/// `uart.gapcyc=1`; false when the CPU has no cycle counter.
-pub fn gapcyc_enable(test_us: u64) -> bool {
+fn has_ccnt() -> bool {
     let d: u64;
     unsafe { core::arch::asm!("mrs {}, id_aa64dfr0_el1", out(reg) d, options(nomem, nostack)); }
-    if matches!((d >> 8) & 0xf, 0 | 0xf) { return false; }
+    !matches!((d >> 8) & 0xf, 0 | 0xf)
+}
+
+/// `uart.gapcyc=1`; false when the CPU has no cycle counter.
+pub fn gapcyc_enable(test_us: u64) -> bool {
+    if !has_ccnt() { return false; }
     GAP_TEST_US.store(test_us.min(20_000), core::sync::atomic::Ordering::Relaxed);
     GAPCYC_ON.store(true, core::sync::atomic::Ordering::Release);
     true
@@ -577,6 +581,31 @@ fn gapcyc_calibrate() -> u64 {
         }
     }
     GAPCYC_PER_MS.load(Relaxed)
+}
+
+// `sched.tickcyc=1`: the cycles between two timer ticks of a CPU, for the record of late ticks. Off by default: under KVM each
+// read of the counter traps to the hypervisor.
+static TICKCYC_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The counter at the CPU's last tick, 0 = none yet. Only the CPU itself uses its own.
+static TICKCYC_LAST: [core::sync::atomic::AtomicU64; sched::MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; sched::MAX_CPUS];
+
+/// `sched.tickcyc=1`: cycles per ms, or None when the CPU has no cycle counter.
+pub fn tickcyc_enable() -> Option<u64> {
+    if !has_ccnt() { return None; }
+    let r = gapcyc_calibrate();
+    if r == 0 { return None; }
+    TICKCYC_ON.store(true, core::sync::atomic::Ordering::Release);
+    Some(r)
+}
+
+/// At a timer tick of `cpu`, on it with IRQs masked: how long it executed since its tick before, None = not measured.
+pub fn tick_cycles_ms(cpu: usize) -> Option<u64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !TICKCYC_ON.load(core::sync::atomic::Ordering::Acquire) { return None; }
+    let last = TICKCYC_LAST.get(cpu)?;
+    let c = unsafe { ccnt_start(); ccnt() }.max(1);
+    let before = last.swap(c, Relaxed);
+    (before != 0).then(|| c.saturating_sub(before) / GAPCYC_PER_MS.load(Relaxed).max(1))
 }
 
 /// `[pmcr_el0, pmcntenset_el0, cycles per ms]` of this CPU, for the test's report.

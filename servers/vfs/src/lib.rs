@@ -3419,7 +3419,8 @@ fn rec_ro(rec: Option<MntRec>, file: &FileRef) -> bool {
 
 /// Is the mount `m`, or the one that stands on it and that the open file `kind` is on, read-only?
 fn rec_ro_of(m: MntRec, kind: Option<&VnodeKind>) -> bool {
-    match kind.and_then(|k| stands_on_mount(k, m)) { Some(e) => e.mnt_ro, None => mnt_rec_flags(m) & mnt::MNT_RDONLY != 0 }
+    (match kind.and_then(|k| stands_on_mount(k, m)) { Some(e) => e.mnt_ro, None => mnt_rec_flags(m) & mnt::MNT_RDONLY != 0 })
+        || kind.is_some_and(tmpfs_file_ro)
 }
 
 /// access(2) of the file that descriptor `fd` has (R_OK 4, W_OK 2, X_OK 1), with the real or effective (`eaccess`) ids.
@@ -5800,7 +5801,12 @@ pub fn path_nosuid_via(path: &[u8], id: u32) -> bool {
 }
 /// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
 /// reached through are the caller's to ask for.)
-pub fn path_on_rdonly_mount(path: &[u8]) -> bool { tmpfs_path(path).is_none() && mount_of_path(path).is_some_and(|e| e.rdonly) }
+pub fn path_on_rdonly_mount(path: &[u8]) -> bool {
+    match tmpfs_path(path) {
+        Some(p) => TMPFS_RO.load(atomic::Ordering::Relaxed) && tmpfs_flags_of(p) & mnt::MNT_RDONLY != 0,
+        None => mount_of_path(path).is_some_and(|e| e.rdonly),
+    }
+}
 
 // Mount flags of the built-in tmpfs roots (TMPFS_ROOTS order), as the
 // mount(2) MS_* bits. The roots exist from boot, so `mount -t tmpfs -o ...`
@@ -8871,7 +8877,10 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                                 err_reply(-16)
                             }
                             Ok(_) if xdev => err_reply(-18),
-                            Ok(_) => dispatch(&m, caller_pid),
+                            Ok(_) => match if TMPFS_RO.load(atomic::Ordering::Relaxed) { tmpfs_ro_check(&m, [p0, p1]) } else { Ok(()) } {
+                                Ok(()) => dispatch(&m, caller_pid),
+                                Err(e) => err_reply(e),
+                            },
                         }
                     }
                     }
@@ -11160,7 +11169,7 @@ fn write_mtab_lines(w: &mut Text) {
         // Alias mounts are always nosuid (see alias.rs).
         w.extend_from_slice(b" ");
         // A read-only volume makes every mount of it `ro` here (Linux `__mnt_is_readonly`).
-        let sb_ro = alias_f2fs_sb(r).map_or(false, |(_, ro)| ro);
+        let sb_ro = alias_f2fs_sb(r).map_or(false, |(_, ro)| ro) || r.sb.is_some_and(mnt::sb_ro);
         write_mnt_opts(w, if sb_ro { fl | mnt::MNT_RDONLY } else { fl }, false);
         w.extend_from_slice(b" 0 0\n");
     });
@@ -11319,7 +11328,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(r.fstype.as_bytes());
         w.extend_from_slice(b" ");
         mnt::push_esc(w, &r.device);
-        w.extend_from_slice(if f2.map_or(false, |f| f.1) { b" ro\n" } else { b" rw\n" });
+        w.extend_from_slice(if f2.map_or(false, |f| f.1) || r.sb.is_some_and(mnt::sb_ro) { b" ro\n" } else { b" rw\n" });
         mount_id += 1;
     });
     // cgroup2, once mounted (the initial-namespace line only).
@@ -11936,13 +11945,82 @@ fn tmpfs_inst_attr(n: u32) -> (u8, usize) {
     TMPFS_INST_ATTR.lock().iter().find(|e| e.0 == n).map_or((0, 0), |e| (e.1, e.2))
 }
 
-/// Record the mount flags (MS_* bits) and size limit of instance `n`. ENOMEM: they are as before.
+/// An instance is or was read-only: from then on every operation on a path asks ([`tmpfs_ro_check`]).
+static TMPFS_RO: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
+/// Record the flags (MS_* bits; MS_RDONLY is the file system's, whatever its mounts have) and size limit of instance `n`.
+/// ENOMEM: they are as before.
 pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) -> Result<(), i32> {
-    let f = (ms_flags & (TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
+    let f = (ms_flags & (mnt::MNT_RDONLY | TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
     let mut t = fscore::room::lock_room(&TMPFS_INST_ATTR, 1)?;
+    if f & mnt::MNT_RDONLY != 0 { TMPFS_RO.store(true, atomic::Ordering::SeqCst); }
     t.retain(|e| e.0 != n);
     if f != 0 || size_pages != 0 { t.push((n, f, size_pages)); }
     Ok(())
+}
+
+/// Make instance `n` read-only or writable, for all its mounts. EBUSY, with nothing changed, while one of its files is open for
+/// writing or mapped shared and writable, through whichever mount. (An open that passed the check of the flag before and has no
+/// descriptor yet is not found.) Takes address spaces: call with no lock held.
+pub fn tmpfs_instance_set_ro(n: u32, ro: bool) -> Result<(), i32> {
+    let (f, size) = tmpfs_inst_attr(n);
+    if ro == (f & mnt::MNT_RDONLY != 0) { return Ok(()); }
+    if !ro { return tmpfs_instance_set_attr(n, (f & !mnt::MNT_RDONLY) as usize, size); }
+    if tmpfs_instance_written(n) { return Err(-16); }
+    tmpfs_instance_set_attr(n, (f | mnt::MNT_RDONLY) as usize, size)?;
+    // Once more: a file opened in between is found now.
+    if tmpfs_instance_written(n) {
+        // (The entry is there, only its flag goes.)
+        if let Some(e) = TMPFS_INST_ATTR.lock().iter_mut().find(|e| e.0 == n) { e.1 &= !mnt::MNT_RDONLY; }
+        return Err(-16);
+    }
+    Ok(())
+}
+
+/// Is a file of instance `n` open for writing, or mapped so that it can be written? Also true without memory to tell.
+fn tmpfs_instance_written(n: u32) -> bool {
+    let mut files: Vec<u32> = Vec::new();
+    loop {
+        let need = {
+            let tmp = TMP_FILES.lock();
+            let on = |i: &usize| tmp[*i].on == TmpMnt::Inst(n);
+            let need = tmp.used_from(0).filter(on).count();
+            // In the order of their numbers.
+            if need <= files.capacity() { files.extend(tmp.used_from(0).filter(on).map(|i| i as u32)); break; }
+            need
+        };
+        if files.try_reserve_exact(need).is_err() { return true; }
+    }
+    let ours = |i: usize| files.binary_search(&(i as u32)).is_ok();
+    ofd::pool_writer(ours) || sched::shared_writable_vmo(&|id| ours(vmo_id_slot(id)))
+}
+
+/// EROFS (in the order of [`mnt_flag_check`]) for an operation that would change a pool instance that is read-only itself. The
+/// flags of the mount the path came through were asked for before.
+#[cold]
+fn tmpfs_ro_check(m: &Message, paths: [Option<(usize, bool)>; 2]) -> Result<(), i32> {
+    for (i, _) in paths.into_iter().flatten() {
+        let Some((p, n)) = read_cstr_raw(arg(m, i) as usize) else { continue };
+        let Some(p) = tmpfs_path(&p[..n]).filter(|p| tmpfs_flags_of(p) & mnt::MNT_RDONLY != 0) else { continue };
+        let r = mnt_flag_check(m.tag, m, p, mnt::MNT_RDONLY);
+        if r == Err(-30) {
+            // What the lookup finds comes first; for a link that is the new name too.
+            before_ro(m.tag, m, p)?;
+            if m.tag == VFS_LINK {
+                let mut st = [0u8; STAT_SIZE];
+                if reply_val(&stat_common(arg(m, 1) as usize, st.as_mut_ptr() as usize, false)) == 0 { return Err(-17); }
+            }
+        }
+        r?;
+    }
+    Ok(())
+}
+/// Is the open file `kind` in a pool instance that is read-only itself?
+fn tmpfs_file_ro(kind: &VnodeKind) -> bool {
+    let VnodeKind::TmpFile { idx, .. } = *kind else { return false };
+    if !TMPFS_RO.load(atomic::Ordering::Relaxed) { return false; }
+    let on = TMP_FILES.lock()[idx].on;
+    tmp_mnt_flags(on) & mnt::MNT_RDONLY != 0
 }
 
 /// Options of a tmpfs mount(2) data string.
@@ -12168,7 +12246,10 @@ fn gen_rqhold() -> Option<VnodeKind> {
     // For a wakeup that was late: which CPU did not tick in time then, and what it did (`sched::wedge::tick_note`).
     sched::wedge::for_each_late_tick(|cpu, t| {
         let _ = write!(s, "# late_tick {} cpu {} gap_ms {} at_ms {} pid {} idle {} pc {:#x}", t.n, cpu, t.gap_ms, t.at_ms, t.pid, t.idle as u8, t.pc);
-        let _ = match t.stolen_ms { Some(ms) => writeln!(s, " stolen_ms {}", ms), None => writeln!(s) };
+        for (name, v) in [("stolen_ms", t.stolen_ms), ("due_ms", t.due_ms), ("ran_ms", t.ran_ms)] {
+            if let Some(ms) = v { let _ = write!(s, " {} {}", name, ms); }
+        }
+        let _ = writeln!(s);
     });
     // Lane percpu: one row per scheduler lock (TASKS = RUN_QUEUE; RQ<c> once
     // the per-CPU queues have their own locks), then the scheduler's
@@ -12520,6 +12601,13 @@ pub fn set_proc_klog_ram(f: fn() -> bool) {
     PROC_KLOG_RAM.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// `/proc/klog_prev`: the end of the kernel log before the last reset (`klog.keep=1`). Not there without the option.
+static PROC_KLOG_PREV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_klog_prev(f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool) {
+    PROC_KLOG_PREV.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
 /// `kernel.dmesg_restrict`: 1 = reading the kernel log needs CAP_SYSLOG, 0 = everybody may. Kernel command line `dmesg_restrict=`.
 static DMESG_RESTRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn klog_cmdline(cmdline: &str) {
@@ -12555,11 +12643,13 @@ fn gen_klog_ram() -> Option<VnodeKind> {
 
 /// ENOENT when unregistered, ENOMEM when the snapshot pages or a slot could not be had.
 /// The ring goes into the snapshot page by page: no contiguous kernel buffer.
-fn gen_klog() -> Result<VnodeKind, i64> {
-    let f = PROC_KLOG.load(core::sync::atomic::Ordering::Acquire);
+fn gen_klog() -> Result<VnodeKind, i64> { gen_log(&PROC_KLOG, b"/tmp/.klog") }
+fn gen_klog_prev() -> Result<VnodeKind, i64> { gen_log(&PROC_KLOG_PREV, b"/tmp/.klog_prev") }
+fn gen_log(source: &core::sync::atomic::AtomicUsize, fake: &[u8]) -> Result<VnodeKind, i64> {
+    let f = source.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return Err(-2); }
     let f: fn(&mut dyn FnMut(&[u8]) -> bool) -> bool = unsafe { core::mem::transmute(f) };
-    proc_snapshot_pieces(b"/tmp/.klog", f).ok_or(-12)
+    proc_snapshot_pieces(fake, f).ok_or(-12)
 }
 
 /// `/proc/v3d_headless` (status line) and `/proc/v3d_headless_fb` (raw surface) source, set by
@@ -13845,10 +13935,10 @@ fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_prev", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
 /// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
-const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
+const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/klog_prev", b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
                                     b"/proc/rqhold", b"/proc/pcsample", b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/vtstat", b"/proc/vtgrid",
                                     b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/leandros_shrink", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/syscall_trace_pid",
                                     b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
@@ -14948,6 +15038,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         } else if lookup_path == b"/proc/klog" {
             if !klog_may_read(pid) { return err_reply(-1); }
             match gen_klog() {
+                Ok(v)  => v,
+                Err(e) => return err_reply(e as i32),
+            }
+        } else if lookup_path == b"/proc/klog_prev" {
+            match gen_klog_prev() {
                 Ok(v)  => v,
                 Err(e) => return err_reply(e as i32),
             }
@@ -22252,7 +22347,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAt
 #[inline]
 fn writer_port(kind: &VnodeKind, flags: u32) -> u32 {
     if !matches!(flags & 3, 1 | 2) || flags & O_PATH != 0 { return 0; }
-    match *kind { VnodeKind::MountedFile { port, .. } => port, VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } => ofd::WPORT_VFS, _ => 0 }
+    match *kind { VnodeKind::MountedFile { port, .. } => port, VnodeKind::TmpFile { idx, .. } => ofd::WPORT_POOL | idx as u32, VnodeKind::RamFile { .. } => ofd::WPORT_VFS, _ => 0 }
 }
 
 /// What an open knows of the mount its path lies in.
@@ -22362,16 +22457,16 @@ fn ns0_record(kind: VnodeKind, flags: u32, mid: u32, mfl: u8, opened: usize) -> 
     Some((u16::MAX, mid.max(1), mfl))
 }
 
-/// Was the file opened through a mount that is read-only now?
+/// Was the file opened through a mount that is read-only now, or is its tmpfs?
 fn desc_mnt_ro(e: &FdEntry) -> bool {
     match ofd::mnt_rec(e.ofd) {
         Some(m) => rec_ro_of(m, Some(&e.kind)),
         // Opened on the mount of the file system itself.
         None if own_flags() & 1 != 0 => match e.kind {
             VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|m| m.in_use && m.port == port && m.mnt_ro),
-            _ => false,
+            _ => tmpfs_file_ro(&e.kind),
         },
-        None => false,
+        None => tmpfs_file_ro(&e.kind),
     }
 }
 
@@ -23322,7 +23417,12 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
         // kernel's stat-based fallback answers, exactly as before VFS_ACCESS
         // existed. A genuinely missing file still ends up ENOENT there.
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-38) };
-        return match tmp_access(&cred, &tmp, idx, amode) { 0 => ok_reply(), e => err_reply(e) };
+        let (r, on, mode) = (tmp_access(&cred, &tmp, idx, amode), tmp[idx].on, tmp_meta(&tmp[tmp_owner(&tmp, idx)]).mode as u32);
+        drop(tmp);
+        // Linux `sb_permission`: not for a device, FIFO or socket.
+        let ro = || TMPFS_RO.load(atomic::Ordering::Relaxed) && tmp_mnt_flags(on) & mnt::MNT_RDONLY != 0;
+        if r == 0 && amode & 2 != 0 && matches!(mode & 0o170000, 0o100000 | 0o040000 | 0o120000) && ro() { return err_reply(-30); }
+        return match r { 0 => ok_reply(), e => err_reply(e) };
     }
     if mqueue::inst_dir(strip_trailing_slash(raw)) { return err_reply(-38); } // by what stat says
     if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) {
@@ -24474,7 +24574,8 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     // without this, stat and access(2) said ENOENT while open worked.
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
-        && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
+        && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0)
+        && (strip_trailing_slash(path) != b"/proc/klog_prev" || PROC_KLOG_PREV.load(core::sync::atomic::Ordering::Acquire) != 0) {
         write_stat_full(stat_ptr, if PROC_ROOT_FILES.contains(&strip_trailing_slash(path)) || strip_trailing_slash(path) == b"/proc/kmsg" { 0o100400 } else { 0o100444 }, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }

@@ -393,12 +393,13 @@ fn tcp_info(sid: Sid, h: SocketHandle) -> Option<(tcp::State, Option<IpEndpoint>
     Some((t.state(), t.local_endpoint(), t.remote_endpoint(), t.send_queue(), t.recv_queue()))
 }
 
-fn udp_local(sid: Sid, h: SocketHandle) -> Option<([u8; 16], u16)> {
+/// `peer`: that of an AF_INET6 socket, whose row has the source address of the connection, as getsockname says it.
+fn udp_local(sid: Sid, h: SocketHandle, peer: Option<IpAddress>) -> Option<([u8; 16], u16)> {
     let stack = stack_for(sid);
     let s = stack.as_ref()?;
     let u = s.socket_set.try_get::<udp::Socket>(h)?;
     let ep = u.endpoint();
-    Some((ep.addr.map(a16).unwrap_or([0; 16]), ep.port))
+    Some((crate::udp_src(s, sid, u, peer).map(a16).unwrap_or([0; 16]), ep.port))
 }
 
 fn ep4(e: Option<IpEndpoint>) -> ([u8; 16], u16) {
@@ -506,7 +507,7 @@ fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16, info: bool) -> Option<Vec<Inet
                 local: (a16(local_endpoint.addr), local_endpoint.port), remote: ([0; 16], 0),
                 st: 0x07, txq: 0, rxq: 0, uid, inode: s.ofd, info: None }),
             SockState::InetConnected { socket_handle, remote_endpoint, sid } if !tcp_wanted => {
-                let local = udp_local(sid, socket_handle).unwrap_or(([0; 16], s.bound_port));
+                let local = udp_local(sid, socket_handle, remote_endpoint.filter(|_| v6).map(|r| r.addr)).unwrap_or(([0; 16], s.bound_port));
                 Some(InetRow { local, remote: ep4(remote_endpoint),
                                st: if remote_endpoint.is_some() { 0x01 } else { 0x07 },
                                txq: 0, rxq: 0, uid, inode: s.ofd, info: None })

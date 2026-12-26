@@ -138,17 +138,21 @@ static int got(int fd, const char *msg, unsigned port, unsigned groups) {
     return from.nl_pid == port && from.nl_groups == groups && u->pid == getpid() && u->uid == 0 && u->gid == 0;
 }
 
+// Groups that nothing else sends to: the kernel uses 1, and udevd sends each event it has handled to 2 (libudev).
+#define GRP (1u << 8)
+#define GRP_OTHER (1u << 9)
+
 static int do_user(void) {
     unsigned pa, pb, pc, pd;
     char c;
-    int a = open_port(0, &pa), b = open_port(2, &pb), other = open_port(4, &pc);
+    int a = open_port(0, &pa), b = open_port(GRP, &pb), other = open_port(GRP_OTHER, &pc);
     check("every socket has its own port id", pa && pb && pc && pa != pb && pb != pc && pa != pc);
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_pid = pa };
     int d = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
     check("a port in use is refused", bind(d, (struct sockaddr *)&sa, sizeof sa) < 0 && errno == EADDRINUSE);
     close(d);
-    check("send to a group", send_to(a, 0, 2, "one") == 3);
-    check("the listener has it", got(b, "one", pa, 2));
+    check("send to a group", send_to(a, 0, GRP, "one") == 3);
+    check("the listener has it", got(b, "one", pa, GRP));
     check("another group does not", recv(other, &c, 1, 0) < 0 && errno == EAGAIN);
     check("send to one port", send_to(a, pc, 0, "two") == 3);
     check("its socket has it", got(other, "two", pa, 0));
@@ -161,7 +165,7 @@ static int do_user(void) {
     pid_t p = fork();
     if (!p) {
         if (setgid(1000) || setuid(1000)) _exit(2);
-        _exit(send_to(a, 0, 2, "bad") < 0 && errno == EPERM ? 0 : 1);
+        _exit(send_to(a, 0, GRP, "bad") < 0 && errno == EPERM ? 0 : 1);
     }
     int st = -1;
     waitpid(p, &st, 0);

@@ -146,7 +146,7 @@ Added in the 2026-11-17 to 11-28 wave (suite names as in `SUITES`; `host:` scrip
 |---|---|
 | `flatpak`, `appstream` | `flatpaktest.py`: a network-free Flatpak run against a local OSTree repo and a `--user` remote of its own (install, run under the real `bubblewrap`, on both architectures); `appstreamtest.py`: the appstream refresh against a local `file://` OSTree `appstream2` branch, using the guest's architecture |
 | `kmodbuild`, `kmodsuite` | `kmodbuildtest.py` builds the modules; `kmodsuitetest.py` boots a private `=m` kernel (build-id checked) and runs the real `kmodctl` to load and unload `virtio_net`, `nvme`, `iwlwifi`, `brcmf` and `sdhci`. Both are in the default list |
-| `v6inject` | `v6injecttest.py`: router advertisements (including the MTU option), DAD claims and a DHCPv6 peer injected from a Linux peer on a second NIC (ten cases) |
+| `v6inject` | `v6injecttest.py`: router advertisements (including the MTU option), DAD claims and a DHCPv6 peer injected from a Linux peer on a second NIC, and a default router that announces itself only when asked or not for a while |
 | `leakdns` | Sixteen leaked uid-1001 user-namespace holders must not break DNS and the stack teardown that follows |
 | `conloss` | `conlosstest.py` and `/bin/conloss`: console lines survive a flood, and `/proc/sysstat` carries the UART drop counters; it compares only its own run's lines, since a shared VM log holds earlier ones |
 | `failevid` | A failing suite saves its serial log, its full output and the host load (and, for a timeout, a CPU sample of the QEMU process) so the failure carries its own evidence |
@@ -224,7 +224,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). The help text 
 | `memtest5`, `memtest25`, `timertest5` | repeat suites for flaky-by-race cases |
 | `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmx86opt` (its options that are off by default, on), `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
 | `svc` | runit supervision of `/etc/service` (sshd under runit); dnsmasq, chronyd and tailscaled are off after a boot, and start and stop through `sv` |
-| `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress` |
+| `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress`. `oomtest16` is `oomtest` in a guest of 16 GB, also by hand. On a machine with the graphical login up, init's memory guard ends programs before the kernel does and some cases of `oomtest` fail: run it with `/etc/leandros/text-login` in place |
 | `alonenight` | what is slow (crash, recovery, unmount, roaming, containers, kernels of their own), `regress2`, and what is fast but has not passed on both architectures yet. Several hours of machine time in all. Not in `regress`; the farm has to start it by itself once a night on `main` |
 | `kvm*`, `nfs`, `usbfs` | need a kernel with other settings: `--kconfig kvm`, `nfs`, `usbfsmod` (`fleet run --kcfg <name>`). On the standard kernel they can only fail |
 | `wdt`, `zen4boot` | `/dev/watchdog` (host logic test and boots), the 32-CPU AMD boot test |

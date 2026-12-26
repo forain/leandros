@@ -20,6 +20,7 @@ use spin::Mutex;
 use drivers::netdev::{self, MAX_NETIF};
 use crate::iface::{self, Sid, FIRST_DYN};
 use crate::raopt::{parse_dnssl, parse_rdnss, ra_mtu_ok};
+use crate::rsolicit::Renew;
 use crate::rtrlist::{self, Routers};
 
 /// The link-local address installed on each netif's stack.
@@ -318,7 +319,8 @@ fn dad_pass(nif: netdev::Netif, s: &mut crate::NetStack, raw: SocketHandle, now:
 // ── Router discovery and SLAAC (design-ipv6 L5) ──────────────────────────────
 
 const SEC: u64 = 1_000_000_000;
-/// Router solicitations per link-up / loss of the router (Linux router_solicitations).
+/// Router solicitations per link-up while nothing answers (Linux router_solicitations); those for a router that was heard
+/// are the business of `rsolicit`.
 const RS_MAX: u8 = 3;
 /// Interval between them (Linux router_solicitation_interval).
 const RS_GAP: u64 = 4 * SEC;
@@ -340,8 +342,10 @@ struct Slaac {
     router: Option<[u8; 16]>,
     rs_sent: u8,
     next_rs: u64,
+    /// When to ask for the router in use again.
+    renew: Renew,
 }
-impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: [None; PFX_MAX], routers: Routers::NONE, router: None, rs_sent: 0, next_rs: 0 }; }
+impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: [None; PFX_MAX], routers: Routers::NONE, router: None, rs_sent: 0, next_rs: 0, renew: Renew::NONE }; }
 /// Netifs that received a router advertisement (IF_RA_RCVD).
 /// The MTU a router advertised (RA option 5) per netif, 0 = none. Linux ndisc_router_discovery:
 /// ignored below IPV6_MIN_MTU (1280) or above the device MTU (1500 here), else it becomes the
@@ -579,7 +583,11 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
     if dns_changed { dns_publish(); }
     // Router: this advertisement speaks for its sender only, and shows that it lives.
     s.interface.neighbor_heard(IpAddress::Ipv6(Ipv6Address(src)));
-    SLAAC.lock()[id].routers.heard(rtrlist::Router { addr: src, until: now + rlife as u64 * SEC, pref: rtrlist::pref_of(icmp[5]) }, now);
+    {
+        let st = &mut SLAAC.lock()[id];
+        st.routers.heard(rtrlist::Router { addr: src, until: now + rlife as u64 * SEC, pref: rtrlist::pref_of(icmp[5]) }, now);
+        if rlife == 0 { st.renew.ended(&src, now); }
+    }
     changed |= use_router(id, s, now);
     if changed { iface::notify(id as u8); }
 }
@@ -595,6 +603,8 @@ fn use_router(id: usize, s: &mut crate::NetStack, now: u64) -> bool {
     };
     // One that answers no solicitation is the last choice (RFC 4861 6.3.6).
     let new = all.pick(cur, |a| s.interface.neighbor_dead(IpAddress::Ipv6(Ipv6Address(*a))));
+    let used = new.and_then(|a| all.iter().find(|r| r.addr == a)).map(|r| (r.addr, r.until));
+    SLAAC.lock()[id].renew.uses(used, now, crate::igmp3::rnd(256) as u8);
     if new != cur {
         SLAAC.lock()[id].router = new;
         match new {
@@ -704,23 +714,36 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
         iface::notify(nif.id);
     }
     let st = SLAAC.lock()[id];
-    if st.router.is_none() && st.addrs.iter().all(|a| a.is_none()) {
-        if st.rs_sent < RS_MAX && now >= st.next_rs {
-            if let (Some(ll), Some(mac)) = (LL.lock()[id], nif.mac()) {
-                let p = rs_packet(ll, mac);
-                let sock = s.socket_set.get_mut::<raw::Socket>(h);
-                if sock.send_slice(&p).is_ok() {
-                    let mut t = SLAAC.lock();
-                    t[id].rs_sent += 1;
-                    t[id].next_rs = now + RS_GAP;
+    let mut next = ONE_SHOT;
+    let solicit = |s: &mut crate::NetStack| match (LL.lock()[id], nif.mac()) {
+        (Some(ll), Some(mac)) => s.socket_set.get_mut::<raw::Socket>(h).send_slice(&rs_packet(ll, mac)).is_ok(),
+        _ => false,
+    };
+    if st.renew.active() {
+        // Linux takes no advertisement on a router unless accept_ra is 2, and so asks for none.
+        let accept = sched::ns::ipv6_conf(0, nif.name().as_bytes(), "accept_ra");
+        if accept == 2 || !sched::ns::forwarding6(0, nif.name().as_bytes()) {
+            if st.renew.due(now) {
+                let ok = solicit(s);
+                let r = crate::igmp3::rnd(256) as u8;
+                { let n = &mut SLAAC.lock()[id].renew; if ok { n.sent(now, r) } else { n.failed(now) } }
+                if ok {
+                    let left = st.router.and_then(|a| st.routers.iter().find(|r| r.addr == a)).map_or(0, |r| r.until.saturating_sub(now) / SEC);
+                    iface::serial(&[b"[NET] rs: ", alloc::format!("id={} asked for the router again, {} s of its lifetime left\r\n", id, left).as_bytes()]);
                 }
             }
+            next = SLAAC.lock()[id].renew.next();
         }
-        let t = SLAAC.lock();
-        if t[id].rs_sent < RS_MAX { return Some(t[id].next_rs.saturating_sub(now).max(1_000_000)); }
-        return None;
+    } else if st.router.is_none() && st.addrs.iter().all(|a| a.is_none()) && st.rs_sent < RS_MAX {
+        if now >= st.next_rs && solicit(s) {
+            let t = &mut SLAAC.lock()[id];
+            t.rs_sent += 1;
+            t.next_rs = now + RS_GAP;
+            t.renew.sent_first(now);
+        }
+        let t = SLAAC.lock()[id];
+        if t.rs_sent < RS_MAX { next = t.next_rs; }
     }
-    let mut next = ONE_SHOT;
     for e in st.addrs.iter().flatten().map(|a| a.1).chain(st.pfx.iter().flatten().map(|p| p.2)).chain(st.routers.iter().map(|r| r.until)) { next = next.min(e); }
     if let Some(e) = dns_next(id) { next = next.min(e); }
     if next == ONE_SHOT { None } else { Some(next.saturating_sub(now).max(1_000_000)) }

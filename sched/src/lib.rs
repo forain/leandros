@@ -2435,6 +2435,8 @@ pub fn zap_shm_all(id: u64, from: u64, to: u64) -> usize {
 /// writable)? A mount that goes read-only asks for its files. Also true when it cannot be told, because forks come without
 /// a break. Same locking rules as [`zap_backing_all`].
 pub fn shared_writable_in(lo: u64, hi: u64) -> bool { aswalk::any(|a| a.maps_maywrite_in(lo, hi)).unwrap_or(true) }
+/// The same for shared-memory objects that `f` accepts (files of the built-in tmpfs).
+pub fn shared_writable_vmo(f: &dyn Fn(u64) -> bool) -> bool { aswalk::any(|a| a.maps_maywrite_vmo(f)).unwrap_or(true) }
 
 /// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
 pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {
@@ -2949,10 +2951,14 @@ fn same_thread(rq: &RunQueue, tgid: Pid, tid: Pid, start_ns: u64) -> bool {
 /// belong to somebody else by now.
 pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     let killed;
+    // Looked up in this hold: a thread inside `exit()` can be gone right after it, and its number then names no process. The
+    // others, marked as dying by `begin_fatal`, would sleep on for ever.
+    let tgid;
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
+        tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
         let mut r = post_signal_thread(&mut rq, pid, signo, info);
         if signo == signal::SIGKILL { r.1 |= coredump::wake_dumper(&mut rq, pid); }
         if r.1 { sync_flush(&mut rq); }
@@ -2961,12 +2967,15 @@ pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok:
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
-    if killed { wake_group(tgid_of(pid), Wake::Sender); }
+    if killed {
+        if asfree::any_armed() { killcheck::sender_gap(tgid, pid); }
+        wake_group(tgid, Wake::Sender);
+    }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
     // readiness edge for them (RUN_QUEUE is released above). Tagged, not a
     // broadcast — see `signal_wake_tag`.
-    wake_poll_key(signal_edge_key(tgid_of(pid)));
+    wake_poll_key(signal_edge_key(tgid));
     ret
 }
 
@@ -8441,6 +8450,8 @@ fn watchdog_over(id: usize, t: wedge::LateTick) {
     if t.idle { s(" (idle)"); }
     if t.pc != 0 { s(" interrupted at "); wdog_kl_num(t.pc, 16); wedge::fmt_hex(t.pc, &mut |b| put(b)); }   // aarch64 keeps it
     if let Some(ms) = t.stolen_ms { s(", taken by the host for "); n(ms); s(" ms"); }
+    if let Some(ms) = t.due_ms { s(", timer due for "); n(ms); s(" ms"); }
+    if let Some(ms) = t.ran_ms { s(", executed for "); n(ms); s(" ms"); }
     s("\n");
 }
 

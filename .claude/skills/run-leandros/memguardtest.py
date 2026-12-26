@@ -5,6 +5,7 @@ The VM must be running with sshd and the graphical login (greetd) up, same LEAND
 program that takes all memory is started over ssh as leandro:
   - the guard must kill exactly that program, not a system service and not the graphical login;
   - sshd and a second ssh login that is open meanwhile must survive.
+A program that takes memory as fast as it can, five times: the kernel or the guard ends it, and nobody else goes with it.
 Prints `memguard_<step>: PASS|FAIL` and a summary; exit 0 iff all passed.
 """
 import os
@@ -69,6 +70,17 @@ def main():
     step("sshd_answers", rc == 0 and "again" in out, f"rc={rc}")
     now = serial("cat /run/greetd-init.pid 2>/dev/null")[1]
     step("greetd_survives", now == dm, f"{dm} -> {now}")
+    others = []
+    for _ in range(5):
+        before = len(serial(kills)[1].splitlines())
+        rc, out, err = ssh.run(user, "/bin/oomtest hog 2>&1", password=pw, timeout=300)
+        if "hog: PASS" not in out:
+            others.append(f"hog: rc={rc} {out.strip()[-120:]!r}")
+        time.sleep(5)  # the guard judges again two seconds after a kill
+        others += [k for k in serial(kills)[1].splitlines()[before:] if "(oomtest)" not in k]
+    step("fast_hog_goes_alone", not others, f"{others}")
+    now = serial("cat /run/greetd-init.pid 2>/dev/null")[1]
+    step("greetd_survives_fast_hog", now == dm, f"{dm} -> {now}")
     bad = [n for n, good in RESULTS if not good]
     print(f"MEMGUARD summary: {len(RESULTS) - len(bad)}/{len(RESULTS)} passed" + (f"; failed: {' '.join(bad)}" if bad else ""), flush=True)
     return 0 if not bad else 1

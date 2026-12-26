@@ -1,6 +1,6 @@
 # Mesa and the GL/Vulkan userland stack
 
-LeandrOS takes Mesa from its own signed APK repository: the packages `mesa-leandros-*`, built like Alpine's Mesa with four small patches. They hold one gallium megadriver (`zink`, `virgl`, `softpipe`, plus `v3d` on aarch64 and `iris` and `radeonsi` on x86_64) and the Vulkan drivers of each architecture. This page covers where the stack comes from, which patches it carries, and what the Raspberry Pi 5's `v3d` driver requires of the kernel.
+LeandrOS takes Mesa from its own signed APK repository: the packages `mesa-leandros-*`, built like Alpine's Mesa with five small patches. They hold one gallium megadriver (`zink`, `virgl`, `softpipe`, plus `v3d` on aarch64 and `iris` and `radeonsi` on x86_64) and the Vulkan drivers of each architecture. This page covers where the stack comes from, which patches it carries, and what the Raspberry Pi 5's `v3d` driver requires of the kernel.
 
 ## Overview
 
@@ -29,6 +29,7 @@ They are files of the source package:
 - `0002-virgl-no-triangle-fans-on-gles-hosts`: on hosts flagged GLES, draw triangle fans as indexed lists. MoltenVK draws only the first triangle of a fan, and Mesa's scissored clears are 4-vertex fans, so half of every such clear was lost.
 - `0003-v3dv-single-device-display-fd`: on the Raspberry Pi 5 there is one v3d device with a primary and a render node and no separate display device. `v3dv` normally opens the display device of the pair (`vc4`) as its display fd, and the Wayland WSI needs a DRM fd to initialise and to compare against; the patch opens the v3d primary node as the display fd when no other display device was found.
 - `0004-v3d-driconf-cosmic-comp-nonmsaa-texture-limit`: a `v3d_nonmsaa_texture_size_limit` entry for `cosmic-comp` in `00-mesa-defaults.conf`; see [drirc](#drirc).
+- `0005-v3d-tfu-copy-for-blits-from-linear`: `v3d` cannot sample a linear image, so `glBlitFramebuffer` from one first makes a tiled copy. Upstream makes it with `util_resource_copy_region`: the CPU waits for the GPU, then copies the whole image, about 10 ms at 1920x1080. The scan-out buffer is linear, and cosmic-comp blits from it for every blurred element. The patch lets the texture formatting unit (TFU) make the copy; the CPU copy stays as the fallback. See [What a COSMIC frame costs](pi-kms.md#what-a-cosmic-frame-costs).
 
 The first two are scoped to the hosts that need them; the request still fails, or the fan is still drawn, everywhere else.
 

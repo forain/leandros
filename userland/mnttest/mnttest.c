@@ -4169,7 +4169,234 @@ static void filebind_suite(void) {
     report("bindpin_unlink_source_sbtmpfs", nn_in_child(bpin_case, 2) & nn_in_child(bpin_case, 10));
 }
 
+/* ── a read-only file system behind read-write mounts of it ───────────────
+ * Two flags count: the file system's own read-only state (mount -o ro, a remount
+ * without MS_BIND, fsconfig "ro") holds through every mount of it; the mount's flag
+ * (MS_REMOUNT|MS_BIND) only through that mount. The numbers were taken from Linux 7.3.
+ * The argument: 0 a private mount namespace, 1 the namespace of the caller, 2 a user
+ * namespace with a mount namespace of its own. */
+#define RSA "/tmp/rosb_a"
+#define RSB "/tmp/rosb_b"
+#define RSL "/tmp/rosb_l"
+static int rs_ns0; /* the namespace without a tree of mounts (vfs.mnttree=0) */
+static int rs_enter(int m) {
+    rs_ns0 = m == 1 && !tree_on();
+    dir(RSA); dir(RSB); dir(RSL);
+    if (m == 1) return 0;
+    if (m == 2) {
+        char map[32];
+        /* (Without the right to change it the caller's own id does.) */
+        if (setgid(1000) < 0 || setuid(1000) < 0) {}
+        int u = (int)getuid(), g = (int)getgid();
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0) return 91;
+        wr("/proc/self/setgroups", "deny");
+        snprintf(map, sizeof map, "0 %d 1", u); wr("/proc/self/uid_map", map);
+        snprintf(map, sizeof map, "0 %d 1", g); wr("/proc/self/gid_map", map);
+    } else if (unshare(CLONE_NEWNS) < 0) return 92;
+    return mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ? 93 : 0;
+}
+static void rs_leave(int m) {
+    if (m == 1) { umount_(RSB, MNT_DETACH); umount_(RSA, MNT_DETACH); }
+}
+/* The two states of the mount at `mp`: want "rw ro" = the mount read-write, the file system read-only.
+ * statfs shows ST_RDONLY for either. `src` (may be NULL): the source name in both lists. */
+static int rs_state(const char *mp, const char *want, const char *src) {
+    static char b[65536];
+    char key[64], mo[256], line[512]; int ok = 0;
+    snprintf(key, sizeof key, " %s ", mp);
+    line[0] = 0;
+    if (slurp("/proc/self/mountinfo", b, sizeof b) <= 0) return 0;
+    char *l = b, *hit = NULL;
+    while ((l = strstr(l, key))) { hit = l; l++; }
+    if (hit) {
+        char *e = strchr(hit, '\n'); if (e) *e = 0;
+        snprintf(line, sizeof line, "%s", hit);
+        char ty[32], sn[128], so[256]; char *d = strstr(hit, " - ");
+        if (d && sscanf(hit + strlen(key), "%255s", mo) == 1 && sscanf(d + 3, "%31s %127s %255s", ty, sn, so) == 3)
+            ok = !strncmp(mo, want, 2) && !strncmp(so, want + 3, 2) && ((!strcmp(ty, "tmpfs") && (!src || !strcmp(sn, src)))
+                /* (There a bind is listed as type "none".) */
+                || (rs_ns0 && !strcmp(ty, "none")));
+    }
+    int ro = !strncmp(want, "ro", 2) || !strcmp(want + 3, "ro");
+    struct statfs sf;
+    /* (The flag of the mount alone is in f_flags with vfs.mnttree=1 only.) */
+    if (statfs(mp, &sf) < 0 || ((int)(sf.f_flags & 1) != ro && (tree_on() || strcmp(want, "ro rw")))) { printf("  statfs of %s: not %s\n", mp, ro ? "ro" : "rw"); ok = 0; }
+    if (ok && slurp("/proc/self/mounts", b, sizeof b) > 0) {
+        l = b; hit = NULL;
+        while ((l = strstr(l, key))) { hit = l; l++; }
+        ok = hit && sscanf(hit + strlen(key), "%31s %255s", key, mo) == 2 && !strncmp(mo, ro ? "ro" : "rw", 2);
+        if (!ok) printf("  mounts of %s: not %s\n", mp, ro ? "ro" : "rw");
+    }
+    if (!ok) printf("  %s: want \"%s\"%s%s, is:%.200s\n", mp, want, src ? " from " : "", src ? src : "", line);
+    return ok;
+}
+/* (A wrong answer is noted and the case goes on: one run tells them all.) */
+static int rs_bad;
+#define RS_NO(n, e, call) do { errno = 0; if ((long)(call) >= 0 || errno != (e)) { printf("  %s: errno=%d want %d\n", #call, errno, e); if (!rs_bad) rs_bad = n; } } while (0)
+#define RS_OK(n, call) do { errno = 0; if ((long)(call) < 0) { printf("  %s: errno=%d\n", #call, errno); return n; } } while (0)
+#define RS_IS(n, mp, want) do { if (!rs_state(mp, want, NULL) && !rs_bad) rs_bad = n; } while (0)
+static int rs_mk(const char *p) { int f = open(p, O_WRONLY | O_CREAT, 0644); if (f >= 0) close(f); return f; }
+static int rs_re(const char *p, unsigned long fl) { return mount(NULL, p, NULL, MS_REMOUNT | fl, NULL); }
+/* Mounted read-only; a bind of it is set read-write. */
+static int rs_fresh(void) {
+    RS_OK(10, mount("rosrc", RSA, "tmpfs", MS_RDONLY, NULL));
+    RS_OK(11, mount(RSA, RSB, NULL, MS_BIND, NULL));
+    if (!rs_state(RSA, "ro ro", "rosrc")) return 12;
+    if (!rs_state(RSB, "ro ro", "rosrc")) return 13;
+    RS_OK(14, rs_re(RSB, MS_BIND));
+    RS_IS(15, RSB, "rw ro");
+    RS_NO(16, EROFS, rs_mk(RSB "/n"));
+    RS_NO(17, EROFS, mkdir(RSB "/d", 0755));
+    RS_OK(18, rs_re(RSA, 0));
+    RS_IS(19, RSA, "rw rw"); RS_IS(20, RSB, "rw rw");
+    RS_OK(21, mkdir(RSB "/d", 0755));
+    return 0;
+}
+/* Turned read-only by a remount: every way to change something, through the read-write mount. */
+static int rs_ops(void) {
+    RS_OK(10, mount("tmpfs", RSA, "tmpfs", 0, NULL));
+    RS_OK(11, mount(RSA, RSB, NULL, MS_BIND, NULL));
+    put(RSA "/f", "abcd", 0644); mkdir(RSA "/d", 0755);
+    int r = open(RSB "/f", O_RDONLY); if (r < 0) return 12;
+    RS_OK(13, rs_re(RSA, MS_RDONLY));
+    RS_IS(14, RSA, "ro ro"); RS_IS(15, RSB, "rw ro");
+    RS_NO(16, EROFS, open(RSB "/f", O_WRONLY));
+    RS_NO(17, EROFS, open(RSB "/f", O_RDONLY | O_TRUNC));
+    RS_NO(18, EROFS, rs_mk(RSB "/n"));
+    RS_NO(19, EROFS, truncate(RSB "/f", 0));
+    RS_NO(20, EROFS, chmod(RSB "/f", 0600));
+    RS_NO(21, EROFS, chown(RSB "/f", 0, 0));
+    RS_NO(22, EROFS, setxattr(RSB "/f", "user.a", "1", 1, 0));
+    RS_NO(23, EROFS, utimensat(AT_FDCWD, RSB "/f", NULL, 0));
+    RS_NO(24, EROFS, mkdir(RSB "/e", 0755));
+    RS_NO(25, EROFS, rmdir(RSB "/d"));
+    RS_NO(26, EROFS, symlink("x", RSB "/s"));
+    RS_NO(27, EROFS, link(RSB "/f", RSB "/l"));
+    RS_NO(28, EROFS, rename(RSB "/f", RSB "/g"));
+    /* (Linux: EXDEV. Here a read-only mount may answer first, as in mro_erofs.) */
+    errno = 0; if (rename(RSA "/f", RSB "/g") == 0 || (errno != EXDEV && errno != EROFS)) return 29;
+    RS_NO(30, EROFS, unlink(RSB "/f"));
+    RS_NO(31, EROFS, access(RSB "/f", W_OK));
+    RS_OK(32, access(RSB "/f", R_OK));
+    RS_NO(33, EROFS, fchmod(r, 0600));
+    RS_NO(34, EROFS, futimens(r, NULL));
+    RS_NO(35, EROFS, open(RSB, O_TMPFILE | O_RDWR, 0600));
+    RS_NO(36, EEXIST, mkdir(RSB "/d", 0755));
+    RS_NO(48, EEXIST, symlink("x", RSB "/f"));
+    RS_NO(49, EEXIST, link(RSB "/f", RSB "/d"));
+    RS_NO(50, ENOENT, mkdir(RSB "/no/e", 0755));
+    RS_NO(51, ENOENT, chmod(RSB "/no", 0600));
+    RS_NO(52, ENOENT, truncate(RSB "/no", 0));
+    char c[8]; if (read(r, c, 8) != 4 || memcmp(c, "abcd", 4)) return 37;
+    close(r);
+    /* The mount's flag does not lift the file system's, ... */
+    RS_OK(38, rs_re(RSA, MS_BIND)); RS_IS(39, RSA, "rw ro");
+    RS_NO(40, EROFS, mkdir(RSA "/e", 0755));
+    /* ... and the other way round. */
+    RS_OK(41, rs_re(RSA, MS_BIND | MS_RDONLY));
+    RS_OK(42, rs_re(RSB, 0));
+    RS_IS(43, RSA, "ro rw"); RS_IS(44, RSB, "rw rw");
+    RS_NO(45, EROFS, mkdir(RSA "/e", 0755));
+    RS_OK(46, mkdir(RSB "/e", 0755));
+    errno = 0; if (rename(RSB "/f", RSA "/g") == 0 || (errno != EXDEV && errno != EROFS)) return 47;
+    return 0;
+}
+/* A writer through another mount keeps the file system read-write; a refused remount changes nothing. */
+static int rs_busy(void) {
+    RS_OK(10, mount("tmpfs", RSA, "tmpfs", 0, NULL));
+    RS_OK(11, mount(RSA, RSB, NULL, MS_BIND, NULL));
+    int f = open(RSB "/f", O_RDWR | O_CREAT, 0644); if (f < 0) return 12;
+    RS_NO(13, EBUSY, rs_re(RSA, MS_RDONLY));
+    RS_IS(14, RSA, "rw rw"); RS_IS(15, RSB, "rw rw");
+    if (write(f, "abcd", 4) != 4) return 16;
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    if (p == MAP_FAILED) return 17;
+    close(f);
+    RS_NO(18, EBUSY, rs_re(RSA, MS_RDONLY));
+    p[0] = 'z'; munmap(p, 4096);
+    /* The mount's own flag asks for writers through that mount only. */
+    f = open(RSB "/f", O_RDWR); if (f < 0) return 19;
+    RS_OK(20, rs_re(RSA, MS_BIND | MS_RDONLY));
+    RS_OK(21, rs_re(RSA, MS_BIND));
+    close(f);
+    RS_NO(22, EINVAL, mount(NULL, RSA, NULL, MS_REMOUNT | MS_RDONLY, "size=zz"));
+    RS_IS(23, RSA, "rw rw"); RS_IS(24, RSB, "rw rw");
+    /* Readers are in nobody's way. */
+    f = open(RSB "/f", O_RDONLY); if (f < 0) return 25;
+    p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, f, 0);
+    RS_OK(26, rs_re(RSA, MS_RDONLY));
+    if (p == MAP_FAILED || p[0] != 'z') return 27;
+    munmap(p, 4096); close(f);
+    return 0;
+}
+/* The bind shows a directory of the file system, and the remount goes through it. */
+static int rs_subdir(void) {
+    RS_OK(10, mount("tmpfs", RSA, "tmpfs", 0, NULL));
+    mkdir(RSA "/d", 0755);
+    RS_OK(11, mount(RSA "/d", RSB, NULL, MS_BIND, NULL));
+    RS_OK(12, rs_re(RSB, MS_RDONLY));
+    RS_IS(13, RSA, "rw ro"); RS_IS(14, RSB, "ro ro");
+    RS_NO(15, EROFS, mkdir(RSA "/e", 0755));
+    RS_OK(16, rs_re(RSB, MS_BIND));
+    RS_NO(17, EROFS, mkdir(RSB "/e", 0755));
+    RS_OK(18, rs_re(RSB, 0));
+    RS_OK(19, mkdir(RSA "/e", 0755));
+    return 0;
+}
+/* fspick + fsconfig, and fsmount with the read-only attribute of the mount only. */
+static int rs_fsapi(void) {
+    RS_OK(10, mount("tmpfs", RSA, "tmpfs", 0, NULL));
+    RS_OK(11, mount(RSA, RSB, NULL, MS_BIND, NULL));
+    int c = (int)syscall(433, AT_FDCWD, RSB, 0); if (c < 0) return 12;
+    RS_OK(13, syscall(431, c, 0, "ro", NULL, 0));
+    RS_OK(14, syscall(431, c, 7, NULL, NULL, 0));
+    RS_IS(15, RSA, "rw ro");
+    RS_NO(16, EROFS, mkdir(RSA "/e", 0755));
+    RS_OK(17, syscall(431, c, 0, "rw", NULL, 0));
+    RS_OK(18, syscall(431, c, 7, NULL, NULL, 0));
+    close(c);
+    RS_OK(19, mkdir(RSA "/e", 0755));
+    RS_OK(20, umount_(RSB, 0));
+    c = (int)syscall(430, "tmpfs", 0); if (c < 0) return 21;
+    RS_OK(22, syscall(431, c, 6, NULL, NULL, 0));
+    int q = (int)syscall(432, c, 0, 1); if (q < 0) return 23;
+    RS_OK(24, omove(q, "", AT_FDCWD, RSB, 4));
+    close(q); close(c);
+    RS_IS(25, RSB, "ro rw");
+    RS_NO(26, EROFS, mkdir(RSB "/e", 0755));
+    return 0;
+}
+/* An overlay whose upper directory is on it. */
+static int rs_ovl(void) {
+    static const char o[] = "lowerdir=" RSL ",upperdir=" RSA "/u,workdir=" RSA "/w,userxattr";
+    RS_OK(10, mount("tmpfs", RSA, "tmpfs", 0, NULL));
+    mkdir(RSA "/u", 0755); mkdir(RSA "/w", 0755);
+    RS_OK(11, mount("o", RSB, "overlay", 0, o));
+    RS_OK(12, mkdir(RSB "/x", 0755));
+    RS_OK(13, rs_re(RSA, MS_RDONLY));
+    RS_OK(14, rs_re(RSA, MS_BIND));
+    RS_NO(15, EROFS, mkdir(RSB "/y", 0755));
+    RS_OK(16, umount_(RSB, 0));
+    return 0;
+}
+static int (*rs_fn)(void);
+static int rs_case(int m) {
+    int r = rs_enter(m); if (r) return r;
+    r = rs_fn(); rs_leave(m); return r ? r : rs_bad;
+}
+static void rosb_suite(void) {
+    static const struct { const char *n; int (*f)(void); } t[] = {
+        { "fresh", rs_fresh }, { "ops", rs_ops }, { "busy", rs_busy }, { "subdir", rs_subdir }, { "fsapi", rs_fsapi }, { "overlay_upper", rs_ovl } };
+    static const char *w[] = { "mntns", "ns0", "userns" };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) for (int m = 0; m < 3; m++) {
+        char n[64]; snprintf(n, sizeof n, "rosb_%s_%s", t[i].n, w[m]);
+        rs_fn = t[i].f; report(n, nn_in_child(rs_case, m));
+    }
+    rmdir(RSA); rmdir(RSB); rmdir(RSL);
+}
+
 static void mro_suite(void) {
+    rosb_suite();
     report("mntnosuid_bind_ignores_setuid", nn_in_child(mns_nosuid_bind, 0));
     report("mntro_ro_bind_erofs", nn_in_child(mro_erofs, 0));
     report("mntro_exists_is_eexist_not_erofs", nn_in_child(mro_eexist_first, 0));
@@ -5853,6 +6080,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "sysfsmount")) { sysfsmount_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "rosb")) { rosb_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "bindbench")) { bindbench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "race")) return race_loop(argc > 2 ? atoi(argv[2]) : 20);

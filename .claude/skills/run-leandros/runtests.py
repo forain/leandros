@@ -88,6 +88,7 @@ Options:
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
+                             keptlog  host:stoplocktest.py --only keptlog alone (klog.keep=1: panic and shutdown text in the next boot after a reset)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
@@ -338,6 +339,35 @@ import shlex as _shlex
 COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
                    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
+# Frosted glass (blur) of COSMIC: off by default on the Raspberry Pi 5 (renderer path v3d), on on every other machine, and the
+# user's own value wins on both. Sources the real /bin/gpu-env with a given renderer path, then looks a key up as cosmic-config
+# does: the user's file, else the FIRST data directory that has <component>/v2 (and only that one). `whole`: the Pi's copy has
+# every key of the package. `upgrade`: the package's files still say true, the next boot makes the copy again.
+_FR_TESTS = (
+    ("other_on", "for r in virgl zink iris software; do env_ $r; all true || exit 1; done; case $XDG_DATA_DIRS in *leandros-cosmic*) exit 1;; esac"),
+    ("pi_off", "env_ v3d; all false"),
+    ("pi_nested", "env_ v3d; o=$XDG_DATA_DIRS; . /bin/gpu-env; [ \"$XDG_DATA_DIRS\" = \"$o\" ] && all false"),
+    ("pi_user_on", "env_ v3d; user true; . /bin/gpu-env; all true"),
+    ("other_user_off", "env_ virgl; user false; all false"),
+    ("whole", "for c in $C; do n=0; for f in /usr/share/cosmic/$c/v2/*; do n=$((n+1)); k=${f##*/}; "
+              "case $k in frosted_windows|frosted_panel|frosted_applets|frosted_system_interface) continue;; esac; "
+              "[ \"$(cat $f)\" = \"$(cat $D/cosmic/$c/v2/$k)\" ] || { echo $c $k; exit 1; }; done; [ $n -gt 20 ] || exit 1; done"),
+    ("upgrade", "for c in $C; do for k in $K; do [ \"$(cat /usr/share/cosmic/$c/v2/frosted_$k)\" = true ] || exit 1; done; done; "
+                "rm -rf $D; env_ v3d; all false"),
+    ("readable", "[ \"$(stat -c '%u %a' $D/cosmic/com.system76.CosmicTheme.Dark/v2)\" = '0 755' ] && [ -z \"$(ls -d $D.* 2>/dev/null)\" ]"),
+)
+FROSTED_CHECK = (
+    "__f=0; D=/run/leandros-cosmic; H=/tmp/frosted.$$; K='windows panel applets system_interface'; "
+    "C='com.system76.CosmicTheme.Dark com.system76.CosmicTheme.Light com.system76.CosmicTheme.Dark.Builder com.system76.CosmicTheme.Light.Builder'; "
+    "had=0; [ -d $D ] && had=1; "
+    "env_() { XDG_DATA_DIRS=/usr/local/share:/usr/share; LEANDROS_RENDERER_DECIDED=1; LEANDROS_RENDERER_PATH=$1; . /bin/gpu-env; }; "
+    "user() { for c in $C; do mkdir -p $H/cosmic/$c/v2; for k in $K; do echo $1 > $H/cosmic/$c/v2/frosted_$k; done; done; }; "
+    "look() { if [ -e $H/cosmic/$1/v2/$2 ]; then cat $H/cosmic/$1/v2/$2; return; fi; "
+    "for d in $(echo $XDG_DATA_DIRS | tr : ' '); do if [ -d $d/cosmic/$1/v2 ]; then cat $d/cosmic/$1/v2/$2; return; fi; done; }; "
+    "all() { for c in $C; do for k in $K; do v=$(look $c frosted_$k); [ \"$v\" = $1 ] || { echo \"$c frosted_$k='$v', not $1\"; return 1; }; done; done; }; "
+    "t() { rm -rf $H; __o=$(eval \"$2\" 2>&1) && echo \"frosted: $1: PASS\" || { echo \"frosted: $1: FAIL: $(echo $__o | tail -c 300)\"; __f=1; }; }; "
+    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _FR_TESTS) + " rm -rf $H; [ $had = 1 ] || rm -rf $D; test $__f = 0")
+
 # lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
 # brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
 # (runsv's own pause), not in a tight loop. The throw-away services live in /etc/service/svctest-* and are removed again.
@@ -583,6 +613,7 @@ SPLIT_PARTS = [
     # The shares of these are estimates (boots and fixed waits of the cases) until the parts have been run.
     ("host:stoplocktest.py", [
         ("host:stoplocktest.py --only gpu,all,cross,resetlog", 0.12),
+        ("host:stoplocktest.py --only keptlog", 0.2),
         ("host:stoplocktest.py --only fiq", 0.05),  # by itself: a skip of its own where there is no GICv3
         ("host:stoplocktest.py --only panic", 0.2),
         ("host:stoplocktest.py --only fault", 0.22),
@@ -795,7 +826,7 @@ NIGHT_FIRST = [
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
-                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
+                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -865,6 +896,7 @@ SUITES = {
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
+    "frosted": [FROSTED_CHECK],
     "priv": ["/bin/privtest", "/bin/permtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
@@ -1349,6 +1381,7 @@ SUITES = {
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
+    "uevtest": ["host:uevtesttest.py"],  # netlink uevents: user senders, MSG_CTRUNC, ENOBUFS; also in regress
     "pinmem": ["host:pinmemtest.py"],  # lane blkzc: ktest=kvmmem (pin_user_page/unpin, eager VMA pins survive unmap)
     "pinrace": ["host:pinracetest.py"],  # lane prefarr2: ktest=pinrace, pin/unpin vs sharers() (array mode)
     "blkpgreg": ["host:blkpgregtest.py"],
@@ -1436,6 +1469,7 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest part1", "/bin/oomtest part2", "/bin/oomtest part3", "/bin/oomtest part4"],  # all cases of a plain run; in one command they need more than 300 s on a Pi 5
+    "oomtest16": [f"/bin/oomtest part{n} 16G" for n in (1, 2, 3, 4)],  # the same in a guest of 16 GB, as a Raspberry Pi 5 or a PC has; the program ignores the second word, which keeps the results apart
     "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
     "oomtables": ["/bin/oomtest sparse_tables"],  # kernel tables of large mappings count for their process (1G guest)
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
@@ -1552,6 +1586,7 @@ SUITES = {
     "reboot": ["host:reboottest.py"],
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": [*PARTS["host:stoplocktest.py"]],
+    "keptlog": ["host:stoplocktest.py --only keptlog"],  # klog.keep=1: the end of the kernel log survives a reset (own boots)
     "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
@@ -2983,10 +3018,11 @@ class FootTap:
         self.f.flush()
 
 
-# Suites that need a small guest, with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
+# Suites that need a small guest (or, oomtest16, a large one), with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
 # in a 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
 SMALL_RAM = {
     "oomtest": "1G",
+    "oomtest16": "16G",
     "oomfloor": "1G",
     "oomtables": "1G",
     "oomkheap": "1G",
@@ -3075,6 +3111,7 @@ BY_HAND = {
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
+    "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
     "deadtimer": "host:deadtimertest.py in regress boots it",
@@ -3323,6 +3360,9 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
+    # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).
+    if any(c in ("/bin/smpwaketest", "/bin/cgtest cpu") for c in cmds) and "sched.tickcyc" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sched.tickcyc=1") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.

@@ -1518,7 +1518,8 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
         // On a directory that was moved out of the mount it is in: no path to show.
         if out_of_tree(t, i) { continue; }
         let fuse = if m.fstype.starts_with("fuse") { crate::find_mount_port(&m.root).and_then(|p| fuse.iter().find(|f| f.0 == p)) } else { None };
-        let fs_ro = if !tree { m.flags & MNT_RDONLY != 0 }
+        // (A tmpfs says so in either mode. The built-in trees are never read-only.)
+        let fs_ro = if m.fstype == "tmpfs" { ns0::tmpfs_inst_of(&m.root).is_some_and(sb_ro) } else if !tree { m.flags & MNT_RDONLY != 0 }
             else { sb_ro(m.sb) || !ro_vols.is_empty() && crate::find_mount_port(&m.root).is_some_and(|p| ro_vols.contains(&(p, m.fstype))) };
         let dev = m.dev();
         let (dmaj, dmin) = crate::dev_major_minor(dev);
@@ -1583,6 +1584,8 @@ pub struct SbEntry {
     pub refs: u32,
     /// Shown as read-only: a tmpfs that was mounted or remounted so. (A volume has it in its entry of the mount table.)
     pub ro: bool,
+    /// The user namespace it was made in.
+    owner: sched::ns::NsRef,
     /// Called (outside the registry lock) with the backing root when the last
     /// mount node goes.
     pub destroy: Option<fn(&[u8])>,
@@ -1618,7 +1621,7 @@ pub fn sb_path(kind: &str, id: u32) -> Vec<u8> {
     root
 }
 fn sb_add(id: SbId, kind: &'static str, root: &[u8], destroy: Option<fn(&[u8])>) -> Result<(), i32> {
-    let mut e = SbEntry { id, kind, root: copied(root)?, dev: 0, refs: 0, ro: false, destroy };
+    let mut e = SbEntry { id, kind, root: copied(root)?, dev: 0, refs: 0, ro: false, owner: sched::ns::NsRef::get(sched::ns::current_userns()), destroy };
     let mut t = lock_room(&SB, 1)?;
     e.dev = crate::anon_dev_alloc();
     t.push(e);
@@ -1646,16 +1649,13 @@ pub fn sb_put(id: SbId) -> bool {
 
 pub fn sb_root(id: SbId) -> Option<Vec<u8>> { SB.lock().iter().find(|e| e.id == id).map(|e| e.root.clone()) }
 pub fn sb_dev(id: SbId) -> Option<u64> { SB.lock().iter().find(|e| e.id == id).map(|e| e.dev) }
-fn sb_ro(id: SbId) -> bool { id != 0 && SB.lock().iter().any(|e| e.id == id && e.ro) }
+pub fn sb_ro(id: SbId) -> bool { id != 0 && SB.lock().iter().any(|e| e.id == id && e.ro) }
 pub fn sb_set_ro(id: SbId, ro: bool) { if let Some(e) = SB.lock().iter_mut().find(|e| e.id == id) { e.ro = ro; } }
-/// The tmpfs mounted at exactly `target` was remounted, read-only or not.
-pub fn tmpfs_remounted(ns: NsId, target: &[u8], ro: bool) {
-    let sb = {
-        let g = NS.lock();
-        let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return };
-        match walk_idx(t, target) { Some((i, off)) if off == target.len() && t[i].fstype == "tmpfs" => t[i].sb, _ => return }
-    };
-    sb_set_ro(sb, ro);
+/// Has the caller CAP_SYS_ADMIN over the user namespace that the superblock was made in? Linux asks for it when the file system
+/// itself is changed, not one mount of it.
+pub fn sb_admin(id: SbId) -> bool {
+    let Some(owner) = SB.lock().iter().find(|e| e.id == id).map(|e| e.owner.clone()) else { return false };
+    sched::caps::ns_capable_in(owner.id(), sched::caps::CAP_SYS_ADMIN)
 }
 pub fn sb_refs(id: SbId) -> Option<u32> { SB.lock().iter().find(|e| e.id == id).map(|e| e.refs) }
 /// The superblock is on the device `dev`: it has that number, and its own anonymous one is free again.

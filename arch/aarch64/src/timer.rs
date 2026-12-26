@@ -373,6 +373,7 @@ pub fn check_alive() -> bool {
 pub fn on_tick() {
     let cpu = unsafe { super::smp::arch_cpu_id() }.min(TIMER_MAX_CPUS - 1);
     let now = cntvct();
+    let cval = read_cval();
     let due = GRID_CPU[cpu].load(Ordering::Relaxed).wrapping_add(interval());
     let passed = advance_grid(cpu, now);
     if cpu == 0 && passed != 0 && GRID_CPU[0].load(Ordering::Relaxed) != 0 {
@@ -457,5 +458,7 @@ pub fn on_tick() {
         evdev_server::flush_pending_wake();
     }
 
+    // For a late tick: was the timer armed all the while, and did this CPU execute meanwhile (`LateTick`)?
+    sched::wedge::tick_timer(cpu, now.saturating_sub(cval) / (freq() / 1000).max(1), super::uart::tick_cycles_ms(cpu));
     sched::timer_tick_irq(passed);
 }

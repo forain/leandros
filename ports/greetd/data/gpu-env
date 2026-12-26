@@ -39,6 +39,8 @@
 #   LEANDROS_GL_RENDERER    the GL_RENDERER string gpuprobe read back
 #   LEANDROS_RENDERER_DECIDED=1  so a nested source (profile -> start-cosmic-
 #                                leandros) does not probe twice
+# On v3d (Raspberry Pi 5) XDG_DATA_DIRS also gets the directory with the COSMIC
+# theme defaults without frosted glass (end of this file).
 
 if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
     _gpu_want=${LEANDROS_RENDERER:-}
@@ -411,4 +413,58 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
     LEANDROS_RENDERER_DECIDED=1
     export LEANDROS_RENDERER_PATH LEANDROS_GL_RENDERER LEANDROS_RENDERER_DECIDED
     unset _gpu_want _gpu_allow_sw _gpu_icd _gpu_rc _gpu_out _gpu_wgpu GL_RENDERER GL_WGPU GL_WGPU_ERR GL_WGPU_ROBUST GL_ES_VERSION GL_SSBO_VS GL_SSBO_FS
+fi
+
+# -- frosted glass off by default on the Raspberry Pi 5 -----------------------
+# The blur costs more than half of the Pi's frame rate (docs/graphics/pi-kms.md,
+# "What a COSMIC frame costs"), so there its default is off; every other GPU
+# keeps COSMIC's own. The renderer path v3d exists only on the Pi 5.
+#
+# cosmic-config takes the system defaults of a component from ONE directory, the
+# first in XDG_DATA_DIRS that has <component>/v<N>, so this is a whole copy of
+# the packaged theme defaults with only the frosted_* switches changed, for the
+# themes and for their builders (a theme is made again from its builder). It is
+# made anew after each boot and no package owns it: `apk upgrade` cannot undo it
+# and new keys of a package arrive. What a user chooses in Settings is in
+# ~/.config/cosmic, which cosmic-config reads first.
+#
+# root makes it (greeter-real, before greetd starts); sessions only use it.
+if [ "${LEANDROS_RENDERER_PATH:-}" = v3d ]; then
+    _gpu_cd=/run/leandros-cosmic
+    if [ ! -d "$_gpu_cd" ] && [ -w /run ]; then
+        _gpu_ct=$_gpu_cd.$$
+        _gpu_ok=0
+        for _gpu_f in /usr/share/cosmic/com.system76.CosmicTheme.*/v*/frosted_windows; do
+            [ -r "$_gpu_f" ] || continue
+            _gpu_s=${_gpu_f%/*}
+            _gpu_d=$_gpu_ct/cosmic/${_gpu_s#/usr/share/cosmic/}
+            if /bin/mkdir -p "$_gpu_d" && /bin/cp "$_gpu_s"/* "$_gpu_d"/; then
+                _gpu_ok=1
+            else
+                _gpu_ok=0
+                break
+            fi
+            for _gpu_k in windows panel applets system_interface; do
+                if [ -e "$_gpu_d/frosted_$_gpu_k" ]; then
+                    echo false > "$_gpu_d/frosted_$_gpu_k" || _gpu_ok=0
+                fi
+            done
+            [ "$_gpu_ok" = 1 ] || break
+        done
+        if [ "$_gpu_ok" = 1 ] && /bin/chmod -R a+rX "$_gpu_ct" && /bin/mv "$_gpu_ct" "$_gpu_cd"; then
+            echo "gpu-env: frosted glass is off by default on this GPU ($_gpu_cd)" >&2
+        else
+            /bin/rm -rf "$_gpu_ct"
+            echo "gpu-env: WARNING could not turn the frosted glass default off" >&2
+        fi
+        unset _gpu_ct _gpu_ok _gpu_f _gpu_s _gpu_d _gpu_k
+    fi
+    if [ -d "$_gpu_cd" ]; then
+        case ":${XDG_DATA_DIRS:=/usr/local/share:/usr/share}:" in
+        *":$_gpu_cd:"*) ;;
+        *) XDG_DATA_DIRS=$_gpu_cd:$XDG_DATA_DIRS ;;
+        esac
+        export XDG_DATA_DIRS
+    fi
+    unset _gpu_cd
 fi

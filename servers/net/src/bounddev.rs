@@ -58,7 +58,7 @@ pub(crate) fn scope(ns: u16, ofd: u32, scope: u32) -> Result<Sid, i32> {
 }
 
 /// Has the interface of `sid` a way to `dst` for a packet from `src`, whatever the others have?
-fn reaches(ns: u16, sid: Sid, src: [u8; 4], dst: IpAddress) -> bool {
+pub(crate) fn reaches(ns: u16, sid: Sid, src: [u8; 4], dst: IpAddress) -> bool {
     if let IpAddress::Ipv4(a) = dst {
         if let Some(h) = iface::policy(ns, src, a.0, Some(sid)) { return h.is_some(); }
     }
@@ -75,7 +75,7 @@ fn reaches(ns: u16, sid: Sid, src: [u8; 4], dst: IpAddress) -> bool {
 }
 
 /// May a socket bound to `sid` have the local address `ip`?
-fn holds(sid: Sid, ip: IpAddress) -> bool {
+pub(crate) fn holds(sid: Sid, ip: IpAddress) -> bool {
     ip.is_unspecified() || (iface::is_lo0(sid) && is_loopback_addr(ip))
         || stack_for(sid).as_ref().is_some_and(|s| s.interface.ip_addrs().iter().any(|c| c.address() == ip))
 }

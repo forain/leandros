@@ -1332,20 +1332,29 @@ static int t_cpu_max_files(void)
 }
 
 /* `n` processes that compute for ever, in the cgroup of `procs` from their first loop on */
+/* Each says that it is there before it goes into the cgroup: fork() of the libc blocks every signal in the child until its
+ * last system call. A child that a used-up cpu.max stopped before that took a SIGTERM only in the next period. */
 static int loops_in(const char *procs, pid_t *p, int n)
 {
     for (int i = 0; i < n; i++) {
-        int go[2];
+        int go[2], up[2];
         if (pipe(go) != 0) return -1;
+        if (pipe(up) != 0) { close(go[0]); close(go[1]); return -1; }
         p[i] = fork();
         if (p[i] == 0) {
             char z;
             prctl(PR_SET_PDEATHSIG, SIGKILL);       /* a failed test leaves no loop behind */
             close(go[1]);
+            (void)!write(up[1], "x", 1);
+            close(up[0]);
+            close(up[1]);
             (void)!read(go[0], &z, 1);
             for (volatile unsigned long x = 0;; x = x + 1) { }
         }
-        int r = p[i] < 0 ? -1 : wrpid(procs, p[i]);
+        char z;
+        close(up[1]);
+        int r = p[i] < 0 || read(up[0], &z, 1) != 1 ? -1 : wrpid(procs, p[i]);
+        close(up[0]);
         close(go[0]);
         close(go[1]);
         if (r != 0) return -1;
@@ -1360,18 +1369,39 @@ static void end_all(pid_t *p, int n)
 
 #define BUSY 77     /* result of a case: other work on the machine took CPU time, this start does not count */
 
+/* for a failure: the CPUs that took a timer tick late (LeandrOS), at at_ms of the clock of now_us(). One that stood still
+ * neither stops a loop in time nor ends a task */
+static void late_ticks(void)
+{
+    char l[256];
+    FILE *f = fopen("/proc/rqhold", "r");
+    while (f && fgets(l, sizeof l, f)) if (strncmp(l, "# late_tick", 11) == 0) printf("    %s", l);
+    if (f) fclose(f);
+    fflush(stdout);
+}
+
+static char share_note[256];    /* what the last share_of() saw */
+
 /* permille of one CPU the cgroup of `file` (a cpu.stat) uses during `ms` */
 static int share_of(const char *file, int ms)
 {
     char f[640];
     snprintf(f, sizeof f, "%s", file);
+    static const char *const k[] = { "nr_periods", "nr_throttled", "throttled_usec" };
+    long long s0[3], s1[3];
+    for (int i = 0; i < 3; i++) s0[i] = stat_of(f, k[i]);
     long long t0 = now_us(), u0 = stat_of(f, "usage_usec");
     usleep(ms * 1000);
-    long long t1 = now_us(), u1 = stat_of(f, "usage_usec");
+    long long t1 = now_us(), u1 = stat_of(f, "usage_usec"), t2 = now_us();
+    for (int i = 0; i < 3; i++) s1[i] = stat_of(f, k[i]);
+    snprintf(share_note, sizeof share_note, "used %lld us in %lld us up to at_ms %lld (usage read in %lld us), "
+             "nr_periods +%lld nr_throttled +%lld throttled_usec +%lld",
+             u1 - u0, t1 - t0, t1 / 1000, t2 - t1, s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]);
     return (int)((u1 - u0) * 1000 / (t1 - t0));
 }
 #define NEAR(v, want, tol) do { int v_ = (v); if (v_ < (want) - (tol) || v_ > (want) + (tol)) { \
-    printf("  FAIL line %d: %s = %d permille, not %d +- %d\n", __LINE__, #v, v_, want, tol); fflush(stdout); return 1; } } while (0)
+    printf("  FAIL line %d: %s = %d permille, not %d +- %d\n", __LINE__, #v, v_, want, tol); \
+    printf("    last share: %s\n", share_note); late_ticks(); return 1; } } while (0)
 
 /* 20 ms in 100 ms are 20 % of a CPU, for one loop as for four; lifting the limit frees stopped tasks at once */
 static int t_cpu_max_quota(void)
@@ -1438,7 +1468,14 @@ static int t_cpu_max_stopped(void)
         usleep(100000);
         long long t0 = now_us();
         CHECK(kill(p, sigs[i]) == 0 && waitpid(p, &st, 0) == p);
-        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == sigs[i] && now_us() - t0 < bound);
+        long long t1 = now_us();
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != sigs[i] || t1 - t0 >= bound) {
+            printf("  round %d, signal %d: status 0x%x after %lld us (limit %d) at at_ms %lld, nr_periods %lld nr_throttled %lld\n",
+                   i, sigs[i], st, t1 - t0, bound, t1 / 1000, stat_of(bp("cgt_w/cpu.stat"), "nr_periods"),
+                   stat_of(bp("cgt_w/cpu.stat"), "nr_throttled"));
+            late_ticks();
+        }
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == sigs[i] && t1 - t0 < bound);
     }
     /* a process that is stopped while it works in a directory does not keep others out of it */
     char d[] = "/tmp/cgtXXXXXX", f[64];

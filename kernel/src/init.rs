@@ -505,6 +505,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         sysfs_server::mmc::set_source(|| drivers::sdhci::card_regs().map(|(cid, csd, rca)| sysfs_server::mmc::Card { place: drivers::sdhci::sys_parent(), cid, csd, rca }));
     }
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
+    if crate::kexec::prevlog::keeping() { vfs_server::set_proc_klog_prev(crate::kexec::prevlog::kept_text); } // /proc/klog_prev
     vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
     vfs_server::klog_cmdline(crate::boot_cmdline().unwrap_or("")); // kernel.dmesg_restrict
     {
