@@ -4,6 +4,7 @@
 //!   udptest [-x NAME]...      skip case NAME
 //!   udptest [-o PREFIX]       run only the cases whose name starts with PREFIX
 //!   udptest [-n N]            run udp_pmtud_want_frag N times
+//!   udptest bench             the time of a datagram over loopback (bench.rs)
 //!   udptest peer IP0 IP1      the cases against the frame-level peer of udppeertest.py (peer.rs)
 //!
 //! Everything runs over 127.0.0.1 except the cases that need a default route (/proc/net/route); they are skipped
@@ -16,6 +17,7 @@ macro_rules! fail { ($n:expr, $($a:tt)*) => { $crate::sys::fail_($n, format_args
 
 mod anytag;
 mod base;
+mod bench;
 mod igmp3;
 mod mcastsrc;
 mod mld2;
@@ -33,6 +35,7 @@ fn main() {
     // std ignores SIGPIPE; a case that wants EPIPE sends with MSG_NOSIGNAL, the others want it ignored as well.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN); }
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(|s| s.as_str()) == Some("bench") { std::process::exit(bench::main()); }
     if all.first().map(|s| s.as_str()) == Some("peer") { std::process::exit(peer::peer_main(&all)); }
     let mut args = all.into_iter();
     while let Some(a) = args.next() {

@@ -212,6 +212,13 @@ pub fn tick_timer(cpu: usize, due_ms: u64, ran_ms: Option<u64>) {
     TICK_RAN[c].store(ran_ms.unwrap_or(NO_STOLEN), Relaxed);
 }
 
+/// How long ago `cpu` took its last tick; 0 before the first one. From any CPU.
+#[inline]
+pub fn tick_age_ns(cpu: usize, now_ns: u64) -> u64 {
+    let last = TICK_NS[cpu.min(MAX_CPUS - 1)].load(Relaxed);
+    if last == 0 { 0 } else { now_ns.saturating_sub(last) }
+}
+
 fn said(v: u64) -> Option<u64> { (v != NO_STOLEN).then_some(v) }
 
 /// At every timer tick, on the CPU itself with IRQs masked: the tick, if it is late. Tells a late wakeup apart afterwards: a CPU

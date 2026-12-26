@@ -1698,7 +1698,45 @@ fn t_sleepstress() -> T {
     t.check(stuck == 0, &format!("no sleeper stalled ({} stuck)", stuck));
     stop.store(true, Ordering::Release);
     for th in &ths { if !th.join_timeout(1_000_000_000) { say!("sleepstress: pid {} did not exit", th.pid()); } }
+    sleep_beside_masked(&mut t);
     t
+}
+
+/// A thread on CPU 1 sleeps 1 ms at a time while CPU 0 runs with interrupts masked: its sleeps must end without CPU 0. The two
+/// timers have to fire together for the deadline to be left to CPU 0, so it is tried many times, with the sleeps shifted.
+fn sleep_beside_masked(t: &mut T) {
+    const TRIES: u64 = 2000;
+    const LIMIT_NS: u64 = 200_000_000;
+    if sched::active_cpu_count() < 2 { say!("sleepstress: one CPU, no sleeper beside a masked one"); return; }
+    fn move_to(cpu: usize) -> bool {
+        let _ = sched::cred::sched_setaffinity(0, Some(1 << cpu));
+        for _ in 0..500 { if unsafe { sched::cpu_id() } as usize == cpu { return true; } kthread::msleep(2); }
+        false
+    }
+    let woken = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicU32::new(0)); // 1: end, 2: the sleeper did not get to its CPU
+    let (w, s) = (woken.clone(), stop.clone());
+    let Some(th) = kthread::spawn("ktest-sleeper1", move || {
+        if !move_to(1) { s.store(2, Ordering::Release); }
+        while s.load(Ordering::Acquire) == 0 { kthread::msleep(1); w.fetch_add(1, Ordering::AcqRel); }
+    }) else { t.check(false, "spawn"); return };
+    let there = move_to(0);
+    while woken.load(Ordering::Acquire) == 0 && stop.load(Ordering::Acquire) == 0 { kthread::msleep(1); }
+    let apart = there && stop.load(Ordering::Acquire) == 0;
+    t.check(apart, "a sleeper on CPU 1, the test on CPU 0");
+    let (mut stuck, mut longest) = (0, 0);
+    for i in 0..if apart { TRIES } else { 0 } {
+        kthread::sleep_ns(1_000_000 + i % 50 * 10_000);
+        let (before, t0) = (woken.load(Ordering::Acquire), now());
+        // Kernel threads run with interrupts masked.
+        while woken.load(Ordering::Acquire) == before && now() - t0 < LIMIT_NS { mm::paging::tlb_service_pending(); core::hint::spin_loop(); }
+        longest = longest.max(now() - t0);
+        if woken.load(Ordering::Acquire) == before { stuck += 1; if stuck == 5 { break; } }
+    }
+    t.check(stuck == 0, &format!("a sleeper on CPU 1 wakes while CPU 0 has interrupts masked ({} stuck, longest {} us)", stuck, longest / 1000));
+    stop.store(1, Ordering::Release);
+    th.join();
+    let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
 }
 
 // ── workqueue ───────────────────────────────────────────────────────────────

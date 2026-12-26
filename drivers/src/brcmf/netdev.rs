@@ -68,6 +68,15 @@ static JOIN_INFO: Mutex<String> = Mutex::new(String::new());
 static COUNTERS: Mutex<String> = Mutex::new(String::new());
 /// What the firmware said after the last join (`Brcmf::rx_settings`).
 static FW_SETTINGS: Mutex<String> = Mutex::new(String::new());
+/// Group-addressed frames and the losses before the driver (`Brcmf::group_rx_line`).
+static GROUP_RX: Mutex<String> = Mutex::new(String::new());
+/// The firmware's receive counters at the last `rxstat` (`Brcmf::fw_rx_line`).
+static FW_RX: Mutex<String> = Mutex::new(String::new());
+/// `brcmf.roam=` of the command line, the `roam` knob until `join roam=` sets another.
+static ROAM: Mutex<cfg::Roam> = Mutex::new(cfg::Roam::Auto);
+/// Received frames discarded because the link was down, and at a change of network.
+static RX_LINK_DOWN: AtomicU64 = AtomicU64::new(0);
+static RX_SETTLED: AtomicU64 = AtomicU64::new(0);
 static FW_CAPS: Mutex<String> = Mutex::new(String::new());
 static JOIN_OPTS: Mutex<String> = Mutex::new(String::new());
 static RSN_INFO: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -127,6 +136,11 @@ pub fn init(cmdline: &str) {
             None => log(&alloc::format!("brcmf.dp={}: expected on|off|rx[,yield]", v)),
         }
     }
+    if let Some(v) = cmdline_val(cmdline, "brcmf.roam") {
+        let mut o = cfg::JoinOpts::default();
+        if o.apply(&[alloc::format!("roam={}", v).as_str()]).is_empty() { *ROAM.lock() = o.roam; }
+        else { log(&alloc::format!("brcmf.roam={}: expected auto|off|linux", v)); }
+    }
     sched::wedge::set_namer(sched::wedge::SLOT_BRCMF, |c| dp_stage_name(c as u8));
     sched::wedge::set_namer(sched::wedge::SLOT_NET, |c| match c { 1 => "netd-recv", 2 => "netd-send", _ => "idle" });
     sched::wedge::set_namer(sched::wedge::SLOT_SDIO, |c| match c { 1 => "cmd", 2 => "cmd53-data", _ => "idle" });
@@ -185,6 +199,7 @@ pub fn run<F: Fwil + 'static>(fw: F) { let _ = run_ctl(fw, None); }
 pub fn run_ctl<F: Fwil + 'static>(fw: F, ctl: Option<Box<dyn Ctl<F>>>) -> Option<(F, String)> {
     if !present() || RUNNING.swap(true, Ordering::AcqRel) { return None; }
     let mut dev = Brcmf::new(fw, kernel_env());
+    dev.opts.roam = *ROAM.lock();
     let cc = *COUNTRY.lock();
     set_stage("init (cur_etheraddr, country, event_msgs, WLC_UP)");
     let ok = match dev.init(cc) {
@@ -333,6 +348,7 @@ pub fn info_lines(out: &mut String) {
     let _ = writeln!(out, "link: {}", if link_up() { "up" } else { "down" });
     let _ = writeln!(out, "rx: {} frames, {} dropped", RX_N.load(Ordering::Relaxed), RX_DROP.load(Ordering::Relaxed));
     let _ = writeln!(out, "tx: {} frames, {} dropped", TX_N.load(Ordering::Relaxed), TX_DROP.load(Ordering::Relaxed));
+    let _ = writeln!(out, "rx_discarded: link_down {} settle {}", RX_LINK_DOWN.load(Ordering::Relaxed), RX_SETTLED.load(Ordering::Relaxed));
     let _ = writeln!(out, "bus errors: {}", BUS_ERR.load(Ordering::Relaxed));
     let _ = writeln!(out, "{}", datapath_line());
     let _ = writeln!(out, "stage: {}", *STAGE.lock());
@@ -345,14 +361,15 @@ pub fn info_lines(out: &mut String) {
     let ms = MAC_SRC.lock();
     let _ = writeln!(out, "mac_source: {}", if ms.is_empty() { "unknown (not reached)" } else { ms.as_str() });
     drop(ms);
-    for (k, m) in [("caps", &FW_CAPS), ("fw_settings", &FW_SETTINGS), ("join_opts", &JOIN_OPTS), ("last_scan", &SCAN_INFO), ("last_join", &JOIN_INFO), ("counters", &COUNTERS)] {
+    for (k, m) in [("caps", &FW_CAPS), ("fw_settings", &FW_SETTINGS), ("join_opts", &JOIN_OPTS), ("last_scan", &SCAN_INFO), ("last_join", &JOIN_INFO), ("counters", &COUNTERS),
+                   ("group_rx", &GROUP_RX), ("fw_rx", &FW_RX)] {
         let g = m.lock();
         let _ = writeln!(out, "{}: {}", k, if g.is_empty() { "none" } else { g.as_str() });
     }
     for (k, v) in RSN_INFO.lock().iter() {
         let _ = writeln!(out, "{}: {}", k, if v.is_empty() { "none" } else { v.as_str() });
     }
-    let _ = writeln!(out, "ctl: /etc/brcmf.ctl (brcmfctl status|scan|join [method=auto|joiniovar|setssid supwpa=auto|1|0 pmk=auto|raw|hex|passphrase sec=auto|ioctl|iovar mfp=auto|0|1|2 wpaie=1|0 akm=auto|2|6 mfpc=auto|0|1 mfpr=auto|0|1 msg2ie=auto|ours|fw reset] [ssid=..]|diag|retry)");
+    let _ = writeln!(out, "ctl: /etc/brcmf.ctl (brcmfctl status|rxstat|scan|join [method=auto|joiniovar|setssid supwpa=auto|1|0 pmk=auto|raw|hex|passphrase sec=auto|ioctl|iovar mfp=auto|0|1|2 wpaie=1|0 akm=auto|2|6 mfpc=auto|0|1 mfpr=auto|0|1 msg2ie=auto|ours|fw pm=auto|0|1|2 roam=auto|off|linux reset] [ssid=..]|diag|retry)");
     if RUNNING.load(Ordering::Acquire) { crate::wifi_class::info_lines(MGR_NAME, out); }
     let _ = writeln!(out, "log (last {} [brcmf] lines):", LOG_KEEP);
     for l in LOG_RING.lock().iter() { let _ = writeln!(out, "  {}", l); }
@@ -523,6 +540,7 @@ impl<F: Fwil> BrcmfRadio<F> {
         if now < self.next_ctl_ms { return; }
         self.next_ctl_ms = now + CTL_POLL_MS;
         *COUNTERS.lock() = self.dev.counters_line();
+        *GROUP_RX.lock() = self.dev.group_rx_line();
         *FW_CAPS.lock() = self.dev.caps.clone().unwrap_or_else(|| String::from("unknown (cap refused)"));
         *JOIN_OPTS.lock() = self.dev.opts.describe();
         *RSN_INFO.lock() = self.dev.rsn.lines().iter().map(|(k, v)| (*k, String::clone(v))).collect();
@@ -566,12 +584,17 @@ impl<F: Fwil> BrcmfRadio<F> {
                 log(&alloc::format!("ctl: diag: {}", self.dev.counters_line()));
                 if let Some(c) = self.ctl.as_ref() { c.lock().diag(&mut self.dev.fw, lines); }
             }
+            cfg::CtlCmd::RxStat => {
+                let s = self.dev.fw_rx_line();
+                log(&alloc::format!("ctl: rxstat: {}", s));
+                *FW_RX.lock() = s;
+            }
             cfg::CtlCmd::Retry(_) => {
                 log("ctl: retry: stopping wifi0 and re-probing the chip");
                 self.retry = Some(text);
                 self.retry_phase = 1;
             }
-            cfg::CtlCmd::Other(c) => log(&alloc::format!("ctl: '{}' is not available while the driver runs (status|scan|join|diag|retry|dp|dump)", c)),
+            cfg::CtlCmd::Other(c) => log(&alloc::format!("ctl: '{}' is not available while the driver runs (status|rxstat|scan|join|diag|retry|dp|dump)", c)),
         }
     }
 
@@ -678,6 +701,7 @@ impl<F: Fwil> BrcmfRadio<F> {
                 }
                 if !link_up() {
                     if CARRIER_HELD.load(Ordering::Relaxed) { DP_HELD_RX.fetch_add(1, Ordering::Relaxed); }
+                    else { RX_LINK_DOWN.fetch_add(1, Ordering::Relaxed); }
                     continue;
                 }
                 RX_N.fetch_add(1, Ordering::Relaxed);
@@ -762,7 +786,8 @@ impl<F: Fwil> Radio for BrcmfRadio<F> {
     }
 
     fn settle(&mut self, _after: Option<&Fail>) -> bool {
-        RXQ.lock().clear();
+        let n = { let mut q = RXQ.lock(); let n = q.len(); q.clear(); n };
+        RX_SETTLED.fetch_add(n as u64, Ordering::Relaxed);
         true
     }
 
