@@ -933,6 +933,13 @@ fn vfs_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
+/// The answer to a read that may be refused with an EAGAIN that is final: that one does not make `block_until_ready` wait.
+const READ_REFUSED: isize = -1013;
+fn read_reply_val(reply: &Message) -> isize {
+    let v = vfs_reply_val(reply);
+    if v == -11 && vfs::read_refused(reply) { READ_REFUSED } else { v }
+}
+
 /// Same extraction for net server replies.
 fn net_reply_val(reply: &Message) -> isize {
     let bytes: [u8; 8] = reply.data[0..8].try_into().unwrap_or([0u8; 8]);
@@ -8702,8 +8709,6 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
 
     // MS_NOEXEC (Linux `path_noexec`): the file named, script or binary.
     if path_noexec(&kpath) { return -13; } // EACCES
-    // FAN_OPEN_EXEC_PERM listeners may veto the exec (FAN_DENY / FAN_DENY_ERRNO).
-    { let fr = vfs::fan_exec_perm(kpath.bytes()); if fr != 0 { return fr as isize; } }
 
     // ── `#!` scripts ─────────────────────────────────────────────────────────
     // A file starting with `#!` names its interpreter; exec that instead, with
@@ -8735,7 +8740,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 match ExecProbe::open(cur, pid) {
                     Ok(p) => p,
                     // No such file: the initrd is asked below. (Landlock knows no path in there.)
-                    Err(0) => if sched::landlock::confined() { return -2 } else { break },
+                    Err(0) => {
+                        if sched::landlock::confined() { return -2; }
+                        let r = vfs::fan_exec_perm(kpath.bytes());
+                        if r != 0 { return r as isize; }
+                        break
+                    }
                     Err(e) => return e,
                 }
             }
@@ -8749,6 +8759,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         let perm = landlock::exec(&p);
         if perm != 0 { return perm; }
         if let Err(e) = text.hold(&p) { return e; }
+        // (FAN_OPEN_EXEC_PERM listeners were asked by the open, before it had an effect.)
+        vfs::fan_exec_opened(p.key, p.fd);
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
         sched::exec_text_set(sched::EXEC_PROGRAM, None); // the interpreter runs, not the script
         // A script: its fd is not needed again, only its first line.
@@ -10497,8 +10509,9 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
             let r = block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+                || read_reply_val(&vfs::handle_held(&msg, pid, file)),
                 || vfs_block_hint(pid, fd, file, false));
+            if r == READ_REFUSED { return -11; }
             if r == -9 && vfs::fd_moved(pid, fd, file) { FD_MOVED } else { r }
         }
     }
@@ -10768,8 +10781,9 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, base as u64, len as u64]);
                 // Blocking pipe: park on EAGAIN (EINTR = short read if partial).
                 let n = block_until_ready(nonblock,
-                    || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
+                    || read_reply_val(&vfs::handle_held(&msg, pid, &file)),
                     || vfs_block_hint(pid, fd, &file, false));
+                let n = if n == READ_REFUSED { -11 } else { n };
                 if n == -9 && total == 0 && vfs::fd_moved(pid, fd, &file) { return FD_MOVED; }
                 if n < 0 { return if total > 0 { total } else { n }; }
                 total = total.saturating_add(n);

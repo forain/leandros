@@ -299,6 +299,18 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
     open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false)
 }
 
+/// The answer of [`open_path`] as far as it is known before the open: an existing queue is checked, a new one is not.
+pub fn may_open_path(pid: u32, ns: u64, name: &[u8], oflag: u32) -> isize {
+    let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
+    let cred = crate::cred_of(pid);
+    let mqs = MQS.lock();
+    match find(&mqs, ns, name).and_then(|s| mqs[s].as_ref()) {
+        Some(_) if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 => -17, // EEXIST
+        Some(q) => q.may_open(&cred, oflag),
+        None => if oflag & O_CREAT == 0 { -2 } else { 0 },
+    }
+}
+
 fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool) -> isize {
     let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
     let (payer, limit) = if oflag & O_CREAT == 0 { (0, 0) } else {
