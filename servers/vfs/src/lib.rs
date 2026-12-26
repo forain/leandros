@@ -9373,10 +9373,26 @@ fn inotify_opened_decode(m: &Message) -> Option<(u32, bool)> {
     let v = u64::from_le_bytes(m.data[OPENED_OFD].try_into().unwrap());
     if v as u32 == 0 { None } else { Some((v as u32, v >> 32 != 0)) }
 }
+/// And in the word before it the file of a mount: its port and its number there.
+const OPENED_FILE: core::ops::Range<usize> = 424..432;
+fn inotify_file_encode(m: &mut Message, port: u32, fid: u32) {
+    m.data[OPENED_FILE].copy_from_slice(&(fid as u64 | (port as u64) << 32).to_le_bytes());
+}
+fn inotify_file_decode(m: &Message) -> Option<(u32, u32)> {
+    let v = u64::from_le_bytes(m.data[OPENED_FILE].try_into().unwrap());
+    if v >> 32 == 0 { None } else { Some(((v >> 32) as u32, v as u32)) }
+}
+
+/// File `fid` of the mount at `port` was opened as `path`, by a link that the file system followed itself: the name its events are
+/// on. None: `path`. (A watch made through a link has the link's name; as long as no other one is on the file, that counts.)
+fn inotify_real_name((port, fid): (u32, u32), path: &[u8], flags: u32, pid: u32) -> Option<Vec<u8>> {
+    let real = fscore::serve::get(port)?.real_name(&FSCORE_HOST, path, flags & O_NOFOLLOW == 0, pid, fid as u64)?;
+    if real == path || inotify::on_name(path) && !inotify::on_name(&real) { None } else { Some(real) }
+}
 
 /// Descriptor `fd` was opened by the name `path` and has the description `ofd`: remember the name. `renames`: `inotify::renames()`
-/// from before the open.
-fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8], isdir: bool, mut renames: Option<u32>) {
+/// from before the open. `link`: the name with a link in it that the open was asked for, when `path` is another one.
+fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8], link: Option<&[u8]>, isdir: bool, mut renames: Option<u32>) {
     if !ofd::mark_watched(ofd) {
         // Another thread has closed it, and nobody had to tell of that.
         return inotify::inode(path, inotify_dflag(Some(isdir)) | if writable { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
@@ -9393,7 +9409,8 @@ fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8]
         renames = now;
         let Some(p) = inotify_fd_path(pid, fd) else { return };
         let same = inotify_fd_ofd(pid, fd, None).is_some_and(|(o, _)| o == ofd);
-        if !same || p == name || p.ends_with(b" (deleted)") { return; }
+        // (The descriptor has the name it was opened by: the link's says nothing of the file's.)
+        if !same || p == name || link == Some(&p[..]) || p.ends_with(b" (deleted)") { return; }
         moved = Some(p);
     }
 }
@@ -9511,7 +9528,13 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                 // A FIFO that has to wait for its other end is not open yet and has no descriptor (the 0 in the reply is
                 // none): `inotify_fifo_opened` reports it when it is.
                 if v >= 0 && fifo_wait_decode(&r).is_none() {
-                    let created = flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
+                    let real = inotify_file_decode(&r).filter(|_| link.is_none()).and_then(|f| inotify_real_name(f, &p, flags, pid));
+                    // (`pre` is about the link: of the file's own name nothing is known from before.)
+                    let (p, asked, pre) = match real {
+                        Some(n) => { let k = inotify_kind_if_watched(&n); (n, Some(p), k) }
+                        None => (p, None, pre),
+                    };
+                    let created = asked.is_none() && flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
                     if created {
                         if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, IN_CREATE, 0); }
                     }
@@ -9521,7 +9544,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         if may_watch(&p) { inode(&p, IN_OPEN | d); }
                         if flags & O_TRUNC != 0 && pre.is_some() && !created { inode(&p, IN_MODIFY | d); }
                         if files_watched() {
-                            if let Some(o) = made { inotify_opened(pid, v as usize, o, &p, isdir == Some(true), before); }
+                            if let Some(o) = made { inotify_opened(pid, v as usize, o, &p, asked.as_deref(), isdir == Some(true), before); }
                         }
                     }
                 }
@@ -15428,6 +15451,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             let mut m = val_reply(fd as u64);
             // (Not for /dev/stdin and the like: that is not the name of the file.)
             if let Some(w) = inotify_writable(&kind, flags) { inotify_opened_encode(&mut m, desc, w); }
+            if let VnodeKind::MountedFile { port, file_id } = kind { inotify_file_encode(&mut m, port, file_id); }
             m
         }
         // Nothing was claimed for a copy of fd N.
@@ -25319,7 +25343,8 @@ pub mod op {
         if mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
         // (A route that is not direct is refused by `with_direct` itself, before anything is counted or opened.)
-        let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
+        let mut linked = false;
+        let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct_linked(&FSCORE_HOST, path, flags as u64, pid, &mut linked)) else {
             return OpenRes::Slow;
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
@@ -25346,6 +25371,9 @@ pub mod op {
         match installed {
             Ok(fd) => {
                 if inotify::armed() {
+                    // The test above was on the link's name.
+                    let real = if linked { inotify_real_name((port, v as u32), path, flags, pid) } else { None };
+                    let (path, link) = match &real { Some(n) => (&n[..], Some(path)), None => (path, None) };
                     // Since the test above another thread may have added a watch and then given the file this name.
                     let isdir = if inotify::may_watch(path) {
                         let kind = inotify_kind(path);
@@ -25354,7 +25382,7 @@ pub mod op {
                     } else { false };
                     // The name the file was opened by, for the events of later calls on the descriptor.
                     if inotify::files_watched() {
-                        if let Some(w) = inotify_writable(&kind, flags) { inotify_opened(pid, fd, (ofd_id, w), path, isdir, renames); }
+                        if let Some(w) = inotify_writable(&kind, flags) { inotify_opened(pid, fd, (ofd_id, w), path, link, isdir, renames); }
                     }
                 }
                 OpenRes::Done(fd as isize)

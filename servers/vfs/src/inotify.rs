@@ -898,6 +898,17 @@ pub fn may_watch(path: &[u8]) -> bool {
     split(path).map_or(false, |(p, _)| bloom_hit(fnv(p)))
 }
 
+/// Is there a watch made on the name `path` or on its parent directory? (`may_watch` is the cheap test before it.)
+pub fn on_name(path: &[u8]) -> bool {
+    if !armed() { return false; }
+    let path = &*crate::own_path(path);
+    let on = |p: &[u8]| {
+        let hash = fnv(p);
+        bloom_hit(hash) && STATE.lock().ix.by_path.like(At { hash, inst: 0, wd: 0 }).next().is_some()
+    };
+    on(path) || split(path).is_some_and(|(p, _)| on(p))
+}
+
 /// An inode event on `path`: the watch on the object itself (no name) and the
 /// watch on its parent directory (with the name). `mask` carries IN_ISDIR for
 /// directories.

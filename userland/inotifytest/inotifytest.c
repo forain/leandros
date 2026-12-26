@@ -994,6 +994,50 @@ static void t_note_number_race(void)
     close(ifd);
 }
 
+/* Opens `rel`, writes a byte and closes: does watch `wd` get OPEN, MODIFY and CLOSE_WRITE, with `name`, and nothing else? */
+static int link_round(int ifd, int wd, const char *rel, int flags, const char *name)
+{
+    char p[128]; path(p, rel);
+    int fd = open(p, flags, 0644);
+    int w = fd >= 0 && write(fd, "a", 1) == 1;
+    if (fd >= 0) close(fd);
+    static const uint32_t want[3] = { IN_OPEN, IN_MODIFY, IN_CLOSE_WRITE };
+    struct got g[8]; int n = drain(ifd, g, 8), ok = w && wd > 0 && n == 3;
+    for (int i = 0; ok && i < 3; i++) ok = g[i].wd == wd && g[i].mask == want[i] && !strcmp(g[i].name, name);
+    if (!ok) {
+        printf("  open_link: %s flags=%#x fd=%d n=%d", rel, flags, fd, n);
+        for (int i = 0; i < n && i < 8; i++) printf(" %d:%#x:%s", g[i].wd, g[i].mask, g[i].name);
+        printf("\n");
+    }
+    return ok;
+}
+
+/* A file opened through a link of its own directory: the events are on the file and on its directory, as for its own name. */
+static void t_open_link(void)
+{
+    char a[128];
+    mkd("ol"); mkd("ol/rel1"); touch("ol/f"); touch("ol/rel1/g"); touch("ol/h");
+    path(a, "ol/link"); int r = symlink("f", a);
+    path(a, "ol/cur"); r |= symlink("rel1", a);
+    path(a, "ol/hl"); r |= symlink("h", a);
+    int f1 = inotify_init1(IN_NONBLOCK), f2 = inotify_init1(IN_NONBLOCK), f3 = inotify_init1(IN_NONBLOCK);
+    const uint32_t mask = IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE;
+    int w1 = watch(f1, "ol/f", mask), w2 = watch(f2, "ol/rel1", mask), w3 = watch(f3, "ol/hl", mask);
+    int file = 1, dir = 1, by_link = 1;
+    static const int how[2] = { O_RDWR, O_RDWR | O_CREAT };
+    for (int i = 0; i < 2; i++) {
+        file &= link_round(f1, w1, "ol/link", how[i], "");
+        dir &= link_round(f2, w2, "ol/cur/g", how[i], "g");
+        by_link &= link_round(f3, w3, "ol/hl", how[i], "");
+    }
+    report("t_open_link_file", r == 0 && file);
+    report("t_open_link_dir", r == 0 && dir);
+    report("t_open_link_watched_by_link", r == 0 && by_link);
+    close(f1); close(f2); close(f3);
+    rm("ol/link"); rm("ol/cur"); rm("ol/hl"); rm("ol/f"); rm("ol/h"); rm("ol/rel1/g");
+    path(a, "ol/rel1"); rmdir(a); path(a, "ol"); rmdir(a);
+}
+
 static void t_attrib_chmod(void)
 {
     touch("at");
@@ -2397,6 +2441,8 @@ static void l2_l3_cases(void)
     t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
     t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched(); t_open_rename_race();
     t_note_rename_race(); t_note_number_race();
+    /* (The links of a tmpfs are resolved elsewhere.) */
+    if (strcmp(tg, "@tmpfs")) t_open_link();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
