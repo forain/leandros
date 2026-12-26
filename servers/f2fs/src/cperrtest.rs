@@ -44,7 +44,7 @@ fn few_reads() {
     use core::sync::atomic::Ordering::Relaxed;
     let tmp = Tmp::new();
     let (_disk, f, port) = mount_opts(tmp.mkfs_size("1G"), "");
-    let mut sit_reads = |v: u8, scan: bool| {
+    let sit_reads = |v: u8, scan: bool| {
         change(&f, v);
         let (sit, all) = {
             let mut m = lock_vol(port).unwrap();
