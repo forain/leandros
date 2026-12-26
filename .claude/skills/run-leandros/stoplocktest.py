@@ -68,9 +68,22 @@ def verdict(name, ok, detail=""):
     return ok
 
 
+DEADLINE = float("inf")  # keptlog sets it: no wait goes past it
+
+
+def left(secs):
+    return max(5, min(secs, DEADLINE - time.time()))
+
+
 def drv(*args, timeout=900):
-    p = subprocess.run(DRV + list(args), env=os.environ, capture_output=True, text=True, errors="replace",
-                       timeout=timeout, cwd=REPO)
+    # A stop always gets its time: the machine must not outlive the test.
+    try:
+        p = subprocess.run(DRV + list(args), env=os.environ, capture_output=True, text=True, errors="replace",
+                           timeout=timeout if args[0] == "stop" else left(timeout), cwd=REPO)
+    except subprocess.TimeoutExpired:
+        if DEADLINE == float("inf"):
+            raise
+        return 124, f"driver.py {args[0]}: no time left"
     return p.returncode, p.stdout + p.stderr
 
 
@@ -91,7 +104,7 @@ def size():
 
 
 def wait_for(cond, timeout):
-    end = time.time() + timeout
+    end = min(time.time() + timeout, DEADLINE)
     while time.time() < end:
         v = cond()
         if v:
@@ -162,7 +175,7 @@ keep_log.seen = 0
 
 
 def login(scale):
-    return drv("login", "root", "root", str(int(120 * scale)), timeout=1200)[0] == 0
+    return drv("login", "root", "root", str(int(left(120 * scale))), timeout=1200)[0] == 0
 
 
 def send(cmd, arch, scale):
@@ -201,12 +214,12 @@ def kexec(name, arch, hold, append=""):
     def push(*a):
         r = subprocess.run(PUSH + list(a), capture_output=True, text=True, errors="replace", env=env)
         return r.returncode, r.stdout + r.stderr
-    rc, out = push("--timeout", "120", "--cmd",
+    rc, out = push("--timeout", str(int(left(120))), "--cmd",
                    f"/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --reuse-cmdline --append='kexec.gen=1 {append or 'stop.test_hold=' + hold}'")
     if rc != 0:
         return verdict(f"{name} kexec", False, "load: " + out.strip()[-200:])
     m = size()
-    rc, out = push("--timeout", "240", "--kexec-exec", "kexec.gen=1")
+    rc, out = push("--timeout", str(int(left(240))), "--kexec-exec", "kexec.gen=1")
     t = log(m)
     why = missing(t, hold)
     return verdict(f"{name} kexec", rc == 0 and not why, why if rc == 0 else f"no answer from the new kernel (push: {out.strip()[-200:]}); " + why + tail(t))
@@ -377,24 +390,42 @@ def kept(text, kind):
 
 KEPT_NONE = "[prevreset] [klog.keep] no record"
 KEPT_FILE = "/var/log/klog.persist.reset"
+KEPT_SECS = 1500  # for the whole case; the farm stops the command after about 2500 s
+# Free after a boot by the firmware and by kexec, and not the kernel's first choice (KEEP_AT in kernel/src/kexec/prevlog.rs).
+KEPT_OTHER = {"x86_64": "0x30000000", "aarch64": "0x58000000"}
+
+
+def kept_area(text):
+    """Has the boot an area? None: it did not say yet. False: it is off, and nothing that follows can work."""
+    m = re.search(r"\[early\] klog\.keep: (area at|no area, off)", text)
+    return m and m.group(1) == "area at"
+
+
+def no_area(name, text):
+    why = [l.strip() for l in text.splitlines() if "[early] klog.keep:" in l]
+    verdict(f"{name} has an area", False, "; ".join(why)[-600:] or "no `[early] klog.keep:` line")
 
 
 def keptfiles(name, arch, scale, kind, line):
     """The record as root finds it after the login: the kernel's file and the copy on the disk."""
     r = driver.serial_run(f"for i in $(seq 30); do grep -q 'klog.keep. {kind}' {KEPT_FILE} && break; sleep 1; done; "
                           f"ls -l /proc/klog_prev {KEPT_FILE}; [ \"$(cat /proc/klog_prev)\" = \"$(cat {KEPT_FILE})\" ] && echo SAME; "
-                          f"echo LINES=$(grep -c '{line}' {KEPT_FILE})", timeout=60 * scale, arch=arch)
+                          f"echo LINES=$(grep -c '{line}' {KEPT_FILE})", timeout=left(60 * scale), arch=arch)
     o = r["output"]
     ok = "-r--------" in o and "-rw-------" in o and "SAME" in o and re.search(r"LINES=[1-9]", o)
     return verdict(f"{name} in both files", ok, "" if ok else f"{r['status']}: {o[-400:]}")
 
 
 def keptlog(name, arch):
-    """The kernel log's end over a reset, one machine all the way: reboot, kexec, panic (kernel/src/keptlog.rs)."""
+    """The kernel log's end over a reset, one machine all the way: reboot, kexec, panic (kernel/src/keptlog.rs). The kernel
+    after the kexec writes to another address than the boot after its panic would choose. False: no area, nothing to test."""
     with Vm(arch, "klog.keep=1 klog.persist=1") as vm:
         scale = driver.wait_scale(arch, "uefi")
         if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
-            return
+            return True
+        if not kept_area(log()):
+            no_area(name, log())
+            return False
         verdict(f"{name} cold boot finds none", KEPT_NONE in log())
         m = size()
         send("reboot", arch, scale)
@@ -402,21 +433,27 @@ def keptlog(name, arch):
         rec = kept(log(m), "shutdown")
         want = [w for w in ("device-shutdown: ", "[POWER] phase 6") if w not in rec]
         if not verdict(f"{name} reboot in the next boot", rec and not want, "" if rec and not want else f"missing {want}" + tail(log(m))):
-            return
+            return True
         if not login(scale):
             verdict(f"{name} login after the reboot", False)
-            return
+            return True
         keptfiles(name + " reboot", arch, scale, "shutdown", "device-shutdown: ")
         m = size()
-        if not kexec(name, arch, "", "panic.test=60000 panic=3"):
-            return
+        if not kexec(name, arch, "", f"panic.test=60000 panic=3 ramlog={KEPT_OTHER[arch]}"):
+            return True
+        if not kept_area(log(m)):
+            no_area(name + " kexec", log(m))
+            return True
         verdict(f"{name} read only once", KEPT_NONE in log(m))
         wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log(m)), 300 * scale)
         panicked(f"{name} panic", log(m), "panic.test: deliberate late panic")
+        moved = f"[klog.keep] the boot before wrote to {KEPT_OTHER[arch]}, this one takes "
+        verdict(f"{name} panic found at another address", moved in log(m), "" if moved in log(m) else f"no line `{moved}...`")
         if login(scale):
             keptfiles(name + " panic", arch, scale, "panic", "panic.test: deliberate late panic")
         else:
             verdict(f"{name} login after the panic", False)
+    return True
 
 
 def panicked(name, text, what):
@@ -427,10 +464,17 @@ def panicked(name, text, what):
 
 
 def keptpanic(name, arch, what, line, extra):
+    if time.time() >= DEADLINE:
+        verdict(name, False, f"not started: the {KEPT_SECS} s of this case are over")
+        return
     with Vm(arch, f"klog.keep=1 {what}.test=60000 panic=3 {extra}"):
         scale = driver.wait_scale(arch, "uefi")
-        wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log()), 420 * scale)
+        wait_for(lambda: kept_area(log()) is False
+                 or re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log()), 420 * scale)
         t = log()
+        if not kept_area(t):
+            no_area(name, t)
+            return
         panicked(name, t, line)
         if "stop.test_hold" in extra:
             why = missing(t, ALL)
@@ -480,9 +524,12 @@ def main(argv):
     if "resetlog" in only:
         resetlog("resetlog", arch)
     if "keptlog" in only:
-        keptlog("keptlog", arch)
-        keptpanic("keptlog all", arch, "panic", "panic.test: deliberate late panic", f"stop.test_hold={ALL}")
-        keptpanic("keptlog nested", arch, "fault", "--- NESTED KERNEL PANIC ---", "stop.test_fault=report")
+        global DEADLINE
+        DEADLINE = time.time() + KEPT_SECS
+        if keptlog("keptlog", arch):
+            keptpanic("keptlog all", arch, "panic", "panic.test: deliberate late panic", f"stop.test_hold={ALL}")
+            keptpanic("keptlog nested", arch, "fault", "--- NESTED KERNEL PANIC ---", "stop.test_fault=report")
+        DEADLINE = float("inf")
     if only == ["fiq"] and arch != "aarch64":
         print(f"SKIP stoplocktest.py --only fiq: aarch64 only (this run is {arch})")
         return 0

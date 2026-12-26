@@ -89,6 +89,7 @@ Options:
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
                              keptlog  host:stoplocktest.py --only keptlog alone (klog.keep=1: panic and shutdown text in the next boot after a reset)
+                             resetlog host:stoplocktest.py --only resetlog alone (ramlog=: the last lines of a shutdown in the next boot)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
@@ -1587,6 +1588,7 @@ SUITES = {
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": [*PARTS["host:stoplocktest.py"]],
     "keptlog": ["host:stoplocktest.py --only keptlog"],  # klog.keep=1: the end of the kernel log survives a reset (own boots)
+    "resetlog": ["host:stoplocktest.py --only resetlog"],  # ramlog=: the last lines of a shutdown, by itself (own boot)
     "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
@@ -3118,6 +3120,7 @@ BY_HAND = {
     "s3guest": "host:s3guesttest.py in regress boots it",
     "pidnszap": "host:pidnszaptest.py in regress boots it",
     "harness": "part of host:hostunittest.py, which is in regress",
+    "resetlog": "part of host:stoplocktest.py --only gpu,all,cross,resetlog, which is in regress",
     "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
     "oomkfragrep": "ten times oomkfrag",
     "umountbusyrep": "thirty times umountbusy, which is in regress: look with it for a rare failure",
