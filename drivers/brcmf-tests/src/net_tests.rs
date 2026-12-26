@@ -588,7 +588,7 @@ fn ctl_commands_parse_in_every_state() {
                CtlCmd::Join { ssid: Some("a b=c"), knobs: vec!["method=setssid", "supwpa=0"] });
     let mut o = JoinOpts::default();
     assert_eq!(o.apply(&["method=setssid", "supwpa=0", "pmk=hex", "sec=iovar", "mfp=1", "wpaie=0", "bogus=1"]), vec!["bogus=1"]);
-    assert_eq!(o.describe(), "method=setssid supwpa=0 pmk=hex sec=iovar mfp=1 wpaie=0 akm=auto mfpc=auto mfpr=auto msg2ie=auto sae=0 pm=auto");
+    assert_eq!(o.describe(), "method=setssid supwpa=0 pmk=hex sec=iovar mfp=1 wpaie=0 akm=auto mfpc=auto mfpr=auto msg2ie=auto sae=0 pm=auto roam=auto");
     o.apply(&["reset"]);
     assert_eq!(o, JoinOpts::default());
     assert_eq!(parse_ctl("seq=7 diag lines=8"), CtlCmd::Diag(8));
@@ -1494,4 +1494,78 @@ fn rx_settings_are_read_and_pm_is_set_only_by_its_knob() {
     assert_eq!(d.opts.apply(&["pm=3"]), vec!["pm=3"]);
     d.rx_settings();
     assert!(d.fw.calls.contains(&Call::CmdSet(cmd::SET_PM, vec![0, 0, 0, 0])));
+}
+
+/// An IPv6 frame with an ICMPv6 message of type `ty` to `dst`.
+fn icmp6_frame(dst: [u8; 6], ty: u8) -> Vec<u8> {
+    let mut f = eth(dst, AP, &[0; 56]);
+    f[12..14].copy_from_slice(&[0x86, 0xdd]);
+    f[14] = 0x60;
+    f[20] = 58;
+    f[54] = ty;
+    f
+}
+
+#[test]
+fn group_frames_and_router_advertisements_are_counted() {
+    let mut d = Brcmf::new(Mock::default(), env());
+    let all = [0x33, 0x33, 0, 0, 0, 1];
+    for f in [icmp6_frame(all, 134), icmp6_frame(all, 135), icmp6_frame(STA, 134), eth([0xff; 6], AP, &[0; 46]), vec![], vec![0x33; 13]] {
+        d.fw.pending.push_back(Frame::Data(f));
+    }
+    d.fw.pending.push_back(evf(ev::ROAM, status::SUCCESS, 0, 0, &[]));
+    d.fw.pending.push_back(evf(ev::ROAM, status::NO_NETWORKS, 0, 0, &[]));
+    d.poll_link(1000).unwrap();
+    assert!(d.group_rx_line().starts_with("group 4 group6 2 ra 1 ra_unicast 1 roams 1 roam_fails 1 ra_ms "), "{}", d.group_rx_line());
+    assert_eq!(d.rx.ra_ms.len(), 2);
+    for _ in 0..RA_TIMES + 3 { d.fw.pending.push_back(Frame::Data(icmp6_frame(all, 134))); }
+    d.poll_link(1000).unwrap();
+    assert_eq!(d.rx.ra_ms.len(), RA_TIMES);
+}
+
+#[test]
+fn roaming_is_the_firmwares_unless_the_knob_says_otherwise() {
+    let mut d = Brcmf::new(Mock::default(), env());
+    d.rx_settings();
+    assert!(!d.fw.calls.iter().any(|c| matches!(c, Call::CmdSet(..) | Call::IovarSet(..))));
+    assert_eq!(d.opts.apply(&["roam=x"]), vec!["roam=x"]);
+    assert!(d.opts.apply(&["roam=linux"]).is_empty());
+    d.rx_settings();
+    assert_eq!(d.fw.iovar("bcn_timeout"), Some(&vec![2, 0, 0, 0]));
+    assert_eq!(d.fw.iovar("roam_off"), Some(&vec![0, 0, 0, 0]));
+    // brcmf_dongle_roam: -75 dBm and 20 dB, for all bands.
+    assert_eq!(d.fw.cmd(cmd::SET_ROAM_TRIGGER), Some(&vec![0xb5, 0xff, 0xff, 0xff, 3, 0, 0, 0]));
+    assert_eq!(d.fw.cmd(cmd::SET_ROAM_DELTA), Some(&vec![20, 0, 0, 0, 3, 0, 0, 0]));
+    assert!(d.opts.apply(&["roam=off"]).is_empty());
+    d.rx_settings();
+    assert_eq!(d.fw.iovar("bcn_timeout"), Some(&vec![4, 0, 0, 0]));
+    assert_eq!(d.fw.iovar("roam_off"), Some(&vec![1, 0, 0, 0]));
+}
+
+#[test]
+fn rxstat_reads_the_station_counters_only_where_they_are_valid() {
+    assert_eq!(parse_ctl("seq=1.2 rxstat"), CtlCmd::RxStat);
+    let mut m = Mock::default();
+    m.on("join", join_ok());
+    let mut st = vec![0u8; 100];
+    st[0] = 4;
+    st[9] = 0x40;
+    for (o, v) in [(60, 7u8), (64, 9), (76, 15), (80, 1)] { st[o] = v; }
+    m.gets.insert("sta_info".into(), st.clone());
+    let mut d = Brcmf::new(m, env());
+    assert!(d.fw_rx_line().ends_with(" rx_ucast=- rx_mcast=- decrypt_ok=- decrypt_fail=-"), "not connected");
+    d.join(psk_req(), &mut NoObserver, 5000).unwrap();
+    assert!(d.fw_rx_line().ends_with(" rx_good=- rx_bad=- rx_ucast=7 rx_mcast=9 decrypt_ok=15 decrypt_fail=1"), "{}", d.fw_rx_line());
+    st[9] = 0;
+    d.fw.gets.insert("sta_info".into(), st);
+    assert!(d.fw_rx_line().ends_with(" decrypt_fail=-"), "no counters without the flag");
+}
+
+#[test]
+fn the_multicast_filter_is_opened_again_with_the_radio() {
+    let mut d = Brcmf::new(Mock::default(), env());
+    d.set_radio(false).unwrap();
+    assert_eq!(d.fw.iovar("allmulti"), None);
+    d.set_radio(true).unwrap();
+    assert_eq!(d.fw.iovar("allmulti"), Some(&vec![1, 0, 0, 0]));
 }

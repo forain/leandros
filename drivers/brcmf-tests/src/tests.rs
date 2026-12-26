@@ -349,6 +349,16 @@ fn events_and_data_routed() {
     assert_eq!(sink.events, vec![ev.clone()]);
     assert_eq!(sink.data, vec![big]);
     assert_eq!(d.sdpcm.stats.rx_glom_dropped, 1);
+    let b = d.bus_rx().unwrap();
+    assert_eq!((b.glom, b.seq_gaps, b.event_type, b.no_room, b.bad_bcdc, b.refused), (1, 0, 0, 0, 0, 0));
+    // Each loss has its own counter: a gap in the sequence, the event EtherType on the data channel, a bad BCDC version.
+    d.bus.fw_seq = d.bus.fw_seq.wrapping_add(3);
+    d.bus.fw_send_eth(sdpcm::CHAN_DATA, &ev, 0);
+    d.bus.fw_send(sdpcm::CHAN_DATA, &[0; 40]);
+    d.poll(&mut sink, 1000).unwrap();
+    let b = d.bus_rx().unwrap();
+    assert_eq!((b.glom, b.seq_gaps, b.event_type, b.no_room, b.bad_bcdc, b.refused), (1, 1, 1, 0, 1, 0));
+    assert_eq!(sink.data.len(), 1);
     assert!(!d.sdpcm.rx_pending);
     // The channel decides, not the EtherType.
     d.bus.fw_send_eth(sdpcm::CHAN_DATA, &ev, 0);

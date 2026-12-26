@@ -35,12 +35,18 @@ pub mod cmd {
     pub const SET_SSID: u32 = 26;
     pub const SET_PASSIVE_SCAN: u32 = 49;
     pub const DISASSOC: u32 = 52;
+    /// The two GET numbers are not in Linux' driver, which only sets these.
+    pub const GET_ROAM_TRIGGER: u32 = 54;
+    pub const SET_ROAM_TRIGGER: u32 = 55;
+    pub const GET_ROAM_DELTA: u32 = 56;
+    pub const SET_ROAM_DELTA: u32 = 57;
     pub const GET_BCNPRD: u32 = 75;
     pub const GET_DTIMPRD: u32 = 77;
     pub const GET_PM: u32 = 85;
     pub const SET_PM: u32 = 86;
     pub const SET_SCB_AUTHORIZE: u32 = 121;
     pub const GET_RSSI: u32 = 127;
+    pub const GET_PKTCNTS: u32 = 137;
     pub const SET_WSEC: u32 = 134;
     pub const SET_WPA_AUTH: u32 = 165;
     pub const SET_WSEC_PMK: u32 = 268;
@@ -84,6 +90,18 @@ pub const ESCAN_ACTION_ABORT: u16 = 3;
 pub const BSS_INFO_MIN: usize = 128;
 /// 802.11 reason "leaving" for our own disassociation.
 pub const REASON_LEAVING: u32 = 3;
+/// What Linux' `brcmf_dongle_roam` sets: beacon timeout in seconds with the firmware's roaming on
+/// and off, the RSSI below which it looks for another AP, by how many dB that one must be better,
+/// and "all bands".
+const BCN_TIMEOUT_ROAM_ON: u32 = 2;
+const BCN_TIMEOUT_ROAM_OFF: u32 = 4;
+const ROAM_TRIGGER_DBM: i32 = -75;
+const ROAM_DELTA_DB: u32 = 20;
+const BAND_ALL: u32 = 3;
+/// `brcmf_sta_info_le.flags`: the packet counters are valid.
+const STA_SCBSTATS: u32 = 0x4000;
+/// Arrival times kept of router advertisements.
+pub const RA_TIMES: usize = 16;
 /// Received data frames held before the net server takes them.
 pub const RX_QUEUE_MAX: usize = 256;
 
@@ -457,6 +475,17 @@ pub struct JoinOpts {
     pub sae: u32,
     /// Power save set after each join (WLC_SET_PM: 0 off, 1 max, 2 fast as Linux); None leaves the firmware's own.
     pub pm: Option<u32>,
+    /// The firmware's own roaming, set after each join; Auto leaves the firmware's settings.
+    pub roam: Roam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Roam {
+    Auto,
+    /// Off: the firmware does not leave the channel to look for a better AP.
+    Off,
+    /// On, with the thresholds Linux sets.
+    Linux,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,7 +562,7 @@ pub fn parse_ap_rsn(ie: &[u8]) -> Option<ApRsn> {
 impl Default for JoinOpts {
     fn default() -> Self {
         JoinOpts { method: JoinMethod::Auto, sup: SupMode::Auto, pmk: PmkForm::Auto, sec: SecPath::Auto, mfp: None, wpaie: true, wpaie_late: true,
-                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0, pm: None }
+                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0, pm: None, roam: Roam::Auto }
     }
 }
 
@@ -571,6 +600,9 @@ impl JoinOpts {
                 ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 32768 => { self.sae = n; true } _ => false },
                 ("pm", "auto") => { self.pm = None; true }
                 ("pm", n) => match n.parse::<u32>() { Ok(n) if n <= 2 => { self.pm = Some(n); true } _ => false },
+                ("roam", "auto") => { self.roam = Roam::Auto; true }
+                ("roam", "off") => { self.roam = Roam::Off; true }
+                ("roam", "linux") => { self.roam = Roam::Linux; true }
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -596,9 +628,10 @@ impl JoinOpts {
         let ob = |v: Option<bool>| match v { None => "auto", Some(true) => "1", Some(false) => "0" };
         let a = match self.akm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) };
         let i = match self.msg2ie { Msg2Ie::Auto => "auto", Msg2Ie::Ours => "ours", Msg2Ie::Fw => "fw" };
-        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={} pm={}",
+        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={} pm={} roam={}",
                        m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i, self.sae,
-                       match self.pm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) })
+                       match self.pm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) },
+                       match self.roam { Roam::Auto => "auto", Roam::Off => "off", Roam::Linux => "linux" })
     }
 }
 
@@ -849,6 +882,23 @@ pub struct Rx {
     pub recent: VecDeque<(u32, u32, u32)>,
     /// ESCAN_RESULT events seen since boot (kept out of `recent`).
     pub escan_total: u32,
+    /// Data frames to a group address; those of them that are IPv6.
+    pub group: u64,
+    pub group6: u64,
+    /// Router advertisements to a group address, and to this host alone.
+    pub ra_group: u32,
+    pub ra_unicast: u32,
+    /// Arrival (`Env::now_ms`) of the last advertisements, newest last.
+    pub ra_ms: VecDeque<u64>,
+    /// ROAM events: the firmware changed the AP, or tried to and did not.
+    pub roams: u32,
+    pub roam_fails: u32,
+    now_ms: Option<fn() -> u64>,
+}
+
+/// `frame` (Ethernet) is an ICMPv6 router advertisement.
+fn is_ra(frame: &[u8]) -> bool {
+    frame.len() >= 14 + 40 + 16 && frame[12..14] == [0x86, 0xdd] && frame[14] >> 4 == 6 && frame[20] == 58 && frame[54] == 134
 }
 
 impl Rx {
@@ -858,6 +908,7 @@ impl Rx {
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
             sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, stale_leave: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
             events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(), escan_total: 0,
+            group: 0, group6: 0, ra_group: 0, ra_unicast: 0, ra_ms: VecDeque::new(), roams: 0, roam_fails: 0, now_ms: None,
         }
     }
 
@@ -943,6 +994,7 @@ impl RxSink for Rx {
                 if let Some(f) = rx_mgmt_frame(e.data) { if self.auth_rx.len() < 16 { self.auth_rx.push_back(f.to_vec()); } }
             }
             ev::ROAM => {
+                if e.status == status::SUCCESS { self.roams += 1; } else { self.roam_fails += 1; }
                 if e.status == status::SUCCESS && e.addr != [0; 6] { self.bssid = e.addr; }
             }
             ev::PSK_SUP => {
@@ -979,6 +1031,18 @@ impl RxSink for Rx {
 
     fn on_data(&mut self, frame: &[u8]) {
         self.rx_frames += 1;
+        let group = frame.first().map_or(false, |b| b & 1 != 0);
+        if group {
+            self.group += 1;
+            if frame.get(12..14) == Some(&[0x86, 0xdd]) { self.group6 += 1; }
+        }
+        if is_ra(frame) {
+            if group { self.ra_group += 1; } else { self.ra_unicast += 1; }
+            if let Some(now) = self.now_ms {
+                if self.ra_ms.len() == RA_TIMES { self.ra_ms.pop_front(); }
+                self.ra_ms.push_back(now());
+            }
+        }
         if self.rx.len() >= RX_QUEUE_MAX {
             self.rx.pop_front();
             self.rx_dropped += 1;
@@ -1130,7 +1194,9 @@ impl RsnDiag {
 
 impl<F: Fwil> Brcmf<F> {
     pub fn new(fw: F, env: Env) -> Self {
-        Brcmf { fw, rx: Rx::new(), env, mac: [0; 6], country: *b"PT", connected: false, radio_on: false,
+        let mut rx = Rx::new();
+        rx.now_ms = Some(env.now_ms);
+        Brcmf { fw, rx, env, mac: [0; 6], country: *b"PT", connected: false, radio_on: false,
                 sync_id: 0, last: None, stats: Stats::default(), opts: JoinOpts::default(), caps: None,
                 fail_cmd: alloc::string::String::new(), sup_used: "-", host: None, pmksa: Vec::new(), pmksa_used: None, sae_h2e: false,
                 last_bss: Vec::new(), rsn: RsnDiag::default() }
@@ -1194,8 +1260,12 @@ impl<F: Fwil> Brcmf<F> {
         // The firmware drops group-addressed frames not in its mcast_list:
         // accept all (mDNS 224.0.0.251, IPv6 ND/RA 33:33:xx), as the other
         // NIC drivers do; the net server filters by joined group.
-        if let Err(e) = self.iovar_u32("allmulti", 1) { self.log(&alloc::format!("allmulti 1 refused: {:?}", e)); }
+        self.accept_groups();
         Ok(self.mac)
+    }
+
+    fn accept_groups(&mut self) {
+        if let Err(e) = self.iovar_u32("allmulti", 1) { self.log(&alloc::format!("allmulti 1 refused: {:?}", e)); }
     }
 
     pub fn link(&self) -> Link {
@@ -1969,6 +2039,7 @@ impl<F: Fwil> Brcmf<F> {
         if let Some(n) = self.opts.pm {
             if let Err(e) = self.set_u32(cmd::SET_PM, n) { self.log(&alloc::format!("pm {} refused: {:?}", n, e)); }
         }
+        self.apply_roam();
         let mut s = alloc::string::String::new();
         let mut put = |k: &str, r: Result<usize, FwError>, b: &[u8; 4]| {
             let _ = match r { Ok(n) if n >= 4 => write!(s, "{}={} ", k, le32(b, 0)), _ => write!(s, "{}=- ", k) };
@@ -1984,6 +2055,71 @@ impl<F: Fwil> Brcmf<F> {
             put(k, r, &b);
         }
         s.truncate(s.trim_end().len());
+        s
+    }
+
+    /// The `roam` knob, as Linux' `brcmf_dongle_roam`.
+    fn apply_roam(&mut self) {
+        let off = match self.opts.roam { Roam::Auto => return, Roam::Off => true, Roam::Linux => false };
+        let pair = |v: u32| { let mut b = [0u8; 8]; b[..4].copy_from_slice(&v.to_le_bytes()); b[4..].copy_from_slice(&BAND_ALL.to_le_bytes()); b };
+        let r = [
+            ("bcn_timeout", self.iovar_u32("bcn_timeout", if off { BCN_TIMEOUT_ROAM_OFF } else { BCN_TIMEOUT_ROAM_ON })),
+            ("roam_off", self.iovar_u32("roam_off", off as u32)),
+            ("roam trigger", self.fw.cmd_set(cmd::SET_ROAM_TRIGGER, &pair(ROAM_TRIGGER_DBM as u32))),
+            ("roam delta", self.fw.cmd_set(cmd::SET_ROAM_DELTA, &pair(ROAM_DELTA_DB))),
+        ];
+        for (what, r) in r {
+            if let Err(e) = r { self.log(&alloc::format!("{} refused: {:?}", what, e)); }
+        }
+    }
+
+    /// The firmware's own receive counters for the AP, signal and roaming thresholds, read on request
+    /// (`brcmfctl rxstat`). "-" is a value the firmware does not give.
+    pub fn fw_rx_line(&mut self) -> alloc::string::String {
+        use core::fmt::Write;
+        let mut s = alloc::format!("at_ms={} rssi={}", (self.env.now_ms)(),
+            self.rssi().map_or_else(|| alloc::string::String::from("-"), |v| alloc::format!("{}", v)));
+        for (k, c) in [("roam_trigger", cmd::GET_ROAM_TRIGGER), ("roam_delta", cmd::GET_ROAM_DELTA)] {
+            // int value, int band: the band of the current channel is asked for in both places.
+            let band = if self.last.as_ref().map_or(false, |l| l.channel > 14) { 1u32 } else { 2 };
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&band.to_le_bytes());
+            b[4..].copy_from_slice(&band.to_le_bytes());
+            let _ = match self.fw.cmd_get(c, &mut b) {
+                Ok(n) if n >= 4 => write!(s, " {}={}", k, le32(&b, 0) as i32),
+                _ => write!(s, " {}=-", k),
+            };
+        }
+        // brcmf_pktcnt_le: rx good, rx bad, tx good, tx bad, others' frames.
+        let mut b = [0u8; 20];
+        let _ = match self.fw.cmd_get(cmd::GET_PKTCNTS, &mut b) {
+            Ok(n) if n >= 8 => write!(s, " rx_good={} rx_bad={}", le32(&b, 0), le32(&b, 4)),
+            _ => write!(s, " rx_good=- rx_bad=-"),
+        };
+        // brcmf_sta_info_le of the AP, version 3 and later.
+        let mut b = [0u8; 512];
+        b[..6].copy_from_slice(&self.rx.bssid);
+        let r = if self.connected { self.fw.iovar_get("sta_info", &mut b) } else { Err(FwError::Status(-1)) };
+        let _ = match r {
+            Ok(n) if n >= 84 && le16(&b, 0) >= 3 && le32(&b, 8) & STA_SCBSTATS != 0 =>
+                write!(s, " rx_ucast={} rx_mcast={} decrypt_ok={} decrypt_fail={}", le32(&b, 60), le32(&b, 64), le32(&b, 76), le32(&b, 80)),
+            _ => write!(s, " rx_ucast=- rx_mcast=- decrypt_ok=- decrypt_fail=-"),
+        };
+        s
+    }
+
+    /// Group-addressed frames that reached the driver, and what was lost before it, by cause.
+    pub fn group_rx_line(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let r = &self.rx;
+        let mut s = alloc::format!("group {} group6 {} ra {} ra_unicast {} roams {} roam_fails {}",
+            r.group, r.group6, r.ra_group, r.ra_unicast, r.roams, r.roam_fails);
+        if let Some(b) = self.fw.bus_rx() {
+            let _ = write!(s, " bus: frames {} seq_gaps {} glom {} bad_header {} aborted {} refused {} bad_bcdc {} no_room {} event_type {}",
+                b.frames, b.seq_gaps, b.glom, b.bad_header, b.aborted, b.refused, b.bad_bcdc, b.no_room, b.event_type);
+        }
+        s.push_str(" ra_ms");
+        for t in &r.ra_ms { let _ = write!(s, " {}", t); }
         s
     }
 
@@ -2011,6 +2147,8 @@ impl<F: Fwil> Brcmf<F> {
         if !on && self.connected { let _ = self.disconnect(); }
         self.set_u32(if on { cmd::UP } else { cmd::DOWN }, 1)?;
         self.radio_on = on;
+        // As Linux does each time the interface is opened: the firmware need not keep it over DOWN.
+        if on { self.accept_groups(); }
         Ok(())
     }
     pub fn radio_on(&self) -> bool { self.radio_on }
@@ -2066,6 +2204,8 @@ pub enum CtlCmd<'a> {
     /// network; knobs as in [`JoinOpts::apply`] (they persist).
     Join { ssid: Option<&'a str>, knobs: alloc::vec::Vec<&'a str> },
     Diag(usize),
+    /// `rxstat`: read the firmware's receive counters.
+    RxStat,
     /// `retry [knobs]`: the knob words, `seq=` dropped.
     Retry(alloc::vec::Vec<&'a str>),
     /// Anything else (peek/poke, unknown): the command word.
@@ -2085,6 +2225,7 @@ pub fn parse_ctl(text: &str) -> CtlCmd<'_> {
             CtlCmd::Join { ssid: text.find("ssid=").map(|i| text[i + 5..].trim()).filter(|s| !s.is_empty()), knobs }
         }
         "diag" => CtlCmd::Diag(words.find_map(|w| w.strip_prefix("lines=")).and_then(|v| v.parse().ok()).unwrap_or(32)),
+        "rxstat" => CtlCmd::RxStat,
         "retry" => CtlCmd::Retry(words.collect()),
         other => CtlCmd::Other(other),
     }

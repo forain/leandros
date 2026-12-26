@@ -8600,6 +8600,9 @@ fn tlbstat_tick(now: u64) {
     s("\n");
 }
 
+/// The other CPUs serve the timed waits when the BSP has not ticked for this long (two periods).
+const BSP_LATE_NS: u64 = 20_000_000;
+
 /// The local timer interrupt on this CPU.
 ///
 /// `elapsed` is how many 10 ms ticks of real time the arch timer found had
@@ -8652,6 +8655,13 @@ pub fn timer_tick_irq(elapsed: u64) {
                 f();
             }
         }
+    } else if wedge::tick_age_ns(0, monotonic_ns()) > BSP_LATE_NS {
+        // A timed wait is released by the one-shot timer of a CPU, and the BSP's tick is what catches a deadline that no CPU
+        // with open interrupts is armed for: a CPU that found the pass taken (`percpu::deadline_service_enter`) leaves the
+        // next deadline to the one that ran it. If that is the BSP and it now runs with interrupts masked (or its virtual
+        // CPU does not run), every sleeper on every CPU would wait for it. So the others look instead.
+        let next = timer_deadline_irq();
+        if next != u64::MAX { unsafe { arch_timer_arm_deadline(next); } }
     }
     // Sync-wake kicks a waker on this CPU deferred (lane percpu): the tick
     // bounds the deferral even for a waker that neither blocks nor returns.
