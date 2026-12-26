@@ -73,6 +73,7 @@ The net server enables `proto-igmp`, `proto-ipv4-fragmentation`,
    picks. A socket bound to an address no longer hears broadcast/multicast.
 2. **Connected UDP** (`set_peer`): only the peer's datagrams are accepted, at
    demultiplexing time, so datagrams queued before a (re)connect stay.
+   An IPv6 peer has a source address (`set_source`), fixed until the peer changes.
    `unbind_port` gives up the port but keeps the queue (connect(AF_UNSPEC)).
 3. **UdpMetadata** carries, received: the destination address, TOS byte and
    TTL (IP_PKTINFO, IP_RECVTOS, IP_RECVTTL); sent: a source address and a TTL
