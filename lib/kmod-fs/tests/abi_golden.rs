@@ -48,7 +48,8 @@ fn render() -> String {
         take_dirty, still_dirty, mkclean, writeback_done, dirty_pages, dirty_in, invalidate_range, invalidate_clean_range,
         dirty_limit, drop_file, wait, copy_raw, flush, critical, oom_stall, fatal, wb_epoch, take_dirty_from,
         shrink_seq, set_size_if, note_grown_if, users, copy_raw_nofault, dirty_run, oom_hope, end_fill_dirty,
-        wt_update, note_ctime, atime_checked, atime_due, set_orphan, is_orphan, orphans, frames_from, buffer_account, housekeep);
+        wt_update, note_ctime, atime_checked, atime_due, set_orphan, is_orphan, orphans, frames_from, buffer_account, housekeep,
+        drop_unused_range);
     fields!(o, KBlkReq: off, buf, len);
     fields!(o, KBlkDiscard: unit, first, max);
     fields!(o, KShrinkOps: size, levels, order, _pad, count, scan);

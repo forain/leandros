@@ -132,7 +132,7 @@ fn linux_fsck(tmp: &Tmp, img: &[u8]) -> Option<Vec<String>> {
     Some(bad)
 }
 
-fn sound(tmp: &Tmp, img: &[u8], what: &str) {
+pub(super) fn sound(tmp: &Tmp, img: &[u8], what: &str) {
     if let Some(bad) = linux_fsck(tmp, img) { if !bad.is_empty() { keep(img); std::panic!("{what}: fsck.f2fs: {bad:#?}"); } }
     let p = tmp.0.join("img");
     std::fs::write(&p, img).unwrap();

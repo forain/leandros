@@ -931,6 +931,26 @@ impl KRawMutex {
         ok
     }
 
+    /// Under `lock`, with no owner any more: hand the mutex to the first waiter, or leave it free if there is none. Returns whom
+    /// to `kwake` once `lock` is dropped (0 = nobody). `forced`: the grant may not be taken back (`reclaim_handoff`).
+    #[inline(always)]
+    unsafe fn grant_head(&self, forced: bool) -> Pid {
+        let Some(n) = (*self.waiters.get()).pop_front() else {
+            *self.owner.get() = 0;
+            *self.handoff.get() = core::ptr::null_mut();
+            return 0;
+        };
+        *self.owner.get() = (*n).pid + 1;
+        *self.holder.get() = (*n).holder;
+        // Read before `lock` is dropped: a spinning waiter may return (and its node vanish) right after.
+        let spin = (*n).spin;
+        (*n).granted = true;
+        // The anti-starvation hand-off (steal budget spent) must stick.
+        if forced { (*n).reclaims = u8::MAX; }
+        *self.handoff.get() = if spin { core::ptr::null_mut() } else { n };
+        if spin { 0 } else { (*n).pid }
+    }
+
     /// Unlock: hand the mutex to the first waiter, if any.
     ///
     /// # Safety contract (not enforced)
@@ -941,20 +961,7 @@ impl KRawMutex {
         // caller after a non-leader exec exchanged pids).
         let prev = unsafe { *self.owner.get() };
         if prev != 0 { klock_dec(unsafe { *self.holder.get() }); }
-        let w = unsafe { (*self.waiters.get()).pop_front() };
-        let pid = match w {
-            Some(n) => unsafe {
-                *self.owner.get() = (*n).pid + 1;
-                *self.holder.get() = (*n).holder;
-                // Read before granting: a spinning waiter may return (and its
-                // node vanish) as soon as the lock is dropped.
-                let spin = (*n).spin;
-                (*n).granted = true;
-                *self.handoff.get() = if spin { core::ptr::null_mut() } else { n };
-                if spin { 0 } else { (*n).pid }
-            },
-            None => { unsafe { *self.owner.get() = 0; *self.handoff.get() = core::ptr::null_mut(); } 0 }
-        };
+        let pid = unsafe { self.grant_head(false) };
         self.lock.unlock_irqrestore(f);
         if pid != 0 { crate::kwake(pid); }
     }
@@ -962,15 +969,15 @@ impl KRawMutex {
     /// [`Self::unlock`] that, when `allow_steal` and sleepers are queued, frees the mutex WITHOUT
     /// handing it to the head sleeper: a spinning arrival (adaptive spinning, `IoMutex`) may take it
     /// on a running CPU instead of paying a wake + context switch while the lock sits idle. The
-    /// queue stays intact; whoever takes the lock next unlocks again and wakes the head. The caller
-    /// guarantees at least one spinner that will `try_lock` or queue after this call.
+    /// queue stays intact; whoever takes the lock next unlocks again and wakes the head. Every
+    /// thread counted in `spinners` has preemption off and, if it leaves without the lock, calls
+    /// [`Self::pass_on`] after it left the count (`iospin`).
     pub fn unlock_steal(&self, spinners: &core::sync::atomic::AtomicU32, steals: &core::sync::atomic::AtomicU32, max_steals: u32) {
         use core::sync::atomic::Ordering;
         let f = self.lock.lock_irqsave_keyed(&INNER);
-        // Decided under the internal spinlock: a spinner that timed out leaves
-        // `spinners` before it enqueues, and its enqueue needs this spinlock, so
-        // a nonzero count seen here means it will still `try_lock` (it finds the
-        // lock free) rather than park behind a lock nobody will wake it for.
+        // Decided under the internal spinlock: a spinner that gives up leaves `spinners` first and then
+        // takes this spinlock in `pass_on`, so a nonzero count seen here means that its `pass_on` is
+        // still to come and finds the lock free (proof: iospin.rs).
         let forced = steals.load(Ordering::Relaxed) >= max_steals;
         let allow_steal = spinners.load(Ordering::Acquire) != 0 && !forced;
         if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } { steals.fetch_add(1, Ordering::Relaxed); } else { steals.store(0, Ordering::Relaxed); }
@@ -981,20 +988,17 @@ impl KRawMutex {
             self.lock.unlock_irqrestore(f);
             return;
         }
-        let w = unsafe { (*self.waiters.get()).pop_front() };
-        let pid = match w {
-            Some(n) => unsafe {
-                *self.owner.get() = (*n).pid + 1;
-                *self.holder.get() = (*n).holder;
-                let spin = (*n).spin;
-                (*n).granted = true;
-                // The anti-starvation hand-off (steal budget spent) must stick.
-                if forced { (*n).reclaims = u8::MAX; }
-                *self.handoff.get() = if spin { core::ptr::null_mut() } else { n };
-                if spin { 0 } else { (*n).pid }
-            },
-            None => { unsafe { *self.owner.get() = 0; *self.handoff.get() = core::ptr::null_mut(); } 0 }
-        };
+        let pid = unsafe { self.grant_head(forced) };
+        self.lock.unlock_irqrestore(f);
+        if pid != 0 { crate::kwake(pid); }
+    }
+
+    /// A spinner gives up: if [`Self::unlock_steal`] left the mutex free for it and sleepers are queued, hand it to the first
+    /// of them now. The caller has left `spinners` and has preemption off still.
+    pub fn pass_on(&self) {
+        let f = self.lock.lock_irqsave_keyed(&INNER);
+        let idle = unsafe { *self.owner.get() == 0 && !(*self.waiters.get()).is_empty() };
+        let pid = if idle { unsafe { self.grant_head(false) } } else { 0 };
         self.lock.unlock_irqrestore(f);
         if pid != 0 { crate::kwake(pid); }
     }

@@ -296,6 +296,8 @@ pub mod sdhci;
 pub mod rpi_mailbox;
 /// Pi 5 SoC housekeeping: RNG, firmware RTC, PM watchdog, thermal, ARM clock (lane pimisc).
 pub mod rpi_misc_logic;
+/// Property mailbox state: timeouts, late replies, a firmware that stopped (lane mboxdead).
+pub mod rpi_mailbox_logic;
 pub mod flush_logic;
 /// AMD FCH hardware watchdog (Linux sp5100_tco, EFCH-MMIO): register sequence + policy, host-testable (lane fchwdt).
 pub mod fch_wdt_logic;
@@ -452,6 +454,24 @@ pub fn hvs_stats_text(out: &mut alloc::string::String) {
     { hvs_plane::stats::text(out); pi_kms::proc::text(out); }
     #[cfg(not(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core")))]
     out.push_str("hvs: not built (needs aarch64 rpi5 v3d-core)\n");
+}
+
+/// `/proc/leandros_v3d` text (Pi 5 GPU): the clock as the firmware has it now, then the driver's job times.
+pub fn v3d_stats_text(out: &mut alloc::string::String) {
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    if let Some(v) = v3d_class::ops() {
+        use core::fmt::Write;
+        use rpi_misc::fw_tag;
+        use rpi_misc_logic::fw;
+        let hz = |tag| fw_tag(tag, &[fw::CLK_V3D, 0]).map_or(0, |v| v[1]);
+        let _ = writeln!(out, "clock_hz set {} measured {} max {} throttled {:#x}", hz(fw::GET_CLOCK_RATE), hz(fw::GET_CLOCK_MEASURED),
+            hz(fw::GET_MAX_CLOCK_RATE), fw_tag(fw::GET_THROTTLED, &[0]).map_or(!0, |v| v[0]));
+        let mut b = alloc::vec![0u8; 12288];
+        let n = (v.stats)(b.as_mut_ptr(), b.len()).min(b.len());
+        out.push_str(core::str::from_utf8(&b[..n]).unwrap_or(""));
+        return;
+    }
+    out.push_str("v3d: no hardware\n");
 }
 
 /// `/proc/leandros_hvs` write `reset`.

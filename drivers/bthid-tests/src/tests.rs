@@ -359,3 +359,87 @@ fn random_input_does_not_panic() {
         let _ = (sdp_hid_descriptor(&s), sdp_pnp_ids(&s), sdp_response(&s, &mut Vec::new()));
     }
 }
+
+/// Report descriptor of an Apple Magic Keyboard with Numeric Keypad (004c:026c) over Bluetooth.
+fn magic_keyboard() -> HidDevice {
+    let h = concat!(
+        "05010906a101850105071500250119e029e77501950881029505750105081901290591029501750391039508750115002501",
+        "0600ff0903810395067508150026ff00050719002aff0081009501750115002501050c09b88102950175010601ff09038102",
+        "9501750681030602ff09558555150026ff0075089540b1a2c00600ff0914a101859005847501950315002501096105850944",
+        "094681029505810175089501150026ff0009658102c0",
+    );
+    let d: Vec<u8> = (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect();
+    HidDevice::new(0x004c, 0x026c, &d)
+}
+
+#[test]
+fn magic_keyboard_026c() {
+    let mut k = magic_keyboard();
+    assert_eq!(k.roles, [false, true, false]);
+    let mut keys = |f: &[u8]| -> Vec<(u16, i32)> {
+        let e = k.input(hidp_input(f).unwrap());
+        assert!(e.iter().all(|e| e.role == Role::Keyboard));
+        e.iter().filter(|e| e.ty == EV_KEY).map(|e| (e.code, e.value)).collect()
+    };
+    // With and without the vendor byte at the end.
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0]), [(30, 1)]);
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]), [(30, 0)]);
+    assert_eq!(keys(&[0xa1, 1, 2, 0, 5, 0, 0, 0, 0, 0]), [(42, 1), (48, 1)]);
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0]), [(42, 0), (48, 0)]);
+}
+
+#[test]
+fn counts_say_where_reports_stop() {
+    let mut k = magic_keyboard();
+    let mut c = Counts::default();
+    let press = [0xa1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+    assert!(c.packet(None, true, &press).is_none());
+    assert!(c.packet(Some(&mut k), false, &[HIDP_HANDSHAKE]).is_none());
+    let e = c.packet(Some(&mut k), true, &press).unwrap();
+    assert_eq!(e.len(), 2);
+    c.wrote(e.len(), true);
+    assert_eq!(c.packet(Some(&mut k), true, &press), Some(vec![]), "the same report again");
+    let e = c.packet(Some(&mut k), true, &[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    c.wrote(e.len(), false);
+    assert_eq!(c, Counts { interrupt: 4, control: 1, early: 1, other: 1, reports: 3, silent: 1, written: 2, failed: 2 });
+}
+
+fn input_event(ty: u16, code: u16, value: i32) -> Vec<u8> {
+    let mut e = vec![0u8; 16];
+    e.extend(ty.to_le_bytes()); e.extend(code.to_le_bytes()); e.extend(value.to_le_bytes());
+    e
+}
+
+#[test]
+fn keyboard_leds_make_output_reports() {
+    let mut k = magic_keyboard();
+    assert_eq!(k.desc.leds.iter().map(|l| (l.report_id, l.bit, l.code)).collect::<Vec<_>>(),
+        [(1, 0, 0), (1, 1, 1), (1, 2, 2), (1, 3, 3), (1, 4, 4)]);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 1, 1)), [vec![0xa2, 1, 0x02]], "Caps Lock on");
+    assert_eq!(k.led_reports(&input_event(EV_LED, 0, 1)), [vec![0xa2, 1, 0x03]], "Num Lock too");
+    let two = [input_event(EV_LED, 1, 0), input_event(EV_SYN, 0, 0), input_event(EV_LED, 0, 0)].concat();
+    assert_eq!(k.led_reports(&two), [vec![0xa2, 1, 0]], "one report for one read");
+    for e in [input_event(EV_SYN, 0, 0), input_event(EV_LED, 9, 1), input_event(0x15, 1, 1), vec![0; 7]] {
+        assert!(k.led_reports(&e).is_empty());
+    }
+}
+
+#[test]
+fn leds_of_other_descriptors() {
+    // Boot keyboard: no report ids.
+    let boot = [0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 8, 0x19, 1, 0x29, 3, 0x75, 1, 0x95, 3, 0x91, 2, 0x95, 5, 0x91, 1, 0xc0];
+    let mut k = HidDevice::new(1, 1, &boot);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 2, 1)), [vec![0xa2, 0x04]]);
+    // Other bits first, usages one by one, Caps Lock before Num Lock.
+    let odd = [0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 7, 0x75, 8, 0x95, 1, 0x91, 1, 0x05, 8, 0x09, 2, 0x09, 1, 0x75, 1, 0x95, 8, 0x91, 2, 0xc0];
+    let mut k = HidDevice::new(1, 1, &odd);
+    assert_eq!(k.desc.leds.len(), 2);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 1, 1)), [vec![0xa2, 7, 0, 0x01]]);
+    // A gamepad's LEDs are not a keyboard's; an endless report is not made.
+    let mut pad = boot; pad[3] = 5;
+    assert!(HidDevice::new(1, 1, &pad).desc.leds.is_empty());
+    let mut long = boot.to_vec();
+    long.truncate(18);
+    long.extend([0x75, 32, 0x96, 0, 4, 0x91, 1, 0xc0]);
+    assert!(HidDevice::new(1, 1, &long).desc.outputs.is_empty());
+}

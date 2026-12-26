@@ -115,21 +115,24 @@ fn start(port: u32, slot: usize, ino: u32, p: &Plan) -> Option<(DioHold, Run1)> 
     Some((DioHold::new(port, ino)?, Run1::new(&p.running)))
 }
 
+/// Take the file's pages at `pos` out of the page cache, as Linux does before and after a direct write. False: some have to stay (a
+/// mapping shows them, somebody has them pinned, or they are not written back). Then the bytes go through the cache, which is the
+/// only way that such a page and the medium get the same ones: the caller may change its buffer while the device reads it, and a copy
+/// from the buffer afterwards would not be what the device took. A page of the buffer that is itself one of these is pinned.
+fn uncache(port: u32, ino: u32, pos: u64, np: usize) -> bool {
+    let first = pos / BLOCK_SIZE as u64;
+    mm::pagecache::drop_unused_range(page_cache_key(port, ino), first, first + np as u64 - 1) == 0
+}
+
 fn frame(pages: &[u64], i: usize) -> *const u8 { mm::phys_to_virt(pages[i] as usize) as *const u8 }
 
-/// The medium has new contents of `pages.len()` blocks at `phys`, which are the file's at `pos`: no older ones may stay in a cache or
-/// enter one. The pages are read through the direct map: a fault under the lock could wait for this very volume.
-fn publish(ms: &mut MountState, ino: u32, pos: u64, phys: u64, pages: &[u64]) {
-    let key = page_cache_key(ms.port, ino);
-    for b in phys..phys + pages.len() as u64 {
+/// The medium has new contents of `np` blocks at `phys`: no older ones may stay in the block cache or enter it, and reads of the file
+/// that are under way start again. (Its pages: `uncache`.)
+fn publish(ms: &mut MountState, ino: u32, phys: u64, np: usize) {
+    for b in phys..phys + np as u64 {
         ms.cache.forget_clean(b);
         ms.cache.bump_gen(b);
     }
-    mm::pagecache::wt_update(key, pos, pages.len() * BLOCK_SIZE, |at, d, n| {
-        // (`pos` is a multiple of the page size, so these are parts of one page)
-        // SAFETY: a pinned frame and a frame of the page cache, both in the direct map; they may be the same one.
-        unsafe { core::ptr::copy(frame(pages, at / BLOCK_SIZE).add(at % BLOCK_SIZE), d, n); }
-    });
     data_changed(ms, ino);
 }
 
@@ -147,7 +150,18 @@ fn end(ms: &mut MountState, slot: usize, ino: u32, pos: u64, p: &Plan, pages: &[
     };
     if failed != 0 {
         // Nothing can be recorded any more, but the blocks have changed.
-        if there && !ms.cache.poisoned() { publish(ms, ino, pos, p.phys, pages); }
+        if there && !ms.cache.poisoned() {
+            if !uncache(ms.port, ino, pos, pages.len()) {
+                // The volume takes no copy any more: what a mapping shows gets the bytes the buffer has now.
+                // The pages are read through the direct map: a fault under the lock could wait for this very volume.
+                mm::pagecache::wt_update(page_cache_key(ms.port, ino), pos, len, |at, d, n| {
+                    // (`pos` is a multiple of the page size, so these are parts of one page)
+                    // SAFETY: a pinned frame and a frame of the page cache, both in the direct map; they may be the same one.
+                    unsafe { core::ptr::copy(frame(pages, at / BLOCK_SIZE).add(at % BLOCK_SIZE), d, n); }
+                });
+            }
+            publish(ms, ino, p.phys, pages.len());
+        }
         return Err(failed);
     }
     if !may_write(ms, slot, ino) || at == 0 { return Err(-9); }
@@ -158,19 +172,19 @@ fn end(ms: &mut MountState, slot: usize, ino: u32, pos: u64, p: &Plan, pages: &[
     let alone = there && (0..pages.len()).all(|i| {
         let b = p.phys + i as u64;
         ms.cache.find(b).is_none() && ms.cache.blk_gen(b) == p.gens[i]
-    });
+    }) && (ms.cache.poisoned() || uncache(ms.port, ino, pos, pages.len()));
     if alone {
         inode_touch_mtime(ms.cache.get_mut(ms.dev, at as u64));
         nat_update(ms, ino, at);
         maybe_flush(ms);
         if !ms.cache.poisoned() {
-            publish(ms, ino, pos, p.phys, pages);
+            publish(ms, ino, p.phys, pages.len());
             // The next fsync or checkpoint flushes the device before it answers or commits.
             ms.cache.evicted.note();
         }
         return Ok(len);
     }
-    // Somebody else used the blocks meanwhile, or they are the file's no more: the same bytes again, in order with the others.
+    // Somebody else used the blocks or pages meanwhile, or they are the file's no more: the same bytes again, in order with the others.
     let mut i = 0;
     while i < pages.len() {
         let n = 1 + (i + 1..pages.len()).take_while(|&j| pages[j] == pages[j - 1] + BLOCK_SIZE as u64).count();
@@ -191,18 +205,6 @@ fn end(ms: &mut MountState, slot: usize, ino: u32, pos: u64, p: &Plan, pages: &[
 /// Bytes that were written without a copy and then again through the cache.
 pub(crate) static REDONE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
-/// A page of the buffer is a cached page of the range it goes to (the buffer maps the same file, shifted): updating the cache page by
-/// page would read what it has just overwritten.
-fn overlaps(port: u32, ino: u32, pos: u64, pages: &[u64]) -> bool {
-    let mut cached = [0usize; MAX];
-    let mut from = pos / BLOCK_SIZE as u64;
-    let n = mm::pagecache::frames_from(page_cache_key(port, ino), &mut from, &mut cached[..pages.len()]);
-    if n == 0 { return false; }
-    let c = &mut cached[..n];
-    c.sort_unstable();
-    pages.iter().any(|&p| c.binary_search(&(p as usize)).is_ok())
-}
-
 fn piece(port: u32, slot: usize, ino: u32, pos: u64, va: usize, rest: usize, cred: &xattr::Cred, user: &dyn Pin) -> Piece {
     let p = match with_mount(port, |ms| plan(ms, slot, ino, pos, rest)) {
         Some(Ok(p)) => p,
@@ -215,7 +217,7 @@ fn piece(port: u32, slot: usize, ino: u32, pos: u64, va: usize, rest: usize, cre
     // (a bad pointer: the copy reports it)
     if !user.pin(va, pages) { return Piece::Copy(rest); }
     let pages = &*pages;
-    let started = if overlaps(port, ino, pos, pages) { None } else { start(port, slot, ino, &p) };
+    let started = if uncache(port, ino, pos, p.np) { start(port, slot, ino, &p) } else { None };
     let Some((hold, running)) = started else { user.unpin(pages); return Piece::Copy(len) };
     let t0 = sched::monotonic_ns();
     let res = virtio_blk::rw_pages(p.dev, true, p.phys, pages);

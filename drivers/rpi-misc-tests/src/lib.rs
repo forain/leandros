@@ -2,6 +2,10 @@
 //! register file that records every access.
 #[path = "../../src/rpi_misc_logic.rs"]
 pub mod logic;
+#[path = "../../src/rpi_mailbox_logic.rs"]
+pub mod mbox_logic;
+#[cfg(test)]
+mod mailbox;
 
 #[cfg(test)]
 mod tests {

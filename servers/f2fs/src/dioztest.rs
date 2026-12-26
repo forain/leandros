@@ -47,6 +47,7 @@ fn blocks(b: &[u8]) -> Vec<u32> {
 pub(super) fn run() {
     drivers::nvidia_probe::set_cmdline("f2fs.diozc=1");
     if std::env::var_os("DIOZC_CUTS_ONLY").is_none() { which_blocks(); }
+    assert_eq!(in_child(|| { buffer_changes(); 0 }), 0);
     assert_eq!(in_child(|| { never_completes(); 0 }), 0);
     for seed in 1..=std::env::var("DIOZC_SEEDS").map_or(2, |s| s.parse().unwrap()) { power_cuts(seed); }
     drivers::nvidia_probe::set_cmdline("");
@@ -133,6 +134,67 @@ fn which_blocks() {
     assert!(crate::unmount("/m", port));
     tmp.fsck(&disk.image(), "direct writes");
     assert_eq!(after_crash(&disk.image(), |f| (blocks(&read_all(f, lk(f, f.root(), "db").unwrap())) != vec![12; 64]) as i32), 0);
+}
+
+/// The program changes its buffer while the device reads it, and somebody has the pages of the file in the cache: whatever mix of the
+/// two gets into the file, the cached pages and the disk have the same one.
+fn buffer_changes() {
+    const N: usize = 64;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "db", false);
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    copied(&f, i, h, 0, N, 1);
+    f.sync_fs(true).unwrap();
+    let key = crate::page_cache_key(port, i.0 as u32);
+    mm::pagecache::key_get(key);
+    mm::pagecache::set_size(key, (N * BLOCK_SIZE) as u64);
+    let cached: &'static Buf = Box::leak(Box::new(Buf::new(N, 1)));
+    let frames: Vec<usize> = (0..N).map(|p| cached.ptr() as usize + p * BLOCK_SIZE - mm::phys_to_virt(0)).collect();
+    // (a second reference, as a mapping has it)
+    mm::pageref::inc_many(&frames);
+    let fr = frames.clone();
+    let fill = move || {
+        let (token, n) = mm::pagecache::begin_fill(key, 0, N).unwrap();
+        assert_eq!((n, mm::pagecache::end_fill(key, token, 0, &fr, N * BLOCK_SIZE)), (N, N));
+    };
+    let same = |what: &str| {
+        for _ in 0..2 { f.sync_fs(true).unwrap(); }
+        let img = disk.image();
+        let page = |p: usize| unsafe { core::slice::from_raw_parts((cached.ptr() as usize + p * BLOCK_SIZE) as *const u8, BLOCK_SIZE) };
+        let bad = (0..N).filter(|&p| {
+            let b = with_mount(port, |ms| crate::inode_logical_to_phys(ms, i.0 as u32, p as u64)).unwrap() as usize;
+            img[b * BLOCK_SIZE..][..BLOCK_SIZE] != *page(p)
+        }).count();
+        assert_eq!(bad, 0, "{what}: cached pages that are not what the disk has");
+    };
+    let write = |v: u32, first: Box<dyn Fn() + Send>| {
+        let (b, had) = (Buf::new(N, v), zc());
+        let at = b.ptr() as usize;
+        *IN_WRITE.lock().unwrap() = Some(Box::new(move || {
+            first();
+            for k in 0..N * BLOCK_SIZE / 4 { unsafe { (at as *mut u32).add(k).write_volatile(v + 100) }; }
+        }));
+        let r = diozc::write_from(port, h.0 as usize, i.0 as u32, b.ptr(), N * BLOCK_SIZE, 0, 0, &Frames);
+        assert_eq!(r.0, (N * BLOCK_SIZE) as isize);
+        (IN_WRITE.lock().unwrap().take().is_none(), (zc() - had) as usize / BLOCK_SIZE)
+    };
+    // The pages come in while the device writes.
+    assert_eq!(write(2, Box::new(fill)), (true, N));
+    same("read during the write");
+    // They are there, in use, from the start: such a range is copied.
+    assert_eq!(write(3, Box::new(|| ())), (false, 0));
+    same("mapped before the write");
+    assert_eq!(mm::pagecache::drop_unused_range(key, 0, N as u64 - 1), N);
+    // Nobody uses one of them any more. (Only one is given back: there is no page allocator behind it here.)
+    mm::pageref::unref_or_free(frames[5], 0);
+    assert_eq!(mm::pagecache::drop_unused_range(key, 0, N as u64 - 1), N - 1);
+    mm::pagecache::invalidate_clean_range(key, 0, N as u64 - 1);
+    assert_eq!(mm::pagecache::drop_unused_range(key, 0, N as u64 - 1), 0);
+    assert_eq!(write(4, Box::new(|| ())), (true, N));
+    // (blocks of 4 and of 104: the file is what the device took)
+    let got = blocks(&read_all(&f, i));
+    assert!(got[0] == 4 && got[N - 1] == 104, "{got:?}");
 }
 
 fn never_completes() {

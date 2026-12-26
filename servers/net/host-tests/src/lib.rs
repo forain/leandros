@@ -23,6 +23,9 @@ pub mod rxpolicy;
 #[path = "../../src/dhcp6time.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub mod dhcp6time;
+#[path = "../../src/rtrlist.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod rtrlist; // its tests are in the file
 #[path = "../../src/latestack.rs"]
 pub mod latestack;
 #[path = "../../src/lotap.rs"]

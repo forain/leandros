@@ -27,4 +27,6 @@ pub struct KV3dOps {
     pub wait_bo: extern "C" fn(fence: u64, timeout_ns: u64) -> bool,
     /// A fence of somebody else (a flip's) signalled: jobs waiting for it may start. Any context.
     pub fence_kick: extern "C" fn(),
+    /// Task context: the text of `/proc/leandros_v3d` into `buf`; the bytes written.
+    pub stats: extern "C" fn(buf: *mut u8, cap: usize) -> usize,
 }

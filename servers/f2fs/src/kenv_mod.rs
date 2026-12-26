@@ -290,6 +290,7 @@ pub mod mm {
         pub fn dirty_in(lo: u64, hi: u64) -> usize { ps().dirty_in(lo, hi) }
         pub fn dirty_pages() -> usize { ps().dirty_pages() }
         pub fn drop_file(key: u64) { ps().drop_file(key) }
+        pub fn drop_unused_range(key: u64, first: u64, last: u64) -> usize { ps().drop_unused_range(key, first, last) }
         pub fn extend(key: u64, from: u64, upto: u64) { ps().extend(key, from, upto) }
         pub fn file_size(key: u64) -> Option<u64> { ps().file_size(key) }
         pub fn frames_from(key: u64, from: &mut u64, out: &mut [usize]) -> usize { ps().frames_from(key, from, out) }

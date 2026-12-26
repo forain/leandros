@@ -68,19 +68,31 @@ pub(crate) fn neighbor_stat(i: usize) {
 #[derive(Debug)]
 pub struct Cache {
     storage: LinearMap<IpAddress, Neighbor, IFACE_NEIGHBOR_CACHE_COUNT>,
-    silent_until: Instant,
     // LEANDROS: an expired entry that was used (see `lookup_stale`) and
     // wants a refresh request: (our source address, the neighbor).
     probe: Option<(IpAddress, IpAddress)>,
     probe_silent_until: Instant,
-    // LEANDROS: the addresses last asked for and when (Linux's
-    // NUD_INCOMPLETE entries); only their answers add an entry.
-    asked: [Option<(IpAddress, Instant)>; ASKED],
-    asked_next: usize,
+    // LEANDROS: the addresses asked for and not answered yet (Linux's
+    // NUD_INCOMPLETE and NUD_FAILED); only their answers add an entry.
+    asked: [Option<Asked>; ASKED],
+    // How many of them, so that a frame costs no look at an empty list.
+    asked_len: usize,
 }
 
-/// LEANDROS: requests remembered; at most one a second goes out.
-const ASKED: usize = 8;
+/// LEANDROS: addresses remembered; each is asked for at most once a second.
+const ASKED: usize = 32;
+
+/// LEANDROS: a neighbor that has not answered.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    addr: IpAddress,
+    /// The last request.
+    at: Instant,
+    /// Requests of this round without an answer.
+    tries: u8,
+    /// A whole round had no answer, and nothing was heard from it since.
+    dead: bool,
+}
 
 impl Cache {
     /// LEANDROS: how long after a request its answer is taken.
@@ -100,26 +112,80 @@ impl Cache {
     /// stall a minute.
     pub(crate) const STALE_LIFETIME: Duration = Duration::from_millis(60_000);
 
+    /// LEANDROS: requests without an answer, a second apart, after which the
+    /// neighbor counts as unreachable (Linux mcast_solicit, ucast_solicit).
+    pub(crate) const MAX_TRIES: u8 = 3;
+
     /// Create a cache.
     pub fn new() -> Self {
         Self {
             storage: LinearMap::new(),
-            silent_until: Instant::from_millis(0),
             probe: None,
             probe_silent_until: Instant::from_millis(0),
             asked: [None; ASKED],
-            asked_next: 0,
+            asked_len: 0,
         }
+    }
+
+    fn asked_for(&self, addr: &IpAddress) -> Option<&Asked> {
+        self.asked.iter().flatten().find(|e| e.addr == *addr)
     }
 
     /// LEANDROS: a request for `addr` was sent.
     pub(crate) fn note_request(&mut self, addr: IpAddress, timestamp: Instant) {
-        if let Some(e) = self.asked.iter_mut().flatten().find(|e| e.0 == addr) {
-            e.1 = timestamp;
+        if let Some(e) = self.asked.iter_mut().flatten().find(|e| e.addr == addr) {
+            // A round that nobody went on with is over.
+            let old = timestamp >= e.at + Self::ANSWER_TIME;
+            e.tries = if old { 1 } else { e.tries.saturating_add(1) };
+            e.at = timestamp;
             return;
         }
-        self.asked[self.asked_next] = Some((addr, timestamp));
-        self.asked_next = (self.asked_next + 1) % ASKED;
+        // The one asked for longest ago makes room.
+        let slot = self
+            .asked
+            .iter_mut()
+            .min_by_key(|e| e.as_ref().map(|e| e.at));
+        if let Some(slot) = slot {
+            self.asked_len += slot.is_none() as usize;
+            *slot = Some(Asked {
+                addr,
+                at: timestamp,
+                tries: 1,
+                dead: false,
+            });
+        }
+    }
+
+    /// LEANDROS: true, once a round, when `addr` did not answer MAX_TRIES
+    /// requests and the last had its second: it is `dead`, its entry goes
+    /// and the next request begins another round.
+    pub(crate) fn give_up(&mut self, addr: &IpAddress, timestamp: Instant) -> bool {
+        let Some(e) = self.asked.iter_mut().flatten().find(|e| e.addr == *addr) else {
+            return false;
+        };
+        if e.tries < Self::MAX_TRIES
+            || timestamp < e.at + Self::SILENT_TIME
+            || timestamp >= e.at + Self::ANSWER_TIME
+        {
+            return false;
+        }
+        e.tries = 0;
+        e.dead = true;
+        self.storage.remove(addr);
+        true
+    }
+
+    /// LEANDROS: `addr` left a whole round of requests unanswered and was
+    /// not heard from since.
+    pub(crate) fn is_dead(&self, addr: &IpAddress) -> bool {
+        self.asked_for(addr).is_some_and(|e| e.dead)
+    }
+
+    /// LEANDROS: `addr` was heard from (its router advertisement).
+    pub(crate) fn heard(&mut self, addr: &IpAddress) {
+        if let Some(e) = self.asked.iter_mut().flatten().find(|e| e.addr == *addr) {
+            e.dead = false;
+        }
     }
 
     /// LEANDROS: may an answer for `addr` be taken: there is an entry (it may
@@ -127,10 +193,8 @@ impl Cache {
     pub(crate) fn expects(&self, addr: &IpAddress, timestamp: Instant) -> bool {
         self.storage.contains_key(addr)
             || self
-                .asked
-                .iter()
-                .flatten()
-                .any(|(a, at)| a == addr && timestamp < *at + Self::ANSWER_TIME)
+                .asked_for(addr)
+                .is_some_and(|e| timestamp < e.at + Self::ANSWER_TIME)
     }
 
     /// LEANDROS: a frame came from `hardware_addr`, so every entry that
@@ -148,6 +212,21 @@ impl Cache {
                     neighbor_stat(NS_REFRESH);
                 }
                 n.expires_at = e;
+            }
+        }
+        // It lives, so its unanswered refresh requests don't count.
+        if self.asked_len != 0 {
+            let storage = &self.storage;
+            let it = |a: &IpAddress| storage.get(a).is_some_and(|n| n.hardware_addr == hardware_addr);
+            Self::answered(&mut self.asked, &mut self.asked_len, it);
+        }
+    }
+
+    fn answered(asked: &mut [Option<Asked>; ASKED], len: &mut usize, by: impl Fn(&IpAddress) -> bool) {
+        for a in asked.iter_mut() {
+            if a.as_ref().is_some_and(|a| by(&a.addr)) {
+                *a = None;
+                *len -= 1;
             }
         }
     }
@@ -212,6 +291,8 @@ impl Cache {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
+        // LEANDROS: it answered.
+        Self::answered(&mut self.asked, &mut self.asked_len, |a| *a == protocol_addr);
         // LEANDROS: true when an entry was added or its MAC changed.
         let mut changed = true;
         let neighbor = Neighbor {
@@ -279,7 +360,13 @@ impl Cache {
             }
         }
 
-        if timestamp < self.silent_until {
+        // LEANDROS: a second between two requests for one neighbor. Upstream
+        // has one such limit for all of them, so that several unanswered
+        // ones took each other's turns and those of the living.
+        if self
+            .asked_for(protocol_addr)
+            .is_some_and(|e| timestamp < e.at + Self::SILENT_TIME)
+        {
             Answer::RateLimited
         } else {
             Answer::NotFound
@@ -298,13 +385,9 @@ impl Cache {
             .asked
             .iter()
             .flatten()
-            .filter(move |(a, at)| now < *at + Self::ANSWER_TIME && !self.storage.contains_key(a))
-            .map(|(a, _)| Neigh { addr: *a, hardware_addr: None, fresh: false });
+            .filter(move |e| now < e.at + Self::ANSWER_TIME && !self.storage.contains_key(&e.addr))
+            .map(|e| Neigh { addr: e.addr, hardware_addr: None, fresh: false });
         known.chain(asked)
-    }
-
-    pub(crate) fn limit_rate(&mut self, timestamp: Instant) {
-        self.silent_until = timestamp + Self::SILENT_TIME;
     }
 
     pub(crate) fn flush(&mut self) {
@@ -441,7 +524,7 @@ mod test {
             Answer::NotFound
         );
 
-        cache.limit_rate(Instant::from_millis(0));
+        cache.note_request(MOCK_IP_ADDR_1, Instant::from_millis(0));
         assert_eq!(
             cache.lookup(&MOCK_IP_ADDR_1, Instant::from_millis(100)),
             Answer::RateLimited
@@ -450,6 +533,50 @@ mod test {
             cache.lookup(&MOCK_IP_ADDR_1, Instant::from_millis(2000)),
             Answer::NotFound
         );
+    }
+
+    /// LEANDROS: the limit is per neighbor.
+    #[test]
+    fn test_hush_only_the_one_asked_for() {
+        let mut cache = Cache::new();
+        let at = Instant::from_millis;
+        cache.note_request(MOCK_IP_ADDR_1, at(0));
+        assert_eq!(cache.lookup(&MOCK_IP_ADDR_1, at(1)), Answer::RateLimited);
+        assert_eq!(cache.lookup(&MOCK_IP_ADDR_2, at(1)), Answer::NotFound);
+    }
+
+    /// LEANDROS: three requests a second apart, then it is given up, once.
+    #[test]
+    fn test_give_up() {
+        let mut cache = Cache::new();
+        let at = Instant::from_millis;
+        for t in [0, 1000, 2000] {
+            assert!(!cache.give_up(&MOCK_IP_ADDR_1, at(t)));
+            cache.note_request(MOCK_IP_ADDR_1, at(t));
+        }
+        assert!(!cache.give_up(&MOCK_IP_ADDR_1, at(2999)));
+        assert!(!cache.is_dead(&MOCK_IP_ADDR_1));
+        assert!(cache.give_up(&MOCK_IP_ADDR_1, at(3000)));
+        assert!(cache.is_dead(&MOCK_IP_ADDR_1));
+        // The next round.
+        cache.note_request(MOCK_IP_ADDR_1, at(3000));
+        assert!(!cache.give_up(&MOCK_IP_ADDR_1, at(4000)));
+        assert!(cache.is_dead(&MOCK_IP_ADDR_1));
+        cache.fill(MOCK_IP_ADDR_1, HADDR_A, at(4100));
+        assert!(!cache.is_dead(&MOCK_IP_ADDR_1));
+
+        // Requests far apart make no round.
+        for t in [0, 10_000, 20_000, 30_000] {
+            cache.note_request(MOCK_IP_ADDR_2, at(t));
+        }
+        assert!(!cache.give_up(&MOCK_IP_ADDR_2, at(31_000)));
+
+        // Traffic from it counts as an answer.
+        for t in [0, 1000, 2000] {
+            cache.note_request(MOCK_IP_ADDR_1, at(t));
+        }
+        cache.refresh(HADDR_A, at(2500));
+        assert!(!cache.give_up(&MOCK_IP_ADDR_1, at(3000)));
     }
 
     #[test]

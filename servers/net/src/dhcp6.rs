@@ -35,7 +35,7 @@ const DONE: u8 = 4;
 const RENEW: u8 = 5;
 const REBIND: u8 = 6;
 /// IA_NA addresses kept per NIC.
-const ADDR_MAX: usize = 8;
+pub(crate) const ADDR_MAX: usize = 8;
 
 #[derive(Clone)]
 struct D6 {
@@ -50,7 +50,7 @@ struct D6 {
     server: Vec<u8>,
     /// Address offered / bound and its valid-lifetime end (`ONE_SHOT` = infinite).
     offer: Vec<([u8; 16], u32, u32)>,
-    bound: Vec<([u8; 16], u64)>,
+    bound: Vec<([u8; 16], u64, u64)>,
     dns: Vec<[u8; 16]>,
     dom: Vec<Vec<u8>>,
     replies: u32,
@@ -135,6 +135,11 @@ fn remove_addr(s: &mut crate::NetStack, a: [u8; 16]) {
 /// The DHCPv6 addresses of netif `id`.
 pub(crate) fn addrs_of(id: u8) -> Vec<[u8; 16]> {
     ST.lock().get(id as usize).map(|d| d.bound.iter().map(|b| b.0).collect()).unwrap_or_default()
+}
+
+/// The same with the ends of their preferred lifetimes.
+pub(crate) fn each_preferred(id: u8, f: &mut impl FnMut([u8; 16], u64)) {
+    if let Some(d) = ST.lock().get(id as usize) { d.bound.iter().for_each(|b| f(b.0, b.2)); }
 }
 
 /// Every DHCPv6 name server, with its netif.
@@ -237,7 +242,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
     }
     let iaid = nif.id as u32 + 2;
     let mut dns_changed = false;
-    let mut install: Vec<([u8; 16], u64)> = Vec::new();
+    let mut install: Vec<([u8; 16], u64, u64)> = Vec::new();
     let mut drop_addrs: Vec<[u8; 16]> = Vec::new();
     for g in &dgrams {
         if g.len() < 4 { continue; }
@@ -296,9 +301,9 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                         let key = |e: &([u8; 16], u32, u32)| if e.1 != 0 && e.1 != u32::MAX { e.1 as u64 } else { e.2 as u64 };
                         let a = *ia_addrs.iter().min_by_key(|e| key(e)).unwrap();
                         let all_inf = ia_addrs.iter().all(|e| e.2 == u32::MAX);
-                        let end_of = |e: &([u8; 16], u32, u32)| if e.2 == u32::MAX { u64::MAX } else { now.saturating_add(e.2 as u64 * SEC) };
+                        let end_of = |secs: u32| if secs == u32::MAX { u64::MAX } else { now.saturating_add(secs as u64 * SEC) };
                         for old in &d.bound { if !ia_addrs.iter().any(|e| e.0 == old.0) { drop_addrs.push(old.0); } }
-                        d.bound = ia_addrs.iter().map(|e| (e.0, end_of(e))).collect();
+                        d.bound = ia_addrs.iter().map(|e| (e.0, end_of(e.2), end_of(e.1))).collect();
                         d.offer = ia_addrs.clone();
                         // T1/T2 from the IA_NA header; 0 = the client picks 0.5 / 0.8 of the preferred
                         // lifetime (valid when that is 0), infinity = never renew.
@@ -324,7 +329,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         });
     }
     for a in &drop_addrs { remove_addr(s, *a); }
-    for &(a, _) in &install {
+    for &(a, ..) in &install {
         s.interface.update_ip_addrs(|v| {
             if !v.iter().any(|c| c.address() == IpAddress::Ipv6(Ipv6Address(a))) {
                 let _ = v.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address(a)), 128));
@@ -402,7 +407,7 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
         let mode = ["none", "info", "stateful"][d.mode as usize];
         let st = ["idle", "info-sent", "solicit", "request", "done", "renew", "rebind"][d.st as usize];
         let _ = write!(out, "{} {} {} {:02x}{:02x}{:02x} {} {} ", nif.name(), mode, st, d.xid[0], d.xid[1], d.xid[2], d.tries, d.replies);
-        match d.bound.first() { Some((a, _)) => { for b in a { let _ = write!(out, "{:02x}", b); } } None => { let _ = write!(out, "-"); } }
+        match d.bound.first() { Some((a, ..)) => { for b in a { let _ = write!(out, "{:02x}", b); } } None => { let _ = write!(out, "-"); } }
         for a in &d.dns { let _ = write!(out, " "); for b in a { let _ = write!(out, "{:02x}", b); } }
         let _ = writeln!(out);
         // Detail line (the leading '#' keeps it out of the per-interface parse): lease timers in
@@ -411,7 +416,7 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
         let _ = write!(out, "# {} t1={} t2={} refresh={} solicits={} renews={} rebinds={} inforeqs={} addrs=", nif.name(),
             secs(d.t1_at), secs(d.t2_at), secs(d.refresh_at), d.sent[0], d.sent[1], d.sent[2], d.sent[3]);
         if d.bound.is_empty() { let _ = write!(out, "-"); }
-        for (i, (a, _)) in d.bound.iter().enumerate() {
+        for (i, (a, ..)) in d.bound.iter().enumerate() {
             if i > 0 { let _ = write!(out, ","); }
             for b in a { let _ = write!(out, "{:02x}", b); }
         }

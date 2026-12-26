@@ -12116,41 +12116,42 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
     vfs_open_resolved(path.ptr(), flags, mode)
 }
 
-/// `lstat` of `/proc/<pid>/{exe,cwd,root}` or `/proc/<pid>/fd/<n>`: the link
-/// itself, `S_IFLNK`, owned by the process's effective ids (Linux proc
-/// inodes; exe/cwd/root are 0777, fd links 0700), size 0. `None` when `ns`
+/// `lstat` of `/proc/<pid>/{exe,cwd,root}`, `/proc/<pid>/ns/<name>` or `/proc/<pid>/fd/<n>`: the link
+/// itself, `S_IFLNK`, with the owner that every file of the process has, 0777 and size 0. (As on Linux those of
+/// fd have size 64 and a mode that says how the descriptor is open.) Nothing is asked about the process but
+/// for the right to look into its fd (0500). `None` when `path`
 /// is no magic link; ENOENT when the process (or the descriptor) is gone.
-fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
-    if let Some((pid, k)) = proc_ns_link(ns) {
+fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
+    let ns = path.ns_bytes();
+    let (pid, mode, ino);
+    let mut size = 0;
+    if let Some((p, k)) = proc_ns_link(ns) {
+        if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Ns(k), path.ptr(), statbuf_ptr) { return Some(r as isize); }
+        (pid, mode, ino) = (p, 0o120777, 0x7200_0000_0000u64 | ((p as u64) << 8) | k as u64);
         if sched::exists_probe(pid) != 0 { return Some(-2); }
-        let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
-        vfs::write_stat_full(statbuf_ptr, 0o120777, 1, 0, 0x7200_0000_0000u64 | ((pid as u64) << 8) | k as u64, u, g);
-        return Some(0);
+    } else {
+        if !is_magic_link(ns) { return None; }
+        let mut err = 0;
+        let walked = backing_walk_d(ns, &mut false, &mut err);
+        if err != 0 { return Some(err); }
+        let b = walked.unwrap_or_else(|| ns.to_vec());
+        if let Some((p, fd, _)) = proc_any_fd(&b) {
+            if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Fd(fd), path.ptr(), statbuf_ptr) { return Some(r as isize); }
+            if sched::exists_probe(p) != 0 { return Some(-2); }
+            if !vfs_server::proc_fd_list_allowed(current_pid(), p) { return Some(-13); }
+            let Some(m) = vfs_server::proc_fd_link_mode(p, fd) else { return Some(-2) };
+            size = vfs_server::ProcLink::Fd(fd).size() as u64;
+            (pid, mode, ino) = (p, 0o120000 | m, 0x7100_0000_0000u64 | ((p as u64) << 20) | fd as u64);
+        } else {
+            let (k, p) = [&b"exe"[..], b"cwd", b"root"].iter().enumerate().find_map(|(k, what)| Some((k, proc_magic(&b, what)?.0)))?;
+            let what = [vfs_server::ProcLink::Exe, vfs_server::ProcLink::Cwd, vfs_server::ProcLink::Root][k];
+            if let Some(r) = vfs_server::proc_link_stat(what, path.ptr(), statbuf_ptr) { return Some(r as isize); }
+            (pid, mode, ino) = (p, 0o120777, 0x7000_0000_0000u64 | ((p as u64) << 8) | k as u64);
+            if sched::exists_probe(pid) != 0 { return Some(-2); }
+        }
     }
-    if !is_magic_link(ns) { return None; }
-    let mut err = 0;
-    let walked = backing_walk_d(ns, &mut false, &mut err);
-    if err != 0 { return Some(err); }
-    let b = walked.unwrap_or_else(|| ns.to_vec());
-    let mut found = None;
-    for (k, what) in [&b"exe"[..], b"cwd", b"root", b"fd"].iter().enumerate() {
-        if let Some((pid, rest)) = proc_magic(&b, what) { found = Some((k, pid, rest.to_vec())); break; }
-    }
-    let (k, pid, rest) = found?;
-    if sched::exists_probe(pid) != 0 { return Some(-2); }
-    if k != 3 { if let Err(e) = proc_link_token(pid) { return Some(e); } }
-    let mut mode = 0o120777;
-    let mut ino = 0x7000_0000_0000u64 | ((pid as u64) << 8) | k as u64;
-    if k == 3 {
-        let mut fd = 0usize;
-        for &d in rest.strip_prefix(b"/").unwrap_or(b"") { fd = fd * 10 + (d - b'0') as usize; }
-        let tg = sched::tgid_of(pid);
-        if !vfs::fd_is_console_stdio(tg, fd) && vfs::fd_flags(tg, fd).is_none() { return Some(-2); }
-        mode = 0o120700;
-        ino = 0x7100_0000_0000u64 | ((pid as u64) << 20) | fd as u64;
-    }
-    let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
-    vfs::write_stat_full(statbuf_ptr, mode, 1, 0, ino, u, g);
+    let (u, g) = sched::cred::proc_dump_owner(pid);
+    vfs::write_stat_full(statbuf_ptr, mode, 1, size, ino, u, g);
     Some(0)
 }
 
@@ -12313,7 +12314,7 @@ fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
     }
     // Of another process in a different mount namespace (a Flatpak sandbox, its xdg-dbus-proxy): the open lands in THAT
     // namespace's tree, as on Linux, so xdg-desktop-portal can read `<root>/.flatpak-info` for every caller. The link text
-    // (readlink) stays refused: it cannot be written in our view. A chrooted target's root is its root inside its namespace.
+    // (readlink) is a path of that namespace. A chrooted target's root is its root inside its namespace.
     for (what, is_root) in [(&b"cwd"[..], false), (b"root", true)] {
         if let Some((pid, b"")) = proc_magic(b, what) {
             let Some(h) = proc_hop(pid, is_root) else { return Err(-2) };
@@ -12589,11 +12590,7 @@ fn is_magic_link(ns: &[u8]) -> bool {
     for what in [&b"exe"[..], b"cwd", b"root"] {
         if let Some((_, rest)) = proc_magic(&b, what) { if rest.is_empty() { return true; } }
     }
-    if let Some((_, rest)) = proc_magic(&b, b"fd") {
-        let n = rest.strip_prefix(b"/").unwrap_or(b"");
-        return !n.is_empty() && n.iter().all(|d| d.is_ascii_digit());
-    }
-    false
+    matches!(proc_any_fd(&b), Some((_, _, b"")))
 }
 
 /// openat2's RESOLVE_* path walk, component by component, returning the
@@ -16533,7 +16530,7 @@ fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usi
     } else {
         // lstat of a /proc magic link describes the link itself, as on Linux
         // (`lstat /proc/self/exe` was ENOENT: nothing below answered for it).
-        if let Some(r) = lstat_magic_link(path.ns_bytes(), statbuf_ptr) { return r; }
+        if let Some(r) = lstat_magic_link(&path, statbuf_ptr) { return r; }
         path
     };
     let trace = SC_STATS && sc_stat_path_focus();
@@ -18079,6 +18076,10 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
         match follow_magic_final(path) { Ok(p) => p, Err(e) => return e }
     } else { path };
+    // What is left as a descriptor here has no path to ask about: a pipe, a socket, the console.
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some((fd, b"")) = proc_own_fd(path.bytes()) { return own_fd_access(fd, mode, flags & 0x200 /* AT_EACCESS */ != 0); }
+    }
     let path_ptr = path.ptr();
 
     const F_OK: usize = 0;
@@ -18103,7 +18104,9 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     // bits, for a filesystem that doesn't implement VFS_ACCESS yet.
     let mut stat_buf = [0u8; STAT_SIZE];
     let msg = make_vfs_msg(vfs::VFS_STAT, &[path_ptr as u64, stat_buf.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&msg, pid)) < 0 {
+    let sr = vfs_reply_val(&vfs::handle(&msg, pid));
+    if sr == -13 { return sr; } // there, but not for this caller
+    if sr < 0 {
         // Fall back to the legacy RamFS/tmpfs probe so anything VFS_STAT
         // cannot describe yet still behaves as it did before.
         return if vfs::get_file_data(path_ptr).is_some() || vfs::is_directory(path_ptr) {
@@ -18127,18 +18130,19 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     0
 }
 
-/// A link of another process was read while it executed a new image: the caller asks for the rights again. No errno.
-const LINK_STALE: isize = isize::MIN;
-
-fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
-    loop {
-        let r = readlinkat_once(dirfd, path_ptr, buf_ptr, size);
-        if r != LINK_STALE { return r; }
-        if sched::signal::fatal_signal_pending() { return -4; }
-    }
+/// access(2) of the object that the caller's descriptor `fd` holds, by the mode and owner fstat reports. ENOENT: not open.
+fn own_fd_access(fd: usize, mode: usize, eaccess: bool) -> isize {
+    let mut st = [0u64; STAT_SIZE.div_ceil(8)];
+    let at = st.as_mut_ptr() as usize;
+    match fstat_into(fd_handle(fd), at, false) { r if r >= 0 => {} -9 => return -2, r => return r }
+    if mode & 7 == 0 { return 0; }
+    let (uid, gid) = vfs::read_stat_owner(at);
+    let meta = xattr::FileMeta { mode: vfs::read_stat_mode(at) as u16, uid, gid };
+    let cred = if eaccess { vfs::cred_of(current_pid()) } else { vfs::real_cred_of(current_pid()) };
+    if xattr::access_check(&meta, &cred, None, mode & 4 != 0, mode & 2 != 0, mode & 1 != 0) { 0 } else { -13 }
 }
 
-fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
+fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
     if size == 0 || !validate_user_buf(buf_ptr, size) { return -14; }
     prefault_user(buf_ptr, size);
 
@@ -18157,120 +18161,18 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
     let kpath = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let path = kpath.bytes();
 
-    // The magic links. Each answers with a path as the CALLER sees it (its
-    // chroot stripped, alias mounts mapped back), as Linux's d_path does
-    // relative to the reader's root.
-    // The answer goes out only for the image that `allowed` was asked about.
-    let tok = core::cell::Cell::new(None::<u64>);
-    let allowed = |pid: u32| proc_link_token(pid).map(|t| tok.set(t));
-    let reply = |bytes: &[u8]| -> isize {
-        if tok.get().is_some_and(|t| !vfs_server::proc_token_live(t)) { return LINK_STALE; }
-        let n = bytes.len().min(size);
-        if unsafe { sched::uaccess::copy_to_user(buf_ptr, bytes.as_ptr(), n) } != 0 { return -14; }
-        n as isize
-    };
-
-    // /proc/<pid>/exe → the real path that process was execve'd from (sched's
-    // tgid-keyed side table). A numeric pid is translated to its tgid so a
-    // thread named by any of its siblings' pids still hits the one shared
-    // entry. Falls back to "/bin/init" only when the pid is live but unset —
-    // correct for the boot-loaded PID1, which never goes through sys_execve.
-    // A pid naming no live task is -ENOENT.
-    if let Some((pid, rest)) = proc_magic(path, b"exe") {
-        if rest.is_empty() {
+    // The magic links of a process directory: by the synth tree with their option, else here.
+    if let Some((pid, what)) = proc_link_of(path) {
+        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
+        // Who may not search the folder fd (0500) learns nothing of what is in it.
+        if matches!(what, vfs_server::ProcLink::Fd(_)) {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if let Err(e) = allowed(pid) { return e; }
-            // A leaderless group (leader pthread_exited) has no exe, as on Linux.
-            if sched::leaderless(sched::tgid_of(pid)) { return -2; }
-            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
-                Some((len, m, id, moved)) => reply(&exe_name(&kb[..len], m, id, moved)),
-                None => reply(b"/bin/init"),
-            };
+            if !vfs_server::proc_fd_list_allowed(current_pid(), pid) { return -13; }
         }
-    }
-    // /proc/<pid>/cwd and /proc/<pid>/root.
-    if let Some((pid, rest)) = proc_magic(path, b"cwd") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 {
-                if let Err(e) = allowed(pid) { return e; }
-                if !proc_same_mntns(pid) { return -13; }
-            }
-            return match sched::cwd_arc_of(pid) {
-                Some(c) => reply(&jail_relative(&c)),
-                None => -2,
-            };
-        }
-    }
-    if let Some((pid, k)) = proc_ns_link(path) {
-        if sched::exists_probe(pid) != 0 { return -2; }
-        if let Err(e) = allowed(pid) { return e; }
-        let mut b = [0u8; 48];
-        let name = sched::ns::NS_NAMES[k];
-        let mut n = name.len();
-        b[..n].copy_from_slice(name);
-        b[n] = b':'; b[n + 1] = b'['; n += 2;
-        let mut d = [0u8; 20]; let mut j = 0;
-        let mut v = sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k));
-        loop { d[j] = b'0' + (v % 10) as u8; j += 1; v /= 10; if v == 0 { break; } }
-        while j > 0 { j -= 1; b[n] = d[j]; n += 1; }
-        b[n] = b']'; n += 1;
-        return reply(&b[..n]);
-    }
-    if let Some((pid, rest)) = proc_magic(path, b"root") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) != 0 { return -2; }
-            if let Err(e) = allowed(pid) { return e; }
-            if !proc_same_mntns(pid) { return -13; }
-            return match sched::root_arc_of(pid) {
-                Some(r) => reply(&jail_relative(&r)),
-                None => reply(&jail_relative(b"/")),
-            };
-        }
-    }
-
-    // /proc/<pid>/fd/N → resolve fd N in that process's table via VFS. Another
-    // process needs the check of every such link; a leaderless
-    // group has no table (ENOENT), as on Linux.
-    if let Some((pid, rest)) = proc_magic(path, b"fd") {
-        let num_str = rest.strip_prefix(b"/").unwrap_or(b"");
-        let valid = !num_str.is_empty() && num_str.len() < 10
-            && num_str.iter().all(|d| d.is_ascii_digit());
-        if valid && sched::exists_probe(pid) == 0 {
-            if sched::leaderless(pid) { return -2; }
-            let tgt = sched::tgid_of(pid);
-            if let Err(e) = allowed(pid) { return e; }
-            let mut fd = 0usize;
-            for &d in num_str { fd = fd * 10 + (d - b'0') as usize; }
-            let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
-            // A socket names its inode as Linux does, `socket:[ino]`, with
-            // the number fstat reports (the VFS cannot ask the net server).
-            let h = vfs::resolve_fd(me, fd);
-            if is_sock_handle(h) {
-                let Some((_, ino, _)) = handle_stat(me, h) else { return -9 };
-                let mut b = [0u8; 32];
-                let mut n = 0;
-                for &c in b"socket:[" { b[n] = c; n += 1; }
-                let mut d = [0u8; 20];
-                let mut k = 0;
-                let mut v = ino;
-                loop { d[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
-                while k > 0 { k -= 1; b[n] = d[k]; n += 1; }
-                b[n] = b']'; n += 1;
-                return reply(&b[..n]);
-            }
-            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-            let n = vfs_reply_val(&vfs::handle(&msg, me));
-            if n < 0 { return n; }
-            let n = (n as usize).min(HOST_PATH_MAX);
-            // Paths are made caller-relative; synthetic names ("pipe:[7]")
-            // are returned as they are.
-            let hint = match vfs::fd_mnt(me, fd) { Some((mn, m)) if mn == sched::current_mntns() => m, _ => 0 };
-            // The name of a memfd is no path.
-            let path = n > 0 && kb[0] == b'/' && !(kb[..n].starts_with(b"/memfd:") && vfs::fd_is_memfd(me, fd));
-            return if path { reply(&host_to_view_hint(&kb[..n], hint)) } else { reply(&kb[..n]) };
-        }
+        let t = match proc_link_text(pid, what) { Ok(t) => t, Err(e) => return e };
+        let n = t.len().min(size);
+        if unsafe { sched::uaccess::copy_to_user(buf_ptr, t.as_ptr(), n) } != 0 { return -14; }
+        return n as isize;
     }
 
     // Real symlinks. VFS_READLINK does not follow the final component (that
@@ -18704,13 +18606,82 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
+/// The task and the link that a path below /proc names, with nothing behind it.
+fn proc_link_of(path: &[u8]) -> Option<(u32, vfs_server::ProcLink)> {
+    use vfs_server::ProcLink;
+    if !path.starts_with(b"/proc/") { return None; }
+    for (name, what) in [(&b"exe"[..], ProcLink::Exe), (b"cwd", ProcLink::Cwd), (b"root", ProcLink::Root)] {
+        if let Some((pid, b"")) = proc_magic(path, name) { return Some((pid, what)); }
+    }
+    if let Some((pid, k)) = proc_ns_link(path) { return Some((pid, ProcLink::Ns(k))); }
+    match proc_any_fd(path) { Some((pid, fd, b"")) => Some((pid, ProcLink::Fd(fd))), _ => None }
+}
+
+/// The path of the folder (`is_root`: of the root) of task `pid`. In another mount namespace it is a path of that one, as Linux gives it.
+fn proc_dir_text(pid: u32, is_root: bool) -> Result<Vec<u8>, isize> {
+    let (p, ns) = proc_hop(pid, is_root).ok_or(-2isize)??;
+    if proc_exited(pid) { return Err(-2); }
+    Ok(if ns == sched::current_mntns() { jail_relative(&p) } else { p.to_vec() })
+}
+
+/// Has task `pid` exited (and not been waited for, or its other threads still run)? It has no program, folder or root any more.
+fn proc_exited(pid: u32) -> bool { sched::proc_stat_of(pid).map_or(true, |s| s.3 == b'Z') }
+
+/// The text of the link `what` of task `pid`, as readlink gives it: with the rights of the calling task, and a path as it sees it (its
+/// chroot stripped, alias mounts mapped back), as Linux's d_path does relative to the reader's root.
+pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec<u8>, isize> {
+    use vfs_server::ProcLink;
+    if sched::exists_probe(pid) != 0 { return Err(-2); }
+    match what {
+        ProcLink::Fd(fd) => {
+            // Not there is said before not allowed. (A group whose leader has exited has no table.)
+            if vfs_server::proc_fd_link_mode(pid, fd).is_none() { return Err(-2); }
+            proc_linked(pid, || fd_link_text(pid, fd))
+        }
+        // `net:[4026531840]`: the kind of namespace (that of pid_for_children is pid) and the number stat reports.
+        ProcLink::Ns(k) => proc_linked(pid, || {
+            let kind = sched::ns::NS_NAMES[if k == 7 { 1 } else { k }];
+            Ok(alloc::format!("{}:[{}]", core::str::from_utf8(kind).unwrap_or(""), sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k))).into_bytes())
+        }),
+        // The program of the process, by the name it has now. One that has exited runs none; the first one was not started by an exec.
+        ProcLink::Exe => proc_linked(pid, || {
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
+            let at = sched::exe_path_of(sched::tgid_of(pid), &mut kb);
+            if proc_exited(pid) { return Err(-2); }
+            Ok(match at { Some((len, m, id, moved)) => exe_name(&kb[..len], m, id, moved), None => b"/bin/init".to_vec() })
+        }),
+        ProcLink::Cwd => proc_dir_text(pid, false),
+        ProcLink::Root => proc_dir_text(pid, true),
+    }
+}
+
+/// [`proc_link_text`] of descriptor `fd`: the path of the file, or the name of an object that has none (`pipe:[7]`).
+fn fd_link_text(pid: u32, fd: usize) -> Result<Vec<u8>, isize> {
+    let tgt = sched::tgid_of(pid);
+    let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
+    // A socket names its inode as Linux does, `socket:[ino]`, with
+    // the number fstat reports (the VFS cannot ask the net server).
+    let h = vfs::resolve_fd(me, fd);
+    if is_sock_handle(h) {
+        let (_, ino, _) = handle_stat(me, h).ok_or(-2isize)?;
+        return Ok(alloc::format!("socket:[{}]", ino).into_bytes());
+    }
+    let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
+    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+    let n = vfs_reply_val(&vfs::handle(&msg, me));
+    if n == -9 { return Err(-2); } // closed since it was looked up
+    if n < 0 { return Err(n); }
+    kb.truncate(n as usize);
+    // Paths are made caller-relative; synthetic names are returned as they are, and the name of a memfd is no path.
+    if kb.first() != Some(&b'/') || (kb.starts_with(b"/memfd:") && vfs::fd_is_memfd(me, fd)) { return Ok(kb); }
+    let hint = match vfs::fd_mnt(me, fd) { Some((mn, m)) if mn == sched::current_mntns() => m, _ => 0 };
+    Ok(host_to_view_hint(&kb, hint))
+}
+
 /// See `vfs_server::proc_hop`.
 fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
     vfs_server::proc_hop(pid, is_root).map(|r| r.map_err(|e| e as isize))
 }
-
-/// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.
-fn proc_same_mntns(pid: u32) -> bool { sched::ns::shown_mntns(sched::ns::mntns_of(pid)) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;
@@ -18724,7 +18695,7 @@ fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let tail = tail.strip_prefix(what)?;
     if !(tail.is_empty() || tail[0] == b'/') { return None; }
     let num = |who: &[u8]| {
-        if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) { return None; }
+        if who.is_empty() || who.len() > 9 || who[0] == b'0' || !who.iter().all(|b| b.is_ascii_digit()) { return None; }
         let mut n = 0u32;
         for &d in who { n = n * 10 + (d - b'0') as u32; }
         // Translate through the caller's pid namespace: invisible pids are
@@ -19219,7 +19190,7 @@ fn proc_any_fd(p: &[u8]) -> Option<(u32, usize, &[u8])> {
         Some(i) => (&rest[..i], &rest[i + 1..]),
         None => (rest, &b""[..]),
     };
-    if num.is_empty() || num.len() >= 10 || !num.iter().all(|d| d.is_ascii_digit()) { return None; }
+    if num.is_empty() || num.len() > 7 || (num.len() > 1 && num[0] == b'0') || !num.iter().all(|d| d.is_ascii_digit()) { return None; }
     let mut fd = 0usize;
     for &d in num { fd = fd * 10 + (d - b'0') as usize; }
     Some((pid, fd, below))
@@ -25040,9 +25011,9 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     // or an unreadable name. It used to be read a byte at a time straight
     // from the user pointer, so a bad one killed the caller. Only a prefix
     // goes into the node name, and a '/' in it is not a directory.
-    const MFD_NAME_MAX: usize = 249;
-    let name = match copy_user_str(name_ptr, MFD_NAME_MAX + 1) {
-        Ok(v) => v,
+    use fscore::fast::MEMFD_NAME_MAX;
+    let name = match copy_user_str(name_ptr, MEMFD_NAME_MAX + 1) {
+        Ok(v) => alloc::sync::Arc::new(v),
         Err(-36) => return -22, // EINVAL: name too long
         Err(e) => return e,
     };
@@ -25055,7 +25026,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, mode]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd >= 0 {
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], b"", seals);
+            vfs::mark_memfd(pid, fd as usize, Some(name), b"", seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
@@ -25094,7 +25065,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         if fd >= 0 {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], &path[b"/tmp/".len()..plen], seals);
+            vfs::mark_memfd(pid, fd as usize, Some(name), &path[b"/tmp/".len()..plen], seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also

@@ -124,7 +124,7 @@ itself is lost on a loaded Wi-Fi link).
    `lookup_hardware_addr` / `has_neighbor`, and a broadcast ARP request for
    it is queued (`want_probe`, at most one a second) and sent by
    `Interface::poll` (`neighbor_probe_egress`) with its own TX token. Past
-   that, upstream's behaviour (drop + request). IPv6 is unchanged.
+   that, upstream's behaviour (drop + request). IPv6: see the last section.
 
 Tests: `test_stale_neighbor_used_while_refreshing`,
 `test_neighbor_refreshed_by_ipv4_traffic` (tests/ipv4.rs). With the
@@ -479,3 +479,13 @@ A socket with a peer accepts messages from that address only (a connected raw so
   in `InterfaceInner`, counted where the packet is dropped or handed on.
 - `Interface::neighbors(now)`: the entries of the neighbour cache and the
   addresses asked for without an answer yet.
+
+## Neighbours that do not answer (2026-12-25)
+
+- `Cache::asked` counts the requests per address: a second between two for one neighbour, not for the whole cache.
+- `Cache::give_up`: after three requests and three seconds the entry goes, `Interface::neighbor_dead()` is true until the
+  address is heard from, and every TCP socket in SYN-SENT through it ends with EHOSTUNREACH (`fail_unreachable`).
+- A stale IPv6 entry is used while a unicast solicitation goes to it, as for IPv4 (`neighbor_probe_egress`), and
+  IPv6 frames from a neighbour keep its entries alive too.
+- Tests: `test_hush_only_the_one_asked_for`, `test_give_up`, `test_tcp_connect_fails_with_its_neighbor`,
+  `test_stale_ipv6_neighbor_used_while_refreshing`.

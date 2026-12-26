@@ -145,6 +145,38 @@ fn gated_dir_checked_on_cached_lookup() {
     assert!(walk(1).is_ok());
 }
 
+/// The links of `/proc/<pid>/fd`: the gate of the folder lets in whom the mode keeps out and keeps out whom the mode lets in; the
+/// links have a mode and a size of their own, and a text that may be refused.
+#[test]
+fn a_gate_that_decides_and_a_link_that_refuses() {
+    use fscore::synth::{Gate, Spec, Synth};
+    let fs = Synth::new("proc");
+    let g: Gate = Arc::new(|_a, cx| if cx.pid == 1 { Ok(0) } else { Err(EACCES) });
+    let d = fs.add(fscore::synth::ROOT, b"fd", Spec::dir(0o500).gated(g).gate_decides()).unwrap();
+    fs.add(d, b"0", Spec::link_try(Arc::new(|o, _cx| { o.extend_from_slice(b"pipe:[7]"); Ok(()) }), 64).with_mode(0o300)).unwrap();
+    fs.add(d, b"1", Spec::link_try(Arc::new(|_o, _cx| Err(EACCES)), 0)).unwrap();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let user = xattr::Cred::new(1000, 1000);
+    for (pid, c) in [(1, &user), (2, &xattr::Cred::ROOT), (1, &user)] {
+        let mut cx = Cx::root();
+        cx.pid = pid;
+        let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), false, c, &cx);
+        for p in ["/fd/0", "/fd/../fd/0"] {
+            match walk(p) {
+                Ok(n) => assert_eq!((pid, n.v.attr.mode, n.v.attr.size), (1, S_IFLNK | 0o300, 64), "{p}"),
+                Err(Wr::E(e)) => assert_eq!((pid, e), (2, EACCES), "{p}"),
+                Err(_) => panic!("{p}"),
+            }
+        }
+        assert!(walk("/fd").is_ok());
+    }
+    let mut t = vec![];
+    assert_eq!(fs.readlink(Ino(fs.child(d, b"0").unwrap()), &mut t), Ok(()));
+    assert_eq!(t, b"pipe:[7]");
+    assert_eq!(fs.readlink(Ino(fs.child(d, b"1").unwrap()), &mut t), Err(EACCES));
+}
+
 /// `/7` is another process for a caller with a pid namespace of its own: neither finds what the walk of the other one left behind,
 /// each object keeps its node and start token, and a name that is the same for everybody is cached for both.
 #[test]

@@ -588,7 +588,7 @@ fn ctl_commands_parse_in_every_state() {
                CtlCmd::Join { ssid: Some("a b=c"), knobs: vec!["method=setssid", "supwpa=0"] });
     let mut o = JoinOpts::default();
     assert_eq!(o.apply(&["method=setssid", "supwpa=0", "pmk=hex", "sec=iovar", "mfp=1", "wpaie=0", "bogus=1"]), vec!["bogus=1"]);
-    assert_eq!(o.describe(), "method=setssid supwpa=0 pmk=hex sec=iovar mfp=1 wpaie=0 akm=auto mfpc=auto mfpr=auto msg2ie=auto sae=0");
+    assert_eq!(o.describe(), "method=setssid supwpa=0 pmk=hex sec=iovar mfp=1 wpaie=0 akm=auto mfpc=auto mfpr=auto msg2ie=auto sae=0 pm=auto");
     o.apply(&["reset"]);
     assert_eq!(o, JoinOpts::default());
     assert_eq!(parse_ctl("seq=7 diag lines=8"), CtlCmd::Diag(8));
@@ -1480,4 +1480,18 @@ fn host_supplicant_takes_a_new_pairwise_key_on_a_running_link() {
     assert_eq!(wsec_keys(&d.fw), vec![wsec_key(0, &tk, Some(AP)).to_vec()], "once, and the group key stays");
     let tx = d.fw.calls.iter().filter(|c| matches!(c, Call::Tx(_))).count();
     assert_eq!(tx, 3, "M2 and two M4");
+}
+
+#[test]
+fn rx_settings_are_read_and_pm_is_set_only_by_its_knob() {
+    let mut m = Mock::default();
+    m.gets.insert("allmulti".into(), vec![1, 0, 0, 0]);
+    m.gets.insert("btc_mode".into(), vec![1, 0, 0, 0]);
+    let mut d = Brcmf::new(m, env());
+    assert_eq!(d.rx_settings(), "pm=- beacon=- dtim=- allmulti=1 arpoe=- arp_ol=- ndoe=- btc_mode=1 bcn_timeout=- roam_off=-");
+    assert!(!d.fw.calls.iter().any(|c| matches!(c, Call::CmdSet(..) | Call::IovarSet(..))), "only reads by default");
+    assert!(d.opts.apply(&["pm=0"]).is_empty());
+    assert_eq!(d.opts.apply(&["pm=3"]), vec!["pm=3"]);
+    d.rx_settings();
+    assert!(d.fw.calls.contains(&Call::CmdSet(cmd::SET_PM, vec![0, 0, 0, 0])));
 }

@@ -35,6 +35,9 @@ pub struct Ctx {
     rel: u16,
     abs: u64,
     prop: u32,
+    /// LEDs the device has (LED_*), and those that are on.
+    led: u16,
+    led_on: u16,
     absinfo: [[i32; 6]; ABS_CODES],
     bus: u16,
     vendor: u16,
@@ -55,7 +58,7 @@ pub struct Ctx {
     req_new: [u8; FF_EFFECT_SZ],
     req_old: [u8; FF_EFFECT_SZ],
     req_ret: i32,
-    /// Events for the owner to read(2): requests and EV_FF play/gain.
+    /// Events for the owner to read(2): requests, EV_FF play/gain and EV_LED.
     ring: [[u8; EV_SZ]; RING],
     rhead: usize,
     rcount: usize,
@@ -64,7 +67,7 @@ pub struct Ctx {
 
 const CTX0: Ctx = Ctx {
     in_use: false, created: false, open_id: 0, dev: 0, evbits: 0,
-    key: [0; KEY_BITMAP_BYTES], rel: 0, abs: 0, prop: 0, absinfo: [[0; 6]; ABS_CODES],
+    key: [0; KEY_BITMAP_BYTES], rel: 0, abs: 0, prop: 0, led: 0, led_on: 0, absinfo: [[0; 6]; ABS_CODES],
     bus: 0, vendor: 0, product: 0, name: [0; NAME_MAX], name_len: 0,
     ff_max: 0, ff_bits: [0; 16], eff_used: 0, eff_owner: [0; FF_SLOTS],
     eff: [[0; FF_EFFECT_SZ]; FF_SLOTS],
@@ -108,6 +111,7 @@ pub fn fill_bits(dev_id: usize, ev: usize, buf: &mut [u8]) {
             1 => { let n = buf.len().min(c.key.len()); buf[..n].copy_from_slice(&c.key[..n]); }
             2 => for (i, b) in buf.iter_mut().take(2).enumerate() { *b = (c.rel >> (8 * i)) as u8; },
             3 => for (i, b) in buf.iter_mut().take(8).enumerate() { *b = (c.abs >> (8 * i)) as u8; },
+            0x11 => for (i, b) in buf.iter_mut().take(2).enumerate() { *b = (c.led >> (8 * i)) as u8; },
             0x15 => { let n = buf.len().min(16); buf[..n].copy_from_slice(&c.ff_bits[..n]); }
             _ => {}
         }
@@ -124,6 +128,11 @@ pub fn absinfo(dev_id: usize, abs: usize) -> Option<[i32; 6]> {
 /// INPUT_PROP_* bitmask (first 32 props) of the uinput node `dev_id`.
 pub fn props(dev_id: usize) -> u32 {
     with_ctxs(|cs| cs.iter().find(|c| c.in_use && c.created && c.dev == dev_id as u32).map_or(0, |c| c.prop))
+}
+
+/// The LEDs of the uinput node `dev_id` that are on (EVIOCGLED).
+pub fn leds(dev_id: usize) -> u16 {
+    with_ctxs(|cs| find_dev(cs, dev_id).map_or(0, |c| c.led_on))
 }
 
 fn destroy_at(open_id: u32, only_node: bool) -> bool {
@@ -260,7 +269,7 @@ fn do_write(msg: &Message, open_id: u32, pid: u32) -> Message {
 }
 
 /// read(2) on the uinput fd: queued input_event records (UI_FF_UPLOAD /
-/// UI_FF_ERASE requests as EV_UINPUT, EV_FF play and gain). Empty -> EAGAIN.
+/// UI_FF_ERASE requests as EV_UINPUT, EV_FF play and gain, EV_LED). Empty -> EAGAIN.
 fn do_read(msg: &Message, open_id: u32, pid: u32) -> Message {
     let buf_ptr = arg(msg, 1) as usize;
     let count = arg(msg, 2) as usize;
@@ -421,8 +430,9 @@ pub fn ff_flush(open_id: u32) {
 }
 
 /// write(2) on a uinput event node: EV_FF records (play/stop, FF_GAIN,
-/// FF_AUTOCENTER) are delivered to the owner's fd, as `uinput_dev_event` does.
-pub fn ff_write(dev: usize, pid: u32, buf_ptr: usize, count: usize) {
+/// FF_AUTOCENTER) and changes of an LED the device has are delivered to the
+/// owner's fd, as `input_handle_event` and `uinput_dev_event` do.
+pub fn node_write(dev: usize, pid: u32, buf_ptr: usize, count: usize) {
     let total = (count / EV_SZ * EV_SZ).min(EV_SZ * 64);
     let mut done = 0;
     let mut woke = false;
@@ -434,6 +444,16 @@ pub fn ff_write(dev: usize, pid: u32, buf_ptr: usize, count: usize) {
             let t = u16::from_le_bytes([r[16], r[17]]);
             let code = u16::from_le_bytes([r[18], r[19]]);
             let v = i32::from_le_bytes([r[20], r[21], r[22], r[23]]);
+            if t == EV_LED {
+                with_ctxs(|cs| if let Some(c) = find_dev(cs, dev) {
+                    let bit = if code < 16 { 1u16 << code } else { 0 };
+                    if c.evbits & (1 << EV_LED) == 0 || c.led & bit == 0 || (c.led_on & bit != 0) == (v != 0) { return; }
+                    c.led_on ^= bit;
+                    q_push(c, t, code, v);
+                    woke = true;
+                });
+                continue;
+            }
             if t != 0x15 || v < 0 { continue; }
             with_ctxs(|cs| if let Some(c) = find_dev(cs, dev) {
                 if c.ff_max == 0 { return; }
@@ -506,6 +526,7 @@ fn do_ioctl(msg: &Message, open_id: u32) -> Message {
         101 => { if v >= KEY_BITMAP_BYTES * 8 { return err_reply(-22); } set_bit(&mut |c| { if c.created { return false; } c.key[v / 8] |= 1 << (v % 8); true }) }
         102 => { if v >= 16 { return err_reply(-22); } set_bit(&mut |c| { if c.created { return false; } c.rel |= 1 << v; true }) }
         110 => { if v >= 32 { return err_reply(-22); } set_bit(&mut |c| { if c.created { return false; } c.prop |= 1 << v; true }) }
+        105 => { if v >= 16 { return err_reply(-22); } set_bit(&mut |c| { if c.created { return false; } c.led |= 1 << v; true }) } // UI_SET_LEDBIT
         107 => { // UI_SET_FFBIT
             if v >= 128 { return err_reply(-22); }
             set_bit(&mut |c| { if c.created { return false; } c.ff_bits[v / 8] |= 1 << (v % 8); true })

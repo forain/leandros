@@ -193,29 +193,14 @@ impl<T> IoMutex<T> {
         Some(IoGuard { m: self, waited })
     }
 
-    /// Adaptive spin (sleepable callers only): while the owner is running on another CPU, poll for
-    /// up to `SPIN_NS`; a release then leaves the lock free for us (`unlock_steal`) rather than
-    /// waking a sleeper. True = lock taken. Preemption is off while spinning so a preempted spinner
-    /// cannot leave the lock idle.
+    /// Adaptive spin (sleepable callers only): while the owner is running on another CPU, poll for up to `SPIN_NS`; a release
+    /// then leaves the lock free for us (`unlock_steal`) rather than waking a sleeper. True = lock taken. The steps, and why
+    /// no sleeper is left behind on a free lock, are in [`iospin`](crate::iospin).
     fn spin_acquire(&self) -> bool {
         if crate::irqctx::sleep_forbidden_reason().is_some() { return false; }
         let o = self.raw.owner_raw();
         if o == 0 || !crate::pid_running_elsewhere(o - 1) { return false; }
-        crate::preempt_disable();
-        self.spinners.fetch_add(1, Ordering::AcqRel);
-        let t0 = crate::monotonic_ns();
-        let mut got = false;
-        loop {
-            let o = self.raw.owner_raw();
-            if o == 0 {
-                if self.raw.try_lock() { got = true; break; }
-            } else if !crate::pid_running_elsewhere(o - 1) { break; }
-            if crate::monotonic_ns().saturating_sub(t0) >= SPIN_NS { break; }
-            core::hint::spin_loop();
-        }
-        self.spinners.fetch_sub(1, Ordering::AcqRel);
-        crate::preempt_enable();
-        got
+        crate::iospin::spin(self, SPIN_NS)
     }
 
     /// Take back a lock handed to a sleeper that has not run yet (bounded by `MAX_STEALS` in a row).
@@ -294,6 +279,27 @@ impl IoMutex<()> {
     /// # Safety
     /// The caller holds the lock, through one [`Self::into_raw`].
     pub unsafe fn unlock_raw(&self, waited: u64) { drop(IoGuard { m: self, waited }) }
+}
+
+impl<T> crate::iospin::Spin for IoMutex<T> {
+    #[inline(always)]
+    fn preempt_disable(&self) { crate::preempt_disable(); }
+    #[inline(always)]
+    fn preempt_enable(&self) { crate::preempt_enable(); }
+    #[inline(always)]
+    fn count_in(&self) { self.spinners.fetch_add(1, Ordering::AcqRel); }
+    #[inline(always)]
+    fn count_out(&self) { self.spinners.fetch_sub(1, Ordering::AcqRel); }
+    #[inline(always)]
+    fn owner(&self) -> u32 { self.raw.owner_raw() }
+    #[inline(always)]
+    fn running_elsewhere(&self, owner: u32) -> bool { crate::pid_running_elsewhere(owner - 1) }
+    #[inline(always)]
+    fn try_lock(&self) -> bool { self.raw.try_lock() }
+    #[inline(always)]
+    fn pass_on(&self) { self.raw.pass_on(); }
+    #[inline(always)]
+    fn now(&self) -> u64 { crate::monotonic_ns() }
 }
 
 extern "C" { fn arch_serial_putc(c: u8); }

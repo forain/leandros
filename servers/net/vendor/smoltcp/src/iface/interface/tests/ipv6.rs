@@ -1012,3 +1012,34 @@ fn get_source_address() {
         Some(OWN_GLOBAL_UNICAST_ADDR1)
     );
 }
+
+/// LEANDROS: RFC 6724 rule 3.
+#[test]
+#[cfg(feature = "medium-ethernet")]
+fn a_deprecated_address_is_the_last_choice() {
+    const OLD: Ipv6Address = Ipv6Address::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 1);
+    const NEW: Ipv6Address = Ipv6Address::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 1);
+    const LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    // Closest to OLD, so the longest prefix alone would choose it.
+    const DST: Ipv6Address = Ipv6Address::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 9);
+    for order in [[OLD, NEW], [NEW, OLD]] {
+        let (mut iface, _, _) = setup(Medium::Ethernet);
+        iface.update_ip_addrs(|v| {
+            v.clear();
+            v.push(IpCidr::new(LL.into(), 64)).unwrap();
+            for a in order {
+                v.push(IpCidr::new(a.into(), 64)).unwrap();
+            }
+        });
+        assert_eq!(iface.get_source_address_ipv6(&DST), Some(OLD));
+        iface.set_deprecated(vec![OLD]);
+        assert_eq!(iface.get_source_address_ipv6(&DST), Some(NEW));
+        // Talking to itself, and with nothing better of the right scope: still used.
+        assert_eq!(iface.get_source_address_ipv6(&OLD), Some(OLD));
+        iface.set_deprecated(vec![OLD, NEW]);
+        assert_eq!(iface.get_source_address_ipv6(&DST), Some(OLD));
+        iface.update_ip_addrs(|v| v.retain(|c| c.address() != NEW.into()));
+        iface.set_deprecated(vec![OLD]);
+        assert_eq!(iface.get_source_address_ipv6(&DST), Some(OLD));
+    }
+}

@@ -15,6 +15,8 @@ fe80::50:45ff:fe45:5301, MAC 02:50:45:45:53:01. Phases, checked from the guest:
                     to it is EADDRNOTAVAIL, it stays failed
   dad_ns            prefix 1 withdrawn (valid 0), then prefix 2001:db8:93::/64, the peer instead probing the same target
                     with its own NS from `::`
+  mld_link_up       the link goes down and up with the guest's addresses unchanged: the guest reports the
+                    solicited-node group of its link-local address (MLDv2, type 143) again
 Prints `v6injecttest: <phase> PASS|FAIL` lines and a final `v6injecttest: PASS|FAIL (<arch>)`. Exit
 0 iff all pass. Frame log: $V6INJECT_OUT/peer-frames.log (default /tmp/v6inject-<arch>). Run id
 `<caller>-v6inject`.
@@ -106,6 +108,7 @@ class Peer:
         self.ns_claim = set()  # ... get a competing NS from ::
         self.boot_prefixes = [1]
         self.boot_mtu = 1400
+        self.mld = []  # (time, group) of every record in the guest's MLDv2 reports
 
     def logline(self, d, m):
         self.log.write(f"{time.time() - self.t0:9.3f} {d} {m}\n")
@@ -118,6 +121,15 @@ class Peer:
         dst = ALLNODES
         self.send(v6_frame(mac_for(dst), PEER_LL, dst, ra_body(prefixes, mtu, valid=valid)), f"RA prefixes {prefixes} mtu {mtu} valid {valid}")
 
+    def mld_report(self, b):
+        at, n = 8, struct.unpack("!H", b[6:8])[0]
+        for _ in range(n):
+            if len(b) < at + 20:
+                break
+            self.mld.append((time.time(), b[at + 4:at + 20]))
+            self.logline("IN", f"mld2 record type {b[at]} group {hexs(b[at + 4:at + 20])}")
+            at += 20 + 16 * struct.unpack("!H", b[at + 2:at + 4])[0] + 4 * b[at + 1]
+
     def run(self):
         threading.Thread(target=self.loop, daemon=True).start()
 
@@ -127,6 +139,9 @@ class Peer:
             try:
                 f = self.sock.recv(65536)
             except OSError:
+                continue
+            if len(f) >= 70 and f[12:14] == b"\x86\xdd" and f[20] == 0 and f[54] == 58 and f[62] == 143:
+                self.mld_report(f[62:])
                 continue
             if len(f) < 62 or f[12:14] != b"\x86\xdd" or f[20] != 58:
                 continue
@@ -280,7 +295,27 @@ def main(argv):
         peer.ns_claim.add(3)
         peer.send_ra([3])
         dad_phase(3, "dad_ns")
-        ok = all(results.values()) and len(results) == 10
+
+        # The link-local address stays through the flap, so only the link event can cause a report.
+        snm = bytes.fromhex("ff0200000000000000000001ff") + IID[5:]
+
+        def link(state, want):
+            driver._monitor_send(f"set_link peer {state}")
+            t1 = time.time()
+            while time.time() - t1 < 30 * scale:
+                if sh("cat /sys/class/net/eth1/carrier").split()[-1:] == [want]:
+                    return True
+                time.sleep(0.5)
+            return False
+        before = sum(g == snm for _, g in peer.mld)
+        down = link("off", "0")
+        t_up = time.time()
+        up = link("on", "1")
+        while time.time() - t_up < 20 * scale and not any(t > t_up and g == snm for t, g in peer.mld):
+            time.sleep(0.2)
+        after = sum(t > t_up and g == snm for t, g in peer.mld)
+        check("mld_link_up", before and down and up and after, f"before {before} down {down} up {up} after {after}")
+        ok = all(results.values()) and len(results) == 11
     finally:
         peer.stop = True
         time.sleep(0.4)

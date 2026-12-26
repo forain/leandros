@@ -305,7 +305,9 @@ unsafe fn rd_at(fd: i32, off: u64, buf: &mut [u8]) -> isize { syscall4(nr4::PREA
 unsafe fn pat_ok(buf: &[u8], off: u64, xor: u8) -> bool { buf.iter().enumerate().all(|(k, b)| *b == pat(off + k as u64) ^ xor) }
 unsafe fn open_in(mnt: &[u8], name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(pth(&mut p, mnt, name), fl, 0) }
 
-unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
+unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> { mount4_for(mnt, wb, mflags, true) }
+/// `others`: with `allow_other`.
+pub(super) unsafe fn mount4_for(mnt: &[u8], wb: bool, mflags: usize, others: bool) -> Option<i32> {
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return None; }
     let mut mp = [0u8; 80]; mp[..mnt.len()].copy_from_slice(mnt);
@@ -314,14 +316,22 @@ unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
     if pid == 0 { daemon4(fd, wb); }
     let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
+    if !others { opts[42] = 0; } // before ",allow_other"
     let r = mount(b"fuse4fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse4fs\0".as_ptr(), mflags, opts.as_ptr());
     close(fd);
     if r != 0 { kill_child(pid); return None; }
     Some(pid)
 }
 
+/// This program is the content of "bin".
+pub(super) unsafe fn load_bin() {
+    let n = slurp(b"/proc/self/exe\0", &mut *(&raw mut BINBUF));
+    BINLEN = if n > 0 { n as usize } else { 0 };
+}
+
 pub unsafe fn exec_child_main(argc: i32, argv: *const *const u8) -> Option<i32> {
     if argc >= 2 { let p = *argv.add(1); if *p == b'f' && *p.add(1) == b'4' && *p.add(2) == b'x' { return Some(77); } }
+    if argc >= 2 { let p = *argv.add(1); if *p == b'f' && *p.add(1) == b'4' && *p.add(2) == b'o' { return Some(phase21::exe_child()); } }
     None
 }
 
@@ -533,8 +543,7 @@ pub unsafe fn phase4() {
     let step = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
     if step as isize != -1 { STEP = step as *mut u32; }
     // The binary the daemon serves for the exec tests (this very program).
-    let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
-    BINLEN = if n > 0 { n as usize } else { 0 };
+    load_bin();
 
     // ═══ mount A: write-through page cache ═══
     let Some(pa) = mount4(MA, false, 2) else { verdict(b"fuse4_mount_a", false); return };

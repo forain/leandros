@@ -1324,7 +1324,15 @@ fn t_sync() -> T {
 
     // try_lock / lock_timeout against a holder.
     let s2 = st.clone();
-    let holder = kthread::spawn("ktest-hold", move || { let _g = s2.m.lock(); kthread::msleep(100); }).unwrap();
+    let times = Arc::new([const { AtomicU64::new(0) }; 2]);   // when the holder's sleep is due, and when it lets go
+    let h = times.clone();
+    let holder = kthread::spawn("ktest-hold", move || {
+        let g = s2.m.lock();
+        h[0].store(now() + 100_000_000, Ordering::Release);
+        kthread::msleep(100);
+        h[1].store(now(), Ordering::Release);
+        drop(g);
+    }).unwrap();
     kthread::msleep(20);
     t.check(st.m.try_lock().is_none(), "mutex: try_lock fails while held");
     let a = now();
@@ -1332,9 +1340,16 @@ fn t_sync() -> T {
     let dt = now() - a;
     t.check(r.is_none() && dt >= 30_000_000, &format!("mutex: lock_timeout(30ms) gives up after {} ms", dt / 1_000_000));
     drop(r);
-    let a = now();
-    drop(st.m.lock());
-    t.check(now() - a < 200_000_000, "mutex: lock succeeds after the holder releases");
+    // The wait counts from the release: how late the holder woke from its sleep is not the mutex' doing, and is only reported.
+    let steal = || -> [u64; 4] { core::array::from_fn(sched::cpu_steal_ns) };
+    let (a, s0) = (now(), steal());
+    let g = st.m.lock();
+    let (b, s1) = (now(), steal());
+    let (due, freed) = (times[0].load(Ordering::Acquire), times[1].load(Ordering::Acquire));
+    drop(g);
+    t.check(freed != 0 && b.saturating_sub(freed.max(a)) < 200_000_000,
+        &format!("mutex: lock succeeds after the holder releases (released: {}, {} us before; the holder woke {} us late; the host kept cpu0-3 from running for {:?} us)",
+            freed != 0, b.saturating_sub(freed.max(a)) / 1000, freed.saturating_sub(due) / 1000, core::array::from_fn::<u64, 4, _>(|c| (s1[c] - s0[c]) / 1000)));
     holder.join();
     t.check(st.m.try_lock().is_some(), "mutex: try_lock succeeds when free");
 
@@ -2618,7 +2633,7 @@ fn t_kmodkapi() -> T {
         let (key, mut from) = (u64::MAX - 1, 0u64);
         let mut fr = [0usize; 2];
         t.check((ks.atime_due)(key, 5, 1) == 1 && (ks.is_orphan)(key) == 0 && (ks.frames_from)(key, &mut from, fr.as_mut_ptr(), 2) == 0
-            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0, "the page cache knows nothing of an unknown file");
+            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0 && (ks.drop_unused_range)(key, 0, 9) == 0, "the page cache knows nothing of an unknown file");
         let pool = x::kapi_nofail_new(2);
         t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
         let tok = x::kapi_nofail_enter(pool, 1, 0);

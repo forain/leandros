@@ -1030,10 +1030,11 @@ static void hardening_suite(void) {
     f1 = open(pp, O_RDONLY); int rest_open = f1 >= 0; if (f1 >= 0) close(f1);
     printf("  rest_child=%d rest_hidden=%d rest_open=%d\n", rest_child, rest_hidden, rest_open);
     report("proc_root_cross_ns_rest_resolves_in_target", up && rest_child && rest_hidden && rest_open);
-    /* the link text cannot be written in our view: still refused */
+    /* the link text is the path in the target's namespace, as on Linux */
     { char lb[256]; snprintf(pp, sizeof pp, "/proc/%d/root", (int)pid);
       errno = 0; ssize_t ln = readlink(pp, lb, sizeof lb); e4 = errno;
-      report("proc_root_cross_ns_readlink_refused", up && ln < 0 && (e4 == EACCES || e4 == ENOENT)); }
+      if (ln != 1 || lb[0] != '/') printf("  readlink=%zd(e=%d)\n", ln, e4);
+      report("proc_root_cross_ns_readlink", up && ln == 1 && lb[0] == '/'); }
     /* cwd of another namespace's task is still refused */
     snprintf(pp, sizeof pp, "/proc/%d/cwd", (int)pid);
     errno = 0; int bad2 = chdir(pp) == 0; e2 = errno;

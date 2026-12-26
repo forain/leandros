@@ -16,6 +16,7 @@ Options:
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
                              wifisim  host:wifisimtest.py alone (simulated Wi-Fi self-test boot)
+                             bluetooth btd on a scripted controller (bttest), the org.bluez shim, bthid's counts, uinput
                              serialxfer host:serialxfertest.py alone (serial push + kexec, scripts/pi-serial-*)
                              psklog   host:psklogtest.py alone (a cmdline wifi.psk= never reaches serial/klog/root or non-root /proc/cmdline)
                              nitrox86 host:nitrotest.py alone (x86_64 without PIT/HPET/i8042/display, EC2 Nitro-like)
@@ -519,6 +520,15 @@ RAWLINE_CMD = (
     + "echo \"rawline: $__n steps\"; grep ^timerstat /proc/stat; test $__n = 85"
 )
 RAWLINE_CHECK = "rawline:" + RAWLINE_CMD
+
+# The bthid that init started meets a btd (on bttest's scripted controller) and writes its counts, for root only.
+BTHID_STATS_CHECK = (
+    "/bin/sh -c 'F=/run/bluetooth/bthid.stats; O=/tmp/bthidstats.out; rm -f $F; "
+    "{ __i=0; while [ ! -s $F ] && [ $__i -lt 40 ]; do sleep 1; __i=$((__i+1)); done; /bin/bthid stats >$O 2>&1; stat -c %a $F >>$O; } "
+    "| /bin/bttest serve /run/bluetooth/btd.sock /tmp/bthidstats.keys; "
+    "cat $O; grep -q \"^bthid counts\" $O && grep -qx 600 $O; __r=$?; rm -f $O /tmp/bthidstats.keys; exit $__r'"
+)
+BLUEZ_CHECK = "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test"
 # Minimum end-to-end serial input rate (bytes/s) on KVM/HVF; divided by
 # wait_scale on TCG. Fixed x86_64/KVM measures ~1 KB/s and up; the unfixed one
 # well under 400 B/s.
@@ -1031,7 +1041,7 @@ SUITES = {
                 "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --quick",
                 # org.bluez shim (COSMIC Bluetooth applet/Settings) over btd on
                 # bttest's scripted controller: scan, pair, connect, remove.
-                "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test",
+                BLUEZ_CHECK, BTHID_STATS_CHECK,
                 # xdg-desktop-portal activation (Screenshot/FileChooser, cosmic
                 # backend), timedate1, SwitcherooControl and the a11y bus.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus svc-test",
@@ -1166,6 +1176,7 @@ SUITES = {
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
+    "ip6": ["/bin/ip6test"],
     "unixsock": ["/bin/scmtest", "/bin/scmtest bind"],
     "peercred": ["/bin/scmtest", "/bin/scmtest cred"],
     "netlink": ["/bin/netlinktest"],
@@ -1235,8 +1246,8 @@ SUITES = {
     # /proc/<pid>/comm, prctl names and /bin/ps.
     # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
     "proc": ["/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/pstest", "/bin/procdirfdtest"],
-    # The parts of /proc that are on the tree with an option only (procfs.fdinfo=1, procfs.cmdline=1, set below).
-    "procopt": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest", "/bin/chroottest", "/bin/nstest"],
+    # The parts of /proc that are on the tree with an option only (its options are set below).
+    "procopt": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest", "/bin/chroottest", "/bin/nstest", "/bin/fusetest owner"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
     # /dev/netctl: permission model, event stream, profiles (runs as root).
@@ -1745,6 +1756,8 @@ SUITES = {
     # repaints the whole line per burst; lane sysfshang). 120 checks of 30 chars.
     "longline": [LONGLINE_CHECK],
     "rawline": ["/bin/uinputtest", RAWLINE_CHECK],
+    # btd on a scripted controller, the org.bluez shim over it, bthid's counts, uinput.
+    "bluetooth": ["/bin/bttest", BLUEZ_CHECK, BTHID_STATS_CHECK, "/bin/uinputtest"],
     # The guest's sshd, driven from the host with the real OpenSSH client
     # (sshsmoke.py: banner, password exec, exit status, stdin EOF, pty).
     # sshfull adds key auth, root refusal, window change, sftp/scp, and git
@@ -3256,7 +3269,7 @@ def main(argv, _claimed=False):
         cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1"), ("userret", "sched.rt=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
-    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1"]))
+    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1", "procfs.fd=1", "procfs.ns=1", "procfs.exe=1", "procfs.cwd=1", "procfs.root=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))

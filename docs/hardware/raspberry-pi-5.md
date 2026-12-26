@@ -483,6 +483,13 @@ scan-line histograms are marked UNVERIFIED in the output: the STATUS bit layout 
 functions have host tests with a simulated latch (`drivers/v3d-tests`). One flip event of 8 ms or more
 still shows after hvsphase, probably the takeover flip.
 
+**`/proc/leandros_v3d`** (root only) shows where the GPU's time goes. First line: the V3D clock as the firmware has it
+now (`set`, `measured`, `max`, Hz) and its throttle bits. Then, from boot on: count and `busy_us` of the bin, render, TFU
+and CSD halves, `gap_us` (nothing on the GPU although the next job was queued: interrupt work, cache clean, page-table
+switch, a dependency), `idle_us` (nothing queued), `queue_wait_us`, jobs and GPU time per process, and the last 96 jobs
+one by one. Read it twice and subtract. `left_events` counts interrupts that found the queue lock held by a caller that
+does not service the queue; they are handled when that caller is done instead of at the next tick.
+
 **On a real monitor (2026-11-25).** M3 (frame copy), M4 (HVS zero-copy, 59-60 fps) and M5 (COSMIC on v3d)
 passed on the first Pi: cubes and the desktop were seen. The monitor must be attached before power-on, because the
 firmware sets up HDMI then. `ports/greetd/data/gpu-env` selects the v3d path when `/bin/gpuprobe gl` renders on
@@ -687,7 +694,8 @@ How the bring-up works and why it looks the way it does:
 - **AKM 6 / MFP.** The AP's RSN element is decoded at join. The auto choice is AKM 6 (SHA-256 KDF, AES-CMAC
   MIC, key descriptor v3, `wpa_auth` `0x8000`) if offered, else AKM 2 with MFPC if the AP and firmware
   both support it. IGTK is installed at key index 4/5. Knobs (all on `join`): `akm=auto|2|6`,
-  `mfpc=auto|0|1`, `mfpr=auto|0|1`, `msg2ie=auto|ours|fw`, `wpaie=late|early|0`.
+  `mfpc=auto|0|1`, `mfpr=auto|0|1`, `msg2ie=auto|ours|fw`, `wpaie=late|early|0`,
+  `pm=auto|0|1|2` (power save; auto leaves the firmware's own, `fw_settings` shows it).
 - **Message 2 echoes the RSN IE the firmware actually put in the association request**
   (`assoc_info` / `assoc_req_ies`). The firmware sets the PTKSA-counter bits itself, so an IE built from
   the profile differed and the AP rejected the handshake. Reading `assoc_info` into 8 bytes had returned
@@ -819,6 +827,11 @@ hypervisor on the real board. The kernel is not built that way by default (the K
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).
+- **Firmware that stops answering** (`mboxdead`). All property calls go through `rpi_mailbox`: one message at a time, each with its
+  own buffer, a 1 s limit that a task spends asleep (or with interrupt windows if it holds a spin lock). The first timeout logs one
+  `[MBOX] firmware stopped answering` line; from then on calls fail at once and a harmless probe goes out at most every 1 to 60 s, until
+  `[MBOX] firmware answers again`. Test hook, off by default: `mbox.dead=<start s>[,<length s>][,take]` makes the firmware seem to stop
+  that long after boot; its messages are delivered afterwards, or lost with `take`.
 - **Panic reset** (`piwdtpanic`). A panic used to leave the watchdog fed (the panicking CPU kept ticking).
   The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (or Linux' `panic=<s>`; default 5; 0 =
   halt). `wdog.selftest=1|2` exercises the stuck-CPU and countdown paths.

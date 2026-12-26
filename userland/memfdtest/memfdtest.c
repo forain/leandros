@@ -146,8 +146,111 @@ static void first_touch(void)
     close(m);
 }
 
+// 10: fallocate and the seals: a hole needs no write seal, the size stays under F_SEAL_GROW.
+static void falloc_seals(void)
+{
+    int m = syscall(SYS_memfd_create, "falloc", 2 /*MFD_ALLOW_SEALING*/);
+    struct stat st;
+    ok("falloc_setup", m >= 0 && ftruncate(m, 8192) == 0 && pwrite(m, "abcd", 4, 0) == 4);
+    ok("falloc_seal_grow", fcntl(m, F_ADD_SEALS, SEAL_GROW) == 0);
+    errno = 0;
+    ok("falloc_grow_EPERM", fallocate(m, 0, 0, 16384) < 0 && errno == EPERM);
+    errno = 0;
+    ok("falloc_grow_keep_size_EPERM", fallocate(m, 1 /*KEEP_SIZE*/, 8192, 4096) < 0 && errno == EPERM);
+    ok("falloc_size_kept", fstat(m, &st) == 0 && st.st_size == 8192);
+    ok("falloc_inside_ok", fallocate(m, 0, 0, 8192) == 0);
+    ok("falloc_punch_grow_sealed_ok", fallocate(m, 3 /*KEEP_SIZE | PUNCH_HOLE*/, 4096, 8192) == 0);
+    ok("falloc_seal_future", fcntl(m, F_ADD_SEALS, 0x10 /*F_SEAL_FUTURE_WRITE*/) == 0);
+    char c[4] = {0};
+    errno = 0;
+    ok("falloc_punch_future_EPERM", fallocate(m, 3, 0, 4096) < 0 && errno == EPERM);
+    ok("falloc_punch_future_kept", pread(m, c, 4, 0) == 4 && !memcmp(c, "abcd", 4));
+    ok("falloc_future_inside_ok", fallocate(m, 0, 0, 4096) == 0);
+    close(m);
+    m = syscall(SYS_memfd_create, "falloc", 2);
+    ok("falloc_write_setup", m >= 0 && pwrite(m, "abcd", 4, 0) == 4 && fcntl(m, F_ADD_SEALS, SEAL_WRITE) == 0);
+    errno = 0;
+    ok("falloc_punch_write_EPERM", fallocate(m, 3, 0, 4096) < 0 && errno == EPERM);
+    ok("falloc_punch_write_kept", pread(m, c, 4, 0) == 4 && !memcmp(c, "abcd", 4));
+    close(m);
+}
+
+// Is there a line in /proc/self/maps for the mapping at p that ends with `name`?
+static int maps_names(const void *p, const char *name)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strcspn(line, "\n"), k = strlen(name);
+        line[n] = 0;
+        if (strtoul(line, 0, 16) == (unsigned long)p) { found = n > k && !strcmp(line + n - k, name) && line[n - k - 1] == ' '; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+// 11: the whole name, up to 249 bytes, in /proc/<pid>/fd and maps.
+static void names(int self, char **envp)
+{
+    char name[251], want[300], got[300], link[64];
+    for (int i = 0; i < 250; i++) name[i] = 'a' + i % 26;
+    name[250] = 0;
+    errno = 0;
+    ok("name_250_EINVAL", syscall(SYS_memfd_create, name, 0) < 0 && errno == EINVAL);
+    name[249] = 0;
+    const char *const all[] = {name, name, "dir/a b", ""};
+    static const char *const what[] = {"name_249", "name_249_again", "name_slash", "name_empty"};
+    for (int i = 0; i < 4; i++) {
+        char id[64];
+        int m = syscall(SYS_memfd_create, all[i], 0);
+        snprintf(want, sizeof want, "/memfd:%s (deleted)", all[i]);
+        snprintf(link, sizeof link, "/proc/self/fd/%d", m);
+        ssize_t n = m >= 0 ? readlink(link, got, sizeof got - 1) : -1;
+        got[n > 0 ? n : 0] = 0;
+        snprintf(id, sizeof id, "%s_fd", what[i]);
+        ok(id, !strcmp(got, want));
+        char *p = m >= 0 && !ftruncate(m, 4096) ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0) : MAP_FAILED;
+        snprintf(id, sizeof id, "%s_maps", what[i]);
+        ok(id, p != MAP_FAILED && maps_names(p, want));
+        close(m);
+        snprintf(id, sizeof id, "%s_maps_closed", what[i]);
+        ok(id, p != MAP_FAILED && maps_names(p, want));
+        if (p != MAP_FAILED) munmap(p, 4096);
+    }
+    // The image of an exec'd memfd.
+    int m = syscall(SYS_memfd_create, name, 0);
+    struct stat st;
+    off_t off = 0;
+    ssize_t n;
+    if (m >= 0 && !fstat(self, &st))
+        while (off < st.st_size && (n = sendfile(m, self, &off, st.st_size - off)) > 0) ;
+    pid_t p = fork();
+    if (p == 0) {
+        char *av[] = {"memfdtest", "namechild", name, NULL};
+        syscall(SYS_execveat, m, "", av, envp, AT_EMPTY_PATH);
+        _exit(111);
+    }
+    int stt = 0;
+    waitpid(p, &stt, 0);
+    errno = WIFEXITED(stt) ? WEXITSTATUS(stt) : -1;
+    ok("name_249_exe", WIFEXITED(stt) && WEXITSTATUS(stt) == 0);
+    close(m);
+}
+
+static int namechild(const char *name)
+{
+    char want[300], got[300];
+    snprintf(want, sizeof want, "/memfd:%s (deleted)", name);
+    ssize_t n = readlink("/proc/self/exe", got, sizeof got - 1);
+    got[n > 0 ? n : 0] = 0;
+    return strcmp(got, want) != 0;
+}
+
 int main(int argc, char **argv, char **envp)
 {
+    if (argc > 2 && !strcmp(argv[1], "namechild")) return namechild(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "waitchild")) return waitchild(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
     if (argc > 1 && !strcmp(argv[1], "forkchild")) return forkchild();
@@ -342,6 +445,9 @@ int main(int argc, char **argv, char **envp)
         }
         close(m);
     }
+
+    falloc_seals();
+    names(self, envp);
 
     first_touch();
 

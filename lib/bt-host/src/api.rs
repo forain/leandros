@@ -47,6 +47,7 @@ pub mod op {
     pub const CANCEL_PAIR: u8 = 0x16;
     pub const BLOCK: u8 = 0x17;
     pub const POWER: u8 = 0x18;
+    pub const STATS: u8 = 0x19;
     pub const CONNECT_RESULT: u8 = 0x81;
     pub const RECV: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
@@ -55,6 +56,9 @@ pub mod op {
     pub const DEVICE: u8 = 0x90;
     pub const RESULT: u8 = 0x91;
     pub const INFO_RSP: u8 = 0x92;
+    pub const HCI_STATS: u8 = 0x93;
+    pub const LINK_STATS: u8 = 0x94;
+    pub const CHAN_STATS: u8 = 0x95;
 }
 
 pub mod dev_flags {
@@ -79,6 +83,51 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
+/// Packets from and to the controller since btd started. Counts only, never contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HciStats {
+    pub events: u32,
+    pub acl_rx: u32,
+    /// Received ACL packets for a handle that is no link.
+    pub no_link: u32,
+    pub acl_tx: u32,
+}
+
+/// One link since it came up. Packets are ACL packets, bytes their payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkStats {
+    pub addr: Addr,
+    pub le: bool,
+    pub secure: bool,
+    pub rx_packets: u32,
+    pub rx_bytes: u64,
+    /// L2CAP PDUs that could not be put together.
+    pub rx_broken: u32,
+    /// L2CAP PDUs for a channel that does not exist.
+    pub rx_no_chan: u32,
+    pub tx_packets: u32,
+    pub tx_bytes: u64,
+    /// Bytes that wait for the controller.
+    pub waiting: u32,
+}
+
+/// One L2CAP channel since it was made. Packets are SDUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChanStats {
+    pub cid: u16,
+    pub addr: Addr,
+    pub psm: u16,
+    pub open: bool,
+    /// Handed to the client.
+    pub rx_packets: u32,
+    pub rx_bytes: u64,
+    /// Not handed on: the channel was not open or the link not secure.
+    pub rx_dropped: u32,
+    /// Given to the controller whole.
+    pub tx_packets: u32,
+    pub tx_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     // client -> btd
@@ -96,6 +145,7 @@ pub enum Msg {
     CancelPair { addr: Addr },
     Block { addr: Addr, on: bool },
     Power { on: bool },
+    Stats,
     // btd -> client
     ConnectResult { req: u16, status: u8, cid: u16, peer_mtu: u16 },
     Recv { cid: u16, data: Vec<u8> },
@@ -106,6 +156,9 @@ pub enum Msg {
     Device(DeviceInfo),
     Result { op: u8, status: u8 },
     InfoRsp { addr: Addr, hci_ver: u8, lmp_subver: u16, manufacturer: u16, state: u8, name: String },
+    HciStats(HciStats),
+    LinkStats(LinkStats),
+    ChanStats(ChanStats),
 }
 
 impl Msg {
@@ -114,6 +167,8 @@ impl Msg {
         let start = out.len();
         out.extend_from_slice(&[0, 0]);
         let w16 = |o: &mut Vec<u8>, v: u16| o.extend_from_slice(&v.to_le_bytes());
+        let w32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        let w64 = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
         match self {
             Msg::Connect { req, addr, psm } => { out.push(op::CONNECT); w16(out, *req); out.extend_from_slice(&addr.0); w16(out, *psm); }
             Msg::Listen { psm } => { out.push(op::LISTEN); w16(out, *psm); }
@@ -128,6 +183,7 @@ impl Msg {
             Msg::CancelPair { addr } => { out.push(op::CANCEL_PAIR); out.extend_from_slice(&addr.0); }
             Msg::Block { addr, on } => { out.push(op::BLOCK); out.extend_from_slice(&addr.0); out.push(*on as u8); }
             Msg::Power { on } => { out.push(op::POWER); out.push(*on as u8); }
+            Msg::Stats => out.push(op::STATS),
             Msg::ConnectResult { req, status, cid, peer_mtu } => {
                 out.push(op::CONNECT_RESULT); w16(out, *req); out.push(*status); w16(out, *cid); w16(out, *peer_mtu);
             }
@@ -148,6 +204,16 @@ impl Msg {
                 out.push(op::INFO_RSP); out.extend_from_slice(&addr.0); out.push(*hci_ver); w16(out, *lmp_subver);
                 w16(out, *manufacturer); out.push(*state); out.extend_from_slice(name.as_bytes());
             }
+            Msg::HciStats(s) => { out.push(op::HCI_STATS); for v in [s.events, s.acl_rx, s.no_link, s.acl_tx] { w32(out, v); } }
+            Msg::LinkStats(s) => {
+                out.push(op::LINK_STATS); out.extend_from_slice(&s.addr.0); out.push(s.le as u8 | (s.secure as u8) << 1);
+                w32(out, s.rx_packets); w64(out, s.rx_bytes); w32(out, s.rx_broken); w32(out, s.rx_no_chan);
+                w32(out, s.tx_packets); w64(out, s.tx_bytes); w32(out, s.waiting);
+            }
+            Msg::ChanStats(s) => {
+                out.push(op::CHAN_STATS); w16(out, s.cid); out.extend_from_slice(&s.addr.0); w16(out, s.psm); out.push(s.open as u8);
+                w32(out, s.rx_packets); w64(out, s.rx_bytes); w32(out, s.rx_dropped); w32(out, s.tx_packets); w64(out, s.tx_bytes);
+            }
         }
         let len = (out.len() - start - 2) as u16;
         out[start..start + 2].copy_from_slice(&len.to_le_bytes());
@@ -158,6 +224,8 @@ impl Msg {
         let (&o, p) = b.split_first()?;
         let need = |n: usize| if p.len() >= n { Some(()) } else { None };
         let addr = |i: usize| Addr::from_slice(&p[i..i + 6]);
+        let n32 = |i: usize| le16(p, i) as u32 | (le16(p, i + 2) as u32) << 16;
+        let n64 = |i: usize| n32(i) as u64 | (n32(i + 4) as u64) << 32;
         let text = |i: usize| String::from_utf8_lossy(&p[i..]).into_owned();
         Some(match o {
             op::CONNECT => { need(10)?; Msg::Connect { req: le16(p, 0), addr: addr(2), psm: le16(p, 8) } }
@@ -173,6 +241,7 @@ impl Msg {
             op::CANCEL_PAIR => { need(6)?; Msg::CancelPair { addr: addr(0) } }
             op::BLOCK => { need(7)?; Msg::Block { addr: addr(0), on: p[6] != 0 } }
             op::POWER => { need(1)?; Msg::Power { on: p[0] != 0 } }
+            op::STATS => Msg::Stats,
             op::CONNECT_RESULT => { need(7)?; Msg::ConnectResult { req: le16(p, 0), status: p[2], cid: le16(p, 3), peer_mtu: le16(p, 5) } }
             op::RECV => { need(2)?; Msg::Recv { cid: le16(p, 0), data: p[2..].to_vec() } }
             op::CLOSED => { need(3)?; Msg::Closed { cid: le16(p, 0), reason: p[2] } }
@@ -187,6 +256,17 @@ impl Msg {
             op::INFO_RSP => {
                 need(12)?;
                 Msg::InfoRsp { addr: addr(0), hci_ver: p[6], lmp_subver: le16(p, 7), manufacturer: le16(p, 9), state: p[11], name: text(12) }
+            }
+            op::HCI_STATS => { need(16)?; Msg::HciStats(HciStats { events: n32(0), acl_rx: n32(4), no_link: n32(8), acl_tx: n32(12) }) }
+            op::LINK_STATS => {
+                need(43)?;
+                Msg::LinkStats(LinkStats { addr: addr(0), le: p[6] & 1 != 0, secure: p[6] & 2 != 0, rx_packets: n32(7), rx_bytes: n64(11),
+                    rx_broken: n32(19), rx_no_chan: n32(23), tx_packets: n32(27), tx_bytes: n64(31), waiting: n32(39) })
+            }
+            op::CHAN_STATS => {
+                need(39)?;
+                Msg::ChanStats(ChanStats { cid: le16(p, 0), addr: addr(2), psm: le16(p, 8), open: p[10] != 0, rx_packets: n32(11),
+                    rx_bytes: n64(15), rx_dropped: n32(23), tx_packets: n32(27), tx_bytes: n64(31) })
             }
             _ => return None,
         })

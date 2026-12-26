@@ -46,6 +46,18 @@
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
  *   cmdline_after_exec   an open /proc/<pid>/cmdline shows the arguments of the image that runs now
  *   fdinfo_now           fdinfo/N shows the position at the read; the folder has the open descriptors and no other name
+ *   fd_links             fd/N: mode, size, owner and text of the link, names that are none, an ended process
+ *   fd_rights            ... who may look: the user, no other one, not after a set-user-ID exec [root]
+ *   fd_list_changes      a listing of fd while descriptors open and close, and while the process ends
+ *   fd_other_mntns       fd/N leads to a file of another mount namespace [root]
+ *   ns_links             ns/<kind>: mode, size, owner and text of the link, names that are none, an ended process
+ *   ns_rights            ... who may list, find and read them, a process in another network namespace [root]
+ *   exe_link             /proc/<pid>/exe: mode, size, owner, inode of the link by all its names, an ended process
+ *   exe_rights           ... who may read it, also after a set-user-ID exec [root]
+ *   cwd_link             /proc/<pid>/cwd: as exe_link, and its text after chdir and rename
+ *   cwd_rights, cwd_other_mntns  ... who may read it; of a process in another mount namespace [root]
+ *   root_link            /proc/<pid>/root: as exe_link, and of a process in a chroot
+ *   root_rights, root_other_mntns  ... as for cwd [root]
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -116,6 +128,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/klog.h>
@@ -3979,6 +3993,7 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
             if (kind == 0) { int f = open(path, O_RDONLY); if (f >= 0) { if (read(f, buf, sizeof buf) < 0) {} close(f); } }
             else if (kind == 1) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) { while (syscall(SYS_getdents64, f, buf, sizeof buf) > 0) {} close(f); } }
             else if (kind == 2) { struct stat st; if (stat(path, &st)) {} }
+            else if (kind == 7) { struct stat st; if (lstat(path, &st)) {} }
             else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
             else if (kind == 6) { pid_t c = fork(); if (c == 0) _exit(0); if (c > 0) waitpid(c, NULL, 0); }
             else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
@@ -4007,6 +4022,12 @@ static void bench(int iters) {
     bench_one("  open+close /proc/<pid>", 4, p, iters);
     bench_one("  lseek+getdents held /proc/<pid>", 5, p, iters);
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
+    bench_one("stat /proc/self/fd/0", 2, "/proc/self/fd/0", iters);
+    bench_one("lstat /proc/self/fd/0", 7, "/proc/self/fd/0", iters);
+    bench_one("readlink /proc/self/ns/net", 3, "/proc/self/ns/net", iters);
+    bench_one("readlink /proc/self/exe", 3, "/proc/self/exe", iters);
+    bench_one("lstat /proc/self/exe", 7, "/proc/self/exe", iters);
+    bench_one("lstat /proc/self/ns/net", 7, "/proc/self/ns/net", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
     bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
@@ -4450,6 +4471,530 @@ static void login_session(void) {
     if (bad != 0 || st != 0) fail(n, "checks 0x%x, status 0x%x", bad, st); else pass(n);
 }
 
+/* On LeandrOS: is `opt` on the kernel command line? Elsewhere: yes. */
+static int proc_opt(const char *opt) {
+    char o[4096] = "";
+    struct utsname u;
+    pt_slurp("/proc/cmdline", o, sizeof o);
+    return uname(&u) || !strstr(u.release, "leandros") || strstr(o, opt);
+}
+/* Both lstat and readlink of `p` give the errno `e` (0: both work). */
+static int link_errno(const char *p, int e) {
+    struct stat st;
+    char l[PATH_MAX];
+    errno = 0;
+    int a = lstat(p, &st) ? errno : 0;
+    errno = 0;
+    int b = readlink(p, l, sizeof l) < 0 ? errno : 0;
+    if (a == e && b == e) return 1;
+    printf("%s: lstat %d, readlink %d, want %d\n", p, a, b, e);
+    return 0;
+}
+/* A child that has become user 1000 and can be looked at (a change of user ends that), or that then waits to become a set-user-ID
+ * image of root (`su`, closes `up` with it). It ends with the parent's end of `go`. */
+static pid_t link_target(const char *su, int go[2], int up[2]) {
+    if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) return -1;
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 0;
+        close(go[1]); close(up[0]);
+        if (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1) || write(up[1], "r", 1) != 1) _exit(1);
+        if (read(go[0], &b, 1) == 1 && su) execl(su, "link-su", "--sleep", (char *)0);
+        _exit(2);
+    }
+    close(go[0]); close(up[1]);
+    char b;
+    if (c > 0 && read(up[0], &b, 1) != 1) { kill(c, SIGKILL); waitpid(c, NULL, 0); return -1; }
+    return c;
+}
+/* A copy of this program that runs as root whoever starts it. */
+static int link_su(const char *su) {
+    char buf[8192];
+    ssize_t r = -1;
+    int in = open("/proc/self/exe", O_RDONLY | O_CLOEXEC), out = open(su, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    while (in >= 0 && out >= 0 && (r = read(in, buf, sizeof buf)) > 0) if (write(out, buf, r) != r) { r = -1; break; }
+    int bad = r < 0 || fchown(out, 0, 0) || fchmod(out, 04755);
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    return bad ? -1 : 0;
+}
+/* The rights to the link `what` of a process. `free`: lstat needs none. The own user reads it, another one does not, and the
+ * own user no longer does when the process has become a set-user-ID program. 0, or the step that failed. */
+static int link_rights(const char *what, int free) {
+    struct utsname u;                   /* the /tmp of LeandrOS is nosuid */
+    const char *su = !uname(&u) && strstr(u.release, "leandros") ? "/proctest-link-su" : "/tmp/proctest-link-su";
+    int go[2], up[2], s = -1;
+    char p[96], b;
+    struct stat st;
+    if (link_su(su)) return 1;
+    pid_t c = link_target(su, go, up);
+    if (c < 0) { unlink(su); return 2; }
+    snprintf(p, sizeof p, "/proc/%d/%s", (int)c, what);
+    int bad = !link_errno(p, 0) || lstat(p, &st) || st.st_uid != 1000 || st.st_gid != 1000 ? 3 : 0;
+    int rp[2], wp[2];
+    if (pipe2(rp, O_CLOEXEC) || pipe2(wp, O_CLOEXEC)) bad = 4;
+    pid_t w = bad ? -1 : fork();
+    if (w == 0) {                      /* the reader: user 1000, a second one of user 1001 */
+        pid_t o = fork();
+        uid_t id = o ? 1000 : 1001;
+        char l[PATH_MAX];
+        if (o < 0 || setgid(id) || setuid(id)) _exit(5);
+        if (!o) {
+            if (readlink(p, l, sizeof l) >= 0 || errno != EACCES) _exit(6);
+            if (free ? lstat(p, &st) != 0 : lstat(p, &st) == 0 || errno != EACCES) _exit(7);
+            _exit(0);
+        }
+        int r = 0;
+        if (waitpid(o, &r, 0) != o || r) _exit(WIFEXITED(r) ? WEXITSTATUS(r) : 8);
+        if (readlink(p, l, sizeof l) < 0 || lstat(p, &st)) _exit(9);
+        if (write(rp[1], "x", 1) != 1 || read(wp[0], l, 1) != 1) _exit(10);
+        if (readlink(p, l, sizeof l) >= 0 || errno != EACCES) _exit(11);
+        if (free ? lstat(p, &st) || st.st_uid != 0 : lstat(p, &st) == 0 || errno != EACCES) _exit(12);
+        _exit(0);
+    }
+    if (w > 0) {
+        close(rp[1]);
+        if (read(rp[0], &b, 1) == 1) {
+            if (write(go[1], "x", 1) != 1 || read(up[0], &b, 1) != 0) bad = 13;   /* the exec closes the child's end */
+            if (write(wp[1], "x", 1) != 1) bad = 14;
+        }
+        if (waitpid(w, &s, 0) != w || s) bad = WIFEXITED(s) ? WEXITSTATUS(s) : 15;
+        close(rp[0]); close(wp[0]); close(wp[1]);
+    } else if (!bad) bad = 16;
+    close(go[1]); close(up[0]);
+    kill(c, SIGKILL); waitpid(c, NULL, 0); unlink(su);
+    return bad;
+}
+/* The links of a process that has ended are gone, for whoever still has its folder open too. 0, or the step that failed. */
+static int link_ended(const char *what) {
+    char p[96], l[PATH_MAX];
+    struct stat st;
+    int go[2], up[2];
+    pid_t c = -1;
+    if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) return 21;
+    fflush(stdout);
+    if ((c = fork()) == 0) { char b; close(go[1]); if (read(go[0], &b, 1)) {} _exit(0); }
+    close(go[0]); close(up[0]); close(up[1]);
+    snprintf(p, sizeof p, "/proc/%d", (int)c);
+    int d = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC), bad = 0;
+    if (c < 0 || d < 0 || readlinkat(d, what, l, sizeof l) < 0 || fstatat(d, what, &st, AT_SYMLINK_NOFOLLOW)) bad = 22;
+    close(go[1]);
+    siginfo_t si;
+    if (waitid(P_PID, c, &si, WEXITED | WNOWAIT)) bad = 23;
+    int ns = !strncmp(what, "ns/", 3);     /* what a process not yet waited for says of them is not looked at */
+    if (!bad && !ns && (readlinkat(d, what, l, sizeof l) >= 0 || errno != ENOENT)) bad = 24;
+    waitpid(c, NULL, 0);
+    if (!bad && (readlinkat(d, what, l, sizeof l) >= 0 || (errno != ENOENT && errno != ESRCH))) bad = 25;
+    if (!bad && (fstatat(d, what, &st, AT_SYMLINK_NOFOLLOW) == 0 || (errno != ENOENT && errno != ESRCH))) bad = 26;
+    snprintf(p, sizeof p, "/proc/%d/%s", (int)c, what);
+    if (!bad && !link_errno(p, ENOENT)) bad = 27;
+    if (d >= 0) close(d);
+    return bad;
+}
+/* The entry `name` of folder `dir` is a link with the inode number that lstat gives. */
+static int link_dirent(const char *dir, const char *name) {
+    char p[128];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int ok = 0;
+    if (!d || lstat(p, &st)) { if (d) closedir(d); return 0; }
+    while ((e = readdir(d))) if (!strcmp(e->d_name, name)) ok = e->d_type == DT_LNK && e->d_ino == st.st_ino;
+    closedir(d);
+    return ok;
+}
+
+/* The links in /proc/<pid>/fd: size 64, the mode says how the descriptor is open, the text names the object. */
+static void fd_links(void) {
+    const char *n = "fd_links";
+    char f[] = "/tmp/fdlinksXXXXXX", p[128], l[PATH_MAX], want[64];
+    int fd[12], at = 0, pp[2], step = 0, r = 0;
+    int t = mkstemp(f);
+    if (t < 0 || pipe2(pp, O_CLOEXEC)) { fail(n, "setup: %s", strerror(errno)); return; }
+    fd[0] = open(f, O_RDONLY | O_CLOEXEC); fd[1] = open(f, O_WRONLY | O_CLOEXEC); fd[2] = open(f, O_RDWR | O_CLOEXEC);
+    fd[3] = open(f, O_PATH | O_CLOEXEC); fd[4] = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd[5] = pp[0]; fd[6] = pp[1];
+    fd[7] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); fd[8] = epoll_create1(EPOLL_CLOEXEC); fd[9] = eventfd(0, EFD_CLOEXEC);
+    fd[10] = open(f, O_ACCMODE | O_CLOEXEC); fd[11] = open(f, O_RDWR | O_APPEND | O_NONBLOCK | O_CLOEXEC);
+    static const unsigned mode[] = { 0500, 0300, 0700, 0, 0500, 0500, 0300, 0700, 0700, 0700, 0, 0700 };
+    char num[16];
+    struct stat st, o;
+    char dirs[3][48] = { "/proc/self/fd", "/proc/thread-self/fd" };
+    snprintf(dirs[2], sizeof dirs[2], "/proc/%d/fd", (int)getpid());
+    for (int i = 0; i < 36; i++) {
+        at = i;
+        snprintf(num, sizeof num, "%d", fd[i % 12]);
+        snprintf(p, sizeof p, "%s/%s", dirs[i / 12], num);
+        if (lstat(p, &st) || !S_ISLNK(st.st_mode) || (st.st_mode & 07777) != mode[i % 12] || st.st_size != 64 || st.st_uid != geteuid() || st.st_gid != getegid()) {
+            fail(n, "%s (%d): mode %o want %o, size %ld, owner %d: %s", p, i % 12, st.st_mode, mode[i % 12], (long)st.st_size, (int)st.st_uid, strerror(errno));
+            goto out;
+        }
+        ssize_t k = readlink(p, l, sizeof l - 1);
+        l[k > 0 ? k : 0] = 0;
+        fstat(fd[i % 12], &o);
+        const char *w = f;
+        if (i % 12 == 4) w = "/tmp";
+        if (i % 12 == 5 || i % 12 == 6) { snprintf(want, sizeof want, "pipe:[%lu]", (unsigned long)o.st_ino); w = want; }
+        if (i % 12 == 7) { snprintf(want, sizeof want, "socket:[%lu]", (unsigned long)o.st_ino); w = want; }
+        if (i % 12 == 8) w = "anon_inode:[eventpoll]";
+        if (i % 12 == 9) w = "anon_inode:[eventfd]";
+        if (strcmp(l, w)) { fail(n, "%s: '%s' want '%s'", p, l, w); goto out; }
+        if (readlink(p, l, 3) != 3 || strncmp(l, w, 3)) { fail(n, "%s: short buffer", p); goto out; }
+        if (access(p, F_OK)) { fail(n, "access %s (%s): %s", p, w, strerror(errno)); goto out; }
+        if (proc_opt("procfs.fd=1") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
+    }
+    /* No other names than the numbers of what is open. */
+    static const char *const no[] = { "/proc/self/fd/0%d", "/proc/self/fd/+%d", "/proc/self/fd/%dx", "/proc/self/fd/ %d", "/proc/self/fd/-%d", "/proc/thread-self/fd/00%d" };
+    for (unsigned i = 0; i < sizeof no / sizeof *no; i++) {
+        snprintf(p, sizeof p, no[i], fd[0]);
+        if (!link_errno(p, ENOENT)) { fail(n, "%s", p); goto out; }
+        if (open(p, O_RDONLY) >= 0 || errno != ENOENT) { fail(n, "open %s", p); goto out; }
+    }
+    snprintf(p, sizeof p, "/proc/0%d/fd/%d", (int)getpid(), fd[0]);
+    if (!link_errno(p, ENOENT) || !link_errno("/proc/self/fd/4294967296", ENOENT) || !link_errno("/proc/self/fd/987654", ENOENT)) { fail(n, "a name that is none"); goto out; }
+    step = 1;
+    close(fd[0]);
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd[0]);
+    if (!link_errno(p, ENOENT) || access(p, F_OK) == 0 || errno != ENOENT) { fail(n, "a closed descriptor"); goto out; }
+    snprintf(num, sizeof num, "fd/%d", fd[1]);
+    if ((r = link_ended(num))) { fail(n, "ended process: step %d: %s", r, strerror(errno)); goto out; }
+    pass(n);
+out:
+    (void)at;
+    for (int i = step; i < 12; i++) if (fd[i] >= 0) close(fd[i]);
+    close(t);
+    unlink(f);
+}
+
+/* Who may look into /proc/<pid>/fd: the owner, not another user, and not the owner once the program has become root's; a process
+ * always into its own. */
+static void fd_rights(void) {
+    const char *n = "fd_rights";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int r = link_rights("fd/0", 0);
+    if (r) { fail(n, "step %d: %s", r, strerror(errno)); return; }
+    int pp[2];
+    if (pipe2(pp, O_CLOEXEC)) { fail(n, "pipe: %s", strerror(errno)); return; }
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char p[64], l[64];
+        struct stat st;
+        /* A change of user makes the files of the process root's. */
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        if (prctl(PR_GET_DUMPABLE) != 0 && prctl(PR_SET_DUMPABLE, 0)) _exit(2);
+        if (dir_has_num("/proc/self/fd", 0) != 1) _exit(3);
+        if (readlink("/proc/self/fd/0", l, sizeof l) < 0 || lstat("/proc/self/fd/0", &st) || st.st_uid != 0) _exit(4);
+        if (access("/proc/self/fd/0", F_OK) && errno != EACCES) _exit(5);
+        snprintf(p, sizeof p, "/proc/%d/fd", (int)getppid());
+        if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(6);
+        if (stat(p, &st) || (st.st_mode & 07777) != 0500 || st.st_uid != 0) _exit(7);
+        strcat(p, "/987654");      /* not even that it is not there */
+        if (lstat(p, &st) == 0 || errno != EACCES || readlink(p, l, sizeof l) >= 0 || errno != EACCES) _exit(8);
+        /* root's pipe is there, but not this user's to open */
+        snprintf(p, sizeof p, "/proc/self/fd/%d", pp[0]);
+        if (access(p, F_OK) || access(p, R_OK) == 0 || errno != EACCES) _exit(9);
+        _exit(0);
+    }
+    int s = -1;
+    close(pp[0]); close(pp[1]);
+    waitpid(c, &s, 0);
+    if (s) fail(n, "own folder: step %d", WIFEXITED(s) ? WEXITSTATUS(s) : -1); else pass(n);
+}
+
+struct ld64 { uint64_t ino; int64_t off; unsigned short len; unsigned char type; char name[]; };
+/* A listing of fd while descriptors come and go has every one that stays, once and in order; that of an ended process is empty. */
+static void fd_list_changes(void) {
+    const char *n = "fd_list_changes";
+    enum { LO = 100, CNT = 300 };
+    char buf[256] __attribute__((aligned(8)));
+    static unsigned char seen[LO + CNT];
+    int z = open("/dev/null", O_RDONLY | O_CLOEXEC), d = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC), last = -1;
+    if (z < 0 || d < 0) { fail(n, "open: %s", strerror(errno)); return; }
+    memset(seen, 0, sizeof seen);
+    for (int i = 0; i < CNT; i++) if (dup3(z, LO + i, O_CLOEXEC) < 0) { fail(n, "dup3: %s", strerror(errno)); goto out; }
+    long k;
+    int turn = 0;
+    while ((k = syscall(SYS_getdents64, d, buf, sizeof buf)) > 0) {
+        for (long o = 0; o < k; o += ((struct ld64 *)(buf + o))->len) {
+            const struct ld64 *e = (const struct ld64 *)(buf + o);
+            if (e->name[0] == '.') continue;
+            int v = atoi(e->name);
+            if (v <= last) { fail(n, "%d after %d", v, last); goto out; }
+            last = v;
+            if (v >= LO && v < LO + CNT) seen[v]++;
+        }
+        /* The odd ones close and open again. */
+        for (int i = 1; i < CNT; i += 2) if (turn & 1) dup3(z, LO + i, O_CLOEXEC); else close(LO + i);
+        turn++;
+    }
+    if (k < 0) { fail(n, "getdents: %s", strerror(errno)); goto out; }
+    for (int i = 0; i < CNT; i += 2) if (seen[LO + i] != 1) { fail(n, "%d listed %d times", LO + i, seen[LO + i]); goto out; }
+    /* The process ends between two reads. */
+    char p[64];
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) { pause(); _exit(0); }
+    snprintf(p, sizeof p, "/proc/%d/fd", (int)c);
+    int e = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    k = e >= 0 ? syscall(SYS_getdents64, e, buf, 64) : -1;
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    if (e < 0 || k <= 0) { fail(n, "list %s: %s", p, strerror(errno)); if (e >= 0) close(e); goto out; }
+    if (proc_opt("procfs.fd=1")) {
+        k = syscall(SYS_getdents64, e, buf, sizeof buf);
+        if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
+    }
+    close(e);
+    pass(n);
+out:
+    for (int i = 0; i < CNT; i++) close(LO + i);
+    close(z); close(d);
+}
+
+/* fd/N of a process leads to its open file, also when that lies in a file system only its mount namespace has. */
+static void fd_other_mntns(void) {
+    const char *n = "fd_other_mntns";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int rp[2], ap[2];
+    if (pipe(rp) || pipe(ap)) { fail(n, "pipe"); return; }
+    const char *dir = "/tmp/proctest-fdns";
+    mkdir(dir, 0755);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 1;
+        close(rp[0]); close(ap[1]);
+        int fd = -1;
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("tmpfs", dir, "tmpfs", 0, NULL)) b = 2;
+        else if ((fd = open("/tmp/proctest-fdns/in", O_RDWR | O_CREAT, 0600)) < 0 || write(fd, "inside", 6) != 6 || dup2(fd, 77) != 77) b = 3;
+        if (write(rp[1], &b, 1) == 1 && read(ap[0], &b, 1)) {}
+        _exit(0);
+    }
+    close(rp[1]); close(ap[0]);
+    char b = 0, p[64], buf[16] = "";
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/fd/77", (int)c);
+    if (read(rp[0], &b, 1) != 1 || b != 1) skip(n, "no mount namespace");
+    else {
+        int fd = open(p, O_RDONLY);
+        ssize_t r = fd >= 0 ? read(fd, buf, sizeof buf) : -1;
+        int gone = access("/tmp/proctest-fdns/in", F_OK) && errno == ENOENT;
+        if (r != 6 || memcmp(buf, "inside", 6) || !gone || lstat(p, &st) || (st.st_mode & 07777) != 0700 || st.st_size != 64) fail(n, "read %zd, mode %o: %s", r, st.st_mode, strerror(errno));
+        else if (readlink(p, buf, sizeof buf) <= 0) fail(n, "readlink: %s", strerror(errno));
+        else pass(n);
+        if (fd >= 0) close(fd);
+    }
+    close(ap[1]); close(rp[0]);
+    waitpid(c, NULL, 0);
+    rmdir(dir);
+}
+
+/* The links in /proc/<pid>/ns: 0777, size 0, the text names the kind and the number that stat through the link reports. */
+static void ns_links(void) {
+    const char *n = "ns_links";
+    static const char *const k[] = { "user", "pid", "net", "ipc", "mnt", "uts", "cgroup", "pid_for_children" };
+    char dirs[3][48] = { "/proc/self/ns", "/proc/thread-self/ns" }, p[128], l[128], want[128];
+    snprintf(dirs[2], sizeof dirs[2], "/proc/%d/ns", (int)getpid());
+    struct stat st, to;
+    for (int i = 0; i < 24; i++) {
+        const char *nm = k[i % 8];
+        snprintf(p, sizeof p, "%s/%s", dirs[i / 8], nm);
+        if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0 || st.st_uid != geteuid() || st.st_gid != getegid()) {
+            fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
+            return;
+        }
+        ssize_t r = readlink(p, l, sizeof l - 1);
+        l[r > 0 ? r : 0] = 0;
+        if (stat(p, &to)) { fail(n, "stat %s: %s", p, strerror(errno)); return; }
+        snprintf(want, sizeof want, "%s:[%lu]", i % 8 == 7 ? "pid" : nm, (unsigned long)to.st_ino);
+        if (strcmp(l, want)) { fail(n, "%s: '%s' want '%s'", p, l, want); return; }
+        if (proc_opt("procfs.ns=1") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
+    }
+    if (!link_errno("/proc/self/ns/none", ENOENT) || !link_errno("/proc/self/ns/ne", ENOENT) || !link_errno("/proc/self/ns/net0", ENOENT)) { fail(n, "a name that is none"); return; }
+    int r = link_ended("ns/net");
+    if (r) { fail(n, "ended process: step %d: %s", r, strerror(errno)); return; }
+    pass(n);
+}
+
+/* Any user finds the names in /proc/<pid>/ns, only the owner lists them, and only who may look into the process reads the text. */
+static void ns_rights(void) {
+    const char *n = "ns_rights";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int r = link_rights("ns/net", 1);
+    if (r) { fail(n, "step %d: %s", r, strerror(errno)); return; }
+    int go[2], up[2], s = -1;
+    fflush(stdout);
+    if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b = unshare(CLONE_NEWNET) ? 'n' : 'y';
+        close(go[1]);
+        if (write(up[1], &b, 1) != 1 || read(go[0], &b, 1)) {}
+        _exit(0);
+    }
+    close(go[0]); close(up[1]);
+    char b = 0, p[96], a[64] = "", o[64] = "", want[64];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/ns/net", (int)c);
+    if (read(up[0], &b, 1) != 1) fail(n, "child");
+    else if (b == 'y' && (readlink(p, a, sizeof a - 1) <= 0 || readlink("/proc/self/ns/net", o, sizeof o - 1) <= 0 || !strcmp(a, o) || stat(p, &st)
+             || (snprintf(want, sizeof want, "net:[%lu]", (unsigned long)st.st_ino), strcmp(a, want)))) fail(n, "other network: '%s', own '%s'", a, o);
+    else {
+        pid_t w = fork();
+        if (w == 0) {
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            if (lstat(p, &st) || st.st_uid != 0 || st.st_mode != (S_IFLNK | 0777)) _exit(2);
+            if (readlink(p, a, sizeof a) >= 0 || errno != EACCES) _exit(3);
+            if (stat(p, &st) == 0 || errno != EACCES) _exit(4);
+            if (access(p, F_OK) == 0 || errno != EACCES) _exit(8);
+            *strrchr(p, '/') = 0;
+            if (stat(p, &st) || st.st_mode != (S_IFDIR | 0511)) _exit(5);
+            if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(6);
+            int d = open(p, O_PATH | O_DIRECTORY);
+            if (d < 0) _exit(7);
+            char l[512];
+            if (syscall(SYS_getdents64, d, l, sizeof l) >= 0 || errno != EBADF) _exit(9);
+            if (openat(d, ".", O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(10);
+            if (access(p, R_OK) == 0 || errno != EACCES || access(p, X_OK)) _exit(11);
+            /* the mode is asked for this user, not for anybody; its own fd is open to a process that another user owns */
+            snprintf(l, sizeof l, "/proc/%d/comm", (int)c);
+            if (access(l, R_OK) || access(l, W_OK) == 0 || errno != EACCES) _exit(12);
+            if (access("/proc/self/fd", R_OK | X_OK)) _exit(13);
+            _exit(0);
+        }
+        waitpid(w, &s, 0);
+        if (s) fail(n, "other user: step %d", WIFEXITED(s) ? WEXITSTATUS(s) : -1); else pass(n);
+    }
+    close(go[1]); close(up[0]);
+    waitpid(c, NULL, 0);
+}
+
+/* lstat of the link `what` of this process, by every name it has: 0777, size 0, its owner, no name with something behind it. */
+static int link_free(const char *n, const char *what, const char *opt) {
+    char p[96], d[48];
+    struct stat st;
+    for (int i = 0; i < 4; i++) {
+        if (i < 2) strcpy(d, i ? "/proc/thread-self" : "/proc/self");
+        else snprintf(d, sizeof d, i == 2 ? "/proc/%d" : "/proc/self/task/%d", (int)getpid());
+        snprintf(p, sizeof p, "%s/%s", d, what);
+        if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0 || st.st_uid != geteuid() || st.st_gid != getegid()) {
+            fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
+            return 0;
+        }
+        if (proc_opt(opt) && !link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
+    }
+    snprintf(p, sizeof p, "/proc/0%d/%s", (int)getpid(), what);
+    if (!link_errno(p, ENOENT)) { fail(n, "a number with a zero in front"); return 0; }
+    snprintf(p, sizeof p, "/proc/self/%s0", what);
+    if (!link_errno(p, ENOENT)) { fail(n, "%s", p); return 0; }
+    int r = link_ended(what);
+    if (r) { fail(n, "ended process: step %d: %s", r, strerror(errno)); return 0; }
+    return 1;
+}
+
+/* /proc/<pid>/exe: the link itself, and a short buffer. (What it says after a rename or a removal: exe_name.) */
+static void exe_link(void) {
+    const char *n = "exe_link";
+    char a[PATH_MAX], b[4];
+    struct stat st, to;
+    if (!link_free(n, "exe", "procfs.exe=1")) return;
+    ssize_t r = readlink("/proc/self/exe", a, sizeof a - 1), k = readlink("/proc/self/exe", b, sizeof b);
+    a[r > 0 ? r : 0] = 0;
+    if (r < 4 || a[0] != '/' || k != 4 || memcmp(a, b, 4)) { fail(n, "'%s', in 4 bytes %zd", a, k); return; }
+    if (stat(a, &st) || stat("/proc/self/exe", &to) || st.st_ino != to.st_ino || st.st_dev != to.st_dev) { fail(n, "'%s' is not the program: %s", a, strerror(errno)); return; }
+    pass(n);
+}
+
+static void link_right(const char *n, const char *what) {
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int r = link_rights(what, 1);
+    if (r) fail(n, "step %d: %s", r, strerror(errno)); else pass(n);
+}
+
+/* /proc/<pid>/cwd: the link itself, its text after a chdir and a rename, and in a short buffer. */
+static void cwd_link(void) {
+    const char *n = "cwd_link";
+    char here[PATH_MAX], a[PATH_MAX] = "", b[4], d[] = "/tmp/proctest-cwdXXXXXX", d2[64];
+    if (!getcwd(here, sizeof here)) { fail(n, "getcwd"); return; }
+    if (!mkdtemp(d) || chdir(d)) { fail(n, "%s: %s", d, strerror(errno)); return; }
+    snprintf(d2, sizeof d2, "%s-2", d);
+    ssize_t r = readlink("/proc/self/cwd", a, sizeof a - 1), k = readlink("/proc/self/cwd", b, sizeof b);
+    int ok = r > 0 && !strcmp(a, d) && k == 4 && !memcmp(b, d, 4);
+    if (!ok) fail(n, "'%s', want '%s'; in 4 bytes %zd", a, d, k);
+    else if (rename(d, d2)) { fail(n, "rename: %s", strerror(errno)); ok = 0; }
+    else {
+        memset(a, 0, sizeof a);
+        r = readlink("/proc/self/cwd", a, sizeof a - 1);
+        /* LeandrOS keeps the folder as a path, which follows a rename with an option only. */
+        if ((r <= 0 || strcmp(a, d2)) && proc_opt("vfs.cwdref=1")) { fail(n, "'%s' after a rename, want '%s'", a, d2); ok = 0; }
+    }
+    if (chdir(here)) {}
+    rmdir(d); rmdir(d2);
+    if (ok && link_free(n, "cwd", "procfs.cwd=1")) pass(n);
+}
+
+/* The text of the link `what` of a process in another mount namespace is a path of that one, and the link leads into its tree. */
+static void link_other_mntns(const char *n, const char *what) {
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int rp[2], ap[2], root = !strcmp(what, "root");
+    const char *dir = "/tmp/proctest-lns";
+    if (pipe(rp) || pipe(ap)) { fail(n, "pipe"); return; }
+    mkdir(dir, 0755);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 1;
+        close(rp[0]); close(ap[1]);
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("tmpfs", dir, "tmpfs", 0, NULL)) b = 2;
+        else if (mkdir("/tmp/proctest-lns/in", 0755) || (root ? chroot("/tmp/proctest-lns/in") || chdir("/") : chdir("/tmp/proctest-lns/in"))) b = 3;
+        if (write(rp[1], &b, 1) == 1 && read(ap[0], &b, 1)) {}
+        _exit(0);
+    }
+    close(rp[1]); close(ap[0]);
+    char b = 0, p[64], l[PATH_MAX] = "";
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/%s", (int)c, what);
+    if (read(rp[0], &b, 1) != 1 || b != 1) { if (b == 2) skip(n, "no mount namespace"); else fail(n, "child"); }
+    else if (readlink(p, l, sizeof l - 1) < 0 || strcmp(l, "/tmp/proctest-lns/in")) fail(n, "'%s': %s", l, strerror(errno));
+    else if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0) fail(n, "lstat: mode %o: %s", st.st_mode, strerror(errno));
+    else if (access(l, F_OK) == 0 || open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC) < 0) fail(n, "follow: %s", strerror(errno));
+    else pass(n);
+    close(ap[1]); close(rp[0]);
+    waitpid(c, NULL, 0);
+    rmdir(dir);
+}
+
+/* /proc/<pid>/root: the link itself; of a process in a chroot its path as the reader sees it, and "/" as that process does. */
+static void root_link(void) {
+    const char *n = "root_link";
+    char l[PATH_MAX] = "", p[64], b = 0, top[] = "/tmp/proctest-rootXXXXXX";
+    if (!link_free(n, "root", "procfs.root=1")) return;
+    if (geteuid() == 0) {
+        int up[2], go[2];
+        if (!mkdtemp(top) || pipe2(up, O_CLOEXEC) || pipe2(go, O_CLOEXEC)) { fail(n, "setup: %s", strerror(errno)); return; }
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            close(go[1]);
+            b = chroot(top) || chdir("/") ? 'n' : 'y';
+            if (write(up[1], &b, 1) != 1 || read(go[0], &b, 1)) {}
+            _exit(0);
+        }
+        close(up[1]); close(go[0]);
+        snprintf(p, sizeof p, "/proc/%d/root", (int)c);
+        int bad = read(up[0], &b, 1) != 1 || b != 'y' || readlink(p, l, sizeof l - 1) <= 0 || strcmp(l, top);
+        close(go[1]); close(up[0]);
+        waitpid(c, NULL, 0);
+        rmdir(top);
+        if (bad) { fail(n, "chroot: '%s', want '%s'", l, top); return; }
+    }
+    memset(l, 0, sizeof l);
+    if (readlink("/proc/self/root", l, sizeof l - 1) != 1 || l[0] != '/') { fail(n, "own: '%s'", l); return; }
+    pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -4533,6 +5078,20 @@ int main(int argc, char **argv) {
     task_links();
     cmdline_after_exec();
     fdinfo_now();
+    fd_links();
+    fd_rights();
+    fd_list_changes();
+    fd_other_mntns();
+    ns_links();
+    ns_rights();
+    exe_link();
+    link_right("exe_rights", "exe");
+    cwd_link();
+    link_right("cwd_rights", "cwd");
+    link_other_mntns("cwd_other_mntns", "cwd");
+    root_link();
+    link_right("root_rights", "root");
+    link_other_mntns("root_other_mntns", "root");
     dead_pid();
     pid_miss_then_live();
     zombie();

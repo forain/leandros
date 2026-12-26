@@ -85,14 +85,17 @@ fn respond(pkt: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-/// The remote's L2CAP signalling (BR/EDR, cid 1): accepts any channel (as
-/// dcid 0x0040+), sends its own config request (MTU 672), answers config and
-/// disconnect requests; data on other cids is dropped. Every host ACL packet
+/// The remote's L2CAP signalling (BR/EDR, cid 1): accepts any channel (its
+/// dcid is the host's own number), sends its own config request (MTU 672), answers config and
+/// disconnect requests; data on the channel comes back. Every host ACL packet
 /// is acknowledged with Number_Of_Completed_Packets so credits never run out.
-static mut HOST_CID: [u8; 2] = [0, 0];
 fn respond_acl(pkt: &[u8]) -> Vec<Vec<u8>> {
     let h = [0x0b, 0x00];
     let mut out = alloc::vec![hci::event(ev::NUM_COMPLETED, &[1, h[0], h[1], 1, 0])];
+    if pkt.len() > 9 && u16::from_le_bytes([pkt[7], pkt[8]]) >= 0x40 {
+        out.push(hci::acl(0x000b, 0b10, &pkt[5..]));
+        return out;
+    }
     if pkt.len() < 13 || u16::from_le_bytes([pkt[7], pkt[8]]) != 1 { return out; }
     let (code, id) = (pkt[9], pkt[10]);
     let d = &pkt[13..];
@@ -107,12 +110,11 @@ fn respond_acl(pkt: &[u8]) -> Vec<Vec<u8>> {
     match code {
         0x02 if d.len() >= 4 => {
             let scid = [d[2], d[3]];
-            unsafe { HOST_CID = scid; }
-            out.push(sig(0x03, id, &[0x40, 0x00, scid[0], scid[1], 0, 0, 0, 0]));
+            out.push(sig(0x03, id, &[scid[0], scid[1], scid[0], scid[1], 0, 0, 0, 0]));
             out.push(sig(0x04, 0x77, &[scid[0], scid[1], 0, 0, 0x01, 0x02, 0xa0, 0x02]));
         }
         // Config request from the host: answer success for its (our dcid) channel.
-        0x04 if d.len() >= 2 => { let c = unsafe { HOST_CID }; out.push(sig(0x05, id, &[c[0], c[1], 0, 0, 0, 0])) }
+        0x04 if d.len() >= 2 => out.push(sig(0x05, id, &[d[0], d[1], 0, 0, 0, 0])),
         0x06 if d.len() >= 4 => out.push(sig(0x07, id, &d[..4])),
         0x0a if d.len() >= 2 => out.push(sig(0x0b, id, &[d[0], d[1], 1, 0])),
         0x08 => out.push(sig(0x09, id, d)),
@@ -258,6 +260,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Err(_) => 1,
         });
         check("sock_listen_needs_root", listen == 0, "uid 1000 could take over the input PSM");
+        let stats = as_user(1000, 1000, &[1000, sys::GID_BLUETOOTH], || match Bt::open_at(SOCK) {
+            Ok(mut b) => if b.stats() == Err(btd::client::Error::Status(btd::status::REFUSED)) { 0 } else { 2 },
+            Err(_) => 1,
+        });
+        check("sock_stats_need_root", stats == 0, "uid 1000 could read the packet counts");
         let outsider = as_user(1001, 1001, &[1001], || if Bt::open_at(SOCK).is_ok() { 1 } else { 0 });
         check("sock_outsider_refused", outsider == 0, "uid 1001 outside group bluetooth could connect to btd.sock");
     }
@@ -295,6 +302,24 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         check("blocked_device_refused", r.is_ok() && refused && kept, "");
         let r = bt.block(pad, false);
         check("unblocked_device_connects", r.is_ok() && bt.connect(pad, 0x0011).is_ok(), "");
+        // A report's way through btd, in numbers.
+        let mut counted = false;
+        if let Ok(ch) = bt.connect(pad, 0x0013) {
+            let t = sys::now_ms();
+            let mut sent = bt.send(ch.cid, &[0xa1, 1, 0]).is_ok();
+            while sent && !counted && sys::now_ms() - t < 5_000 {
+                let Ok(v) = bt.stats() else { break };
+                let back = v.iter().any(|m| matches!(m, Msg::ChanStats(s) if s.cid == ch.cid && s.rx_packets > 0));
+                if !back { leandros_libc::usleep(20_000); continue; }
+                sent = false;
+                counted = v.iter().any(|m| matches!(m, Msg::ChanStats(s) if s.cid == ch.cid && s.addr == pad && s.psm == 0x13 && s.open
+                        && (s.rx_packets, s.rx_bytes, s.rx_dropped, s.tx_packets, s.tx_bytes) == (1, 3, 0, 1, 3)))
+                    && v.iter().any(|m| matches!(m, Msg::LinkStats(s) if s.addr == pad && s.secure && s.rx_packets > 1))
+                    // It came before the counts, so it waits already.
+                    && matches!(bt.next(), Ok(Msg::Recv { cid, data }) if cid == ch.cid && data == [0xa1, 1, 0]);
+            }
+        }
+        check("stats_count_channel_data", counted, "");
         // Radio off and on again.
         let state = |bt: &mut Bt, want: u8| {
             let t = sys::now_ms();

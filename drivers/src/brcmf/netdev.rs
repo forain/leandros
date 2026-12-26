@@ -66,6 +66,8 @@ static FW_VER: Mutex<String> = Mutex::new(String::new());
 static SCAN_INFO: Mutex<String> = Mutex::new(String::new());
 static JOIN_INFO: Mutex<String> = Mutex::new(String::new());
 static COUNTERS: Mutex<String> = Mutex::new(String::new());
+/// What the firmware said after the last join (`Brcmf::rx_settings`).
+static FW_SETTINGS: Mutex<String> = Mutex::new(String::new());
 static FW_CAPS: Mutex<String> = Mutex::new(String::new());
 static JOIN_OPTS: Mutex<String> = Mutex::new(String::new());
 static RSN_INFO: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -343,7 +345,7 @@ pub fn info_lines(out: &mut String) {
     let ms = MAC_SRC.lock();
     let _ = writeln!(out, "mac_source: {}", if ms.is_empty() { "unknown (not reached)" } else { ms.as_str() });
     drop(ms);
-    for (k, m) in [("caps", &FW_CAPS), ("join_opts", &JOIN_OPTS), ("last_scan", &SCAN_INFO), ("last_join", &JOIN_INFO), ("counters", &COUNTERS)] {
+    for (k, m) in [("caps", &FW_CAPS), ("fw_settings", &FW_SETTINGS), ("join_opts", &JOIN_OPTS), ("last_scan", &SCAN_INFO), ("last_join", &JOIN_INFO), ("counters", &COUNTERS)] {
         let g = m.lock();
         let _ = writeln!(out, "{}: {}", k, if g.is_empty() { "none" } else { g.as_str() });
     }
@@ -744,6 +746,9 @@ impl<F: Fwil> Radio for BrcmfRadio<F> {
         RATE_MBPS.store(self.dev.rate_kbps() / 1000, Ordering::Relaxed);
         set_link(true);
         log(&alloc::format!("associated with {} on channel {}", wm::fmt_mac(&hit.bss.bssid), hit.bss.channel));
+        let set = self.dev.rx_settings();
+        log(&alloc::format!("firmware settings: {}", set));
+        *FW_SETTINGS.lock() = set;
         Ok(())
     }
 

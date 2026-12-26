@@ -45,6 +45,11 @@ impl ModKStore {
     pub fn frames_from(&self, key: u64, from: &mut u64, out: &mut [usize]) -> usize { (self.ops.frames_from)(key, from, out.as_mut_ptr(), out.len()) }
     pub fn buffer_account(&self, delta: isize) { (self.ops.buffer_account)(delta) }
     pub fn housekeep(&self) { (self.ops.housekeep)() }
+    /// Drop the cached pages `first..=last` that nobody needs. How many stay; a kernel that cannot do it keeps them (1).
+    pub fn drop_unused_range(&self, key: u64, first: u64, last: u64) -> usize {
+        if (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, drop_unused_range) + 8 { return 1; }
+        (self.ops.drop_unused_range)(key, first, last)
+    }
     pub fn from_kernel() -> Self { ModKStore { ops: unsafe { &*crate::abi::sys_fsk::kapi_kstore_ops() } } }
 }
 

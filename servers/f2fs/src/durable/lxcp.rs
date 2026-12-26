@@ -550,8 +550,8 @@ fn clear_pack(dev: usize, at: u64, end: u64) -> bool {
 /// The last block of the try before this one, if that may have been committed.
 fn tried_end(ms: &MountState) -> Option<u64> { ms.dur.lx.as_ref().filter(|_| ms.dur.commit_unknown && !broken(Break::Unknown)).map(|x| x.end) }
 
-/// The commit of the pack with the commit block at `at` was sent, and what became of it is not known.
-pub(super) fn unknown(ms: &mut MountState, at: u64, blocks: u64) { if let Some(x) = ms.dur.lx.as_mut() { x.end = at + blocks - 1; } }
+/// The commit of the pack with the last block `end` was sent, and what became of it is not known.
+pub(super) fn unknown(ms: &mut MountState, end: u64) { if let Some(x) = ms.dur.lx.as_mut() { x.end = end; } }
 
 /// [`cp_write`] for this kind: all blocks and the pack in any order, then, after a flush, its last block (`dw_commit` has both).
 pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
@@ -648,7 +648,7 @@ pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
             for i in 0..ms.cache.meta.len() { if listed(&ms.cache.meta[i]) { ms.cache.set_flags(i, false, false); } }
         } else {
             ms.dur.commit_unknown = true;
-            unknown(ms, at, l.total as u64);
+            unknown(ms, at + l.total as u64 - 1);
             ms.dur.rf_end = 0;
             ms.cache.eseal.armed = false;
         }

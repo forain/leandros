@@ -157,6 +157,10 @@ pub struct InterfaceInner {
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
+    /// LEANDROS: next hops just given up (`NeighborCache::give_up`): the
+    /// connection attempts through them end (`fail_unreachable`).
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    unreachable: alloc::vec::Vec<IpAddress>,
     hardware_addr: HardwareAddress,
     #[cfg(feature = "medium-ieee802154")]
     sequence_no: u8,
@@ -173,6 +177,9 @@ pub struct InterfaceInner {
     #[cfg(feature = "proto-sixlowpan-fragmentation")]
     tag: u16,
     ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
+    /// LEANDROS: those of `ip_addrs` whose preferred lifetime is over (`Interface::set_deprecated`).
+    #[cfg(feature = "proto-ipv6")]
+    deprecated: alloc::vec::Vec<Ipv6Address>,
     #[cfg(feature = "proto-ipv4")]
     any_ip: bool,
     /// LEANDROS: the path-MTU cache scope (the stack / network namespace).
@@ -314,12 +321,16 @@ impl Interface {
                 caps,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
+                #[cfg(feature = "proto-ipv6")]
+                deprecated: alloc::vec::Vec::new(),
                 #[cfg(feature = "proto-ipv4")]
                 any_ip: false,
                 pmtu_scope: 0,
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
+                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                unreachable: alloc::vec::Vec::new(),
                 stats: Stats::new(),
                 #[cfg(feature = "socket-tcp")]
                 held_syn_acks: [const { None }; HELD_SYN_ACKS],
@@ -373,6 +384,15 @@ impl Interface {
     /// LEANDROS: the neighbors it knows or is asking for.
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     pub fn neighbors(&self, now: Instant) -> impl Iterator<Item = super::Neigh> + '_ { self.inner.neighbor_cache.entries(now) }
+
+    /// LEANDROS: `addr` did not answer a whole round of requests (three, a
+    /// second apart) and was not heard from since.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    pub fn neighbor_dead(&self, addr: IpAddress) -> bool { self.inner.neighbor_cache.is_dead(&addr) }
+
+    /// LEANDROS: `addr` was heard from by other means than an answer.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    pub fn neighbor_heard(&mut self, addr: IpAddress) { self.inner.neighbor_cache.heard(&addr) }
 
     /// LEANDROS: the network namespace the interface is in (0 = the first).
     pub fn set_net_ns(&mut self, ns: u16) {
@@ -497,6 +517,13 @@ impl Interface {
         self.inner.ip_addrs = addrs;
         InterfaceInner::flush_cache(&mut self.inner);
         true
+    }
+
+    /// LEANDROS: the addresses whose preferred lifetime is over (RFC 4862
+    /// 5.5.4): still ours, but a new flow takes another one if it can.
+    #[cfg(feature = "proto-ipv6")]
+    pub fn set_deprecated(&mut self, addrs: alloc::vec::Vec<Ipv6Address>) {
+        self.inner.deprecated = addrs;
     }
 
     /// Check whether the interface has the given IP address assigned.
@@ -708,18 +735,43 @@ impl Interface {
             Some(p) => p,
             None => return false,
         };
-        #[allow(irrefutable_let_patterns)]
-        let (src, dst) = match probe {
-            (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => (s, d),
-            #[allow(unreachable_patterns)]
-            _ => return false,
-        };
         let tx_token = match device.transmit(now) {
             Some(t) => t,
             None => {
                 self.inner.neighbor_cache.return_probe(probe);
                 return false;
             }
+        };
+        self.inner.neighbor_cache.note_request(probe.1, now);
+        neighbor_stat(NS_PROBE);
+        #[allow(irrefutable_let_patterns)]
+        let (src, dst) = match probe {
+            (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => (s, d),
+            // To the neighbor itself, at the address it had (RFC 4861 7.3.3).
+            #[cfg(feature = "proto-ipv6")]
+            (IpAddress::Ipv6(src_addr), IpAddress::Ipv6(dst_addr)) => {
+                let solicit = Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit {
+                    target_addr: dst_addr,
+                    lladdr: Some(self.inner.hardware_addr.into()),
+                });
+                let ip = Ipv6Repr {
+                    src_addr,
+                    dst_addr,
+                    next_header: IpProtocol::Icmpv6,
+                    payload_len: solicit.buffer_len(),
+                    hop_limit: 0xff,
+                };
+                let packet = Packet::new_ipv6(ip, IpPayload::Icmpv6(solicit));
+                let _ = self.inner.dispatch_ip(
+                    tx_token,
+                    PacketMeta::default(),
+                    packet,
+                    &mut self.fragmenter,
+                );
+                return true;
+            }
+            #[allow(unreachable_patterns)]
+            _ => return false,
         };
         let arp_repr = ArpRepr::EthernetIpv4 {
             operation: ArpOperation::Request,
@@ -729,7 +781,6 @@ impl Interface {
             target_protocol_addr: dst,
         };
         net_debug!("refreshing stale neighbor {}", dst);
-        neighbor_stat(NS_PROBE);
         let _ = self
             .inner
             .dispatch_ethernet(tx_token, arp_repr.buffer_len(), |mut frame| {
@@ -1122,6 +1173,12 @@ impl Interface {
         }
         work.clear();
         self.egress_work = work;
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        if !self.inner.unreachable.is_empty() {
+            self.inner.fail_unreachable(sockets);
+            // The hits are marked at the start of the next pass.
+            emitted_any = true;
+        }
         emitted_any
     }
 
@@ -1365,6 +1422,22 @@ impl InterfaceInner {
                 candidate = addr;
             }
 
+            // Rule 3: avoid deprecated addresses (LEANDROS). Checked here for
+            // two addresses of one scope, which rule 2 does not tell apart.
+            if candidate.address() != *dst_addr
+                && candidate.address().scope() as u8 == addr.address().scope() as u8
+            {
+                let old = |a: &Ipv6Cidr| self.deprecated.contains(&a.address());
+                match (old(candidate), old(addr)) {
+                    (true, false) => {
+                        candidate = addr;
+                        continue;
+                    }
+                    (false, true) => continue,
+                    _ => {}
+                }
+            }
+
             // Rule 2: prefer appropriate scope.
             if (candidate.address().scope() as u8) < (addr.address().scope() as u8) {
                 if (candidate.address().scope() as u8) < (dst_addr.scope() as u8) {
@@ -1374,7 +1447,6 @@ impl InterfaceInner {
                 candidate = addr;
             }
 
-            // Rule 3: avoid deprecated addresses (TODO)
             // Rule 4: prefer home addresses (TODO)
             // Rule 5: prefer outgoing interfaces (TODO)
             // Rule 5.5: prefer addresses in a prefix advertises by the next-hop (TODO).
@@ -1888,9 +1960,8 @@ impl InterfaceInner {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => {
                     self.neighbor_cache.lookup(&_routed_addr, self.now).found()
-                        // LEANDROS: a stale IPv4 entry is usable (lookup_hardware_addr).
-                        || (matches!(_routed_addr, IpAddress::Ipv4(_))
-                            && self.neighbor_cache.lookup_stale(&_routed_addr, self.now).is_some())
+                        // LEANDROS: a stale entry is usable (lookup_hardware_addr).
+                        || self.neighbor_cache.lookup_stale(&_routed_addr, self.now).is_some()
                 }
                 #[cfg(feature = "medium-ieee802154")]
                 Medium::Ieee802154 => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
@@ -1991,17 +2062,24 @@ impl InterfaceInner {
         if let NeighborAnswer::Found(hardware_addr) = answer {
             return Ok((hardware_addr, tx_token));
         }
+        // LEANDROS: three requests without an answer: whoever waits for it
+        // is told (`fail_unreachable`).
+        if self.neighbor_cache.give_up(&dst_addr, self.now) {
+            if self.unreachable.len() < 16 {
+                self.unreachable.push(dst_addr);
+            }
+            neighbor_stat(NS_PENDING);
+            return Err(DispatchError::NeighborPending);
+        }
         // LEANDROS: an entry that just expired is still used while a
         // refresh request goes out on the next poll (Linux's NUD_STALE);
         // upstream dropped this packet (see Cache::STALE_LIFETIME).
         #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
-        if let (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) = (src_addr, dst_addr) {
-            if matches!(self.caps.medium, Medium::Ethernet) {
-                if let Some(hardware_addr) = self.neighbor_cache.lookup_stale(&dst_addr, self.now) {
-                    neighbor_stat(NS_STALE);
-                    self.neighbor_cache.want_probe(*src_addr, dst_addr, self.now);
-                    return Ok((hardware_addr, tx_token));
-                }
+        if matches!(self.caps.medium, Medium::Ethernet) {
+            if let Some(hardware_addr) = self.neighbor_cache.lookup_stale(&dst_addr, self.now) {
+                neighbor_stat(NS_STALE);
+                self.neighbor_cache.want_probe(*src_addr, dst_addr, self.now);
+                return Ok((hardware_addr, tx_token));
             }
         }
         if let NeighborAnswer::RateLimited = answer {
@@ -2077,10 +2155,25 @@ impl InterfaceInner {
         }
 
         // The request got dispatched, limit the rate on the cache.
-        self.neighbor_cache.limit_rate(self.now);
         self.neighbor_cache.note_request(dst_addr, self.now);
         neighbor_stat(NS_PENDING);
         Err(DispatchError::NeighborPending)
+    }
+
+    /// LEANDROS: end the connection attempts whose next hop was given up with
+    /// EHOSTUNREACH, as Linux does (arp_error_report, ndisc_error_report).
+    /// An established connection goes on trying.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    fn fail_unreachable(&mut self, sockets: &mut SocketSet) {
+        while let Some(_hop) = self.unreachable.pop() {
+            #[cfg(feature = "socket-tcp")]
+            for (hid, t) in sockets.typed_mut::<tcp::Socket>() {
+                let Some(remote) = t.remote_endpoint() else { continue };
+                if self.route(&remote.addr, self.now) == Some(_hop) && t.fail_connect(113) {
+                    self.hits.push(hid);
+                }
+            }
+        }
     }
 
     fn flush_cache(&mut self) {

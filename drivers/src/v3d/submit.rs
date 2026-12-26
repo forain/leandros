@@ -629,6 +629,33 @@ mod hw {
 
     pub fn stats() -> Stats { QUEUE.lock().stats }
 
+    /// Events that came in while a caller held the lock without servicing the queue (`kick_missed`).
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    /// After a lock hold that did not service the queue: an interrupt in between found the lock taken and
+    /// left its event in `PENDING`; without this it stays there until the next tick.
+    fn kick_missed() {
+        if PENDING.load(Ordering::Acquire) != 0 || RECHECK.load(Ordering::SeqCst) {
+            LEFT.fetch_add(1, Ordering::Relaxed);
+            service();
+        }
+    }
+
+    /// Task context: the driver's part of `/proc/leandros_v3d`.
+    pub fn timing_text() -> alloc::string::String {
+        use super::super::timing::{text, RING};
+        let mut recent = alloc::vec::Vec::with_capacity(RING);
+        let (sum, st, now) = {
+            let q = QUEUE.lock();
+            recent.extend(q.timing.recent().copied());
+            (q.timing.sum, q.stats, sched::monotonic_ns())
+        };
+        kick_missed();
+        let mut s = alloc::format!("submitted {} completed {} switches {} resets {} left_events {}\n",
+            st.submitted, st.completed, st.switches, st.resets, LEFT.load(Ordering::Relaxed));
+        text(&mut s, now, &sum, &recent);
+        s
+    }
+
     /// Advances the queue with whatever interrupt bits are pending. Callable from any context:
     /// it only try-locks, and whoever holds the lock re-checks `PENDING` before leaving.
     pub fn service() {
@@ -752,6 +779,7 @@ mod hw {
             for &o in job.bos.iter() { release(o); }
             mmu::ctx_release(job.ctx);
         }
+        kick_missed();
         if mmu::sweep_due() { sweep_ctxs(); }
     }
 

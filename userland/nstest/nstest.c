@@ -148,7 +148,7 @@ static int magic_unpriv(void)
     snprintf(p, sizeof p, "/proc/%d/cwd", (int)root_sleeper);
     CHECK(chdir(p) == -1 && errno == EACCES);
     CHECK(stat(p, &sb) == -1 && errno == EACCES);
-    CHECK(lstat(p, &sb) == -1 && errno == EACCES);
+    CHECK(lstat(p, &sb) == 0 && S_ISLNK(sb.st_mode));         /* the link itself is for everyone, as on Linux */
     snprintf(p, sizeof p, "/proc/%d/root/etc/hostname", (int)root_sleeper);
     CHECK(open(p, O_RDONLY) == -1 && errno == EACCES);
     snprintf(p, sizeof p, "/proc/%d/ns/net", (int)root_sleeper);

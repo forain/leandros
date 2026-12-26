@@ -367,6 +367,25 @@ impl InterfaceInner {
     #[cfg(not(feature = "socket-udp"))]
     fn icmpv6_error_fatal(&mut self, _: &mut SocketSet, _: u8, _: &Ipv6Repr, _: &[u8]) {}
 
+    /// LEANDROS: an ICMPv6 error, fatal for UDP or not, ends the connection attempt whose SYN it quotes (Linux tcp_v6_err).
+    #[cfg(feature = "socket-tcp")]
+    fn icmpv6_error_tcp(&mut self, sockets: &mut SocketSet, errno: u8, header: &Ipv6Repr, data: &[u8]) {
+        if header.next_header != IpProtocol::Tcp || data.len() < 8 {
+            return;
+        }
+        let local = IpEndpoint::new(header.src_addr.into(), u16::from_be_bytes([data[0], data[1]]));
+        let remote = IpEndpoint::new(header.dst_addr.into(), u16::from_be_bytes([data[2], data[3]]));
+        let seq = TcpSeqNumber(i32::from_be_bytes([data[4], data[5], data[6], data[7]]));
+        for (hid, t) in sockets.typed_mut::<crate::socket::tcp::Socket>() {
+            if t.process_icmp_error(local, remote, seq, errno) {
+                self.hits.push(hid);
+                break;
+            }
+        }
+    }
+    #[cfg(not(feature = "socket-tcp"))]
+    fn icmpv6_error_tcp(&mut self, _: &mut SocketSet, _: u8, _: &Ipv6Repr, _: &[u8]) {}
+
     pub(super) fn process_icmpv6<'frame>(
         &mut self,
         _sockets: &mut SocketSet,
@@ -460,6 +479,7 @@ impl InterfaceInner {
                 ];
                 let (errno, fatal) = TABLE.get(code as usize).copied().unwrap_or((113, false));
                 self.icmpv6_error_q(_sockets, errno, 1, code, 0, ip_repr.src_addr(), &header, data);
+                self.icmpv6_error_tcp(_sockets, errno, &header, data);
                 if fatal {
                     self.icmpv6_error_fatal(_sockets, errno, &header, data);
                 }
@@ -467,6 +487,7 @@ impl InterfaceInner {
             }
             Icmpv6Repr::TimeExceeded { reason, header, data } => {
                 self.icmpv6_error_q(_sockets, 113, 3, reason.into(), 0, ip_repr.src_addr(), &header, data);
+                self.icmpv6_error_tcp(_sockets, 113, &header, data);
                 None
             }
 

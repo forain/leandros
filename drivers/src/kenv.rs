@@ -296,7 +296,7 @@ pub mod hevc {
     ///
     /// # Safety
     /// As `rpi_mailbox::property_call`.
-    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<&'static [u32], crate::rpi_mailbox::MboxError> {
+    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<[u32; 64], crate::rpi_mailbox::MboxError> {
         crate::rpi_mailbox::property_call(hhdm, words)
     }
 }
@@ -318,8 +318,8 @@ pub mod v3d {
     /// One firmware property-tag call (`kapi_mbox_property`).
     ///
     /// # Safety
-    /// Boot CPU only, nothing else touching the mailbox; `hhdm` as for `rpi_mailbox::property_call`.
-    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<&'static [u32], crate::rpi_mailbox::MboxError> {
+    /// As `rpi_mailbox::property_call`.
+    pub unsafe fn mbox_property(hhdm: usize, words: &[u32]) -> Result<[u32; 64], crate::rpi_mailbox::MboxError> {
         crate::rpi_mailbox::property_call(hhdm, words)
     }
     /// Record the ioremapped mailbox window (`kapi_mbox_property` owns it in the module build).
@@ -347,6 +347,8 @@ pub mod v3d {
         extern "C" { fn arch_irq_line_state(id: u32) -> u32; }
         unsafe { arch_irq_line_state(id) }
     }
+    /// The calling process (`kapi_current_tgid`).
+    pub fn current_tgid() -> u32 { ::sched::current_tgid() as u32 }
     pub fn alloc_fence_id() -> u64 { crate::drm_device_interface::v3d_alloc_fence_id() }
     pub fn fence_signalled(f: u64) -> bool { crate::drm_device_interface::v3d_fence_signalled(f) }
     pub fn syncobj_retire_fence(f: u64) { crate::drm_device_interface::syncobj_retire_fence(f) }

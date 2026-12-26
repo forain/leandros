@@ -1660,6 +1660,7 @@ impl Serve {
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
            
+            if cur.v.attr.attributes & ATTR_GATE_ALL != 0 { return None; }
             if !self.mayl(lc, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
             if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
             // A gated directory is searched through the general walk (it asks the filesystem's gate).
@@ -1836,7 +1837,7 @@ impl Serve {
             if cp.is_empty() || cp == b"." { continue; }
             if cp == b".." {
                 // Leaving a directory needs search permission on it.
-                if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
+                if let Some(d) = stack.last() { self.may_search(c, d, cx)?; }
                 if asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
                 moved = true;
                 if jrel.is_some() {
@@ -1866,7 +1867,7 @@ impl Serve {
             let last = comps.iter().all(|x| x.is_empty() || x == b".");
             let dir = stack.last().unwrap();
             if !dir.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-            if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
+            if dir.v.attr.attributes & ATTR_GATE_ALL == 0 && !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             if moved && asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
@@ -1952,7 +1953,7 @@ impl Serve {
         let r = self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links);
         let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
-        if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
+        if n.v.attr.attributes & ATTR_GATE_ALL == 0 && !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
         if n.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(n.ino), Access::Search, lc.cx()).map_err(Some)?; }
         let mut p = self.above(full);
         if at != b"/" { p.extend_from_slice(&at); }
@@ -2011,7 +2012,8 @@ impl Serve {
     pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; (f.ino, f.path.clone()) };
         let lc = LazyCred::new(host, pid);
-        if !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
+        // (O_PATH only names the file, which the caller's link does already: Linux asks for no right to it. Every use is checked.)
+        if flags & O_PATH == 0 && !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
         let v = match self.iview(host, ino) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
         // (A gate that decides write opens itself does that in `open_finish_v`, and has to see the flag.)
@@ -2020,6 +2022,11 @@ impl Serve {
         let flags = flags & !(O_CREAT | O_EXCL | if gated { 0 } else { O_TRUNC });
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
+    /// May `c` search the directory `d`, which it is about to leave by `..`?
+    fn may_search(&self, c: &xattr::Cred, d: &Node, cx: &Cx) -> R<()> {
+        if d.v.attr.attributes & ATTR_GATE_ALL != 0 { return self.fs.gate(Ino(d.ino), Access::Search, cx); }
+        if self.mayf(c, &d.v, xattr::MAY_EXEC) { Ok(()) } else { Err(EACCES) }
+    }
     /// access(2) of a file the walk or a descriptor led to.
     fn access_node(&self, n: &Node, want: u32, c: &xattr::Cred, cx: &Cx) -> R<()> {
         let k = n.v.attr.kind();
@@ -2027,7 +2034,12 @@ impl Serve {
         // X_OK on a non-directory needs at least one x bit whoever asks and whatever
         // does the permission checking (Linux generic_permission / path_noexec).
         if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return Err(EACCES); }
-        if want != 0 && !self.mayf(c, &n.v, want as u8) { return Err(EACCES); }
+        if want != 0 && !self.mayf(c, &n.v, want as u8) {
+            // (A gate that lets in more than the mode does so for reading and searching.)
+            if want & 2 != 0 || n.v.attr.attributes & ATTR_GATE_ALL == 0 { return Err(EACCES); }
+            // Reading a directory is listing it, which the gate may refuse to somebody who may search it.
+            self.fs.gate(Ino(n.ino), if want & 4 != 0 { Access::Open(0) } else { Access::Search }, cx)?;
+        }
         // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
         if want != 0 && self.noperm { self.fs.remote_access(Ino(n.ino), want, cx)?; }
         Ok(())
@@ -3041,6 +3053,7 @@ impl Serve {
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
+        let chk = if node.v.attr.attributes & ATTR_GATE_ALL != 0 { chk & xattr::MAY_WRITE } else { chk };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         if flags & (O_NOATIME | O_PATH) == O_NOATIME && !owns(lc.cred(), &node.v) { return erv(EPERM); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }

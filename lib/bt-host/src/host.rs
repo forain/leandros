@@ -14,7 +14,7 @@
 //! drain [`Host::take_out`] (H4 packets to write), [`Host::take_event`]
 //! (client messages, tagged with the owning client), [`Host::take_log`] and
 //! [`Host::take_keys_dirty`] (link-key file contents to persist).
-use crate::api::{dev_flags, op as aop, status, DeviceInfo, Msg};
+use crate::api::{dev_flags, op as aop, status, ChanStats, DeviceInfo, HciStats, LinkStats, Msg};
 use crate::hci::{self, ev, op};
 use crate::keys::{self, Key, KeyStore};
 use crate::settings::Settings;
@@ -65,6 +65,12 @@ const POWER_OFF_MS: u64 = 2000;
 const RESET_SETTLE_MS: u64 = 150;
 /// How long a link we end may take to go down.
 const LEAVE_MS: u64 = 10_000;
+/// How long the first channel waits for the peer's L2CAP features (Linux: L2CAP_INFO_TIMEOUT).
+const INFO_WAIT_MS: u64 = 4000;
+/// A scan goes on this long after the last connection or pairing was being set up.
+const SCAN_RESUME_MS: u64 = 3000;
+/// Mode changes logged per link; a device in use makes many.
+const MODE_LOGS: u8 = 6;
 /// Remembered devices; beyond that the oldest one that is neither paired nor connected goes.
 pub const MAX_DEVICES: usize = 256;
 /// L2CAP channels one device may have at a time.
@@ -110,6 +116,14 @@ pub struct Info {
 impl Info {
     pub fn le(&self) -> bool { self.features[4] & 0x40 != 0 }
     pub fn ssp(&self) -> bool { self.features[6] & 0x08 != 0 }
+    /// What a device may ask of a link: role switch, hold, sniff, park, as far
+    /// as the controller can (Linux: hci_setup_link_policy_sync). After a reset
+    /// a controller refuses all of them.
+    pub fn link_policy(&self) -> u16 {
+        let f = &self.features;
+        let has = |byte: usize, bit: u8, policy: u16| if f[byte] & bit != 0 { policy } else { 0 };
+        has(0, 0x20, 1) | has(0, 0x40, 2) | has(0, 0x80, 4) | has(1, 0x01, 8)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,6 +147,8 @@ enum LinkState { Connecting, Up }
 struct TxPdu {
     frags: VecDeque<Vec<u8>>,
     bytes: usize,
+    /// The peer's channel it goes to.
+    cid: u16,
     /// Its first packet is on the way: the rest has to follow.
     started: bool,
     kind: Pdu,
@@ -147,6 +163,10 @@ enum Pdu {
     /// Channel data that leaves on a secure link only.
     Secure,
 }
+
+/// The L2CAP Information Request we send before our first channel, as Linux does.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum InfoReq { Unsent, Sent { ident: u8, until: u64 }, Done }
 
 struct Link {
     txq: VecDeque<TxPdu>,
@@ -187,6 +207,10 @@ struct Link {
     used: bool,
     up_at: u64,
     expect_until: u64,
+    info: InfoReq,
+    mode_logs: u8,
+    /// Its counts; the other fields are filled in when a client asks.
+    stats: LinkStats,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -203,6 +227,8 @@ struct Chan {
     peer_mtu: u16,
     deadline: u64,
     ident: u8,
+    /// Its counts; the other fields are filled in when a client asks.
+    stats: ChanStats,
 }
 
 struct Scan {
@@ -212,13 +238,15 @@ struct Scan {
     le: bool,
     names: Vec<Addr>,
     name_pending: bool,
+    /// The radio does not scan before this time (0: it is not held).
+    held_until: u64,
 }
 
 const INIT: &[u16] = &[
     op::RESET, op::READ_LOCAL_VERSION, op::READ_LOCAL_FEATURES, op::READ_BD_ADDR, op::READ_BUFFER_SIZE,
     op::LE_READ_BUFFER_SIZE, op::SET_EVENT_MASK, op::WRITE_SSP_MODE, op::WRITE_INQUIRY_MODE,
     op::WRITE_LE_HOST_SUPPORTED, op::LE_SET_EVENT_MASK, op::WRITE_CLASS_OF_DEVICE, op::WRITE_LOCAL_NAME,
-    op::WRITE_PAGE_TIMEOUT, op::WRITE_SCAN_ENABLE,
+    op::WRITE_DEFAULT_LINK_POLICY, op::WRITE_PAGE_TIMEOUT, op::WRITE_SCAN_ENABLE,
 ];
 
 pub struct Host {
@@ -273,7 +301,16 @@ pub struct Host {
     pub trace: bool,
     /// ACCEPT_CONN role: true = become central (0x00, default), false = stay peripheral (0x01).
     pub accept_central: bool,
+    /// Let devices use sniff mode and role switch, as Linux does.
+    pub link_policy: bool,
     tx_blocked_logged: bool,
+    stats: HciStats,
+}
+
+/// One more packet, of `n` bytes.
+fn count(packets: &mut u32, bytes: &mut u64, n: usize) {
+    *packets = packets.wrapping_add(1);
+    *bytes = bytes.wrapping_add(n as u64);
 }
 
 fn hex(b: &[u8]) -> String {
@@ -297,7 +334,7 @@ impl Host {
             listens: Vec::new(), keys_dirty: false, scan: None, pairs: Vec::new(), scan_mode: SCAN_OFF, next_cid: FIRST_DYN_CID,
             next_ident: 1, tx_turn: 0, acl_avail: 0, le_avail: 0,
             idle_ms: IDLE_DISCONNECT_MS, incoming_grace_ms: INCOMING_GRACE_MS,
-            trace: false, accept_central: true, tx_blocked_logged: false,
+            trace: false, accept_central: true, link_policy: true, tx_blocked_logged: false, stats: HciStats::default(),
         };
         for k in h.keys.keys.clone() {
             h.devices.push(Device { addr: k.addr, name: k.name, psrm: 1, ..Default::default() });
@@ -431,6 +468,7 @@ impl Host {
                     n[..l].copy_from_slice(&b[..l]);
                     n
                 }
+                op::WRITE_DEFAULT_LINK_POLICY => (if self.link_policy { self.info.link_policy() } else { 0 }).to_le_bytes().to_vec(),
                 op::WRITE_PAGE_TIMEOUT => 0x2000u16.to_le_bytes().to_vec(),
                 op::WRITE_SCAN_ENABLE => { self.scan_mode = self.wanted_scan_mode(); vec![self.scan_mode] }
                 _ => Vec::new(),
@@ -547,6 +585,7 @@ impl Host {
         match pkt.first() {
             Some(&hci::H4_EVT) if pkt.len() >= 3 && pkt.len() >= 3 + pkt[2] as usize => {
                 let p = pkt[3..3 + pkt[2] as usize].to_vec();
+                self.stats.events = self.stats.events.wrapping_add(1);
                 self.on_event(pkt[1], &p);
             }
             Some(&hci::H4_ACL) if pkt.len() >= 5 => self.on_acl(pkt),
@@ -687,6 +726,23 @@ impl Host {
                     if self.links[i].refused { self.drop_link(i, REASON_AUTH, status::AUTH_FAILED); }
                     else if incoming && self.bonded(a) { self.start_security(i); }
                 }
+            }
+            // Roles and modes do not change what we do; the log shows what the radio does.
+            ev::ROLE_CHANGE => {
+                need!(8);
+                let role = if p[7] == 0 { "central" } else { "peripheral" };
+                self.log(if p[0] == 0 { format!("{}: we are {}", Addr::from_slice(&p[1..]), role) }
+                    else { format!("{}: role switch failed status 0x{:02x}", Addr::from_slice(&p[1..]), p[0]) });
+            }
+            ev::MODE_CHANGE => {
+                need!(6);
+                let Some(i) = self.acl_by_handle(le16(p, 1) & 0x0fff) else { return };
+                let l = &mut self.links[i];
+                if l.mode_logs == MODE_LOGS { return; }
+                l.mode_logs += 1;
+                let a = l.addr;
+                let mode = match p[3] { 0 => "active", 1 => "hold", 2 => "sniff", _ => "park" };
+                self.log(format!("{}: mode {} status 0x{:02x} interval {}", a, mode, p[0], le16(p, 4)));
             }
             ev::DISCONN_COMPLETE => {
                 need!(4);
@@ -970,7 +1026,16 @@ impl Host {
             return self.result(owner, aop::SCAN, status::OK);
         }
         if self.scan.is_some() { return self.result(owner, aop::SCAN, status::BUSY); }
-        let len = ((secs as u32 * 1000).div_ceil(1280)).clamp(1, 0x30) as u8;
+        self.scan = Some(Scan {
+            owner, until: self.now + secs as u64 * 1000, inquiry: false, le: false, names: Vec::new(), name_pending: false, held_until: 0,
+        });
+        if self.setting_up() { self.hold_scan(); } else { self.start_radio_scan(); }
+    }
+
+    /// Inquiry and LE scan for what is left of the scan.
+    fn start_radio_scan(&mut self) {
+        let Some(until) = self.scan.as_ref().map(|s| s.until) else { return };
+        let len = (until.saturating_sub(self.now).div_ceil(1280)).clamp(1, 0x30) as u8;
         let mut c = hci::GIAC.to_vec();
         c.extend_from_slice(&[len, 0]);
         self.send_cmd(op::INQUIRY, &c);
@@ -979,7 +1044,26 @@ impl Host {
             self.send_cmd(op::LE_SET_SCAN_PARAMS, &[1, 0x10, 0, 0x10, 0, 0, 0]);
             self.send_cmd(op::LE_SET_SCAN_ENABLE, &[1, 1]);
         }
-        self.scan = Some(Scan { owner, until: self.now + secs as u64 * 1000, inquiry: true, le, names: Vec::new(), name_pending: false });
+        if let Some(s) = self.scan.as_mut() { s.inquiry = true; s.le = le; s.held_until = 0; }
+    }
+
+    /// A connection, a pairing or a channel is being set up.
+    fn setting_up(&self) -> bool {
+        !self.pairs.is_empty() || self.links.iter().any(|l| l.state == LinkState::Connecting)
+            || self.chans.iter().any(|c| !matches!(c.state, ChanState::Open | ChanState::Closing))
+    }
+
+    /// Stops the radio's scan while a connection is set up: many controllers
+    /// refuse Create Connection during an inquiry (Linux cancels it, BlueZ
+    /// suspends discovery), and paging needs the radio.
+    fn hold_scan(&mut self) {
+        let now = self.now;
+        let Some(s) = self.scan.as_mut() else { return };
+        s.held_until = now + SCAN_RESUME_MS;
+        s.names.clear();
+        let (inquiry, le) = (core::mem::take(&mut s.inquiry), core::mem::take(&mut s.le));
+        if inquiry { self.send_cmd(op::INQUIRY_CANCEL, &[]); }
+        if le { self.send_cmd(op::LE_SET_SCAN_ENABLE, &[0, 0]); }
     }
 
     fn inquiry_ended(&mut self) {
@@ -995,6 +1079,8 @@ impl Host {
 
     fn scan_tick(&mut self) {
         let now = self.now;
+        if self.scan.is_some() && self.setting_up() { self.hold_scan(); }
+        if self.scan.as_ref().is_some_and(|s| s.held_until != 0 && now >= s.held_until && now < s.until) { self.start_radio_scan(); }
         let Some(s) = self.scan.as_mut() else { return };
         let mut cmds: Vec<(u16, Vec<u8>)> = Vec::new();
         let expired = now >= s.until;
@@ -1032,6 +1118,7 @@ impl Host {
             repair: false, refused: false, leaving_at: 0, cancelled: false, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
             last_activity: self.now, outstanding: 0, paging: false, accepting: false, incoming: false,
             used: false, up_at: self.now, expect_until: 0,
+            info: InfoReq::Unsent, mode_logs: 0, stats: LinkStats::default(),
         });
         self.links.len() - 1
     }
@@ -1111,6 +1198,7 @@ impl Host {
         c.extend_from_slice(&[psrm, 0]);
         c.extend_from_slice(&clock.to_le_bytes());
         c.push(1);
+        self.hold_scan();
         self.send_cmd(op::CREATE_CONN, &c);
         let i = self.new_link(a, false, LinkState::Connecting);
         self.links[i].paging = true;
@@ -1274,9 +1362,15 @@ impl Host {
             || self.chans.iter().any(|c| c.addr == a && c.state == ChanState::WaitLink && self.needs_secure(a, c.psm));
         if needs_sec && !enc { self.start_security(li); }
         let now = self.now;
+        let ready = |c: &Chan| c.addr == a && c.state == ChanState::WaitLink && (enc || (c.psm == PSM_SDP && !bonded));
+        if self.chans.iter().any(ready) && self.links[li].info == InfoReq::Unsent {
+            let ident = self.sig(handle, 0x0a, &[2, 0]); // extended features
+            self.links[li].info = InfoReq::Sent { ident, until: now + INFO_WAIT_MS };
+        }
+        let asked = self.links[li].info == InfoReq::Done;
         let mut reqs = Vec::new();
         for c in self.chans.iter_mut() {
-            if c.addr == a && c.state == ChanState::WaitLink && (enc || (c.psm == PSM_SDP && !bonded)) {
+            if asked && ready(c) {
                 c.state = ChanState::WaitConnRsp;
                 c.deadline = now + 10_000;
                 c.ident = self.next_ident;
@@ -1396,7 +1490,7 @@ impl Host {
         let frags = pdu.chunks(mtu).enumerate().map(|(n, chunk)| {
             hci::acl(handle, if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 }, chunk)
         }).collect();
-        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, kind });
+        self.links[i].txq.push_back(TxPdu { frags, bytes, cid, started: false, kind });
         self.pump_acl();
     }
 
@@ -1442,10 +1536,19 @@ impl Host {
             let Some(p) = l.txq.front_mut() else { break };
             p.started = true;
             let pkt = p.frags.pop_front();
-            if p.frags.is_empty() { l.txq.pop_front(); }
+            let whole = p.frags.is_empty().then_some((p.cid, p.bytes - 4));
+            if whole.is_some() { l.txq.pop_front(); }
             l.outstanding += 1;
             self.tx_turn = h;
             let Some(pkt) = pkt else { break };
+            count(&mut l.stats.tx_packets, &mut l.stats.tx_bytes, pkt.len() - 5);
+            self.stats.acl_tx = self.stats.acl_tx.wrapping_add(1);
+            if let Some((rcid, n)) = whole.filter(|w| !l.le && w.0 >= FIRST_DYN_CID) {
+                let a = l.addr;
+                if let Some(c) = self.chans.iter_mut().find(|c| c.addr == a && c.rcid == rcid) {
+                    count(&mut c.stats.tx_packets, &mut c.stats.tx_bytes, n);
+                }
+            }
             if self.trace { self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt))); }
             self.out.push_back(pkt);
         }
@@ -1475,18 +1578,23 @@ impl Host {
         let len = (le16(pkt, 3) as usize).min(pkt.len() - 5);
         let data = &pkt[5..5 + len];
         if self.trace { self.log(format!("acl< h=0x{:03x} pb={} {}", h, pb, hex(data))); }
+        self.stats.acl_rx = self.stats.acl_rx.wrapping_add(1);
         let Some(i) = self.link_by_handle(h) else {
+            self.stats.no_link = self.stats.no_link.wrapping_add(1);
             if self.trace { self.log(format!("acl< unknown handle 0x{:03x}", h)); }
             return;
         };
         let le = self.links[i].le;
         self.links[i].last_activity = self.now;
+        let st = &mut self.links[i].stats;
+        count(&mut st.rx_packets, &mut st.rx_bytes, len);
         let mut rx = core::mem::take(&mut self.links[i].rx);
         if pb == 0b01 {
             // Nothing to continue: the start was dropped or never came.
-            if rx.is_empty() { return; }
+            if rx.is_empty() { return self.broken(i); }
             rx.extend_from_slice(data);
         } else {
+            if !rx.is_empty() { self.broken(i); } // the last one never got its end
             rx.clear();
             rx.extend_from_slice(data);
         }
@@ -1494,6 +1602,7 @@ impl Host {
             let want = le16(&rx, 0) as usize + 4;
             if want > OUR_MTU as usize + 4 {
                 // Longer than we ever allowed: skip it and its continuations.
+                self.broken(i);
                 self.log(format!("{}: {}-byte PDU dropped", self.links[i].addr, want - 4));
                 if !le && le16(&rx, 2) == CID_SIG && rx.len() >= 6 {
                     let m = OUR_MTU.to_le_bytes();
@@ -1502,9 +1611,14 @@ impl Host {
                 return;
             }
             if rx.len() == want { return self.on_l2cap(h, le, le16(&rx, 2), &rx[4..]); }
-            if rx.len() > want { return; } // more than it announced
+            if rx.len() > want { return self.broken(i); } // more than it announced
         }
         self.links[i].rx = rx;
+    }
+
+    fn broken(&mut self, i: usize) {
+        let n = &mut self.links[i].stats.rx_broken;
+        *n = n.wrapping_add(1);
     }
 
     fn on_l2cap(&mut self, h: u16, le: bool, cid: u16, p: &[u8]) {
@@ -1535,11 +1649,20 @@ impl Host {
             c if c >= FIRST_DYN_CID && !le => {
                 let Some(li) = self.acl_by_handle(h) else { return };
                 let (a, secure) = (self.links[li].addr, self.secure(li));
-                if let Some(ch) = self.chans.iter().find(|ch| ch.cid == c && ch.addr == a && ch.state == ChanState::Open
-                    && (secure || !self.needs_secure(a, ch.psm))) {
-                    let (o, cid) = (ch.owner, ch.cid);
-                    self.emit(o, Msg::Recv { cid, data: p.to_vec() });
+                let Some(ci) = self.chans.iter().position(|ch| ch.cid == c && ch.addr == a) else {
+                    let n = &mut self.links[li].stats.rx_no_chan;
+                    *n = n.wrapping_add(1);
+                    return;
+                };
+                let take = self.chans[ci].state == ChanState::Open && (secure || !self.needs_secure(a, self.chans[ci].psm));
+                let ch = &mut self.chans[ci];
+                if !take {
+                    ch.stats.rx_dropped = ch.stats.rx_dropped.wrapping_add(1);
+                    return;
                 }
+                count(&mut ch.stats.rx_packets, &mut ch.stats.rx_bytes, p.len());
+                let o = ch.owner;
+                self.emit(o, Msg::Recv { cid: c, data: p.to_vec() });
             }
             _ => {}
         }
@@ -1650,7 +1773,7 @@ impl Host {
                     // Not secure yet: answer "pending, authentication" and secure the link first.
                     self.chans.push(Chan {
                         cid, rcid: scid, psm, addr: a, owner, req: None, state: ChanState::WaitSecurity,
-                        peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id,
+                        peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id, stats: ChanStats::default(),
                     });
                     let mut r = cid.to_le_bytes().to_vec();
                     r.extend_from_slice(&scid.to_le_bytes());
@@ -1662,7 +1785,7 @@ impl Host {
                 self.chans.push(Chan {
                     cid, rcid: scid, psm, addr: a, owner, req: None,
                     state: ChanState::Config { ours_ok: false, theirs_ok: false },
-                    peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id,
+                    peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id, stats: ChanStats::default(),
                 });
                 let mut r = cid.to_le_bytes().to_vec();
                 r.extend_from_slice(&scid.to_le_bytes());
@@ -1789,6 +1912,8 @@ impl Host {
                 };
                 self.sig_raw(h, 0x0b, id, &r);
             }
+            0x01 if self.info_answered(h, id) => self.advance(a),
+            0x0b if self.info_answered(h, id) => self.advance(a),
             0x01 => {
                 if let Some(ci) = self.chans.iter().position(|c| c.addr == a && c.ident == id && c.state == ChanState::WaitConnRsp) {
                     self.fail_chan(ci, status::REFUSED);
@@ -1797,6 +1922,15 @@ impl Host {
             0x09 | 0x0b => {}
             _ => self.sig_raw(h, 0x01, id, &[0, 0]),
         }
+    }
+
+    /// Is this the answer to our Information Request on the link?
+    fn info_answered(&mut self, h: u16, id: u8) -> bool {
+        let Some(i) = self.acl_by_handle(h) else { return false };
+        let l = &mut self.links[i];
+        let ours = matches!(l.info, InfoReq::Sent { ident, .. } if ident == id);
+        if ours { l.info = InfoReq::Done; }
+        ours
     }
 
     /// Sends a disconnection request and parks the channel in Closing.
@@ -1834,7 +1968,7 @@ impl Host {
                 let cid = self.alloc_cid();
                 self.chans.push(Chan {
                     cid, rcid: 0, psm, addr, owner, req: Some(req), state: ChanState::WaitLink,
-                    peer_mtu: OUR_MTU, deadline: self.now + 40_000, ident: 0,
+                    peer_mtu: OUR_MTU, deadline: self.now + 40_000, ident: 0, stats: ChanStats::default(),
                 });
                 self.advance(addr);
             }
@@ -1951,6 +2085,22 @@ impl Host {
                 self.set_power(on);
                 self.result(owner, aop::POWER, status::OK);
             }
+            Msg::Stats => {
+                self.emit(owner, Msg::HciStats(self.stats));
+                for i in 0..self.links.len() {
+                    let l = &self.links[i];
+                    if l.state != LinkState::Up { continue; }
+                    let waiting = l.txq.iter().map(|p| p.bytes as u32).sum();
+                    let s = LinkStats { addr: l.addr, le: l.le, secure: self.secure(i), waiting, ..l.stats };
+                    self.emit(owner, Msg::LinkStats(s));
+                }
+                for i in 0..self.chans.len() {
+                    let c = &self.chans[i];
+                    let s = ChanStats { cid: c.cid, addr: c.addr, psm: c.psm, open: c.state == ChanState::Open, ..c.stats };
+                    self.emit(owner, Msg::ChanStats(s));
+                }
+                self.result(owner, aop::STATS, status::OK);
+            }
             Msg::Info => {
                 let i = &self.info;
                 let st = match self.state {
@@ -2051,6 +2201,11 @@ impl Host {
                 continue;
             }
             if l.sec_retry_at != 0 && now >= l.sec_retry_at { self.start_security(li); }
+            if matches!(self.links[li].info, InfoReq::Sent { until, .. } if now >= until) {
+                self.links[li].info = InfoReq::Done;
+                self.log(format!("{}: no answer to our L2CAP information request", a));
+                self.advance(a);
+            }
             let l = &self.links[li];
             let grace = l.incoming && !l.used && self.keys.get(a).is_some();
             let limit = if grace { self.incoming_grace_ms } else { self.idle_ms };
