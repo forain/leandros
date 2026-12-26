@@ -132,7 +132,14 @@ pub trait Host: Sync {
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
     /// `get` telling a refused allocation (ENOMEM) from a faulting source (EFAULT).
     fn get_errno(&self, src: u64, n: usize) -> Result<Vec<u8>, Errno> { self.get(src, n).ok_or(EFAULT) }
+    /// May the caller open the file whose real name is `path` ([`OPEN_ASK`])? Called where Linux has `fsnotify_open_perm`: its rights
+    /// are checked, and nothing is opened or changed yet. May sleep. 0, or `-errno`.
+    fn may_open(&self, _path: &[u8], _isdir: bool) -> i64 { 0 }
 }
+/// The fourth argument of `VFS_OPEN`: ask [`Host::may_open`]. The open file gets its real name, without links.
+pub const OPEN_ASK: u64 = 1;
+/// In the fourth word of the reply to `VFS_OPEN`: the open has made the file.
+pub const OPEN_CREATED: u64 = 1;
 
 /// May `caller` use a mount that belongs to `uid`/`gid` alone (FUSE without `allow_other`)? Linux
 /// `fuse_permissible_uidgid`: the real, effective and saved ids must all be the owner's, so the daemon can neither watch
@@ -718,6 +725,8 @@ pub struct LazyCred<'a> {
     node: core::cell::Cell<DevNode>,
     /// The short walk followed a link.
     linked: core::cell::Cell<bool>,
+    /// The open asks [`Host::may_open`].
+    ask: core::cell::Cell<bool>,
 }
 /// Which inode of a mount a device was opened through. `ino` 0: not known.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -738,10 +747,10 @@ impl DevNode {
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -2837,17 +2846,21 @@ impl Serve {
         self.open_direct_x(host, full, flags, pid, &mut DevNode::default(), linked)
     }
     /// The name without links of open file `fid`, which `full` was opened as: with the same prefix. None: `full` has no link in
-    /// it, or one that the short walk does not follow, or it leads to another file by now.
+    /// it, or it leads to another file by now.
     pub fn real_name(&self, host: &dyn Host, full: &[u8], follow: bool, pid: u32, fid: u64) -> Option<Vec<u8>> {
         let (rel, lc) = (self.rl(full), LazyCred::new(host, pid));
-        self.walk_fast(host, rel, follow, &lc, None)?.ok()?;
-        if !lc.linked.get() { return None; }
         let mut canon = Vec::new();
-        let node = self.walk_fast(host, rel, follow, &lc, Some(&mut canon))?.ok()?;
+        let node = match self.walk_fast(host, rel, follow, &lc, None) {
+            Some(r) => {
+                r.ok()?;
+                if !lc.linked.get() { return None; }
+                self.walk_fast(host, rel, follow, &lc, Some(&mut canon))?.ok()?
+            }
+            // (A caller with a root of its own, or a name with "..".)
+            None => self.walk_for(host, rel, full, follow, lc.cred(), lc.cx(), None, Some(&mut canon), false).ok()?,
+        };
         if self.file_info(fid)?.0 != node.ino { return None; }
-        let mut name = self.above(full);
-        name.extend_from_slice(&canon); // bounded: PATH_MAX
-        Some(name)
+        Some(self.real_path(full, &canon))
     }
     fn open_direct_x(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode, linked: &mut bool) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
@@ -2960,16 +2973,22 @@ impl Serve {
         let a = |n| arg(msg, n);
         let flags = a(1);
         // O_TMPFILE (__O_TMPFILE | O_DIRECTORY): an unnamed regular file in the directory `full`.
-        if flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000) { return self.open_tmpfile(host, msg, full, c, cx); }
+        if flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000) {
+            if a(3) & OPEN_ASK != 0 {
+                let mut canon = Vec::new();
+                let d = match self.walk_for(host, self.rl(full), full, true, c, cx, None, Some(&mut canon), true) { Ok(d) => d, Err(w) => return self.wr(host, w) };
+                if let Err(w) = self.tmpfile_may(&d, flags, c) { return self.wr(host, w); }
+                let r = host.may_open(&self.real_path(full, &canon), true);
+                if r != 0 { return reply(r); }
+            }
+            return self.open_tmpfile(host, msg, full, c, cx);
+        }
         let ro = self.is_ro();
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let mut canon_path: Vec<u8> = Vec::new();
-        let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
-       
-       
+        let want_canon = a(3) != 0 || self.canon.load(core::sync::atomic::Ordering::Relaxed);
         let walked = self.walk_open(host, full, follow, flags, c, cx, want_canon.then_some(&mut canon_path));
-       
         let node = match walked {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
@@ -3013,6 +3032,7 @@ impl Serve {
         };
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
+        lc.ask.set(a(3) & OPEN_ASK != 0 && flags & O_PATH == 0);
         self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
     }
 
@@ -3059,6 +3079,14 @@ impl Serve {
         rep(r)
     }
 
+    /// The host path of what `full` led to, which is `canon` in the volume (empty: not known, so `full`).
+    fn real_path(&self, full: &[u8], canon: &[u8]) -> Vec<u8> {
+        if canon.is_empty() { return full.to_vec(); } // bounded: PATH_MAX
+        let mut p = self.above(full); // bounded: PATH_MAX
+        if canon != b"/" || p.is_empty() { p.extend_from_slice(canon); }
+        p
+    }
+
     fn open_finish_v(&self, host: &dyn Host, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8]) -> i64 {
         let acc = flags & O_ACCMODE;
         let kind = node.v.attr.kind();
@@ -3085,6 +3113,7 @@ impl Serve {
                     if let Err(e) = self.fs.remote_access(Ino(node.ino), want as u32, lc.cx()) { return erv(e); }
                 }
                 if flags & O_NOATIME != 0 && !owns(lc.cred(), &node.v) { return erv(EPERM); }
+                if lc.ask.get() { let r = host.may_open(&self.real_path(full, canon_path), false); if r != 0 { return r; } }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
                         let port = self.port.load(Relaxed);
@@ -3102,7 +3131,7 @@ impl Serve {
         // Linux may_open: a directory opened for writing (O_TRUNC counts) or with O_CREAT is EISDIR.
         if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return erv(EISDIR); }
         if !dir && flags & O_DIRECTORY != 0 { return erv(ENOTDIR); }
-        let _ch = if acc != 0 || flags & O_TRUNC != 0 { match self.changing() { Some(c) => Some(c), None => return erv(EROFS) } } else { None };
+        let mut _ch = if acc != 0 || flags & O_TRUNC != 0 { match self.changing() { Some(c) => Some(c), None => return erv(EROFS) } } else { None };
         // (Mode 3 needs both permissions, and allows neither read nor write: Linux `ACC_MODE`, `OPEN_FMODE`.)
         // O_TRUNC changes the file whatever the mode, so it needs write permission too; asked before the filesystem's open,
         // which may truncate or copy the file by itself.
@@ -3120,6 +3149,19 @@ impl Serve {
         // A running program is not written to (Linux get_write_access), and not truncated: before the open does it.
         if !dir && (acc != 0 || flags & O_TRUNC != 0) && flags & O_PATH == 0
             && crate::textbusy::busy(self.text_key_of(node.ino, node.v.attr.gen)) { return erv(Errno(26)); }
+        if lc.ask.get() {
+            // The answer may take long: the change is not counted meanwhile.
+            let counted = _ch.take().is_some();
+            let r = host.may_open(&self.real_path(full, canon_path), dir);
+            if r != 0 { return r; }
+            if counted {
+                _ch = self.changing();
+                if _ch.is_none() { return erv(EROFS); }
+                if !dir && crate::textbusy::busy(self.text_key_of(node.ino, node.v.attr.gen)) { return erv(Errno(26)); }
+            }
+            // The number may belong to another directory now. (The open of a file compares the generation itself.)
+            if dir && !self.iview(host, node.ino).is_ok_and(|v| v.gen == node.v.attr.gen && v.attr.is_dir()) { return erv(ESTALE); }
+        }
         let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else {
@@ -3143,18 +3185,8 @@ impl Serve {
                 if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return erv(e); }
             }
         }
-       
-       
-        let opath = if want_canon && !canon_path.is_empty() {
-            let pfx = self.prefix_of(full);
-            let mut p = Vec::with_capacity(pfx.len() + canon_path.len()); // bounded: PATH_MAX
-            if pfx != b"/" { p.extend_from_slice(pfx); }
-            if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
-            p
-        } else { full.to_vec() };
+        let opath = if want_canon { self.real_path(full, canon_path) } else { full.to_vec() };
         let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()), share: None };
-       
-       
         match self.add_file(f) {
             Ok(slot) => rv(slot as i64),
             Err(e) => { self.fs.release(Ino(node.ino), fh); erv(e) }

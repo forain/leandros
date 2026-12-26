@@ -808,6 +808,16 @@ impl Serve {
         }
     }
 
+    /// May `c` make an unnamed file in `d` with an open of `flags`? In the order of `tmpfile_in`.
+    pub(super) fn tmpfile_may(&self, d: &Node, flags: u64, c: &xattr::Cred) -> Result<(), Wr> {
+        if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
+        if self.changing().is_none() { return Err(Wr::E(EROFS)); }
+        if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
+        if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
+        self.dir_wx(c, d)?;
+        Ok(())
+    }
+
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
         let a = |n| arg(msg, n);
         let flags = a(1);
@@ -874,7 +884,22 @@ impl Serve {
             left -= 1;
         };
         match r {
-            Ok(Some(v)) => reply(v),
+            Ok(Some(v)) => {
+                if a(3) != 0 {
+                    let mut canon = Vec::new();
+                    // (Unless the new name has another file by now.)
+                    let at = self.walk_for(host, self.rl(full), full, false, c, cx, None, Some(&mut canon), false);
+                    let mine = matches!((at, self.file_info(v as u64)), (Ok(n), Some(f)) if n.ino == f.0);
+                    let name = self.real_path(full, if mine { &canon } else { &[] });
+                    // As on Linux the new file stays when the open is refused.
+                    let r = if a(3) & OPEN_ASK != 0 { host.may_open(&name, false) } else { 0 };
+                    if r != 0 { let _ = self.close_flush(v as u64); return reply(r); }
+                    if mine { if let Some(Some(f)) = self.files.lock(v as u64).get_mut(v as usize) { if f.path == full { f.path = name; } } }
+                }
+                let mut m = reply(v);
+                m.data[24..32].copy_from_slice(&OPEN_CREATED.to_le_bytes());
+                m
+            }
             Ok(None) => self.open_x(host, msg, target.as_deref().unwrap_or(full), c, cx, budget - 1),
             Err(w) => self.wr(host, w),
         }

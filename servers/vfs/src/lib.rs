@@ -3404,8 +3404,10 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     let (file, rec) = fd_ref_held(target, fd);
     let Some(kind) = file.kind() else { return Err(-2) };
     if !still() { return Err(PROC_STALE); }
-    let r = if flags & 0o20000000 != 0 { tmpfile_in_fd(pid, flags, rm.mode, kind, &file, rec) }
-        else { reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, still, wait) };
+    // Each try asks for the file it found.
+    rm.asked = false;
+    let r = if flags & 0o20000000 != 0 { tmpfile_in_fd(pid, (target, fd), flags, rm, kind, &file, rec, still) }
+        else { reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, rm, still, wait) };
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. } | VnodeKind::Pty { .. })) {
         // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
@@ -3414,13 +3416,41 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     r
 }
 
-/// O_TMPFILE through the link of a directory's descriptor `file`: an unnamed file in that directory.
-fn tmpfile_in_fd(pid: u32, flags: u32, mode: u32, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>) -> Result<VnodeKind, i32> {
+/// Ask the permission groups about the open file `file`, which `pid` opens again (descriptor `fd` of `target`) and needs the rights
+/// `need` for (R_OK 4, W_OK 2, X_OK 1). The rights come first, as on Linux; the open itself checks them again. `still`: as in
+/// [`reopen_fd_kind_of`], and asked after the wait.
+fn reopen_ask(pid: u32, (target, fd): (u32, usize), file: &FileRef, rec: Option<MntRec>, need: u32, rm: &mut OpenMnt, still: &dyn Fn() -> bool) -> Result<(), i32> {
+    if !rm.ask || rm.asked { return Ok(()); }
+    if let Some(p) = open_real_name(target, fd, Some(file)) {
+        let isdir = inotify_kind(&p) == Some(true);
+        // Linux may_open: a directory is not opened for writing.
+        if isdir && need & 3 == 2 { return Err(-21); }
+        let probe = match file.kind() {
+            Some(VnodeKind::MountedFile { .. } | VnodeKind::Pty { .. }) => true,
+            Some(VnodeKind::TmpFile { idx, .. }) => TMP_FILES.lock()[idx].snap() == Snap::No,
+            _ => false,
+        };
+        if probe {
+            let r = file_access(pid, file, rec, need, true);
+            if r < 0 { return Err(r as i32); }
+        }
+        let r = rm.ask(&p, || isdir);
+        if r != 0 { return Err(r); }
+        if !still() { return Err(PROC_STALE); }
+    }
+    rm.asked = true;
+    Ok(())
+}
+
+/// O_TMPFILE through the link of a directory's descriptor `file` (`at`): an unnamed file in that directory.
+fn tmpfile_in_fd(pid: u32, at: (u32, usize), flags: u32, rm: &mut OpenMnt, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     if flags & O_NOFOLLOW != 0 { return Err(-40); }
     let VnodeKind::MountedFile { port, file_id } = kind else { return Err(-95) };
     let Some(sv) = fscore::serve::get(port) else { return Err(-95) };
     if rec_ro(rec, file) { return Err(-30); }
-    match sv.tmpfile_fid(&FSCORE_HOST, file_id as u64, flags as u64, mode, pid) {
+    if flags & 3 == 0 { return Err(-22); }
+    reopen_ask(pid, at, file, rec, 3, rm, still)?;
+    match sv.tmpfile_fid(&FSCORE_HOST, file_id as u64, flags as u64, rm.mode, pid) {
         v if v < 0 => Err(v as i32),
         v => Ok(VnodeKind::MountedFile { port, file_id: v as u32 }),
     }
@@ -3440,13 +3470,18 @@ fn rec_ro_of(m: MntRec, kind: Option<&VnodeKind>) -> bool {
 /// access(2) of the file that descriptor `fd` has (R_OK 4, W_OK 2, X_OK 1), with the real or effective (`eaccess`) ids.
 pub fn fd_access(pid: u32, fd: usize, amode: u32, eaccess: bool) -> isize {
     let (file, rec) = fd_ref_held(pid, fd);
+    file_access(pid, &file, rec, amode, eaccess)
+}
+
+/// [`fd_access`] of the open file `file`, opened through the mount `rec`, for `pid`.
+fn file_access(pid: u32, file: &FileRef, rec: Option<MntRec>, amode: u32, eaccess: bool) -> isize {
     let Some(kind) = file.kind() else { return -2 };
     if amode & 7 == 0 { return 0; }
     let mut st = [0u8; STAT_SIZE];
     let r = reply_val(&handle_fstat_inner(kind, file.e.as_ref().map_or(0, |e| e.ofd), st.as_mut_ptr() as usize, &mut None));
     if r < 0 { return r as isize; }
     let mode = read_stat_mode(st.as_ptr() as usize);
-    if amode & 1 != 0 && mode & 0o170000 == 0o100000 && file_on_noexec_mount(&file) { return -13; }
+    if amode & 1 != 0 && mode & 0o170000 == 0o100000 && file_on_noexec_mount(file) { return -13; }
     let r = match kind {
         VnodeKind::MountedFile { port, file_id } => match fscore::serve::get(port) {
             Some(sv) => sv.access_fid(&FSCORE_HOST, file_id as u64, amode, eaccess, pid) as isize,
@@ -3463,7 +3498,7 @@ pub fn fd_access(pid: u32, fd: usize, amode: u32, eaccess: bool) -> isize {
             if xattr::access_check(&meta, &cred, None, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0) { 0 } else { -13 }
         }
     };
-    if r == 0 && amode & 2 != 0 && rec_ro(rec, &file) && matches!(mode & 0o170000, 0o100000 | 0o040000 | 0o120000) { return -30; }
+    if r == 0 && amode & 2 != 0 && rec_ro(rec, file) && matches!(mode & 0o170000, 0o100000 | 0o040000 | 0o120000) { return -30; }
     r
 }
 
@@ -3542,11 +3577,13 @@ fn kind_is_special(kind: VnodeKind) -> bool {
 }
 
 /// `file` (its `kind`, and `rec` the mount it was opened through) is what `fd` of `target` named at the one lookup.
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>, still: &dyn Fn() -> bool, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, file: &FileRef, rec: Option<MntRec>, rm: &mut OpenMnt, still: &dyn Fn() -> bool, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // Linux: the link itself is asked for. (With O_PATH that would be a descriptor of the link; it is one of the file here.)
     if flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW { return Err(-40); }
+    let need = match open_mask(flags) { m => (if m & xattr::MAY_READ != 0 { 4 } else { 0 }) | if m & xattr::MAY_WRITE != 0 || flags & O_TRUNC != 0 { 2 } else { 0 } };
+    reopen_ask(pid, (target, fd), file, rec, need, rm, still)?;
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
     if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
@@ -9397,10 +9434,57 @@ fn inotify_file_decode(m: &Message) -> Option<(u32, u32)> {
     if v >> 32 == 0 { None } else { Some(((v >> 32) as u32, v as u32)) }
 }
 
+/// The name without links of file `fid` of the mount at `port`, which was opened as `path`. None: that is `path`, or not known.
+fn file_real_name((port, fid): (u32, u32), path: &[u8], follow: bool, pid: u32) -> Option<Vec<u8>> {
+    let r = fscore::serve::get(port)?.real_name(&FSCORE_HOST, path, follow, pid, fid as u64);
+    // (The walk may have met a link to another mount.)
+    if r.is_none() { let _ = sched::link_redirect_take(); }
+    r
+}
+
+/// Does the printed name `p` of an open file of kind `kind` say that the file is unlinked? A name can end in the same words by itself:
+/// then the file is still found by it.
+fn marked_deleted(kind: Option<VnodeKind>, p: &[u8]) -> bool {
+    if !p.ends_with(b" (deleted)") { return false; }
+    match kind {
+        Some(VnodeKind::MountedFile { port, file_id }) => !node_is_at(port, file_id, p),
+        Some(VnodeKind::TmpFile { idx, .. }) => {
+            let tmp = TMP_FILES.lock();
+            tmp[idx].unlinked() || tmp_find(&tmp, tmpfs_path(p).unwrap_or(p)).map_or(true, |i| tmp_owner(&tmp, i) != tmp_owner(&tmp, idx))
+        }
+        _ => true,
+    }
+}
+
+/// Is file `fid` of the mount at `port` the one at `path` (or where the link there leads)?
+fn node_is_at(port: u32, fid: u32, path: &[u8]) -> bool {
+    let _root = root_cred_guard();
+    let real = file_real_name((port, fid), path, true, sched::current_pid());
+    let path = real.as_deref().unwrap_or(path);
+    if find_mount_port(path) != Some(port) { return false; }
+    let Some(node) = fscore::serve::get(port).and_then(|sv| sv.node_of_file(fid as u64)) else { return false };
+    inotify_id(path).is_some_and(|id| id.1 == node)
+}
+
+/// The real name of the open file `h`, descriptor `fd` of `pid`, in the form of [`inotify_arg`]. None: it has none (any more).
+fn open_real_name(pid: u32, fd: usize, h: Held) -> Option<Vec<u8>> {
+    let mut buf = alloc::vec![0u8; HOST_PATH_MAX];
+    let n = reply_val(&handle_fd_path(pid, fd, buf.as_mut_ptr() as usize, buf.len(), h));
+    if n <= 0 || n as usize > buf.len() || buf[0] != b'/' { return None; }
+    buf.truncate(n as usize);
+    let p = tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)).to_vec();
+    let kind = match h { Some(r) => r.kind(), None => vfs_get_node_kind(pid, fd) };
+    if marked_deleted(kind, &p) { return None; }
+    // It may have been opened by a link when nobody asked for its name.
+    let Some(VnodeKind::MountedFile { port, file_id }) = kind else { return Some(p) };
+    let _root = root_cred_guard();
+    Some(file_real_name((port, file_id), &p, true, sched::current_pid()).unwrap_or(p))
+}
+
 /// File `fid` of the mount at `port` was opened as `path`, by a link that the file system followed itself: the name its events are
 /// on. None: `path`. (A watch made through a link has the link's name; as long as no other one is on the file, that counts.)
 fn inotify_real_name((port, fid): (u32, u32), path: &[u8], flags: u32, pid: u32) -> Option<Vec<u8>> {
-    let real = fscore::serve::get(port)?.real_name(&FSCORE_HOST, path, flags & O_NOFOLLOW == 0, pid, fid as u64)?;
+    let real = file_real_name((port, fid), path, flags & O_NOFOLLOW == 0, pid)?;
     if real == path || inotify::on_name(path) && !inotify::on_name(&real) { None } else { Some(real) }
 }
 
@@ -9438,7 +9522,7 @@ fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8]
         let before = core::mem::replace(&mut renames, now);
         let Some(p) = inotify_fd_path(pid, fd) else { return };
         let same = inotify_fd_ofd(pid, fd, None).is_some_and(|(o, _)| o == ofd);
-        if !same || p.ends_with(b" (deleted)") { return; }
+        if !same || marked_deleted(vfs_get_node_kind(pid, fd), &p) { return; }
         // The name it was opened by says nothing: a mount enters it for the file after its walk, and a rename in between does not
         // find it there. (Nor does the link's.) Then the renames themselves tell, if the file is where they lead.
         let p = if p == path || link == Some(&p[..]) {
@@ -9467,8 +9551,8 @@ pub fn inotify_fd_event(pid: u32, fd: usize, mask: u32, h: Option<&FileRef>) {
     let r = reply_val(&handle_fd_path(pid, fd, buf.as_mut_ptr() as usize, buf.len(), h));
     if r <= 0 { return; }
     buf.truncate(r as usize);
-    if buf.ends_with(b" (deleted)") { return; }
     let p = tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)).to_vec();
+    if marked_deleted(match h { Some(r) => r.kind(), None => vfs_get_node_kind(pid, fd) }, &p) { return; }
     let isdir = inotify_kind_if_watched(&p) == Some(true);
     inotify_note(o, &p, w, isdir);
     inotify::note_event(o, mask);
@@ -9494,7 +9578,21 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
     (out, d)
 }
 
-/// FAN_OPEN_EXEC_PERM gate of execve(`path`): 0 to go ahead, else -errno.
+/// May the calling thread open the file with the real name `path`? 0, or -errno. The kernel's open of a program asks
+/// FAN_OPEN_EXEC_PERM first, as Linux.
+fn open_perm(path: &[u8], isdir: bool) -> i32 {
+    let p = tmpfs_path(path).unwrap_or_else(|| strip_trailing_slash(path));
+    if exec_regular_only() && !isdir { let r = inotify::fan_perm(p, inotify::FAN_OPEN_EXEC_PERM, false); if r != 0 { return r; } }
+    inotify::fan_perm(p, inotify::FAN_OPEN_PERM, isdir)
+}
+
+/// The open file `fd` of the private table `key` is executed: FAN_OPEN_EXEC. (Its open has asked and told the rest.)
+pub fn fan_exec_opened(key: u32, fd: usize) {
+    if !inotify::armed() { return; }
+    if let Some(p) = open_real_name(key, fd, None) { inotify::fan_open_exec(&p); }
+}
+
+/// FAN_OPEN_EXEC_PERM gate of execve(`path`) for a program that is not opened (it is in the initrd): 0 to go ahead, else -errno.
 pub fn fan_exec_perm(path: &[u8]) -> i32 {
     if !inotify::armed() { return 0; }
     let p = tmpfs_path(path).unwrap_or_else(|| strip_trailing_slash(path)).to_vec();
@@ -9503,15 +9601,13 @@ pub fn fan_exec_perm(path: &[u8]) -> i32 {
     match inotify_kind(&p) { Some(false) => inotify::fan_perm(&p, inotify::FAN_OPEN_EXEC_PERM, false), _ => 0 }
 }
 
+/// Whether a permission group refused the read that `r` answers: its EAGAIN is final, there is nothing to wait for.
+pub fn read_refused(r: &Message) -> bool { r.data[8] != 0 }
+
 /// FAN_ACCESS_PERM gate of a read on `fd` (regular files and directories).
 fn fan_access_gate(pid: u32, fd: usize, h: Held) -> i32 {
     if inotify_fd_ofd(pid, fd, h).is_none() { return 0; }
-    let mut buf = alloc::vec![0u8; 4096];
-    let r = reply_val(&handle_fd_path(pid, fd, buf.as_mut_ptr() as usize, buf.len(), h));
-    if r <= 0 { return 0; }
-    buf.truncate(r as usize);
-    if buf.ends_with(b" (deleted)") { return 0; }
-    let p = tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)).to_vec();
+    let Some(p) = open_real_name(pid, fd, h) else { return 0 };
     let isdir = inotify_kind(&p) == Some(true);
     inotify::fan_perm(&p, inotify::FAN_ACCESS_PERM, isdir)
 }
@@ -9533,47 +9629,36 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                 Some(p) if flags & (O_CREAT | O_TRUNC) != 0 => inotify_kind_if_watched(p),
                 _ => None,
             };
-            // Linux raises FAN_OPEN_PERM for an O_CREAT that creates the file too,
-            // after the creation: a deny leaves the new file and fails the open.
-            let mut perm_after = false;
-            if perm_watched() && flags & O_PATH == 0 {
-                if let Some(p) = &path {
-                    if let Some(isdir) = inotify_kind(p) {
-                        let pr = fan_perm(p, FAN_OPEN_PERM, isdir); if pr != 0 { return err_reply(pr); }
-                    } else if flags & O_CREAT != 0 { perm_after = true; }
-                }
-            }
-            let r = dispatch_inner(msg, pid, h);
+            bindpin_orphan_gc();
+            // The open itself asks the permission groups (`OpenMnt::ask`): it knows the file's real name, and has no descriptor yet.
+            let (r, made_new) = open_inner(msg, pid, perm_watched() && flags & O_PATH == 0);
             let v = reply_val(&r);
             // (A blocking open of a FIFO has no descriptor yet.)
             let made = inotify_opened_decode(&r);
             let opened = if link.is_some() && v >= 0 && fifo_wait_decode(&r).is_none() { inotify_fd_path(pid, v as usize) } else { None };
             // (Unless another thread has given the new number away already.)
             let opened = opened.filter(|_| made.is_none() || inotify_fd_ofd(pid, v as usize, None).map(|o| o.0) == made.map(|o| o.0));
-            // The number had another file by then: ask for that one.
-            if opened.is_some() && opened != path && perm_watched() && flags & O_PATH == 0 { perm_after = true; }
             let path = opened.or(path);
-            if perm_after && v >= 0 {
-                if let Some(p) = &path {
-                    let pr = fan_perm(p, FAN_OPEN_PERM, false);
-                    if pr != 0 {
-                        match fifo_wait_decode(&r) { Some(w) => fifo_wait_abort(w), None => { let _ = handle_close(pid, v as usize, true); } }
-                        return err_reply(pr);
-                    }
-                }
-            }
             if let Some(p) = path {
                 // A FIFO that has to wait for its other end is not open yet and has no descriptor (the 0 in the reply is
                 // none): `inotify_fifo_opened` reports it when it is.
                 if v >= 0 && fifo_wait_decode(&r).is_none() {
-                    let real = inotify_file_decode(&r).filter(|_| link.is_none()).and_then(|f| inotify_real_name(f, &p, flags, pid));
+                    let file = inotify_file_decode(&r).filter(|_| link.is_none());
+                    // The new name is the real one, in the directory where the link leads.
+                    if made_new {
+                        let real = file.and_then(|f| file_real_name(f, &p, flags & (O_NOFOLLOW | O_EXCL) == 0, pid));
+                        let n = real.as_ref().unwrap_or(&p);
+                        if may_watch(n) { if let Some((par, nm)) = inotify_split(n) { dirent(par, nm, IN_CREATE, 0); } }
+                    }
+                    let real = file.and_then(|f| inotify_real_name(f, &p, flags, pid));
                     // (`pre` is about the link: of the file's own name nothing is known from before.)
                     let (p, asked, pre) = match real {
                         Some(n) => { let k = inotify_kind_if_watched(&n); (n, Some(p), k) }
                         None => (p, None, pre),
                     };
-                    let created = asked.is_none() && flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
-                    if created {
+                    // A mounted filesystem tells it; of any other file it is known from the look before.
+                    let created = made_new || file.is_none() && flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
+                    if created && !made_new {
                         if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, IN_CREATE, 0); }
                     }
                     if flags & O_PATH == 0 {
@@ -9689,7 +9774,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             r
         }
         VFS_READ | VFS_PREAD if access_watched() || perm_watched() => {
-            if perm_watched() { let gr = fan_access_gate(pid, arg(msg, 0) as usize, h); if gr != 0 { return err_reply(gr); } }
+            if perm_watched() { let gr = fan_access_gate(pid, arg(msg, 0) as usize, h); if gr != 0 { let mut m = err_reply(gr); m.data[8] = 1; return m; } }
             let r = dispatch_inner(msg, pid, h);
             if access_watched() && reply_val(&r) > 0 { inotify_fd_event(pid, arg(msg, 0) as usize, IN_ACCESS, h); }
             r
@@ -9726,17 +9811,20 @@ fn dispatch(msg: &Message, caller_pid: u32) -> Message {
     dispatch_inner(msg, caller_pid, None)
 }
 
+/// VFS_OPEN. `ask`: the groups with a permission mark are asked. Also: did a mounted filesystem make the file?
+fn open_inner(msg: &Message, caller_pid: u32, ask: bool) -> (Message, bool) {
+    // The mount of the path: the new description remembers it (`OpenMnt`), so a
+    // later fchmod/fchown/futimens can answer EROFS on a read-only one.
+    let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
+    let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, ask, ..OpenMnt::none() };
+    let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on);
+    (noatime_opened(caller_pid, open_table(caller_pid), arg(msg,0) as usize, arg(msg,1) as u32, r), on.created)
+}
+
 fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
     if msg.tag == VFS_UNLINK || msg.tag == VFS_OPEN || msg.tag == VFS_STAT { bindpin_orphan_gc(); }
     match msg.tag {
-        VFS_OPEN         => {
-            // The mount of the path: the new description remembers it (`OpenMnt`), so a
-            // later fchmod/fchown/futimens can answer EROFS on a read-only one.
-            let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
-            let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, reopened: None, mode: 0 };
-            let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on);
-            noatime_opened(caller_pid, open_table(caller_pid), arg(msg,0) as usize, arg(msg,1) as u32, r)
-        }
+        VFS_OPEN         => open_inner(msg, caller_pid, false).0,
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
                                          arg(msg,1) as usize, arg(msg,2) as usize, None, h),
         VFS_WRITE        => handle_write_wait(caller_pid, arg(msg,0) as usize,
@@ -14472,8 +14560,8 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
 /// prologue), else the VFS_OPEN message. `raw` is the path exactly as the caller gave it, `fwd_ptr` the pointer a
 /// message would carry. Returns the reply's value (`file_id_raw`).
 /// `dev`: of a device code, the node it came from.
-fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32, dev: &mut DevNode) -> i64 {
-    if raw_ok {
+fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32, dev: &mut DevNode, rm: &mut OpenMnt) -> i64 {
+    if raw_ok && !rm.ask {
         if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.open_direct_node(&FSCORE_HOST, raw, flags as u64, pid, dev)) { return v; }
     }
     let mut proxy = Message::empty();
@@ -14482,9 +14570,15 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
     // Forward the real creation mode (a hardcoded 0 was invisible only because f2fs ignored it).
     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
+    // Read before the call: the mount may end meanwhile.
+    let asks = rm.ask && fscore::serve::get(port).is_some();
+    if asks { proxy.data[24..32].copy_from_slice(&fscore::serve::OPEN_ASK.to_le_bytes()); }
     let reply = call_port(port, proxy);
     *dev = DevNode::of_reply(&reply);
     let v = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+    // What it opened, or the node it found, is what it asked for.
+    rm.asked = asks && (v >= 0 || v <= -DEVNODE_BASE);
+    rm.created = v >= 0 && flags & O_CREAT != 0 && arg(&reply, 3) & fscore::serve::OPEN_CREATED != 0;
     // The mount ended after the path was looked up, and its port with it: look again.
     if v < 0 && v != -2 && v >= -4095 && port::send_target(port).is_none() { return mnt::moves::VFS_EMOVED as i64; }
     v
@@ -14514,8 +14608,8 @@ fn own_mount(path_ptr: usize) -> bool {
 /// [`mount_open`] (`first`: its answer, if it was asked already) of the path at `path_ptr`, `raw`, with nodev checked for the
 /// node that is opened: another one may have the name by the time a second call looks. So the device number to open and
 /// the place it was found come from one walk. `dev`: as in `mount_open`.
-fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32, dev: &mut DevNode) -> i64 {
-    let mut r = match first { Some(r) => r, None => mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode, dev) };
+fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32, dev: &mut DevNode, rm: &mut OpenMnt) -> i64 {
+    let mut r = match first { Some(r) => r, None => mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode, dev, rm) };
     for _ in 0..64 {
         if r > -DEVNODE_BASE || r <= -FIFO_BASE { return r; }
         // The volume is being unmounted: nobody knows its flags any more.
@@ -14524,10 +14618,16 @@ fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], ra
         let untrusted = sv.untrusted.load(atomic::Ordering::Relaxed);
         if untrusted || !own_mount(path_ptr) { return if dev_refused(untrusted, volume, path_ptr, raw, raw) { -13 } else { r }; }
         if let Some((code, landed, node)) = sv.device_at(&FSCORE_HOST, raw, flags as u64, pid) {
-            return if dev_refused(untrusted, volume, path_ptr, strip_trailing_slash(raw), &landed) { -13 } else { *dev = node; code };
+            if dev_refused(untrusted, volume, path_ptr, strip_trailing_slash(raw), &landed) { return -13; }
+            // Another node than the one that was asked for.
+            if (code, node) != (r, *dev) { rm.asked = false; }
+            let e = rm.ask(&landed, || false);
+            if e != 0 { return e as i64; }
+            *dev = node;
+            return code;
         }
         // Not a device any more: open what is there now.
-        r = mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode, dev);
+        r = mount_open(port, raw, raw_ok, fwd_ptr, pid, flags, mode, dev, rm);
     }
     -116 // ESTALE
 }
@@ -14555,6 +14655,30 @@ fn is_dev_path(path: &[u8]) -> bool {
 }
 
 fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut OpenMnt) -> Message {
+    loop {
+        let r = handle_open_once(pid, path_ptr, flags, mode, rm);
+        // The groups were asked for a file of the pool, without the lock: again, and the file must still be that one.
+        if !(rm.ask && !rm.asked && reply_val(&r) == OPEN_POOL_ASKED as i64) { return r; }
+        if rm.pool_asks >= 40 { return err_reply(-40); }
+    }
+}
+
+/// Answer of [`handle_open_once`]: [`OpenMnt::asked_pool`] was asked for.
+const OPEN_POOL_ASKED: i32 = -4099;
+
+/// [`OpenMnt::ask`] for the file `serial` of the pool, which `tmp` has locked. Some: the answer of `handle_open_once`.
+fn ask_pool(rm: &mut OpenMnt, tmp: &mut Option<impl Sized>, serial: u64, path: &[u8], isdir: bool) -> Option<Message> {
+    if !rm.ask { return None; }
+    if rm.asked_pool == Some(serial) { rm.asked = true; return None; }
+    *tmp = None;
+    let r = open_perm(path, isdir);
+    if r != 0 { return Some(err_reply(r)); }
+    rm.asked_pool = Some(serial);
+    rm.pool_asks += 1;
+    Some(err_reply(OPEN_POOL_ASKED))
+}
+
+fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut OpenMnt) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
         None    => return err_reply(-14),
@@ -14608,6 +14732,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
 
     // /dev/mqueue/<name>: an open of a POSIX message queue (mqueue mount).
     if let Some((ns, name)) = mqueue::path_name(path) {
+        if rm.ask {
+            let r = mqueue::may_open_path(pid, ns, name, flags);
+            if r != 0 { return err_reply(r as i32); }
+            let r = rm.ask(path, || false);
+            if r != 0 { return err_reply(r); }
+        }
         let r = mqueue::open_path(pid, ns, name, flags, mode);
         return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
     }
@@ -14665,7 +14795,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         // A changed table settles at once; a disk the registry has not mirrored yet (the driver-polling half of
         // `pending`) matters only to a node that is missing (ENOENT) or a block node (it may be gone).
         if devtmpfs::dirty() { devtmpfs::settle(); }
-        if let Some(port) = dev_route_port() {
+        // (A question needs the message: `mount_open`.)
+        if rm.ask { if devtmpfs::pending() { devtmpfs::settle(); } }
+        else if let Some(port) = dev_route_port() {
             let mut go = || fscore::serve::with_direct_dev(port, |sv| sv.open_direct_node(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid, &mut dev_node));
             let peek = fscore::vfast::dev_open(&FSCORE_HOST, port, &pbuf[..plen], flags as u64);
             let mut r = match peek { Some((v, _)) => Some(Some(v)), None => go() };
@@ -14681,6 +14813,17 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0, gen: 0 }
     } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_synth_owned(path)) } {
         if PROC_ROOT_FILES.contains(&lookup_path) && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+        // After the rights, and before the driver is told.
+        if rm.ask && is_dev_path(lookup_path) {
+            let meta = if cdev::builtin_by_path(lookup_path) == Some((29, 0)) { Some(fb_meta()) }
+                else if cdev::builtin_by_path(lookup_path).is_some() { None }
+                else if let Some(dev) = block::lookup_dev_node(lookup_path) { Some(blockdev_meta(dev)) }
+                else if ptmx_inst(lookup_path).is_some() { None }
+                else { pts_number(lookup_path).map(|n| pts_meta(n)) };
+            if meta.is_some_and(|m| !xattr::may_access(&m, &cred_of(pid), None, open_mask(flags))) { return err_reply(-13); }
+            let r = rm.ask(lookup_path, || false);
+            if r != 0 { return err_reply(r); }
+        }
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
             // the device cgroup was checked above; /dev/fb0 is root:video 0660.
@@ -14790,6 +14933,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                     }
                     if flags & (O_NOATIME | O_PATH) == O_NOATIME && !noatime_ok(&cred, &meta) { return err_reply(-1); }
                 }
+                if rm.ask {
+                    let (serial, mut held) = (tmp[idx].serial, Some(tmp));
+                    if let Some(m) = ask_pool(rm, &mut held, serial, path, true) { return m; }
+                }
                 VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 }
             } else {
             // Look for an existing entry. A hard-link alias carries no bytes,
@@ -14825,6 +14972,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                             return err_reply(-13); // EACCES
                         }
                         if flags & (O_NOATIME | O_PATH) == O_NOATIME && !noatime_ok(&cred, &meta) { return err_reply(-1); } // EPERM
+                    }
+                    if rm.ask {
+                        let (serial, mut held) = (tmp[idx].serial, Some(tmp));
+                        if let Some(m) = ask_pool(rm, &mut held, serial, path, false) { return m; }
+                        let Some(g) = held else { return err_reply(-5) };
+                        tmp = g;
                     }
                     // An O_PATH open of a mknod'ed node is a handle on the tmpfs inode
                     // itself (no driver is reached, as on Linux): fchmod/fchown through
@@ -15328,7 +15481,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let file_id_raw = mount_open_dev(None, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node);
+                    let file_id_raw = mount_open_dev(None, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node, rm);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -15337,6 +15490,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                     } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
+                        let e = rm.ask(path, || false);
+                        if e != 0 { return err_reply(e); }
                         return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, rm, Some((port, dev_node, path)));
                     }
                     if file_id_raw < 0 {
@@ -15353,7 +15508,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         let routed = match dev_pre {
             Some((port, r)) => Some((port, Some(r))),
             None => find_mount_port(path).map(|port| (port, None)),
-        }.map(|(port, r)| (port, mount_open_dev(r, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node)));
+        }.map(|(port, r)| (port, mount_open_dev(r, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node, rm)));
         if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
@@ -15363,6 +15518,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
+                let e = rm.ask(path, || false);
+                if e != 0 { return err_reply(e); }
                 return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, rm, Some((port, dev_node, path)));
             }
             if file_id_raw < 0 {
@@ -15433,14 +15590,18 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     // A blocking FIFO open installs no descriptor yet: the reply carries the pending wait (and no fd); the
     // kernel parks, then calls `fifo_wait_install` (or `fifo_wait_abort` when interrupted), so an fd number
     // is never visible, and never closed again, for an open that did not complete.
+    // What nobody was asked for yet: a new file of the pool (it stays when the open is refused, as on Linux) and the files that the
+    // VFS makes up.
+    let denied = if rm.ask && !rm.asked { rm.ask(path, || inotify_kind(path) == Some(true)) } else { 0 };
     if let Some(w) = fifo_pending {
+        if denied != 0 { fifo_wait_abort(w); return err_reply(denied); }
         let mut m = val_reply(0);
         fifo_wait_encode(&mut m, w);
         return m;
     }
     let (mut aliased, mut flags) = (false, flags);
     let owner = open_table(pid);
-    if let Some(tf) = std_alias.filter(|_| owner != pid).and_then(|t| export_fd(pid, t)) {
+    if let Some(tf) = std_alias.filter(|_| owner != pid && denied == 0).and_then(|t| export_fd(pid, t)) {
         // exec of /dev/stdin: the file is in the process's table, the descriptor goes into the private one.
         let r = import_fd(owner, tf, false);
         if r < 0 { drop_transfer(tf); }
@@ -15450,7 +15611,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     let mut rec = rm.record(kind, flags);
     // (Of a copy of fd 0, 1 or 2 the mount is known only then.)
     let desc = if std_alias.is_some() { 0 } else { ofd::alloc_rec(rec, writer_port(&kind, flags)) };
-    let installed = if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
+    let installed = if denied != 0 { Err(denied) } else if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(owner, &mut tbls) {
             None => Err(-23), // ENFILE: fd-table pool full
@@ -15530,6 +15691,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                     proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                     let _ = call_port(port, proxy);
                 }
+                // Each open of a namespace file holds the namespace.
+                VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
                 // `fifo_open` (a named FIFO) or `reopen_fd_kind_of` took its reference.
                 VnodeKind::Pipe { ring, is_write, rdwr, .. } => pipe_drop_ref(ring, is_write, rdwr),
                 // No fd owns the description (or, for a /proc snapshot, the
@@ -19304,7 +19467,7 @@ fn handle_fanotify_init(pid: u32, flags: u32, evflags: u32) -> Message {
     let r = handle_inotify_create(pid, f);
     let fd = reply_val(&r);
     if fd < 0 { return r; }
-    if let Ok(inst) = inotify_inst_of(pid, fd as usize) { inotify::fan_set(inst, evflags & (3 | O_CLOEXEC | O_NONBLOCK_FL), cls != 0, sched::tgid_of(pid) as u32, fid); }
+    if let Ok(inst) = inotify_inst_of(pid, fd as usize) { inotify::fan_set(inst, evflags & (3 | O_CLOEXEC | O_NONBLOCK_FL), (cls != 0, cls == 8), sched::tgid_of(pid) as u32, fid); }
     r
 }
 
@@ -22468,9 +22631,27 @@ struct OpenMnt {
     reopened: Option<Option<MntRec>>,
     /// The mode of a file the open makes.
     mode: u32,
+    /// The groups with a permission mark have to be asked, and they were (`OpenMnt::ask`).
+    ask: bool,
+    asked: bool,
+    /// Of a file of the pool: the object they were asked about, and how often.
+    asked_pool: Option<u64>,
+    pool_asks: u8,
+    /// A mounted filesystem made the file.
+    created: bool,
 }
 impl OpenMnt {
-    const fn none() -> OpenMnt { OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0 } }
+    const fn none() -> OpenMnt {
+        OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, created: false }
+    }
+
+    /// May the file with the real name `path` be opened? Asks once. Called without a lock, before the open has an effect.
+    fn ask(&mut self, path: &[u8], isdir: impl FnOnce() -> bool) -> i32 {
+        if !self.ask || self.asked { return 0; }
+        let r = open_perm(path, isdir());
+        if r == 0 { self.asked = true; }
+        r
+    }
 
     /// The mount to record for the opened file `kind`, before it gets a descriptor.
     fn record(&self, kind: VnodeKind, flags: u32) -> Option<MntRec> {
@@ -25136,6 +25317,7 @@ pub struct FscoreHost;
 pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
+    fn may_open(&self, path: &[u8], isdir: bool) -> i64 { open_perm(path, isdir) as i64 }
     fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
     fn file_locks(&self, port: u32, ino: u64, posix: bool, flock: bool, out: &mut Vec<(u64, u64, bool)>) -> bool {
         let of = |l: &plock::Lock| l.by.key == LockKey::Ino(port, ino) && if l.by.flock { flock } else { posix };

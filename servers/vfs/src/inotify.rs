@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use fscore::room::{self, Long};
 use fscore::stock::{claim, map, Map, Need};
 use mm::hmap::{HMap, Key, Node};
-use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use spin::{Mutex, MutexGuard};
 
 pub const IN_ACCESS: u32 = 0x1;
@@ -149,9 +149,11 @@ struct Wk { hash: u64, ino: Id, multi: bool, mount: bool }
 impl Watch { fn k(&self) -> Wk { Wk { hash: self.hash, ino: self.ino, multi: self.multi, mount: self.mount } } }
 /// `gen` (of `ino`) is what the mark recorded, 0 where it did not: the inode may be gone when the event is read.
 struct Ev { gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
-struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
+/// `verdict`: 0 while open, 1 allowed, else the errno as a negative number. The waiter has it too: an answer holds although the group is
+/// closed right after it. Changed under the lock only.
+struct Pend { id: u32, fd: i32, verdict: Arc<AtomicI32> }
 /// `over`: an overflow event is in the queue (Linux keeps one). `heads`: how often the head of the queue went.
-struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
+struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, pre: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 /// Where a watch is found: by the hash of its path or of its inode, then by itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct At { hash: u64, inst: u32, wd: i32 }
@@ -365,7 +367,7 @@ pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
     let inst = next_number(st.last, |n| st.insts.contains_key(&n));
     st.last = inst;
     st.by_ofd.insert(ofd, inst);
-    st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
+    st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, pre: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
     Ok(inst)
 }
 
@@ -434,9 +436,9 @@ pub const FAN_MARK_REMOVE: u32 = 2;
 pub const FAN_MARK_MOUNT: u32 = 0x10;
 pub const FAN_MARK_FLUSH: u32 = 0x80;
 
-/// Turn the fresh instance `inst` into a fanotify group.
-pub fn fan_set(inst: u32, evflags: u32, perm: bool, owner: u32, fid: u32) {
-    if let Some(i) = STATE.lock().insts.get_mut(&inst) { i.fid = fid; i.fan = true; i.evflags = evflags; i.perm = perm; i.owner = owner; if perm { PERMG.fetch_add(1, Relaxed); } }
+/// Turn the fresh instance `inst` into a fanotify group. `perm`: it has permission events; `pre`: it is of FAN_CLASS_PRE_CONTENT.
+pub fn fan_set(inst: u32, evflags: u32, (perm, pre): (bool, bool), owner: u32, fid: u32) {
+    if let Some(i) = STATE.lock().insts.get_mut(&inst) { i.fid = fid; i.fan = true; i.evflags = evflags; i.perm = perm; i.pre = pre; i.owner = owner; if perm { PERMG.fetch_add(1, Relaxed); } }
 }
 pub fn is_perm_group(inst: u32) -> bool { STATE.lock().insts.get(&inst).map_or(false, |i| i.perm) }
 pub fn perm_watched() -> bool { PERMG.load(Relaxed) != 0 }
@@ -1092,38 +1094,43 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let (root, dev) = crate::fan_mount_of(path);
     let own = crate::own_path(path);
     let parent = split(&own).map(|(p, _)| p);
+    // An inode mark is on the file, whichever of its names it was made by. (Looked up before the lock, and only when a watched
+    // file has several names.)
+    let id = if !isdir && multi_watched() { let _root = crate::root_cred_guard(); crate::inotify_id(path).unwrap_or((0, 0)) } else { (0, 0) };
+    let on_file = |w: &Watch| w.path == *own || (id != (0, 0) && w.ino == id);
     let ask = room::gather(|| STATE.lock(), |st| st.insts.len(), |st, ask| {
         for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
-            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
+            if i.watches.iter().any(|w| !w.mount && on_file(w) && w.ignore & mask != 0) { continue; }
             let hit = i.watches.iter().any(|w| {
                 if w.mask & mask == 0 || w.ignore & mask != 0 { return false; }
                 if isdir && w.mask & FAN_ONDIR == 0 { return false; }
                 if w.mount { return mnt_match(w, &root, dev); }
-                w.path == *own || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+                on_file(w) || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             });
             if hit { ask.push(inst); }
         }
     });
-    let mut waits: Vec<(u32, u32)> = Vec::with_capacity(ask.iter().count()); // bounded: the groups
+    let mut waits: Vec<(u32, u32, Arc<AtomicI32>)> = Vec::with_capacity(ask.iter().count()); // bounded: the groups
     for inst in ask {
         match perm_queue(inst, path, (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, pid) {
-            Ok(Some(id)) => waits.push((inst, id)),
+            Ok(Some((id, v))) => waits.push((inst, id, v)),
             Ok(None) => {} // the group is gone
-            Err(()) => { for (inst, id) in waits { perm_drop(inst, id); } return -1; }
+            Err(()) => { for (inst, id, _) in waits { perm_drop(inst, id); } return -1; }
         }
     }
     if waits.is_empty() { return 0; }
-    for &(inst, _) in &waits { sched::wake_poll_key(key(inst)); }
+    for &(inst, ..) in &waits { sched::wake_poll_key(key(inst)); }
     let mut rc = 0;
-    for (inst, id) in waits { let e = perm_wait(inst, id); if e != 0 && rc == 0 { rc = e; } }
+    for (inst, id, v) in waits { let e = perm_wait(inst, id, &v); if e != 0 && rc == 0 { rc = e; } }
     rc
 }
 
-/// Queue a permission event of `inst`: the id of the decision to wait for, None when the group is gone, Err without memory. The memory
+/// Queue a permission event of `inst`: the id of the decision to wait for and the decision, None when the group is gone, Err without memory. The memory
 /// is taken without the lock. One slot more than needed stays free for an overflow event.
-fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<u32>, ()> {
-    let name = fscore::room::copy(path).map_err(|_| ())?;
+fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<(u32, Arc<AtomicI32>)>, ()> {
+    let name = room::copy(path).map_err(|_| ())?;
+    let verdict = room::arc(AtomicI32::new(0)).map_err(|_| ())?;
     let (mut queue, mut pend) = (VecDeque::new(), Vec::new());
     loop {
         let mut st = STATE.lock();
@@ -1132,11 +1139,11 @@ fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<u32>
         if i.queue.capacity() < want && queue.capacity() >= want { queue.append(&mut i.queue); core::mem::swap(&mut queue, &mut i.queue); }
         if i.queue.capacity() >= want && fscore::room::fits(&mut i.pend, &mut pend, 1) {
             let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
-            i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
+            i.pend.push(Pend { id, fd: -1, verdict: verdict.clone() });
             i.queue.push_back(Ev { gen: 0, wd: -(id as i32), mask, cookie: pid, name, ino: (0, 0), named: false });
             i.bytes += 24;
             i.seq += 1;
-            return Ok(Some(id));
+            return Ok(Some((id, verdict)));
         }
         let np = i.pend.len() + 1;
         drop(st);
@@ -1145,15 +1152,16 @@ fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<u32>
     }
 }
 
-/// Verdict of one pending event: Some(allow) once decided, the group gone
-/// or the event dropped.
-fn perm_poll(inst: u32, id: u32) -> Option<i32> {
+/// Verdict of one pending event, once decided. One that has no answer when the group is gone or the event dropped is allowed.
+fn perm_poll(inst: u32, id: u32, verdict: &AtomicI32) -> Option<i32> {
     let mut st = STATE.lock();
-    let Some(i) = st.insts.get_mut(&inst) else { return Some(0) };
-    let Some(p) = i.pend.iter().position(|e| e.id == id) else { return Some(0) };
-    if i.pend[p].verdict == 0 { return None; }
-    let pe = i.pend.remove(p);
-    Some(if pe.verdict == 1 { 0 } else if pe.errno != 0 { -pe.errno } else { -1 })
+    let v = verdict.load(Relaxed);
+    let pend = st.insts.get_mut(&inst).and_then(|i| { let p = i.pend.iter().position(|e| e.id == id)?; Some((i, p)) });
+    if let Some((i, p)) = pend {
+        if v == 0 { return None; }
+        i.pend.remove(p);
+    }
+    Some(v.min(0))
 }
 
 fn perm_drop(inst: u32, id: u32) {
@@ -1164,15 +1172,15 @@ fn perm_drop(inst: u32, id: u32) {
     }
 }
 
-fn perm_wait(inst: u32, id: u32) -> i32 {
+fn perm_wait(inst: u32, id: u32, verdict: &AtomicI32) -> i32 {
     let deadline = sched::monotonic_ns() + PERM_TIMEOUT_NS;
     let k = pkey(inst);
     loop {
-        if let Some(v) = perm_poll(inst, id) { return v; }
+        if let Some(v) = perm_poll(inst, id, verdict) { return v; }
         let now = sched::monotonic_ns();
         if now >= deadline { perm_drop(inst, id); return 0; }
         sched::block_on_poll_prepare_tag(deadline, &sched::PollTag::keyed(&[k], 0));
-        if let Some(v) = perm_poll(inst, id) { sched::block_on_poll_cancel(); return v; }
+        if let Some(v) = perm_poll(inst, id, verdict) { sched::block_on_poll_cancel(); return v; }
         // Only a kill ends the wait early, as on Linux.
         if sched::signal::fatal_signal_pending() { sched::block_on_poll_cancel(); perm_drop(inst, id); return -4; }
         sched::block_on_poll_commit();
@@ -1187,24 +1195,26 @@ pub fn fan_bind(inst: u32, id: u32, fd: i32) {
         let mut st = STATE.lock();
         if let Some(e) = st.insts.get_mut(&inst).and_then(|i| i.pend.iter_mut().find(|e| e.id == id)) {
             e.fd = fd;
-            if fd < 0 { e.verdict = 1; wake_it = true; }
+            if fd < 0 { e.verdict.store(1, Relaxed); wake_it = true; }
         }
     }
     if wake_it { sched::wake_poll_key(pkey(inst)); }
 }
 
-/// write(group, struct fanotify_response { s32 fd; u32 response }).
+/// The errnos a FAN_DENY can carry, as on Linux: EPERM, EIO, EAGAIN, EBUSY, ETXTBSY, ENOSPC, EDQUOT.
+const DENY_ERRNOS: [i32; 7] = [1, 5, 11, 16, 26, 28, 122];
+
+/// write(group, struct fanotify_response { s32 fd; u32 response }). An errno needs FAN_DENY and a group of FAN_CLASS_PRE_CONTENT.
 pub fn fan_verdict(inst: u32, fd: i32, response: u32) -> Result<(), i32> {
     let errno = ((response >> 24) & 0xff) as i32;
     let v = match response & 0x00ff_ffff & !0x10 { 1 => 1, 2 => 2, _ => return Err(-22) };
-    if errno != 0 && v != 2 { return Err(-22); }
+    if errno != 0 && (v != 2 || !DENY_ERRNOS.contains(&errno)) { return Err(-22); }
     {
         let mut st = STATE.lock();
         let i = st.insts.get_mut(&inst).ok_or(-22)?;
-        if !i.perm { return Err(-22); }
-        let e = i.pend.iter_mut().find(|e| e.fd == fd && fd >= 0 && e.verdict == 0).ok_or(-2)?;
-        e.verdict = v;
-        e.errno = errno;
+        if !i.perm || (errno != 0 && !i.pre) { return Err(-22); }
+        let e = i.pend.iter_mut().find(|e| e.fd == fd && fd >= 0 && e.verdict.load(Relaxed) == 0).ok_or(-2)?;
+        e.verdict.store(if v == 1 { 1 } else { -errno.max(1) }, Relaxed);
     }
     sched::wake_poll_key(pkey(inst));
     Ok(())
@@ -1278,7 +1288,7 @@ mod tests {
         assert!(hit(&watch(b"/other", (1, 2), false, false)) && hit(&watch(b"/", (0, 0), true, true)));
         assert!(!hit(&watch(b"/d/g", (1, 3), false, false)) && !hit(&watch(b"/", (0, 0), true, false)));
         assert!(!hears(&watch(b"/", (0, 0), true, true), b"/d/f", Some(b"/d"), (1, 2), Some(8)));
-        let mut i = Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::with_capacity(2), bytes: 0, seq: 0, watches: Vec::new(), charge: Vec::new() };
+        let mut i = Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, pre: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::with_capacity(2), bytes: 0, seq: 0, watches: Vec::new(), charge: Vec::new() };
         assert!(overflow(&mut i) && !overflow(&mut i));
         assert_eq!((i.queue.len(), i.queue[0].mask, i.queue[0].wd), (1, IN_Q_OVERFLOW, -1));
     }

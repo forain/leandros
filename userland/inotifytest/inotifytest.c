@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <grp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -25,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1038,6 +1041,53 @@ static void t_open_link(void)
     path(a, "ol/rel1"); rmdir(a); path(a, "ol"); rmdir(a);
 }
 
+/* One O_CREAT open of `rel`, which makes `name` in the directory that `wd` watches: CREATE, OPEN and CLOSE_WRITE, each once. */
+static int create_round(int ifd, int wd, const char *rel, int flags, const char *name)
+{
+    char p[128]; path(p, rel);
+    struct got g[8]; (void)drain(ifd, g, 8);
+    int fd = open(p, O_WRONLY | O_CREAT | flags, 0644);
+    if (fd >= 0) close(fd);
+    static const uint32_t want[3] = { IN_CREATE, IN_OPEN, IN_CLOSE_WRITE };
+    int n = drain(ifd, g, 8), ok = fd >= 0 && wd > 0 && n == 3;
+    for (int i = 0; ok && i < 3; i++) ok = g[i].wd == wd && g[i].mask == want[i] && !strcmp(g[i].name, name);
+    if (!ok) {
+        printf("  create_link%s: %s flags=%#x fd=%d n=%d", tg, rel, flags, fd, n);
+        for (int i = 0; i < n && i < 8; i++) printf(" %d:%#x:%s", g[i].wd, g[i].mask, g[i].name);
+        printf("\n");
+    }
+    return ok;
+}
+
+/* A file made through a link: the watched directory that gets it reports the real name. */
+static void t_create_link(void)
+{
+    char a[128], b[128];
+    mkd("cl"); mkd("cl/d"); mkd("cl/e");
+    path(a, "cl/cur"); int r = symlink("d", a);
+    path(a, "cl/abs"); path(b, "cl/d"); r |= symlink(b, a);
+    path(a, "cl/n1"); r |= symlink("d/f1", a);
+    path(a, "cl/e/n2"); r |= symlink("../d/f2", a);
+    path(a, "cl/n3"); path(b, "cl/d/f3"); r |= symlink(b, a);
+    path(a, "cl/n4"); r |= symlink("cur/f4", a);
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int wd = watch(ifd, "cl/d", IN_CREATE | IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE);
+    report("t_create_link_plain", r == 0 && create_round(ifd, wd, "cl/d/f0", O_TRUNC, "f0"));
+    report("t_create_link_dir", create_round(ifd, wd, "cl/cur/f5", 0, "f5") & create_round(ifd, wd, "cl/cur/f6", O_EXCL, "f6"));
+    report("t_create_link_file", create_round(ifd, wd, "cl/n1", 0, "f1") & create_round(ifd, wd, "cl/e/n2", O_TRUNC, "f2"));
+    report("t_create_link_abs", create_round(ifd, wd, "cl/abs/f7", 0, "f7") & create_round(ifd, wd, "cl/n3", 0, "f3"));
+    report("t_create_link_chain", create_round(ifd, wd, "cl/n4", 0, "f4"));
+    /* The file is there now: no second CREATE. */
+    path(a, "cl/n1");
+    struct got g[8]; int fd = open(a, O_WRONLY | O_CREAT, 0644), n = drain(ifd, g, 8);
+    report("t_create_link_again", fd >= 0 && n == 1 && g[0].mask == IN_OPEN && !strcmp(g[0].name, "f1"));
+    if (fd >= 0) close(fd);
+    close(ifd);
+    path(a, "cl");
+    char cmd[160]; snprintf(cmd, sizeof cmd, "rm -rf %s", a);
+    if (system(cmd)) {}
+}
+
 static void t_attrib_chmod(void)
 {
     touch("at");
@@ -1357,10 +1407,10 @@ static void fan_answer(int ffd, int fd, unsigned resp)
     (void)!write(ffd, &r, sizeof r);
 }
 
-/* The child performs `op` ('o' open, 'r' read) on `p`; the parent answers with `resp`. */
+/* The child performs `op` ('o' open, 'r' read, 'v' readv) on `p`; the parent answers with `resp`. */
 static int fan_perm_run(const char *p, unsigned mask, char op, unsigned resp, int *evmask, int *child_errno)
 {
-    int ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    int ffd = fan_perm_new(resp >> 24 ? FAN_CLASS_PRE_CONTENT : FAN_CLASS_CONTENT);
     if (ffd < 0 || fanotify_mark(ffd, FAN_MARK_ADD, mask, AT_FDCWD, p) != 0) return -1;
     pid_t c = fork();
     if (c == 0) {
@@ -1369,6 +1419,10 @@ static int fan_perm_run(const char *p, unsigned mask, char op, unsigned resp, in
         if (op == 'r') {
             char b[4];
             if (read(fd, b, sizeof b) < 0) _exit(100 + (errno & 0x3f));
+        }
+        if (op == 'v') {
+            char b[4]; struct iovec v = { b, sizeof b };
+            if (readv(fd, &v, 1) < 0) _exit(100 + (errno & 0x3f));
         }
         _exit(0);
     }
@@ -2151,10 +2205,14 @@ static void t_fhandle_classes(void)
     rmdir("/root/fhtest");
 }
 
+/* The errnos that a FAN_DENY can carry (Linux: in a group of FAN_CLASS_PRE_CONTENT). */
+static const int deny_errnos[] = { EPERM, EIO, EBUSY, ETXTBSY, EAGAIN, ENOSPC, EDQUOT };
+#define NDENY ((int)(sizeof deny_errnos / sizeof *deny_errnos))
+
 /* A listener process denies / allows the execve of /bin/true. */
 static int fan_exec_run(unsigned resp, int *evmask, int *child_rc)
 {
-    int ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    int ffd = fan_perm_new(resp >> 24 ? FAN_CLASS_PRE_CONTENT : FAN_CLASS_CONTENT);
     if (ffd < 0 || fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM, AT_FDCWD, "/bin/true") != 0) return -1;
     pid_t c = fork();
     if (c == 0) {
@@ -2181,8 +2239,12 @@ static void t_fanperm_exec(void)
     if (!ok) printf("  fanperm_exec deny: r=%d em=%x rc=%d\n", r1, em, rc);
     int r2 = fan_exec_run(FAN_ALLOW, &em, &rc);
     ok = ok && r2 == 0 && rc == 0;
-    int r3 = fan_exec_run(FANX_ERRNO(EACCES), &em, &rc);
-    ok = ok && r3 == 0 && rc == 100 + EACCES;
+    int r3 = 0;
+    for (int i = 0; ok && i < NDENY; i++) {
+        r3 = fan_exec_run(FANX_ERRNO(deny_errnos[i]), &em, &rc);
+        ok = r3 == 0 && rc == 100 + (deny_errnos[i] & 0x3f);
+        if (!ok) printf("  fanperm_exec: errno %d\n", deny_errnos[i]);
+    }
     if (!ok) printf("  fanperm_exec: r2=%d r3=%d rc=%d\n", r2, r3, rc);
     report("t_fanperm_exec", ok);
 }
@@ -2191,18 +2253,52 @@ static void t_fanperm_deny_errno(void)
 {
     wr("fde", "x");
     char p[128]; path(p, "fde");
-    int em = 0, ce = 0;
-    int r = fan_perm_run(p, FAN_OPEN_PERM, 'o', FANX_ERRNO(ENOSPC), &em, &ce);
-    int ok = r == 0 && ce == 100 + ENOSPC;
-    int r2 = fan_perm_run(p, FAN_ACCESS_PERM, 'r', FANX_ERRNO(EACCES), &em, &ce);
-    ok = ok && r2 == 0 && ce == 100 + EACCES;
-    /* errno bits without FAN_DENY are refused */
-    int f = fan_perm_new(FAN_CLASS_CONTENT);
-    struct fanotify_response bad = { .fd = 5, .response = FAN_ALLOW | (13u << 24) };
-    ok = ok && f >= 0 && write(f, &bad, sizeof bad) == -1 && errno == EINVAL;
+    int em = 0, ce = 0, ok = 1;
+    for (int i = 0; ok && i < NDENY; i++) for (int rd = 0; ok && rd < 3; rd++) {
+        int r = fan_perm_run(p, rd ? FAN_ACCESS_PERM : FAN_OPEN_PERM, "orv"[rd], FANX_ERRNO(deny_errnos[i]), &em, &ce);
+        ok = r == 0 && ce == 100 + (deny_errnos[i] & 0x3f);
+        if (!ok) printf("  fanperm_deny_errno: errno %d read=%d r=%d ce=%d\n", deny_errnos[i], rd, r, ce);
+    }
+    /* Any other errno, one without FAN_DENY, and one in a group of FAN_CLASS_CONTENT are refused. (No event has descriptor 5000:
+     * an answer that is valid gives ENOENT.) */
+    int f = fan_perm_new(FAN_CLASS_PRE_CONTENT), g = fan_perm_new(FAN_CLASS_CONTENT);
+    const struct { int fd; unsigned resp; int want; } a[] = {
+        { f, FANX_ERRNO(ENOENT), EINVAL }, { f, FANX_ERRNO(EACCES), EINVAL }, { f, FANX_ERRNO(255), EINVAL },
+        { f, FAN_ALLOW | ((unsigned)EPERM << 24), EINVAL }, { g, FANX_ERRNO(EPERM), EINVAL },
+        { f, FANX_ERRNO(EPERM), ENOENT }, { g, FAN_DENY, ENOENT },
+    };
+    for (unsigned i = 0; i < sizeof a / sizeof *a; i++) {
+        struct fanotify_response q = { .fd = 5000, .response = a[i].resp };
+        errno = 0;
+        int bad = write(a[i].fd, &q, sizeof q) != -1 || errno != a[i].want;
+        if (bad) printf("  fanperm_deny_errno: answer %u errno=%d\n", i, errno);
+        ok &= !bad;
+    }
     if (f >= 0) close(f);
-    if (!ok) printf("  fanperm_deny_errno: r=%d ce=%d r2=%d\n", r, ce, r2);
+    if (g >= 0) close(g);
     report("t_fanperm_deny_errno", ok);
+}
+
+/* An answer holds although the group is closed right after it. */
+static void t_fanperm_answer_close(void)
+{
+    wr("fac", "x");
+    char p[128]; path(p, "fac");
+    int ok = 1;
+    for (int i = 0; ok && i < 40; i++) {
+        int ffd = fan_perm_new(FAN_CLASS_CONTENT), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, p), st = 0;
+        pid_t c = fork();
+        if (c == 0) { close(ffd); _exit(open(p, O_RDONLY) >= 0 ? 0 : 100 + (errno & 0x3f)); }
+        struct fev g[1];
+        int n = fan_wait1(ffd, g);
+        if (n == 1 && g[0].fd >= 0) fan_answer(ffd, g[0].fd, FAN_DENY);
+        close(ffd);
+        waitpid(c, &st, 0);
+        ok = mr == 0 && n == 1 && g[0].fd >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 100 + EPERM;
+        if (!ok) printf("  fanperm_answer_close: round %d mr=%d n=%d fd=%d st=%x\n", i, mr, n, n == 1 ? g[0].fd : -1, st);
+        if (n == 1 && g[0].fd >= 0) close(g[0].fd);
+    }
+    report("t_fanperm_answer_close", ok);
 }
 
 
@@ -2367,7 +2463,7 @@ static void t_hl_cases(void)
     t_fan_basic(); t_fan_mount(); t_fan_child(); t_fan_remove_flush(); t_fan_einval(); t_fan_eperm();
     t_fanperm_deny(); t_fanperm_allow(); t_fanperm_access(); t_fanperm_close_allows(); t_fanperm_self(); t_fanperm_einval(); t_fan_ignore();
     t_fan_hardlink();
-    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
+    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
 }
 
@@ -2434,6 +2530,368 @@ static void t_fifo_open(void)
     rmdir(d);
 }
 
+/* Called with the event's descriptor before each answer of `perm_serve`; and a name of which the file is refused, whatever `resp`. */
+static void (*ps_hook)(int fd);
+static const char *ps_deny;
+/* Runs `body` in a child and answers every question of `ffd` with `resp`. Returns the child's exit code; *asked: the questions,
+ * *named: those for a file whose name ends with `name`; masks[]: their masks in order. */
+static int perm_serve(int ffd, int (*body)(const char *), const char *arg, unsigned resp, const char *name, int *asked, int *named, uint64_t masks[4])
+{
+    *asked = *named = 0;
+    pid_t c = fork();
+    if (c == 0) { close(ffd); _exit(body(arg)); }
+    int st = 0;
+    for (int i = 0; i < 20000; i++) {
+        struct fev g[1];
+        if (fan_drain(ffd, g, 1) == 1) {
+            if (*asked < 4) masks[*asked] = g[0].mask;
+            ++*asked;
+            if (g[0].fd >= 0) {
+                *named += ends_with(g[0].link, name);
+                unsigned a = ps_deny && ends_with(g[0].link, ps_deny) ? FAN_DENY : resp;
+                if (ps_hook) ps_hook(g[0].fd);
+                fan_answer(ffd, g[0].fd, a); close(g[0].fd);
+            }
+            continue;
+        }
+        if (waitpid(c, &st, WNOHANG) == c) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        usleep(1000);
+    }
+    kill(c, SIGKILL); waitpid(c, &st, 0);
+    return -2;
+}
+
+static int pl_flags;
+/* 0, or 100 + errno; 99: a refused open has left a descriptor. */
+static int pl_open(const char *p)
+{
+    int before = dup(0); close(before);
+    int fd = open(p, pl_flags, 0644), e = errno;
+    if (fd >= 0) { close(fd); return 0; }
+    int after = dup(0);
+    return after == before ? 100 + (e & 0x3f) : 99;
+}
+static int pl_jail(const char *p) { return chroot(base) || chdir("/") ? 98 : pl_open(p); }
+static int pl_exec(const char *p) { char *av[] = { "true", NULL }; execv(p, av); return 100 + (errno & 0x3f); }
+static int pl_fd;
+static int pl_read(const char *p) { char b[4]; (void)p; return read(pl_fd, b, sizeof b) < 0 ? 100 + (errno & 0x3f) : 0; }
+static int pl_same(const char *rel)
+{
+    char p[128], b[8] = ""; path(p, rel);
+    int fd = open(p, O_RDONLY); ssize_t n = fd < 0 ? -1 : read(fd, b, sizeof b);
+    if (fd >= 0) close(fd);
+    return n == 4 && !memcmp(b, "data", 4);
+}
+
+/* The question is about the real file, whatever links the name has; a refused open changes nothing and leaves no descriptor. */
+static void t_fanperm_link(void)
+{
+    char a[160], b[128], d[128], out[64];
+    mkd("pl"); mkd("pl/d"); wr("pl/d/f", "data");
+    path(d, "pl/d"); path(b, "pl/d/f");
+    path(a, "pl/rel"); int r = symlink("d/f", a);
+    path(a, "pl/abs"); r |= symlink(b, a);
+    path(a, "pl/two"); r |= symlink("rel", a);
+    path(a, "pl/cur"); r |= symlink("d", a);
+    path(a, "pl/acur"); r |= symlink(d, a);
+    snprintf(out, sizeof out, "/tmp/inot-pl-%d", getpid()); unlink(out); r |= symlink(b, out);
+    static const char *const names[] = { "pl/d/f", "pl/rel", "pl/abs", "pl/two", "pl/cur/f", "pl/acur/f", "pl/cur/../rel", NULL };
+    static const int how[] = { O_RDONLY, O_RDWR | O_TRUNC, O_WRONLY | O_CREAT };
+    static const char *const marks[2] = { "t_fanperm_link_inode", "t_fanperm_link_parent" };
+    uint64_t m[4]; int asked, named;
+    for (int par = 0; par < 2; par++) {
+        int ffd = fan_perm_new(FAN_CLASS_CONTENT), ok = r == 0 && ffd >= 0;
+        ok = ok && fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | (par ? FAN_EVENT_ON_CHILD : 0), AT_FDCWD, par ? d : b) == 0;
+        for (int i = 0; ok && i < 8; i++) for (int h = 0; h < 3; h++) {
+            if (names[i]) path(a, names[i]); else snprintf(a, sizeof a, "%s", out);
+            pl_flags = how[h];
+            int rc = perm_serve(ffd, pl_open, a, FAN_DENY, "/pl/d/f", &asked, &named, m);
+            int good = rc == 100 + EPERM && asked == 1 && named == 1;
+            if (!good) printf("  fanperm_link%s: %s %#x par=%d rc=%d asked=%d named=%d\n", tg, a, how[h], par, rc, asked, named);
+            ok &= good;
+        }
+        /* An open for reading by this process, the group's own, is not asked. */
+        ok = ok && pl_same("pl/d/f");
+        path(a, "pl/rel"); pl_flags = O_RDWR;
+        int rc = ok ? perm_serve(ffd, pl_open, a, FAN_ALLOW, "/pl/d/f", &asked, &named, m) : -9;
+        if (rc != 0) printf("  fanperm_link%s: allow par=%d rc=%d\n", tg, par, rc);
+        report(marks[par], ok && rc == 0 && asked == 1);
+        pl_flags = O_RDWR | O_TRUNC;
+        snprintf(a, sizeof a, "/pl/rel");
+        rc = ok ? perm_serve(ffd, pl_jail, a, FAN_DENY, "/pl/d/f", &asked, &named, m) : -9;
+        if (rc != 100 + EPERM) printf("  fanperm_link%s: jail par=%d rc=%d asked=%d\n", tg, par, rc, asked);
+        report(par ? "t_fanperm_link_jail_parent" : "t_fanperm_link_jail_inode", rc == 100 + EPERM && asked == 1 && pl_same("pl/d/f"));
+        if (ffd >= 0) close(ffd);
+    }
+    /* A new file made through a link: asked once it is there, and it stays. */
+    path(a, "pl/cur/new"); path(b, "pl/d/new"); pl_flags = O_WRONLY | O_CREAT;
+    int ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_EVENT_ON_CHILD, AT_FDCWD, d);
+    int rc = perm_serve(ffd, pl_open, a, FAN_DENY, "/pl/d/new", &asked, &named, m);
+    int ok = r == 0 && mr == 0 && rc == 100 + EPERM && asked == 1 && named == 1 && access(b, F_OK) == 0;
+    if (!ok) printf("  fanperm_link%s: create mr=%d rc=%d asked=%d named=%d\n", tg, mr, rc, asked, named);
+    report("t_fanperm_link_create", ok);
+    close(ffd);
+    /* Opened through a link before the mark was there: a read is asked about. */
+    path(a, "pl/rel"); path(b, "pl/d/f");
+    pl_fd = open(a, O_RDONLY);
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_ACCESS_PERM, AT_FDCWD, b);
+    rc = perm_serve(ffd, pl_read, a, FAN_DENY, "/pl/d/f", &asked, &named, m);
+    if (rc != 100 + EPERM) printf("  fanperm_link%s: read mr=%d rc=%d asked=%d\n", tg, mr, rc, asked);
+    report("t_fanperm_link_read", mr == 0 && rc == 100 + EPERM && asked == 1 && named == 1);
+    close(pl_fd); close(ffd);
+    /* A program: FAN_OPEN_EXEC_PERM, then FAN_OPEN_PERM. */
+    path(d, "pl/d/prog"); path(a, "pl/run"); r = symlink("d/prog", a);
+    char cmd[300]; snprintf(cmd, sizeof cmd, "cat /bin/true > %s; chmod 755 %s", d, d);
+    r |= system(cmd);
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM | FAN_OPEN_PERM, AT_FDCWD, d);
+    rc = perm_serve(ffd, pl_exec, a, FAN_DENY, "/pl/d/prog", &asked, &named, m);
+    ok = r == 0 && mr == 0 && rc == 100 + EPERM && asked == 1 && named == 1 && m[0] == FAN_OPEN_EXEC_PERM;
+    if (!ok) printf("  fanperm_link%s: exec r=%d mr=%d rc=%d asked=%d\n", tg, r, mr, rc, asked);
+    rc = perm_serve(ffd, pl_exec, a, FAN_ALLOW, "/pl/d/prog", &asked, &named, m);
+    int ok2 = rc == 0 && asked == 2 && named == 2 && m[0] == FAN_OPEN_EXEC_PERM && m[1] == FAN_OPEN_PERM;
+    if (!ok2) printf("  fanperm_link%s: exec allow rc=%d asked=%d named=%d\n", tg, rc, asked, named);
+    report("t_fanperm_link_exec", ok && ok2);
+    close(ffd); unlink(out);
+    path(a, "pl"); snprintf(cmd, sizeof cmd, "rm -rf %s", a);
+    if (system(cmd)) {}
+}
+
+/* 0400, 0444: for a process that is not root. */
+static int pl_user(const char *p)
+{
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 98;
+    return pl_open(p);
+}
+static pid_t fd_target;
+static int fd_pipe[2];
+/* The process whose descriptor is opened gives the number to another file and runs another program. */
+static void fd_swap(int fd)
+{
+    (void)fd;
+    if (fd_pipe[1] < 0) return;
+    close(fd_pipe[1]); fd_pipe[1] = -1;
+    char p[64], b[32];
+    snprintf(p, sizeof p, "/proc/%d/comm", (int)fd_target);
+    for (int i = 0; i < 1000; i++, usleep(5000)) {
+        int f = open(p, O_RDONLY); ssize_t n = f < 0 ? 0 : read(f, b, sizeof b); if (f >= 0) close(f);
+        if (n >= 5 && !memcmp(b, "sleep", 5)) return;
+    }
+}
+/* 0: the content is that of the first file; 97: of another. */
+static int pl_content(const char *p)
+{
+    char b[4] = "";
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 100 + (errno & 0x3f);
+    return read(fd, b, 4) == 4 && !memcmp(b, "one1", 4) ? 0 : 97;
+}
+static char dir_old[128], dir_new[128];
+/* The directory goes, and a new one comes, perhaps with its inode number. */
+static void dir_swap(int fd)
+{
+    char m[160]; snprintf(m, sizeof m, "%s/marker", dir_new);
+    close(fd);
+    rmdir(dir_old); mkdir(dir_new, 0755);
+    int f = open(m, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+}
+static int pl_dir(const char *p)
+{
+    int fd = open(p, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 100 + (errno & 0x3f);
+    return faccessat(fd, "marker", F_OK, 0) == 0 ? 97 : 0;
+}
+
+/* Which file is asked about, and when: opens by descriptor, by another hard link, and those that the rights refuse. */
+static void t_fanperm_which(void)
+{
+    char a[160], b[160], d[128], l[64]; uint64_t m[4]; int asked, named, rc, ffd, ok;
+    mkd("pw"); path(d, "pw");
+    /* The descriptor of another process, which is another file at the second look. */
+    wr("pw/one", "one1"); wr("pw/two", "two2"); path(a, "pw/one"); path(b, "pw/two");
+    ok = pipe(fd_pipe) == 0;
+    int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY), n = fcntl(fa, F_DUPFD, 200);
+    fd_target = fork();
+    if (fd_target == 0) {
+        char c; close(fd_pipe[1]); (void)!read(fd_pipe[0], &c, 1);
+        dup2(fb, n); execl("/bin/sleep", "sleep", "60", (char *)NULL); _exit(1);
+    }
+    snprintf(l, sizeof l, "/proc/%d/fd/%d", (int)fd_target, n);
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = ok && fd_target > 0 && fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_EVENT_ON_CHILD, AT_FDCWD, d) == 0;
+    ps_hook = fd_swap; ps_deny = "/pw/two";
+    rc = perm_serve(ffd, pl_content, l, FAN_ALLOW, "/pw/two", &asked, &named, m);
+    ps_hook = NULL; ps_deny = NULL;
+    /* Linux opens the first file; the second one needs a question of its own. */
+    ok = ok && ((rc == 0 && asked == 1 && named == 0) || (rc == 100 + EPERM && asked == 2 && named == 1));
+    if (!ok) printf("  fanperm_which%s: swap rc=%d asked=%d named=%d\n", tg, rc, asked, named);
+    report("t_fanperm_fd_each", ok);
+    if (fd_target > 0) { kill(fd_target, SIGKILL); waitpid(fd_target, NULL, 0); }
+    close(fd_pipe[0]); if (fd_pipe[1] >= 0) close(fd_pipe[1]);
+    close(fa); close(fb); close(n); close(ffd);
+    /* A name that ends in the words that /proc puts after the name of an unlinked file. */
+    wr("pw/x (deleted)", "data"); path(a, "pw/x (deleted)");
+    pl_fd = open(a, O_RDONLY); snprintf(l, sizeof l, "/proc/self/fd/%d", pl_fd); pl_flags = O_RDONLY;
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_ACCESS_PERM, AT_FDCWD, a) == 0;
+    rc = perm_serve(ffd, pl_open, l, FAN_DENY, "/pw/x (deleted)", &asked, &named, m);
+    ok = ok && rc == 100 + EPERM && asked == 1 && named == 1;
+    if (!ok) printf("  fanperm_which%s: name rc=%d asked=%d named=%d\n", tg, rc, asked, named);
+    rc = perm_serve(ffd, pl_read, l, FAN_DENY, "/pw/x (deleted)", &asked, &named, m);
+    if (rc != 100 + EPERM || asked != 1) printf("  fanperm_which%s: name read rc=%d asked=%d\n", tg, rc, asked);
+    report("t_fanperm_name_words", ok && rc == 100 + EPERM && asked == 1);
+    close(pl_fd); close(ffd);
+    /* The mark was made by one name, the open is by the other. */
+    wr("pw/ha", "data"); path(a, "pw/ha"); path(b, "pw/hb"); ok = link(a, b) == 0;
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = ok && fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, a) == 0;
+    rc = perm_serve(ffd, pl_open, b, FAN_DENY, "/pw/hb", &asked, &named, m);
+    ok = ok && rc == 100 + EPERM && asked == 1;
+    if (!ok) printf("  fanperm_which%s: hard link rc=%d asked=%d named=%d\n", tg, rc, asked, named);
+    path(b, "pw/one");
+    rc = perm_serve(ffd, pl_open, b, FAN_DENY, "/pw/one", &asked, &named, m);
+    if (rc != 0 || asked != 0) printf("  fanperm_which%s: other file rc=%d asked=%d\n", tg, rc, asked);
+    report("t_fanperm_hardlink", ok && rc == 0 && asked == 0);
+    close(ffd);
+    /* The rights come first: no question about an open that they refuse. */
+    wr("pw/own", "data"); path(a, "pw/own"); chmod(a, 0444);
+    pl_fd = open(a, O_RDONLY); snprintf(l, sizeof l, "/proc/self/fd/%d", pl_fd);
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, a) == 0;
+    pl_flags = O_RDWR;
+    rc = perm_serve(ffd, pl_user, l, FAN_ALLOW, "/pw/own", &asked, &named, m);
+    ok = ok && rc == 100 + EACCES && asked == 0;
+    if (!ok) printf("  fanperm_which%s: rights rc=%d asked=%d\n", tg, rc, asked);
+    pl_flags = O_RDONLY;
+    rc = perm_serve(ffd, pl_user, l, FAN_DENY, "/pw/own", &asked, &named, m);
+    if (rc != 100 + EPERM || asked != 1) printf("  fanperm_which%s: rights read rc=%d asked=%d\n", tg, rc, asked);
+    report("t_fanperm_rights_fd", ok && rc == 100 + EPERM && asked == 1);
+    close(pl_fd); close(ffd);
+#ifdef O_TMPFILE
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_ONDIR | FAN_EVENT_ON_CHILD, AT_FDCWD, d) == 0;
+    pl_fd = open(d, O_RDONLY | O_DIRECTORY); snprintf(l, sizeof l, "/proc/self/fd/%d", pl_fd);
+    pl_flags = O_RDWR | O_TMPFILE;
+    for (int i = 0; i < 2; i++) {
+        rc = perm_serve(ffd, pl_user, i ? l : d, FAN_ALLOW, "/pw", &asked, &named, m);
+        int good = (rc == 100 + EACCES || rc == 100 + (EOPNOTSUPP & 0x3f)) && asked == 0;
+        if (!good) printf("  fanperm_which%s: tmpfile %d rc=%d asked=%d\n", tg, i, rc, asked);
+        ok &= good;
+    }
+    report("t_fanperm_rights_tmpfile", ok);
+    close(pl_fd); close(ffd);
+#endif
+    /* A directory that is replaced during the question: not the new one under the old name. */
+    path(dir_old, "pw/d1"); path(dir_new, "pw/d2"); mkdir(dir_old, 0755);
+    ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_ONDIR, AT_FDCWD, dir_old) == 0;
+    ps_hook = dir_swap;
+    rc = perm_serve(ffd, pl_dir, dir_old, FAN_ALLOW, "/pw/d1", &asked, &named, m);
+    ps_hook = NULL;
+    ok = ok && asked == 1 && (rc == 0 || rc == 100 + ENOENT);
+    if (!ok) printf("  fanperm_which%s: directory rc=%d asked=%d\n", tg, rc, asked);
+    report("t_fanperm_dir_replaced", ok);
+    close(ffd);
+    char cmd[200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
+    if (system(cmd)) {}
+}
+
+/* Files without a file system of their own: a queue and a device, with the rights first. */
+static void t_fanperm_special(void)
+{
+    uint64_t m[4]; int asked, named, rc, ok, ffd;
+    const char *q = "/dev/mqueue/inot-q"; unlink(q);
+    int fd = open(q, O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) {
+        close(fd);
+        ffd = fan_perm_new(FAN_CLASS_CONTENT);
+        ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, q) == 0;
+        pl_flags = O_RDONLY;
+        rc = perm_serve(ffd, pl_user, q, FAN_ALLOW, "/inot-q", &asked, &named, m);
+        ok = ok && rc == 100 + EACCES && asked == 0;
+        if (!ok) printf("  fanperm_special: queue rights rc=%d asked=%d\n", rc, asked);
+        rc = perm_serve(ffd, pl_open, q, FAN_DENY, "/inot-q", &asked, &named, m);
+        if (rc != 100 + EPERM || asked != 1) printf("  fanperm_special: queue rc=%d asked=%d\n", rc, asked);
+        report("t_fanperm_queue", ok && rc == 100 + EPERM && asked == 1);
+        close(ffd); unlink(q);
+    } else printf("  fanperm_special: no message queue file (errno %d)\n", errno);
+    static const char *const devs[] = { "/dev/fb0", "/dev/vda", "/dev/nvme0n1", "/dev/sda", "/dev/mmcblk0" };
+    for (unsigned i = 0; i < sizeof devs / sizeof *devs; i++) {
+        struct stat st;
+        if (stat(devs[i], &st) || st.st_mode & 0006 || st.st_uid == 1000 || st.st_gid == 1000) continue;
+        ffd = fan_perm_new(FAN_CLASS_CONTENT);
+        ok = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, devs[i]) == 0;
+        pl_flags = O_RDONLY;
+        rc = perm_serve(ffd, pl_user, devs[i], FAN_ALLOW, devs[i], &asked, &named, m);
+        ok = ok && rc == 100 + EACCES && asked == 0;
+        if (!ok) printf("  fanperm_special: %s rc=%d asked=%d\n", devs[i], rc, asked);
+        report("t_fanperm_device", ok);
+        close(ffd);
+        break;
+    }
+}
+
+/* An open of a namespace file that fails keeps no reference: more namespaces are made one after the other than there can be. */
+static int ns_limit(int set)
+{
+    char b[16] = ""; int fd = open("/proc/sys/user/max_uts_namespaces", set < 0 ? O_RDONLY : O_WRONLY), r = -1;
+    if (fd < 0) return -1;
+    if (set < 0) { if (read(fd, b, sizeof b - 1) > 0) r = atoi(b); }
+    else { int n = snprintf(b, sizeof b, "%d", set); r = write(fd, b, n) == n ? 0 : -1; }
+    close(fd);
+    return r;
+}
+static int ns_mark[2];
+static int ns_go[2];
+static int pl_ns(const char *p)
+{
+    int full = p != NULL, r = -1;
+    for (int i = 0; r && i < 40; i++) { r = unshare(CLONE_NEWUTS); if (r && errno != ENOSPC) return 96; if (r) usleep(50000); }
+    if (r) return 95;
+    char l[64]; snprintf(l, sizeof l, "/proc/%d/ns/uts", (int)getpid());
+    if (full) { struct rlimit z = { 0, 0 }; if (setrlimit(RLIMIT_NOFILE, &z)) return 94; }
+    else { char c; (void)!write(ns_mark[1], "x", 1); (void)!read(ns_go[0], &c, 1); }
+    int fd = open(l, O_RDONLY);
+    return fd >= 0 ? 0 : 100 + (errno & 0x3f);
+}
+static void t_ns_open_fails(void)
+{
+    int was = ns_limit(-1);
+    if (was < 0 || ns_limit(24)) { printf("  ns_open_fails: no limit to set\n"); return; }
+    int rc = 0, st, i;
+    for (i = 0; i < 40; i++) {
+        pid_t c = fork();
+        if (c == 0) _exit(pl_ns("full"));
+        waitpid(c, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (rc != 100 + EMFILE) break;
+    }
+    if (i < 40) printf("  ns_open_fails: full table, round %d rc=%d\n", i, rc);
+    report("t_ns_open_emfile", i == 40);
+    int ok = pipe(ns_mark) == 0 && pipe(ns_go) == 0;
+    for (i = 0; ok && i < 40; i++) {
+        pid_t c = fork(); char b, l[64]; struct fev g[1];
+        if (c == 0) { close(ns_mark[0]); close(ns_go[1]); _exit(pl_ns(NULL)); }
+        struct pollfd pf = { .fd = ns_mark[0], .events = POLLIN };
+        int ffd = fan_perm_new(FAN_CLASS_CONTENT), mr = -1, n = 0;
+        if (poll(&pf, 1, 5000) == 1 && read(ns_mark[0], &b, 1) == 1) {
+            snprintf(l, sizeof l, "/proc/%d/ns/uts", (int)c);
+            mr = fanotify_mark(ffd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW, FAN_OPEN_PERM, AT_FDCWD, l);
+            (void)!write(ns_go[1], "x", 1);
+            if (mr == 0) n = fan_wait1(ffd, g);
+            if (n == 1 && g[0].fd >= 0) { fan_answer(ffd, g[0].fd, FAN_DENY); close(g[0].fd); }
+        }
+        close(ffd);
+        waitpid(c, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        ok = rc == 100 + EPERM && n == 1;
+        if (!ok) printf("  ns_open_fails: refused, round %d mr=%d n=%d rc=%d\n", i, mr, n, rc);
+    }
+    report("t_ns_open_refused", ok);
+    for (i = 0; i < 2; i++) { close(ns_mark[i]); close(ns_go[i]); }
+    ns_limit(was);
+}
+
 static void l2_l3_cases(void)
 {
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
@@ -2443,6 +2901,7 @@ static void l2_l3_cases(void)
     t_note_rename_race(); t_note_number_race();
     /* (The links of a tmpfs are resolved elsewhere.) */
     if (strcmp(tg, "@tmpfs")) t_open_link();
+    t_create_link(); t_fanperm_link(); t_fanperm_which();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
@@ -2533,6 +2992,15 @@ int main(int argc, char **argv)
         printf("inotifytest: %d passed, %d failed\n", npass, nfail);
         return nfail ? 1 : 0;
     }
+    /* `inotifytest links DIR`: only the inotify cases for links, below DIR (no root needed). */
+    if (argc > 2 && !strcmp(argv[1], "links")) {
+        snprintf(base, sizeof base, "%.40s/inot-%d", argv[2], getpid());
+        mkdir(base, 0755);
+        t_open_link(); t_create_link();
+        rmdir(base);
+        printf("inotifytest: %d passed, %d failed\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
     int force = argc > 1 && !strcmp(argv[1], "force");
     int on = knob_on();
     setup();
@@ -2546,6 +3014,7 @@ int main(int argc, char **argv)
         t_limit_perkuid(); t_limit_userns(); t_userns_mntns();
         run_on("/run", "@tmpfs");
         run_on("/root", "@f2fs");
+        t_fanperm_special(); t_ns_open_fails();
     } else {
         printf("real cases: SKIP (kernel booted with vfs.inotify=0)\n");
     }
