@@ -67,6 +67,21 @@ These are properties of the kernel GPU driver that Mesa and test programs observ
 - **Job order.** As in Linux's scheduler, a job whose in-fences have not signalled does not occupy the pipeline: the oldest ready job of another client runs. The jobs of one client keep their order, and so do jobs of different clients that name the same buffer. Fences may therefore retire out of order (`syncobj_core::SeqFences`). A client can hold at most as many of the queue's 64 places as are still free. A client's next job fails after 10 s of waiting for a fence from outside the queue (its fence signals, the GPU is not reset, one `[v3d] job failed` line; counted in `GET_PARAM` 22). `GET_PARAM` 23 counts jobs that overtook a waiting one, 24 the jobs taken in, 25 the render jobs done; `/bin/v3dmmutest --stats` prints them, so two calls 60 s apart give the job rate of an idle desktop.
 - **`SUBMIT_CPU`** (`DRM_IOCTL_V3D_SUBMIT_CPU`, `SUPPORTS_CPU_QUEUE=1`, required by Mesa 26.3 v3dv): indirect compute dispatch, timestamp query, reset and copy of timestamp and performance queries.
 
+## What a COSMIC frame costs
+
+Measured on the Pi 5 at 1920x1080 with `/proc/leandros_v3d` (Firefox in a maximised window, unpatched packages): 8 to 12.5 pictures/s of a WebGL page, 61 to 62 % of the frames of a 1080p30 film dropped. The GPU was busy for only 60 to 80 % of the time. V3D is a tile renderer: a job loads and stores every tile inside its scissor box, so a job on the whole screen costs 3.6 to 4 ms however little it draws. The causes found are in upstream code, not in the kernel:
+
+| Cause | Cost | Fix (package patch) |
+|---|---|---|
+| smithay creates a GL fence after every textured draw, and Mesa submits the job for each | one full-screen job per draw, about 105 jobs/s | `cosmic-comp-leandros`, `smithay-0001`: the fences are created once per frame |
+| smithay's scissor box is always the whole output | small damage costs as much as a full redraw | `smithay-0002`: the scissor box is that of the damage |
+| Each blur level clears a full-size texture | every blur pass is as expensive as the largest | `cosmic-comp-leandros`, `0004`: only the part that is read is cleared |
+| A blur capture blits from the linear scan-out buffer, which Mesa copies with the CPU | per capture, a wait for the GPU, then 10 ms in which the compositor queues nothing (measured; that it is this copy follows from Mesa's code); about two captures per frame | `mesa-leandros`, `0005`: the TFU makes the copy |
+
+The frosted glass of the panel and the dock is on by default in COSMIC 1.12 (`frosted_windows`, `system_interface`, `panel`, `applets` in version 2 of the theme configuration; version 1 of it still says `is_frosted = false`). Its look is not changed by the patches.
+
+With `smithay-0001` alone: WebGL 14 to 19 pictures/s, film 48 to 49 % dropped, a redraw of the idle panel 3.8 ms of GPU time instead of 18.5. The other three patches have not been measured on the Pi yet.
+
 ## Limitations
 
 - `pi.kms` defaults to 0; level 2 is the verified configuration on a real monitor, with 1080p as the usual mode.

@@ -12,6 +12,17 @@ dodges a cost of our own. COSMIC is otherwise built unmodified.
 | `0002-kms-frame-callbacks-while-dpms-off.patch` | no frame callbacks while an output is powered off | lane blankplay 2026-10-18, as an upstream bug (the brief allows those) |
 | `0003-idle-inhibit-ignores-powered-off-outputs.patch` | an idle inhibitor wakes a powered-off screen | lane blankplay 2026-10-18, as above |
 
+The package `cosmic-comp-leandros` has these three and three more, for the speed on tile-based GPUs (Raspberry Pi 5). They are
+files of the package only, because they do not apply to `dec1ee86` and its smithay:
+
+| Patch | What it changes |
+|---|---|
+| `0004-blur-touch-only-the-needed-part-of-each-level.patch` | a blur level clears only what the next pass reads, not a full-size texture |
+| `smithay-0001-fence-sampled-textures-once-per-frame.diff` | one GL fence per frame for the sampled textures, not one (and one GPU job) per draw |
+| `smithay-0002-scissor-box-of-the-damage.diff` | the scissor box follows the damage, so that a small update does not load and store the whole screen |
+
+Costs and measurements: [What a COSMIC frame costs](../../docs/graphics/pi-kms.md#what-a-cosmic-frame-costs).
+
 # 0001: closed-window texture leak
 
 ## The leak
