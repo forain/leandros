@@ -3101,6 +3101,7 @@ BY_HAND = {
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
+    "f2fsmod": "builds a kernel with F2FS_FS=m, which no image has, and takes up to two hours; run it after a change to F2FS or to its module",
     "f2fsdiozc": "boots with f2fs.diozc=1, which is off by default, and cuts the power many times; run it after a change to servers/f2fs/src/diozc.rs",
     "sshfs": "installs sshfs from the package server, so it needs the network",
     "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",
