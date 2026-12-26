@@ -730,7 +730,7 @@ fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static 
     std::fs::write(&pa, vec![b'A'; BIG + LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
     std::fs::write(&ps, vec![b'a'; LEN]).unwrap();
-    let (long, t, fdn, ret) = (Turn::new(), Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let (long, t, fdn, ret, lret) = (Turn::new(), Turn::new(), AtomicU32::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let (mut hit, mut lost, mut wrong, mut moved) = (0, 0, 0, 0);
     let (mut late, mut first) = (0, 0); // rounds without a sleeper, and why
     let mut buf = vec![b'a'; LEN];
@@ -741,7 +741,11 @@ fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static 
         s.spawn(|| {
             let mut c = vec![b'c'; BIG];
             let iov = pieces(&mut c, 64 * 1024);
-            long.serve(N, || { let fd = fdn.load(SeqCst) as i32; unsafe { if wr { writev(fd, iov.as_ptr(), iov.len() as i32) } else { readv(fd, iov.as_ptr(), iov.len() as i32) }; } });
+            long.serve(N, || {
+                let fd = fdn.load(SeqCst) as i32;
+                let r = unsafe { if wr { writev(fd, iov.as_ptr(), iov.len() as i32) } else { readv(fd, iov.as_ptr(), iov.len() as i32) } };
+                lret.store(r as u64, SeqCst);
+            });
         });
         s.spawn(|| {
             let other = opn(&ps, O_RDWR);
@@ -779,7 +783,12 @@ fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static 
             let nfd = opn(&pb, O_RDWR);
             let held = long.running(i);
             t.wait(i); long.wait(i);
-            if slept {
+            // The long call's thread may have lost its CPU just before the call. Then the call begins after the close, on
+            // the new file (which has the number now) or on none: rightly so, and the round shows nothing. It left the old
+            // file without a 'c', or it read less than the old file has.
+            let astray = if wr { !slurp(&pa).contains(&b'c') } else { lret.load(SeqCst) != BIG as u64 };
+            if astray { late += 1; }
+            if slept && !astray {
                 if held { hit += 1; }
                 let old = if wr { slurp(&pa).contains(&b'a') } else if what.starts_with("read") { mem().iter().all(|&c| c == b'A') } else { slurp(&ps).iter().all(|&c| c == b'A') };
                 if !old || ret.load(SeqCst) != LEN as u64 { lost += 1; }
@@ -795,7 +804,7 @@ fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static 
     });
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
     (rnd.i as usize, hit, [(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")],
-     format!("the second call began after the long one in {late}, was done without a wait in {first}"))
+     format!("the second call began after the long one, or the long one after the close, in {late}; done without a wait in {first}"))
 }
 
 /// A call waits on a pipe under a number that dup2 gives to something else meanwhile. Linux finishes on the old pipe,
