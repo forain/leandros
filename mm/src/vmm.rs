@@ -3829,7 +3829,7 @@ impl AddressSpace {
     /// The new mapping at `virt` is of a file opened through mount `via`.
     pub fn set_via(&mut self, virt: usize, via: u64) {
         ANY_VIA.store(true, Ordering::SeqCst);
-        if let Some(r) = self.regions.iter_mut().flatten().find(|r| r.start == virt) { r.via = via; }
+        if let Some(r) = self.starting_at(virt) { r.via = via; }
     }
 
     /// The program in this new address space was started through mount `via`: its first mapping keeps it.
@@ -3852,14 +3852,15 @@ impl AddressSpace {
     /// Lazy `MAP_SHARED` mapping of a tmpfs/memfd object: the VMA only names
     /// the object (`vmo`, byte offset `off` of its first page); every page
     /// is found by the fault path (`FaultPlan::Vmo`), so nothing is
-    /// allocated, zeroed or pinned at mmap time.
-    pub fn map_shared_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64) -> bool {
+    /// allocated, zeroed or pinned at mmap time. `writer`: it came through a descriptor open for writing
+    /// ([`mark_writer`](Self::mark_writer)); counted with the mapping itself, under one hold of the objects' lock.
+    pub fn map_shared_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64, writer: bool) -> bool {
         if vmo == 0 || !self.map_lazy(virt, size, flags, false) { return false; }
         let r = match self.starting_at(virt) {
             Some(r) => r,
             None => return false,
         };
-        r.map_flags = MAP_SHARED;
+        r.map_flags = MAP_SHARED | if writer { MAP_WRITER } else { 0 };
         r.prot = {
             let mut p = PROT_READ;
             if flags.contains(PageFlags::WRITABLE) { p |= PROT_WRITE; }

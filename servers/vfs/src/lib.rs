@@ -1153,6 +1153,11 @@ pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
     off.checked_add(len)?.checked_add(4095)?;
+    // Mapped before: the identity is all that is needed.
+    if let Some(v) = TMP_VMOS.lock().get(idx).and_then(|v| v.as_ref()) {
+        if v.borrowed { return None; }
+        if v.id != 0 { return Some(v.id); }
+    }
     let grave = vmo_grave(idx).ok()?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
