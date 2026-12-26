@@ -204,6 +204,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
+| `sched.tickcyc=` | `0` | `1` (aarch64): the record of a late timer tick (`# late_tick` in `/proc/rqhold`) also says for how long the CPU executed meanwhile (`ran_ms`, from its cycle counter); near 0 the host did not run it, about the gap it ran with interrupts masked. `runtests.py` sets it for the tests whose failures need it | |
 | `sched.killunwind=` | `1` | a thread killed inside a system call leaves it by itself and gives back what the call held, instead of being freed where it sleeps; `0`: the old way | [processes](processes.md#threads-killed-inside-a-system-call) |
 | `sched.rt=` | `0` | `1`: SCHED_FIFO, SCHED_RR and SCHED_IDLE have an effect; they are kept and reported either way | [scheduler](scheduler.md#scheduling-policies) |
 | `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |

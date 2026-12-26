@@ -8443,6 +8443,8 @@ fn watchdog_over(id: usize, t: wedge::LateTick) {
     if t.idle { s(" (idle)"); }
     if t.pc != 0 { s(" interrupted at "); wdog_kl_num(t.pc, 16); wedge::fmt_hex(t.pc, &mut |b| put(b)); }   // aarch64 keeps it
     if let Some(ms) = t.stolen_ms { s(", taken by the host for "); n(ms); s(" ms"); }
+    if let Some(ms) = t.due_ms { s(", timer due for "); n(ms); s(" ms"); }
+    if let Some(ms) = t.ran_ms { s(", executed for "); n(ms); s(" ms"); }
     s("\n");
 }
 

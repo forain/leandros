@@ -3357,6 +3357,9 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
+    # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).
+    if any(c in ("/bin/smpwaketest", "/bin/cgtest cpu") for c in cmds) and "sched.tickcyc" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sched.tickcyc=1") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.

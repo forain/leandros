@@ -779,6 +779,14 @@ pub fn console_staging_enable() {
             serial_print_str("[uart] no cycle counter, gapcyc is off\n");
         }
     }
+    // `sched.tickcyc=1`: a late timer tick also says how long its CPU executed meanwhile (`sched::wedge::LateTick::ran_ms`).
+    #[cfg(target_arch = "aarch64")]
+    if cmdline_knob("sched.tickcyc") == Some("1") {
+        match arch_aarch64::uart::tickcyc_enable() {
+            Some(r) => serial_print_str(&alloc::format!("[sched] tickcyc: {} cycles per ms\n", r)),
+            None => serial_print_str("[sched] no cycle counter, tickcyc is off\n"),
+        }
+    }
     STAGING_ON.store(true, core::sync::atomic::Ordering::Release);
 }
 
