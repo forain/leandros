@@ -43,12 +43,22 @@ static SHIFTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 static IN_READ: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
 /// Runs once, while a direct write without a copy is under way.
 static IN_WRITE: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Runs once, before the write command that so many others come before.
+static AT_WRITE: Lock<Option<(usize, Box<dyn FnMut() + Send>)>> = Lock::new(None);
+/// Runs once, between the writes of an unlocked checkpoint and its last phase.
+static IN_GAP: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+pub(crate) fn in_gap() { let f = IN_GAP.lock().unwrap().take(); if let Some(mut f) = f { f(); } }
 /// Such a write fails, or never completes; and how often the controller was stopped.
 static REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static STOPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Compare the kept count of free segments with a scan of the SIT at each checkpoint, and how often that was done.
+pub(crate) static SCAN_SIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub(crate) static SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The blocks read, if someone wants to know.
+static READS: Lock<Option<Vec<usize>>> = Lock::new(None);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
 impl Disk {
     fn new(img: Vec<u8>) -> &'static Disk {
@@ -65,6 +75,7 @@ impl BlockDevice for Disk {
     fn capacity_sectors(&self) -> u64 { self.data.lock().unwrap().len() as u64 / 4096 }
     fn read_sectors(&self, lba: u64, b: &mut [u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        if let Some(r) = &mut *READS.lock().unwrap() { r.extend(lba as usize..lba as usize + b.len() / 4096); }
         if (lba as usize..lba as usize + b.len() / 4096).contains(&UNREADABLE.load(core::sync::atomic::Ordering::Relaxed)) { return Err(BlkErr::Io); }
         b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
         let first = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -79,6 +90,8 @@ impl BlockDevice for Disk {
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
         use core::sync::atomic::Ordering::Relaxed;
+        let f = { let mut g = AT_WRITE.lock().unwrap(); match &mut *g { Some((0, _)) => g.take(), Some((n, _)) => { *n -= 1; None } None => None } };
+        if let Some((_, mut f)) = f { f(); }
         // (`writes_left`: from then on every write fails)
         if self.writes_left.fetch_update(Relaxed, Relaxed, |n| if n == usize::MAX { Some(n) } else { n.checked_sub(1) }).is_err() { return Err(BlkErr::Io); }
         self.data.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
@@ -116,6 +129,8 @@ impl BlockDevice for Disk {
 mod lxcptest;
 #[path = "dioztest.rs"]
 mod dioztest;
+#[path = "cperrtest.rs"]
+mod cperrtest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -123,9 +138,10 @@ struct Tmp(PathBuf);
 impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 impl Tmp {
     fn new() -> Tmp { let d = std::env::temp_dir().join(format!("f2fs-hosttest-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); Tmp(d) }
-    fn mkfs(&self) -> Vec<u8> {
+    fn mkfs(&self) -> Vec<u8> { self.mkfs_size("64M") }
+    fn mkfs_size(&self, size: &str) -> Vec<u8> {
         let p = self.0.join("new");
-        let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", "64M"]).output().unwrap();
+        let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", size]).output().unwrap();
         assert!(o.status.success(), "{o:?}");
         std::fs::read(p).unwrap()
     }
@@ -195,6 +211,7 @@ fn on_the_host() {
         dioztest::run();
         return;
     }
+    if std::env::var_os("CPERR_ONLY").is_some() { cperrtest::run(); return; }
     rename_exchange();
     for opts in ["", "lxcp"] {
         full_volume(opts);
@@ -218,6 +235,7 @@ fn on_the_host() {
     lxcptest::run();
     for evict in [false, true] { journal_keeps_later_fsync(evict); }
     dioztest::run();
+    cperrtest::run();
 }
 
 /// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after

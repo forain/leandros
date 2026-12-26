@@ -720,7 +720,8 @@ impl<'a> WB<'a> {
                 let mut ok = true;
                 for &(at, piece) in &self.pieces {
                     for (j, blk) in piece.chunks_exact(BLOCK_SIZE).enumerate() {
-                        ok &= virtio_blk::write_block(self.dev, at + j as u64, blk.try_into().unwrap());
+                        // (an unmount may wait for this: no more tries on a disk that is given up)
+                        ok &= !crate::io_err(self.dev) && virtio_blk::write_block(self.dev, at + j as u64, blk.try_into().unwrap());
                     }
                 }
                 self.ok &= ok;
@@ -895,7 +896,23 @@ fn committed_lx_get(port: u32) -> u64 {
         .map_or(0, |i| COMMITTED_LX[i].load(atomic::Ordering::SeqCst))
 }
 
-pub(crate) fn committed_init(slot: usize, ver: u64) { COMMITTED[slot].store(ver, atomic::Ordering::SeqCst); }
+/// Per mount slot: the checkpoint whose commit block was sent with an unknown outcome (0: none), and the last block of its pack.
+/// Stored before `CpSeq::wb_inflight` goes, so that a synchronous checkpoint which has the lock before `cp_finish` knows it too.
+static UNKNOWN: [(atomic::AtomicU64, atomic::AtomicU64); MAX_MOUNTS] = [const { (atomic::AtomicU64::new(0), atomic::AtomicU64::new(0)) }; MAX_MOUNTS];
+
+/// `cp_write` ended: from here on `settle` knows everything about it.
+pub(crate) fn note_outcome(port: u32, job: &CpJob, io: &CpIo) {
+    if io.ok || !io.commit_sent { return; }
+    if let Some(i) = CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == port) {
+        UNKNOWN[i].1.store(job.lx.as_ref().map_or(0, |p| job.cp_blkno + p.total() - 1), atomic::Ordering::SeqCst);
+        UNKNOWN[i].0.store(job.ver, atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn committed_init(slot: usize, ver: u64) {
+    COMMITTED[slot].store(ver, atomic::Ordering::SeqCst);
+    UNKNOWN[slot].0.store(0, atomic::Ordering::SeqCst);
+}
 
 fn pack_blocks(ms: &MountState) -> u32 { (ms.sb.seg_cnt_ckpt / 2) * ms.sb.blocks_per_seg }
 /// The part of a pack this kernel writes (journal, roll-forward records).
@@ -1187,6 +1204,12 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.dur.ns.retain(|_, e| e.0 > done);
         ms.dur.ext_free = count_ext_free(ms);
     } else {
+        if let Some(i) = CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == ms.port) {
+            if UNKNOWN[i].0.load(atomic::Ordering::SeqCst) == v {
+                ms.dur.commit_unknown = true;
+                lxcp::unknown(ms, UNKNOWN[i].1.load(atomic::Ordering::SeqCst));
+            }
+        }
         ms.cache.jh.failed(ms.dur.commit_unknown);
         if ms.dur.commit_unknown {
             // The commit may be on the medium although we were told it failed:
@@ -1584,8 +1607,8 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
     if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
     if !io.ok && job.evicted { ms.cache.evicted.note(); }
-    if let (true, false, Some(p)) = (io.commit_sent, io.ok, &job.lx) { lxcp::unknown(ms, job.cp_blkno, p.total()); }
-    if io.commit_sent && !io.ok { ms.dur.commit_unknown = true; ms.dur.rf_end = 0; ms.cache.eseal.armed = false; }
+    // (nothing is left to settle if a synchronous checkpoint came in between)
+    note_outcome(ms.port, job, io);
     settle(ms);
     if !io.ok || !io.home_ok { ms.dur.lx_open = false; }
 }
