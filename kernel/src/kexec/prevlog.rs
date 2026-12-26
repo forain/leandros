@@ -71,12 +71,17 @@ static RESET_PHYS: AtomicU64 = AtomicU64::new(0);
 /// `ramlog=<phys>` moves the reset area, `0` turns it off. Default: Pi 5 only,
 /// where the Raspberry Pi kernel's own ramoops overlay puts it; on other
 /// machines nobody promises that the firmware leaves an address alone.
-fn reset_area() -> u64 {
-    crate::cmdline_knob("ramlog").and_then(crate::parse_num)
-        .unwrap_or(if cfg!(feature = "rpi5") { 0x0b00_0000 } else if !keep_on() { 0 }
-            // Between the images and initrds that a direct boot and a kexec place, on every machine we know.
-            else if cfg!(target_arch = "x86_64") { 0x0b00_0000 } else { 0x4700_0000 })
-}
+fn reset_area() -> u64 { ramlog().unwrap_or(if cfg!(feature = "rpi5") { 0x0b00_0000 } else { 0 }) }
+
+fn ramlog() -> Option<u64> { crate::cmdline_knob("ramlog").and_then(crate::parse_num) }
+
+/// Where `klog.keep=1` puts its area without `ramlog=`: the first of these that is free. The best one comes first, so that a
+/// boot by the firmware and one by kexec, which see different maps, normally take the same. All lie clear of the images; the
+/// first ones also have room below them for the initrd of a direct boot or a kexec (from 0x1000_0000, aarch64 0x4800_0000).
+/// The last aarch64 one is for machines with little RAM: a UEFI firmware may keep the first 128 MiB to itself.
+const KEEP_AT: &[u64] = if cfg!(feature = "rpi5") { &[0x0b00_0000] }
+    else if cfg!(target_arch = "x86_64") { &[0x0b00_0000, 0x3000_0000] }
+    else { &[0x6000_0000, 0x5800_0000, 0x4700_0000] };
 
 /// `klog.keep=1`.
 fn keep_on() -> bool { crate::cmdline_knob("klog.keep") == Some("1") }
@@ -149,8 +154,10 @@ pub fn seal() {
 
 // ── klog.keep=1 ─────────────────────────────────────────────────────────────
 
-/// The area this boot has reserved, not read yet; 0 = none.
-static KEPT_PHYS: AtomicU64 = AtomicU64::new(0);
+/// The areas this boot has reserved, not read yet; 0 = none. Every free one of [`KEEP_AT`], in that order: the boot before may
+/// have had another choice. The first is ours, the others go to the allocator once they were read.
+static KEPT_PHYS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const _: () = assert!(KEEP_AT.len() <= KEPT_PHYS.len());
 /// The area once it was read and wiped: from here on it is ours to write.
 static KEPT_VA: AtomicUsize = AtomicUsize::new(0);
 static KEPT_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -214,18 +221,23 @@ fn to_ram(va: usize, n: usize) {
 pub fn kept_text(f: &mut dyn FnMut(&[u8]) -> bool) -> bool { KEPT_TEXT.get().map_or(true, |t| f(t)) }
 
 /// Once memory is up: what did the boot before leave? Its text goes to [`KEPT_TEXT`], the end of it to the console and the log.
-/// Then the area is wiped, whatever was in it.
+/// Then the areas are wiped, whatever was in them.
 fn take_kept() {
     /// So much of it is printed: the report of a panic.
     const SHOWN: usize = 4096;
-    let phys = KEPT_PHYS.load(Ordering::Acquire);
-    if phys == 0 { return; }
-    let va = mm::phys_to_virt(phys as usize);
+    let areas = || KEPT_PHYS.iter().map(|p| p.load(Ordering::Acquire)).filter(|&p| p != 0);
+    let Some(ours) = areas().next() else { return };
     // SAFETY: reserved for us before the allocator started, and in the map as RAM.
-    let area = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, keptlog::AREA) };
+    let area = |phys: u64| unsafe {
+        core::slice::from_raw_parts_mut(mm::phys_to_virt(phys as usize) as *mut u8, keptlog::AREA)
+    };
     let mut v = alloc::vec::Vec::new();
-    match keptlog::newest(area, klog::crc_update) {
-        Some(r) => {
+    // Every boot wipes all it can reach, so two areas with a record are rare; nothing tells which is younger.
+    match areas().find_map(|p| keptlog::newest(area(p), klog::crc_update).map(|r| (p, r))) {
+        Some((at, r)) => {
+            if at != ours {
+                crate::serial_print_str(&alloc::format!("[klog.keep] the boot before wrote to {:#x}, this one takes {:#x}\n", at, ours));
+            }
             // A full record begins inside a line.
             let from = if r.text.len() < keptlog::CAP { 0 } else { r.text.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1) };
             let text = &r.text[from..];
@@ -243,10 +255,14 @@ fn take_kept() {
         }
         None => crate::serial_print_str("[prevreset] [klog.keep] no record\n"),
     }
-    area.fill(0);
-    to_ram(va, keptlog::AREA);
+    for p in areas() {
+        let a = area(p);
+        a.fill(0);
+        to_ram(a.as_ptr() as usize, keptlog::AREA);
+        if p != ours { mm::buddy::release_reserved(p as usize, p as usize + keptlog::AREA); }
+    }
     KEPT_TEXT.call_once(|| v);
-    KEPT_VA.store(va, Ordering::Release);
+    KEPT_VA.store(mm::phys_to_virt(ours as usize), Ordering::Release);
 }
 
 // ── the new kernel ──────────────────────────────────────────────────────────
@@ -274,18 +290,65 @@ pub(super) fn in_available_union(bi: &boot::BootInfo, s: u64, e: u64) -> bool {
     true
 }
 
+/// Before the allocator: may `klog.keep=1` have its area at `r`? If not, say why.
+fn keep_free(bi: &boot::BootInfo, r: u64) -> bool {
+    use crate::{serial_print_hex as hex, serial_print_str as put};
+    let size = keptlog::AREA as u64;
+    let refused = || { put("[early] klog.keep: "); hex(r as usize); put(" refused: "); };
+    let Some(e) = r.checked_add(size).filter(|_| r & 0xfff == 0) else {
+        refused();
+        put("not page-aligned, or past the end of memory\n");
+        return false;
+    };
+    if !in_available_union(bi, r, e) {
+        refused();
+        // Limine's own types say more than the kernel's: 5 = boot loader or firmware boot services, 6 = kernel and modules.
+        let raw = boot::limine::raw_regions().iter().map(|m| (m.base, m.length, m.raw_type, m.raw_type == 0));
+        let map = bi.memory_regions().iter().map(|m| (m.base, m.length, m.kind as u32, m.kind == boot::MemoryType::Available));
+        let there = |m: &(u64, u64, u32, bool)| !m.3 && m.0 < e && r < m.0.saturating_add(m.1);
+        match raw.map(|m| (m, "Limine")).find(|m| there(&m.0)).or_else(|| map.map(|m| (m, "kernel")).find(|m| there(&m.0))) {
+            Some((m, whose)) => {
+                put("in the memory map "); hex(m.0 as usize); put(" +"); hex(m.1 as usize);
+                put(" is not free, "); put(whose); put(" type "); hex(m.2 as usize); put("\n");
+            }
+            None => put("no RAM there\n"),
+        }
+        return false;
+    }
+    // The map alone does not say it: a direct boot reserves its image, device tree and initrd with the allocator only.
+    if mm::buddy::overlaps_reserved(r as usize, size as usize) {
+        refused();
+        put("an image, device tree, initrd or other boot reservation is there\n");
+        return false;
+    }
+    // Reserved only after this. We would wipe it before it is read.
+    if boot::kexec_prevlog().map_or(false, |(p, s)| p < e && r < p.saturating_add(s)) {
+        refused();
+        put("the last log of the kernel before a kexec is there\n");
+        return false;
+    }
+    true
+}
+
 pub fn reserve_early(bi: &boot::BootInfo) {
     let r = reset_area();
-    if r != 0 && keep_on() {
-        let size = keptlog::AREA;
-        // The map alone does not say it: a direct boot reserves its image, device tree and initrd with the allocator only.
-        if r & 0xfff == 0 && r.checked_add(size as u64).map_or(false, |e| in_available_union(bi, r, e))
-            && !mm::buddy::overlaps_reserved(r as usize, size) {
-            mm::buddy::reserve_range(r as usize, r as usize + size);
-            KEPT_PHYS.store(r, Ordering::Release);
-        } else {
-            crate::serial_print_str("[early] klog.keep: ramlog= is not page-aligned free RAM, off\n");
+    if keep_on() {
+        let one = [r];
+        // An explicit address is the only one, and `ramlog=0` is off.
+        let list = match ramlog() { Some(0) => &[][..], Some(_) => &one[..], None => KEEP_AT };
+        let mut n = 0;
+        for &p in list {
+            if !keep_free(bi, p) { continue; }
+            mm::buddy::reserve_range(p as usize, p as usize + keptlog::AREA);
+            KEPT_PHYS[n].store(p, Ordering::Release);
+            if n == 0 {
+                crate::serial_print_str("[early] klog.keep: area at ");
+                crate::serial_print_hex(p as usize);
+                crate::serial_print_str("\n");
+            }
+            n += 1;
         }
+        if n == 0 { crate::serial_print_str("[early] klog.keep: no area, off\n"); }
     } else if r != 0 {
         if r & 0xfff == 0 && r.checked_add(SIZE as u64).map_or(false, |e| in_available_union(bi, r, e)) {
             mm::buddy::reserve_range(r as usize, r as usize + SIZE);
