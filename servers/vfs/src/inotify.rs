@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use fscore::room::{self, Long};
 use fscore::stock::{claim, map, Map, Need};
 use mm::hmap::{HMap, Key, Node};
-use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use spin::{Mutex, MutexGuard};
 
 pub const IN_ACCESS: u32 = 0x1;
@@ -852,11 +852,59 @@ impl<'a> Move<'a> {
     }
 }
 
+/// Counts the renames, each before it goes through the notes: a note that is put in after that sees another number.
+static RENAMES: AtomicU32 = AtomicU32::new(0);
+/// The number of renames so far. None while there is no watch: nobody counts them then.
+pub fn renames() -> Option<u32> { if armed() { Some(RENAMES.load(SeqCst)) } else { None } }
+/// The last renames, each with its number, for [`moved_since`].
+struct Moved { n: u32, old: Vec<u8>, new: Vec<u8>, exchange: bool }
+struct Last([Option<Moved>; 8]);
+static LAST: Mutex<Last> = Mutex::new(Last([const { None }; 8]));
+impl Last {
+    /// What the place held before is for the caller to free, without the lock.
+    fn put(&mut self, m: Moved) -> Option<Moved> { let i = m.n as usize % self.0.len(); self.0[i].replace(m) }
+    /// The name that `name` has after the renames that came after number `since`, up to `now`. None: the same one, or some of
+    /// those renames are no longer here, or there is no memory (it is asked for under the lock).
+    fn follow(&self, name: &[u8], since: u32, now: u32) -> Option<Vec<u8>> {
+        let count = now.wrapping_sub(since);
+        if count as usize > self.0.len() { return None; }
+        let mut at: Option<Vec<u8>> = None;
+        for k in 1..=count {
+            let n = since.wrapping_add(k);
+            let m = self.0[n as usize % self.0.len()].as_ref().filter(|m| m.n == n)?;
+            let p = at.as_deref().unwrap_or(name);
+            let Some((a, b)) = (Move { old: &m.old, new: &m.new, exchange: m.exchange }).of(p) else { continue };
+            let mut v = Vec::new();
+            v.try_reserve_exact(a.len() + b.len()).ok()?;
+            v.extend_from_slice(a);
+            v.extend_from_slice(b);
+            at = Some(v);
+        }
+        at.filter(|p| p != name)
+    }
+}
+/// The name that `name` got by the renames since `renames()` was `since`, up to when it was `now`. None: the same one, or not known.
+pub fn moved_since(name: &[u8], since: u32, now: u32) -> Option<Vec<u8>> {
+    let name = &*crate::own_path(name);
+    LAST.lock().follow(name, since, now)
+}
+/// Count a rename, and remember it while somebody watches. (Without memory it is only counted.)
+fn count_rename(old: &[u8], new: &[u8], exchange: bool) {
+    let names = if armed() { room::copy(old).and_then(|o| Ok((o, room::copy(new)?))).ok() } else { None };
+    let mut last = LAST.lock();
+    let n = RENAMES.load(SeqCst).wrapping_add(1);
+    let was = names.and_then(|(old, new)| last.put(Moved { n, old, new, exchange }));
+    RENAMES.store(n, SeqCst);
+    drop(last);
+    drop(was);
+}
+
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
 /// below it keeps following (design §2.2), and so do the open-file notes.
 /// `exchange`: `new` became `old` in the same step.
 pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
     let (old, new) = (&*crate::own_path(old), &*crate::own_path(new));
+    count_rename(old, new, exchange);
     notes_renamed(old, new, exchange);
     if !armed() { return; }
     let watches = |st: &mut MutexGuard<'static, State>, f: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>| {
@@ -890,6 +938,17 @@ pub fn may_watch(path: &[u8]) -> bool {
     if MULTI.load(Relaxed) != 0 || FANM.load(Relaxed) != 0 { return true; }
     if bloom_hit(fnv(path)) { return true; }
     split(path).map_or(false, |(p, _)| bloom_hit(fnv(p)))
+}
+
+/// Is there a watch made on the name `path` or on its parent directory? (`may_watch` is the cheap test before it.)
+pub fn on_name(path: &[u8]) -> bool {
+    if !armed() { return false; }
+    let path = &*crate::own_path(path);
+    let on = |p: &[u8]| {
+        let hash = fnv(p);
+        bloom_hit(hash) && STATE.lock().ix.by_path.like(At { hash, inst: 0, wd: 0 }).next().is_some()
+    };
+    on(path) || split(path).is_some_and(|(p, _)| on(p))
 }
 
 /// An inode event on `path`: the watch on the object itself (no name) and the
@@ -953,9 +1012,12 @@ pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
-    // An entry that is there is changed in place, a new one is made before the lock.
-    let noted = fscore::room::copy(path).and_then(fscore::room::arc)
-        .is_ok_and(|path| mm::hmap::try_put(&NOTES, ofd, Note { path, id, hash, phash, writable, isdir, unlinked: false }).is_ok());
+    // An entry that is there is changed in place (that its file was removed stays), a new one is made before the lock.
+    let noted = fscore::room::copy(path).and_then(fscore::room::arc).is_ok_and(|path| {
+        let mut note = Note { path, id, hash, phash, writable, isdir, unlinked: false };
+        let there = NOTES.lock().get_mut(ofd).map(|n| { note.unlinked = n.unlinked; core::mem::swap(n, &mut note); }).is_some();
+        there || mm::hmap::try_put(&NOTES, ofd, note).is_ok()
+    });
     if !noted { lost(path, id, IN_DELETE_SELF | if writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }); }
 }
 
@@ -996,7 +1058,7 @@ fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
 
 /// Last reference to description `ofd` is gone: CLOSE event, and DELETE_SELF
 /// if its file was unlinked while open and nothing else holds it.
-fn note_closed(ofd: u32) {
+pub fn note_closed(ofd: u32) {
     let (note, still) = {
         let mut ns = NOTES.lock();
         let Some(note) = ns.remove(ofd) else { return };
@@ -1234,6 +1296,28 @@ mod tests {
         assert_eq!(mv(b"/a", b"/longer", false), ["/longer", "/longer/x", "/ab", "/b/y", "/c"]);
         assert_eq!(mv(b"/longer", b"/b", true), ["/b", "/b/x", "/ab", "/longer/y", "/c"]);
         assert_eq!(mv(b"/none", b"/z", false), ["/b", "/b/x", "/ab", "/longer/y", "/c"]);
+    }
+
+    /// A name follows the renames that came after it was read, across the wrap of their number, as long as all are remembered.
+    #[test]
+    fn follows() {
+        use super::*;
+        let mut l = Last([const { None }; 8]);
+        let put = |l: &mut Last, n, old: &[u8], new: &[u8], exchange| { l.put(Moved { n, old: old.to_vec(), new: new.to_vec(), exchange }); };
+        put(&mut l, u32::MAX, b"/s/f", b"/r/f", false);
+        put(&mut l, 0, b"/r", b"/q", false);
+        put(&mut l, 1, b"/q/f", b"/s/f", true);
+        let to = |l: &Last, name: &[u8], since, now| l.follow(name, since, now).map(|p| alloc::string::String::from_utf8(p).unwrap());
+        assert_eq!(to(&l, b"/s/f", u32::MAX - 1, u32::MAX).as_deref(), Some("/r/f"));
+        assert_eq!(to(&l, b"/s/f", u32::MAX - 1, 0).as_deref(), Some("/q/f"));
+        assert_eq!(to(&l, b"/s/f", u32::MAX - 1, 1), None); // back again
+        assert_eq!(to(&l, b"/s/f", 0, 1).as_deref(), Some("/q/f"));
+        assert_eq!(to(&l, b"/s/f", 1, 1), None);
+        assert_eq!(to(&l, b"/s/fg", u32::MAX - 1, 1), None);
+        // One that was not remembered, and more than there is room for.
+        assert_eq!(to(&l, b"/q/f", 0, 2), None);
+        for n in 2..9 { put(&mut l, n, b"/x", b"/y", false); }
+        assert_eq!((to(&l, b"/q/f", 0, 8).as_deref(), to(&l, b"/s/f", u32::MAX, 8)), (Some("/s/f"), None));
     }
 
     /// The index entry of a watch goes along, and the hash of an inode finds its watches.

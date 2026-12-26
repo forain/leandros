@@ -716,6 +716,8 @@ pub struct LazyCred<'a> {
     x: core::cell::OnceCell<Cx>,
     /// The device node an open answered with its number (`-DEVNODE_BASE` codes).
     node: core::cell::Cell<DevNode>,
+    /// The short walk followed a link.
+    linked: core::cell::Cell<bool>,
 }
 /// Which inode of a mount a device was opened through. `ino` 0: not known.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -736,10 +738,10 @@ impl DevNode {
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -1719,6 +1721,7 @@ impl Serve {
                 if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
                 if asks && host.may_lead(&t) { return None; }
                 moved = true;
+                lc.linked.set(true);
                 node = match self.lookup_child(host, cur.ino, &t, lc.cx()) { Ok(n) => n, Err(_) => return None };
                 resolved = Some(t);
                 hops += 1;
@@ -2827,6 +2830,26 @@ impl Serve {
     }
     /// [`Serve::open_direct`], and into `dev` the node when the answer is a device code.
     pub fn open_direct_node(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode) -> Option<i64> {
+        self.open_direct_x(host, full, flags, pid, dev, &mut false)
+    }
+    /// [`Serve::open_direct`], and in `linked` if a link was followed: the file has another name then ([`Serve::real_name`]).
+    pub fn open_direct_linked(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, linked: &mut bool) -> Option<i64> {
+        self.open_direct_x(host, full, flags, pid, &mut DevNode::default(), linked)
+    }
+    /// The name without links of open file `fid`, which `full` was opened as: with the same prefix. None: `full` has no link in
+    /// it, or one that the short walk does not follow, or it leads to another file by now.
+    pub fn real_name(&self, host: &dyn Host, full: &[u8], follow: bool, pid: u32, fid: u64) -> Option<Vec<u8>> {
+        let (rel, lc) = (self.rl(full), LazyCred::new(host, pid));
+        self.walk_fast(host, rel, follow, &lc, None)?.ok()?;
+        if !lc.linked.get() { return None; }
+        let mut canon = Vec::new();
+        let node = self.walk_fast(host, rel, follow, &lc, Some(&mut canon))?.ok()?;
+        if self.file_info(fid)?.0 != node.ino { return None; }
+        let mut name = self.above(full);
+        name.extend_from_slice(&canon); // bounded: PATH_MAX
+        Some(name)
+    }
+    fn open_direct_x(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode, linked: &mut bool) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
             || self.owner_gate.load(SeqCst) != 0 || host.watched() { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
@@ -2838,6 +2861,7 @@ impl Serve {
         };
         let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, false, &[]));
         *dev = lc.node.get();
+        *linked = lc.linked.get();
         // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
         if v == ESTALE.neg() { return None; }
         Some(v)

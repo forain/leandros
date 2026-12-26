@@ -1804,7 +1804,75 @@ unsafe fn test_mprotect_exec_fresh_code() -> bool {
     for (how, name) in [&b"mprotect_exec_fresh_code\0"[..], &b"mmap_exec_fresh_code\0"[..], &b"cow_exec_fresh_code\0"[..]].iter().enumerate() {
         ok &= exec_fresh_code(how, name);
     }
-    ok
+    ok & write_after_mprotect_exec()
+}
+
+/// `mov w0/eax, #want; ret` at `c`.
+unsafe fn put_code(c: *mut u8, want: u32) {
+    #[cfg(target_arch = "x86_64")] {
+        *c = 0xb8;
+        core::ptr::write_unaligned(c.add(1) as *mut u32, want);
+        *c.add(5) = 0xc3;
+    }
+    #[cfg(target_arch = "aarch64")] {
+        *(c as *mut u32) = 0x5280_0000 | want << 5;
+        *(c as *mut u32).add(1) = 0xd65f_03c0;
+    }
+}
+
+/// A file's pages are resident in a read-only mapping, become executable by mprotect and run; then write(2) puts other code
+/// over them, twice. As on Linux the mapping runs the new code at once: the kernel must know from the mprotect on that these
+/// pages are executable. A tmpfs file, a file of the page cache (shared and private: an untouched private page is the
+/// file's) and a memfd. Like the cases above it can fail only on real CPUs.
+unsafe fn write_after_mprotect_exec() -> bool {
+    const PROT_EXEC: i32 = 4;
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 100;
+    let name = b"write_after_mprotect_exec\0";
+    let buf = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if buf as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    'all: for (path, flags) in [(&b"/tmp/.memtest-execsync\0"[..], MAP_SHARED), (&b"/root/.memtest-execsync\0"[..], MAP_SHARED),
+                                (&b"/root/.memtest-execsync\0"[..], MAP_PRIVATE), (&b""[..], MAP_SHARED)] {
+        for round in 0..ROUNDS {
+            let fd = if path.is_empty() { syscall2(SYS_MEMFD_CREATE_NR, b"execsync\0".as_ptr() as usize, 0) as i32 }
+                     else { open(path.as_ptr(), 0o1102, 0o600) }; // O_RDWR | O_CREAT | O_TRUNC
+            if fd < 0 { ok = false; puts(b"  cannot create the file\0".as_ptr()); break 'all; }
+            if !path.is_empty() { unlink(path.as_ptr()); }
+            let mut p = core::ptr::null_mut::<u8>();
+            for step in 0..3 {
+                let want = |pg: usize| ((round * 3 + step) * PAGES + pg) as u32 & 0x7fff;
+                for pg in 0..PAGES { put_code(buf.add(pg * PAGE), want(pg)); }
+                lseek(fd, 0, 0);
+                let mut done = 0usize;
+                while done < PAGES * PAGE {
+                    let n = write(fd, buf.add(done) as _, PAGES * PAGE - done);
+                    if n <= 0 { break; }
+                    done += n as usize;
+                }
+                if done != PAGES * PAGE { ok = false; puts(b"  cannot write the file\0".as_ptr()); }
+                if step == 0 && ok {
+                    p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, flags, fd, 0) as *mut u8;
+                    if p as isize == -1 { p = core::ptr::null_mut(); ok = false; puts(b"  cannot map the file\0".as_ptr()); }
+                    else {
+                        for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); }
+                        if mprotect_raw(p as _, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 { ok = false; puts(b"  mprotect refused\0".as_ptr()); }
+                    }
+                }
+                if !ok { break; }
+                for pg in 0..PAGES {
+                    let f: extern "C" fn() -> u32 = core::mem::transmute(p.add(pg * PAGE));
+                    if f() != want(pg) { ok = false; }
+                }
+                if !ok { puts(b"  old instructions ran\0".as_ptr()); break; }
+            }
+            if !p.is_null() { munmap(p as _, PAGES * PAGE); }
+            close(fd);
+            if !ok { break 'all; }
+        }
+    }
+    munmap(buf as _, PAGES * PAGE);
+    report(name, ok)
 }
 
 unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
@@ -1831,15 +1899,7 @@ unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
             for pg in 0..PAGES {
                 let want = (round * PAGES + pg) as u32 & 0x7fff;
                 let c = buf.add(pg * PAGE);
-                #[cfg(target_arch = "x86_64")] { // mov eax, imm32; ret
-                    *c = 0xb8;
-                    core::ptr::write_unaligned(c.add(1) as *mut u32, want);
-                    *c.add(5) = 0xc3;
-                }
-                #[cfg(target_arch = "aarch64")] { // mov w0, #imm16; ret
-                    *(c as *mut u32) = 0x5280_0000 | want << 5;
-                    *(c as *mut u32).add(1) = 0xd65f_03c0;
-                }
+                put_code(c as _, want);
             }
             let mut done = 0usize;
             while done < PAGES * PAGE {

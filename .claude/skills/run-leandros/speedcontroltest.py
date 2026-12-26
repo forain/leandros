@@ -20,10 +20,14 @@ def check(name, ok, info=""):
     fails += not ok
 
 BASE = 0xffffffff80100000
-SECTIONS = {".text": BASE, ".rodata": BASE + 0x10000, ".data": BASE + 0x20000, ".bss": BASE + 0x30000}
+ALL = SECTIONS = {".text": BASE, ".rodata": BASE + 0x10000, ".data": BASE + 0x20000, ".bss": BASE + 0x30000}
 
-def elf(path, syms, text=0x1000):
-    """syms: [(name, section, offset, size)]; size 0 is a mark."""
+def elf(path, syms, text=0x1000, sizes={}):
+    """syms: [(name, section, offset, size)]; size 0 is a mark. sizes: of sections; one that is bigger moves those behind it."""
+    SECTIONS, up = {}, 0
+    for n, a in ALL.items():
+        SECTIONS[n] = a + up
+        up += sizes.get(n, 0)
     names = list(SECTIONS) + [".symtab", ".strtab"]
     shstr, at = b"\0", {}
     for n in names:
@@ -38,7 +42,7 @@ def elf(path, syms, text=0x1000):
     body = table + strtab + shstr
     heads = [struct.pack("<IIQQQQIIQQ", *[0] * 10)]
     for n, a in SECTIONS.items():
-        heads.append(struct.pack("<IIQQQQIIQQ", at[n], 1, 2, a, 0, text if n == ".text" else 0x1000, 0, 0, 1, 0))
+        heads.append(struct.pack("<IIQQQQIIQQ", at[n], 1, 2, a, 0, text if n == ".text" else sizes.get(n, 0x1000), 0, 0, 1, 0))
     heads.append(struct.pack("<IIQQQQIIQQ", at[".symtab"], 2, 0, 0, 64, len(table), len(SECTIONS) + 2, 0, 8, 24))
     heads.append(struct.pack("<IIQQQQIIQQ", at[".strtab"], 3, 0, 0, 64 + len(table), len(strtab), 0, 0, 1, 0))
     heads.append(struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, 64 + len(table) + len(strtab), len(shstr), 0, 0, 1, 0))
@@ -98,6 +102,13 @@ try:
         check(f"{arch}: by whole large pages, one more for each section behind", moved[".rodata"] % sc.STEP == 0
               and [moved[s] - moved[".rodata"] for s in (".data", ".bss")] == [sc.STEP, 2 * sc.STEP], moved)
 
+        # The same for data that has no address in the head.
+        base = elf(f"{tmp}/bigdata", asm + [(a, ".text", 0x200, 0x40), ("table", ".data", 0, 8)], sizes={".data": big})
+        small = elf(f"{tmp}/smalldata", asm + [(a, ".text", 0x200, 0x40), ("table", ".data", 0x40, 8)])
+        out, told = sc.script(arch, original, sc.Kernel(base), sc.Kernel(small))
+        start = {s: int(m[1], 16) for s in (".data", ".bss") for m in [re.search(rf"\. = 0x([0-9a-f]+);\n    \{s} : AT", out)]}
+        check(f"{arch}: .bss lies behind all of a bigger .data", start[".bss"] > start[".data"] + big, (start, told))
+
         lost = elf(f"{tmp}/lost", [(a, ".text", 0x200, 0x40)])
         r = subprocess.run([sys.executable, TOOL, arch, lost, lost, tree], capture_output=True, text=True, errors="replace")
         open(ld, "w").write(original)
@@ -110,6 +121,11 @@ try:
     other, third = "_RNvMs0_NtC1k4roomNtB5_4Room4take", "_RNvMs1_NtC1k4roomNtB5_4Room4take"
     pairs = sc.twins({was: 0, other: 0, third: 0}, {now: 0, "_RNvMs2_NtC1k4roomNtB5_4Room4take": 0})
     check("a method whose impl block has another number is the same one, where only one can be meant", pairs == {was: now}, pairs)
+
+    # Other compiler options change the hash of every crate, also inside a name; two versions of a crate stay apart.
+    was, now = "_RNvXs_NtCsaB1_4mainNtB4_1TNtCs9z_4core5Clone5clone", "_RNvXs_NtCsq7_4mainNtB4_1TNtCsk_4core5Clone5clone"
+    pairs = sc.twins({was: 0, "_RNvCsa1_3dep1f": 0, "_RNvCsa2_3dep1f": 0}, {now: 0, "_RNvCsb1_3dep1f": 0, "_RNvCsb2_3dep1f": 0})
+    check("a function of a crate with another hash is the same one, where only one can be meant", pairs == {was: now}, pairs)
 
     base = elf(f"{tmp}/base", [("__uaccess_ld_fault", ".text", 0x100, 0), (a, ".text", 0x200, 0x40), (grown, ".text", 0x240, 0x100),
                                (c, ".text", 0x340, 0x40)])

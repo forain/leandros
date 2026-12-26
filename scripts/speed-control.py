@@ -77,8 +77,9 @@ class Kernel:
 
 def twins(base, head):
     """Name in the base -> name in the head. Names like foo.123 are numbered per build: those are matched by their order when
-    both kernels have equally many. A function of an `impl` block is also numbered by the block (Msi_, Msj_): where one is
-    added before it, the one name of either kernel that differs in that number only is its twin."""
+    both kernels have equally many. What is left is matched where only one of either kernel can be meant: without the hash of
+    each crate, which changes with the compiler options and with every crate it depends on, then also without the number of an
+    `impl` block (Msi_, Msj_), which changes where one is added before it."""
     plain = lambda s: re.sub(r"\.\d+$", "", s)
     ours, theirs = defaultdict(list), defaultdict(list)
     for s in base:
@@ -93,18 +94,20 @@ def twins(base, head):
                 out[s] = s
             elif same:
                 out[s] = theirs[name][i]
-    loose = lambda s: re.sub(r"([MX])s[0-9A-Za-z]*_", r"\1", plain(s))
-    ours, theirs = defaultdict(list), defaultdict(list)
-    taken = set(out.values())
-    for s in base:
-        if s.startswith("_R") and s not in out:
-            ours[loose(s)].append(s)
-    for s in head:
-        if s.startswith("_R") and s not in taken:
-            theirs[loose(s)].append(s)
-    for name, all_ours in ours.items():
-        if len(all_ours) == 1 and len(theirs.get(name, ())) == 1:
-            out[all_ours[0]] = theirs[name][0]
+    no_hash = lambda s: re.sub(r"Cs[0-9A-Za-z]*_(?=\d)", "C", plain(s))
+    no_block = lambda s: re.sub(r"([MX])s[0-9A-Za-z]*_", r"\1", no_hash(s))
+    for loose in (no_hash, no_block):
+        ours, theirs = defaultdict(list), defaultdict(list)
+        taken = set(out.values())
+        for s in base:
+            if s.startswith("_R") and s not in out:
+                ours[loose(s)].append(s)
+        for s in head:
+            if s.startswith("_R") and s not in taken:
+                theirs[loose(s)].append(s)
+        for name, all_ours in ours.items():
+            if len(all_ours) == 1 and len(theirs.get(name, ())) == 1:
+                out[all_ours[0]] = theirs[name][0]
     return out
 
 
@@ -182,8 +185,17 @@ def script(arch, original, base, head):
     elif arch == "x86_64":
         text.append(block)
     text += lines(above, ".text", 0)
+    # The same for the data: each section starts behind all of the one before, what has no address there included.
+    data, data_bad = placed(base.symbols, head.symbols, pairs, "d", head.sections[".data"])
+    bss, bss_bad = placed(base.symbols, head.symbols, pairs, "b", head.sections[".bss"])
+    behind = lambda end, sec, up: max(up + STEP, -(-(end + SLACK - head.sections[sec]) // STEP) * STEP)
+    ro_up = moves * STEP
+    data_up = behind(head.sections[".rodata"] + ro_up + base.sections[".data"] - base.sections[".rodata"], ".data", ro_up)
+    left = base.sections[".bss"] - base.sections[".data"] - sum(base.symbols[s][1] for _, s in data)
+    top = max([head.sections[".data"]] + [at + base.symbols[s][1] for at, s in data])
+    bss_up = behind(top + data_up + left, ".bss", data_up)
     out, told = original, []
-    for sec, up in ((".text", 0), (".data", (moves + 1) * STEP), (".bss", (moves + 2) * STEP)):
+    for sec, up in ((".text", 0), (".data", data_up), (".bss", bss_up)):
         kind = KINDS[sec]
         rest = f"*({sec} {sec}.*)"
         if out.count(rest) != 1:
@@ -191,11 +203,11 @@ def script(arch, original, base, head):
         if kind == "t":
             body, count, bad = text, len(hot) + len(above), hot_no_room + no_room
         else:
-            syms, bad = placed(base.symbols, head.symbols, pairs, kind, head.sections[sec])
+            syms, bad = (data, data_bad) if kind == "d" else (bss, bss_bad)
             body, count = lines(syms, sec, up), len(syms)
         told.append(f"{sec}: {count} of {totals[kind]} placed, {bad} do not fit")
         out = out.replace(rest, "\n        ".join(body + [rest]))
-    for sec, up in ((".rodata", moves * STEP), (".data", (moves + 1) * STEP), (".bss", (moves + 2) * STEP)):
+    for sec, up in ((".rodata", ro_up), (".data", data_up), (".bss", bss_up)):
         start = f"    {sec} : AT("
         if out.count(start) != 1:
             raise ValueError(f"the linker script has {start.strip()!r} {out.count(start)} times, not once")
@@ -209,8 +221,8 @@ def check(base, head, control):
     """Functions of the head that the base and the control have at the head's address."""
     out = []
     for name, k in (("base", base), ("control", control)):
-        both = [s for s, v in k.symbols.items() if v[2] == "t" and head.symbols.get(s, (0, 0, ""))[2] == "t"]
-        same = sum(1 for s in both if k.symbols[s][0] == head.symbols[s][0])
+        both = [(s, w) for s, w in twins(k.symbols, head.symbols).items() if k.symbols[s][2] == head.symbols[w][2] == "t"]
+        same = sum(1 for s, w in both if k.symbols[s][0] == head.symbols[w][0])
         out.append((name, same, len(both)))
     return out
 

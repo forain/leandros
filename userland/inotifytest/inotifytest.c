@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/inotify.h>
@@ -857,6 +858,184 @@ static void t_close_dup(void)
     int n1 = drain(ifd, g, 4);
     report("t_close_dup", n0 == 0 && n1 == 1 && g[0].mask == IN_CLOSE_WRITE);
     close(ifd);
+}
+
+/* A file that no watch concerns is opened while other files are watched; it is renamed, and only then watched. */
+static void t_open_unwatched(void)
+{
+    touch("ou_other"); touch("ou_a");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int other = watch(ifd, "ou_other", IN_MODIFY | IN_CLOSE_WRITE | IN_OPEN);
+    char a[128], b[128]; path(a, "ou_a"); path(b, "ou_b");
+    int fd = open(a, O_WRONLY);
+    struct got g[8]; int n0 = drain(ifd, g, 8);
+    int r = rename(a, b);
+    int wd = watch(ifd, "ou_b", IN_MODIFY | IN_CLOSE_WRITE | IN_OPEN);
+    ssize_t w = write(fd, "a", 1); close(fd);
+    int n1 = drain(ifd, g, 8);
+    int ok = n1 == 2 && g[0].wd == wd && g[0].mask == IN_MODIFY && g[1].wd == wd && g[1].mask == IN_CLOSE_WRITE;
+    fd = open(b, O_RDONLY);
+    int n2 = drain(ifd, g, 8);
+    report("t_open_unwatched", other > 0 && wd > 0 && other != wd && fd >= 0 && r == 0 && w == 1 && n0 == 0 && ok
+           && n2 == 1 && g[0].wd == wd && g[0].mask == IN_OPEN);
+    close(fd); unlink(b);
+    close(ifd);
+}
+
+/* Opens rr/f as soon as there is one. */
+static void *open_when_there(void *p)
+{
+    int fd;
+    while ((fd = open(p, O_RDONLY)) < 0 && errno == ENOENT) sched_yield();
+    if (fd >= 0) close(fd);
+    return fd >= 0 ? p : NULL;
+}
+/* A file moves into a directory that is watched since a moment, while another thread tries to open it there: the open that finds it is
+ * reported, however the two fall together. */
+static void t_open_rename_race(void)
+{
+    mkd("rs"); mkd("rr"); touch("rs/f");
+    char p[128]; path(p, "rr/f");
+    int ifd = inotify_init1(IN_NONBLOCK), rounds = 0, good = 0;
+    for (int i = 0; i < 200; i++) {
+        pthread_t t;
+        void *opened = NULL;
+        if (pthread_create(&t, NULL, open_when_there, p)) break;
+        if (i % 2) sched_yield();
+        int wd = watch(ifd, "rr", IN_OPEN);
+        ren("rs/f", "rr/f");
+        pthread_join(t, &opened);
+        struct got g[4]; int n = drain(ifd, g, 4);
+        rounds++;
+        good += opened && wd > 0 && n == 1 && g[0].wd == wd && g[0].mask == IN_OPEN && !strcmp(g[0].name, "f");
+        inotify_rm_watch(ifd, wd);
+        drain(ifd, g, 4);
+        ren("rr/f", "rs/f");
+    }
+    if (rounds != good) printf("t_open_rename_race: %d of %d opens reported\n", good, rounds);
+    report("t_open_rename_race", rounds == 200 && good == rounds);
+    close(ifd);
+    rm("rs/f");
+}
+
+static void *open_for_writing(void *p) { return (void *)(long)open(p, O_WRONLY); }
+/* A file moves into a watched directory while another thread opens it by its old name: later events of the descriptor have the new
+ * name, however the two fall together. */
+static void t_note_rename_race(void)
+{
+    mkd("ns"); mkd("nr"); touch("ns/f");
+    char p[128]; path(p, "ns/f");
+    int ifd = inotify_init1(IN_NONBLOCK), opens = 0, good = 0, bad = 0;
+    int wd = watch(ifd, "nr", IN_MODIFY | IN_CLOSE_WRITE);
+    for (int i = 0; i < 200 && !bad; i++) {
+        pthread_t t;
+        void *r = (void *)-1L;
+        if (pthread_create(&t, NULL, open_for_writing, p)) { bad = 1; break; }
+        for (int k = i % 4; k > 0; k--) sched_yield();
+        ren("ns/f", "nr/f");
+        pthread_join(t, &r);
+        int fd = (int)(long)r;
+        /* (A rename that came first leaves nothing to open.) */
+        if (fd >= 0) {
+            struct got g[4];
+            opens++;
+            bad = write(fd, "x", 1) != 1;
+            close(fd);
+            int n = drain(ifd, g, 4);
+            good += n == 2 && g[0].wd == wd && g[0].mask == IN_MODIFY && !strcmp(g[0].name, "f")
+                && g[1].wd == wd && g[1].mask == IN_CLOSE_WRITE && !strcmp(g[1].name, "f");
+        }
+        ren("nr/f", "ns/f");
+    }
+    if (opens != good) printf("t_note_rename_race: %d of %d opens reported\n", good, opens);
+    report("t_note_rename_race", wd > 0 && !bad && good == opens);
+    close(ifd);
+    rm("ns/f");
+}
+
+struct reuse { int go, fd, other; };
+/* Gives the number that the next open gets to another file at once. */
+static void *take_number(void *a)
+{
+    struct reuse *r = a;
+    while (!__atomic_load_n(&r->go, __ATOMIC_ACQUIRE)) sched_yield();
+    while (fcntl(r->fd, F_GETFD) < 0) ;
+    dup2(r->other, r->fd);
+    return NULL;
+}
+/* Another thread puts file no onto the number of a new descriptor of nf while the open still runs: the open and the close are told of
+ * nf, and a write goes to the name of no. */
+static void t_note_number_race(void)
+{
+    mkd("nd"); touch("nd/nf"); touch("nd/no");
+    char pf[128], po[128]; path(pf, "nd/nf"); path(po, "nd/no");
+    int ifd = inotify_init1(IN_NONBLOCK), rounds = 0, good = 0;
+    int wd = watch(ifd, "nd", IN_MODIFY | IN_CLOSE);
+    for (int i = 0; i < 100; i++) {
+        struct got g[4];
+        int other = open(po, O_WRONLY), next = dup(other);
+        struct reuse r = { 0, next, other };
+        pthread_t t;
+        if (other < 0 || next < 0 || pthread_create(&t, NULL, take_number, &r)) break;
+        close(next);
+        __atomic_store_n(&r.go, 1, __ATOMIC_RELEASE);
+        int fd = open(pf, O_RDONLY);
+        pthread_join(t, NULL);
+        int n = drain(ifd, g, 4);
+        int ok = fd == next && n == 1 && g[0].wd == wd && g[0].mask == IN_CLOSE_NOWRITE && !strcmp(g[0].name, "nf");
+        ok &= write(fd, "x", 1) == 1;
+        close(fd); close(other);
+        n = drain(ifd, g, 4);
+        ok &= n == 2 && g[0].mask == IN_MODIFY && !strcmp(g[0].name, "no") && g[1].mask == IN_CLOSE_WRITE && !strcmp(g[1].name, "no");
+        rounds++; good += ok;
+    }
+    if (rounds != good) printf("t_note_number_race: %d of %d rounds good\n", good, rounds);
+    report("t_note_number_race", rounds == 100 && good == rounds);
+    close(ifd);
+}
+
+/* Opens `rel`, writes a byte and closes: does watch `wd` get OPEN, MODIFY and CLOSE_WRITE, with `name`, and nothing else? */
+static int link_round(int ifd, int wd, const char *rel, int flags, const char *name)
+{
+    char p[128]; path(p, rel);
+    int fd = open(p, flags, 0644);
+    int w = fd >= 0 && write(fd, "a", 1) == 1;
+    if (fd >= 0) close(fd);
+    static const uint32_t want[3] = { IN_OPEN, IN_MODIFY, IN_CLOSE_WRITE };
+    struct got g[8]; int n = drain(ifd, g, 8), ok = w && wd > 0 && n == 3;
+    for (int i = 0; ok && i < 3; i++) ok = g[i].wd == wd && g[i].mask == want[i] && !strcmp(g[i].name, name);
+    if (!ok) {
+        printf("  open_link: %s flags=%#x fd=%d n=%d", rel, flags, fd, n);
+        for (int i = 0; i < n && i < 8; i++) printf(" %d:%#x:%s", g[i].wd, g[i].mask, g[i].name);
+        printf("\n");
+    }
+    return ok;
+}
+
+/* A file opened through a link of its own directory: the events are on the file and on its directory, as for its own name. */
+static void t_open_link(void)
+{
+    char a[128];
+    mkd("ol"); mkd("ol/rel1"); touch("ol/f"); touch("ol/rel1/g"); touch("ol/h");
+    path(a, "ol/link"); int r = symlink("f", a);
+    path(a, "ol/cur"); r |= symlink("rel1", a);
+    path(a, "ol/hl"); r |= symlink("h", a);
+    int f1 = inotify_init1(IN_NONBLOCK), f2 = inotify_init1(IN_NONBLOCK), f3 = inotify_init1(IN_NONBLOCK);
+    const uint32_t mask = IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE;
+    int w1 = watch(f1, "ol/f", mask), w2 = watch(f2, "ol/rel1", mask), w3 = watch(f3, "ol/hl", mask);
+    int file = 1, dir = 1, by_link = 1;
+    static const int how[2] = { O_RDWR, O_RDWR | O_CREAT };
+    for (int i = 0; i < 2; i++) {
+        file &= link_round(f1, w1, "ol/link", how[i], "");
+        dir &= link_round(f2, w2, "ol/cur/g", how[i], "g");
+        by_link &= link_round(f3, w3, "ol/hl", how[i], "");
+    }
+    report("t_open_link_file", r == 0 && file);
+    report("t_open_link_dir", r == 0 && dir);
+    report("t_open_link_watched_by_link", r == 0 && by_link);
+    close(f1); close(f2); close(f3);
+    rm("ol/link"); rm("ol/cur"); rm("ol/hl"); rm("ol/f"); rm("ol/h"); rm("ol/rel1/g");
+    path(a, "ol/rel1"); rmdir(a); path(a, "ol"); rmdir(a);
 }
 
 static void t_attrib_chmod(void)
@@ -2260,7 +2439,10 @@ static void l2_l3_cases(void)
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
     t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
-    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup();
+    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched(); t_open_rename_race();
+    t_note_rename_race(); t_note_number_race();
+    /* (The links of a tmpfs are resolved elsewhere.) */
+    if (strcmp(tg, "@tmpfs")) t_open_link();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();

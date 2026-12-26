@@ -841,6 +841,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
+    mm::vmm::set_vmo_exec_hook(vfs::vmo_mark_exec);
     mm::vmm::set_file_name_hook(exec_file_name);
 }
 
@@ -3578,7 +3579,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
         && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
     let via = match file.kind() {
-        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, |m| via_word(mapped_mnt(Some(m)))),
+        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().map_or(0, |m| via_word(mapped_mnt(Some(m)))),
         _ => 0,
     };
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
@@ -4092,10 +4093,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             } else {
                 match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
             };
-            let ok = if shared { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64) }
+            let writer = matches!(kind, Some(vfs::VnodeKind::TmpFile { writable: true, .. }));
+            let ok = if shared { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64, writer) }
                      else { as_.map_private_vmo_lazy(at, len, page_flags, vmo_id, off as u64) };
             let ok = mmap_fixup(as_, at, len, prot, bars, ok);
-            if ok && shared && matches!(kind, Some(vfs::VnodeKind::TmpFile { writable: true, .. })) { as_.mark_writer(at); }
             Some((ok, at))
         });
         return match placed {

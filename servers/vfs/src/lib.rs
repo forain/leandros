@@ -451,6 +451,8 @@ struct TmpVmo {
     maps: u32,
     /// Those of `maps` that were made through a descriptor open for writing.
     wmaps: u32,
+    /// Its pages are mapped executable, or were: what is written into them is synchronized for instruction fetch.
+    exec: bool,
     /// Its place in `TMP_ZOMBIES`, there since it has an `id`: the last name goes under locks where nothing may be allocated.
     grave: Option<alloc::boxed::Box<Grave>>,
 }
@@ -599,7 +601,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: None,
-                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, grave: None }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, exec: false, grave: None }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -684,6 +686,7 @@ unsafe fn vmo_copy_in(vmo: &mut TmpVmo, off: usize, src: *const u8, n: usize,
         };
         let dst = (mm::phys_to_virt(phys) + poff) as *mut u8;
         let left = sched::uaccess::copy_raw_nofault(dst, src.add(done), cnt);
+        if vmo.exec { mm::pagecache::sync_icache(phys, poff, cnt); }
         done += cnt - left;
         if left != 0 { return if done > 0 { Ok(done) } else { Err(-14) }; }
     }
@@ -878,6 +881,7 @@ fn vmo_zero_range(vmo: &mut TmpVmo, from: usize, to: usize) {
         let phys = vmo.pages[page];
         if phys != 0 {
             unsafe { ((mm::phys_to_virt(phys) + poff) as *mut u8).write_bytes(0, cnt); }
+            if vmo.exec { mm::pagecache::sync_icache(phys, poff, cnt); }
         }
         pos += cnt;
     }
@@ -1111,6 +1115,11 @@ pub fn vmo_retain(id: u64, writer: bool) {
     if let Some(v) = TMP_ZOMBIES.lock().find(id) { v.maps += 1; }
 }
 
+/// The pages of VMO `id` are about to be mapped executable (`mm::vmm::VmoExecFn`). A zombie is written by nobody.
+pub fn vmo_mark_exec(id: u64) {
+    if let Some(v) = TMP_VMOS.lock().get_mut(vmo_id_slot(id)).and_then(|v| v.as_mut()).filter(|v| v.id == id) { v.exec = true; }
+}
+
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
 pub fn vmo_release(id: u64, writer: bool) {
     if id == 0 { return; }
@@ -1144,6 +1153,11 @@ pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
     off.checked_add(len)?.checked_add(4095)?;
+    // Mapped before: the identity is all that is needed.
+    if let Some(v) = TMP_VMOS.lock().get(idx).and_then(|v| v.as_ref()) {
+        if v.borrowed { return None; }
+        if v.id != 0 { return Some(v.id); }
+    }
     let grave = vmo_grave(idx).ok()?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
@@ -1452,7 +1466,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
             pages, len, seals: 0, is_memfd: true, mname: None,
-            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, grave: None,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, exec: false, grave: None,
         });
         // The descriptor's reference, before anybody can take the slot for one to collect.
         let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
@@ -9350,12 +9364,93 @@ fn inotify_dflag(isdir: Option<bool>) -> u32 { if isdir == Some(true) { inotify:
 fn inotify_fd_ofd(pid: u32, fd: usize, h: Held) -> Option<(u32, bool)> {
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let e = entry_of(pid, fd, h, &mut tbls, &mut own)?;
-    let w = match &e.kind {
-        VnodeKind::TmpFile { writable, .. } => *writable,
-        VnodeKind::MountedFile { .. } => matches!(e.flags & 3, O_WRONLY | O_RDWR),
-        _ => return None,
-    };
+    let w = inotify_writable(&e.kind, e.flags)?;
     if e.ofd == 0 { None } else { Some((e.ofd, w)) }
+}
+
+/// Is a descriptor of this kind and these flags open for writing? None: its file has no notes.
+fn inotify_writable(kind: &VnodeKind, flags: u32) -> Option<bool> {
+    match kind {
+        VnodeKind::TmpFile { writable, .. } => Some(*writable),
+        VnodeKind::MountedFile { .. } => Some(matches!(flags & 3, O_WRONLY | O_RDWR)),
+        _ => None,
+    }
+}
+
+/// The reply of an open tells `inotify_hooks` in its last word which description it made, and if that is open for writing: another
+/// thread can close the descriptor, and its number can have another file, before the hook looks.
+const OPENED_OFD: core::ops::Range<usize> = 432..440;
+fn inotify_opened_encode(m: &mut Message, ofd: u32, writable: bool) {
+    m.data[OPENED_OFD].copy_from_slice(&(ofd as u64 | (writable as u64) << 32).to_le_bytes());
+}
+fn inotify_opened_decode(m: &Message) -> Option<(u32, bool)> {
+    let v = u64::from_le_bytes(m.data[OPENED_OFD].try_into().unwrap());
+    if v as u32 == 0 { None } else { Some((v as u32, v >> 32 != 0)) }
+}
+/// And in the word before it the file of a mount: its port and its number there.
+const OPENED_FILE: core::ops::Range<usize> = 424..432;
+fn inotify_file_encode(m: &mut Message, port: u32, fid: u32) {
+    m.data[OPENED_FILE].copy_from_slice(&(fid as u64 | (port as u64) << 32).to_le_bytes());
+}
+fn inotify_file_decode(m: &Message) -> Option<(u32, u32)> {
+    let v = u64::from_le_bytes(m.data[OPENED_FILE].try_into().unwrap());
+    if v >> 32 == 0 { None } else { Some(((v >> 32) as u32, v as u32)) }
+}
+
+/// File `fid` of the mount at `port` was opened as `path`, by a link that the file system followed itself: the name its events are
+/// on. None: `path`. (A watch made through a link has the link's name; as long as no other one is on the file, that counts.)
+fn inotify_real_name((port, fid): (u32, u32), path: &[u8], flags: u32, pid: u32) -> Option<Vec<u8>> {
+    let real = fscore::serve::get(port)?.real_name(&FSCORE_HOST, path, flags & O_NOFOLLOW == 0, pid, fid as u64)?;
+    if real == path || inotify::on_name(path) && !inotify::on_name(&real) { None } else { Some(real) }
+}
+
+/// Is the file of a mount that descriptor `fd` has with the description `ofd` the one at `path`?
+fn inotify_fd_is_at(pid: u32, fd: usize, ofd: u32, path: &[u8]) -> bool {
+    let file = {
+        let (mut tbls, mut own) = (TblSlot::new(), None);
+        match entry_of(pid, fd, None, &mut tbls, &mut own) {
+            Some(e) if e.ofd == ofd => match e.kind { VnodeKind::MountedFile { port, file_id } => Some((port, file_id)), _ => None },
+            _ => None,
+        }
+    };
+    let Some((port, fid)) = file else { return false };
+    if find_mount_port(path) != Some(port) { return false; }
+    let Some(node) = fscore::serve::get(port).and_then(|sv| sv.node_of_file(fid as u64)) else { return false };
+    inotify_id(path).is_some_and(|id| id.1 == node)
+}
+
+/// Descriptor `fd` was opened by the name `path` and has the description `ofd`: remember the name. `renames`: `inotify::renames()`
+/// from before the open. `link`: the name with a link in it that the open was asked for, when `path` is another one.
+fn inotify_opened(pid: u32, fd: usize, (ofd, writable): (u32, bool), path: &[u8], link: Option<&[u8]>, isdir: bool, mut renames: Option<u32>) {
+    if !ofd::mark_watched(ofd) {
+        // Another thread has closed it, and nobody had to tell of that.
+        return inotify::inode(path, inotify_dflag(Some(isdir)) | if writable { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
+    }
+    let mut moved: Option<Vec<u8>> = None;
+    loop {
+        let name = moved.as_deref().unwrap_or(path);
+        inotify::note_set(ofd, name, inotify_id_if(name), writable, isdir);
+        // Closed since the marking: the close may have come before the note.
+        if !ofd::live(ofd) { return inotify::note_closed(ofd); }
+        // A rename from here on finds the note. One since the open may not have: then the file's name now counts.
+        let now = inotify::renames();
+        if now.is_some() && now == renames { return; }
+        let before = core::mem::replace(&mut renames, now);
+        let Some(p) = inotify_fd_path(pid, fd) else { return };
+        let same = inotify_fd_ofd(pid, fd, None).is_some_and(|(o, _)| o == ofd);
+        if !same || p.ends_with(b" (deleted)") { return; }
+        // The name it was opened by says nothing: a mount enters it for the file after its walk, and a rename in between does not
+        // find it there. (Nor does the link's.) Then the renames themselves tell, if the file is where they lead.
+        let p = if p == path || link == Some(&p[..]) {
+            let (Some(before), Some(now)) = (before, now) else { return };
+            match inotify::moved_since(name, before, now) {
+                Some(q) if inotify_fd_is_at(pid, fd, ofd, &q) && !inotify_fd_is_at(pid, fd, ofd, name) => q,
+                _ => return,
+            }
+        } else { p };
+        if p == name { return; }
+        moved = Some(p);
+    }
 }
 
 /// Start remembering the path behind `ofd` (and have its last put report back).
@@ -9430,6 +9525,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
     match msg.tag {
         VFS_OPEN => {
             let flags = arg(msg, 1) as u32;
+            let before = renames();
             // /proc/self/fd/N opens the file the descriptor has: its events are on that file's name.
             let link = inotify_arg(msg, 0).as_deref().and_then(proc_self_fd_number).filter(|_| flags & O_NOFOLLOW == 0);
             let path = match link { Some(n) => inotify_fd_path(pid, n), None => inotify_arg(msg, 0) };
@@ -9450,7 +9546,10 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let r = dispatch_inner(msg, pid, h);
             let v = reply_val(&r);
             // (A blocking open of a FIFO has no descriptor yet.)
+            let made = inotify_opened_decode(&r);
             let opened = if link.is_some() && v >= 0 && fifo_wait_decode(&r).is_none() { inotify_fd_path(pid, v as usize) } else { None };
+            // (Unless another thread has given the new number away already.)
+            let opened = opened.filter(|_| made.is_none() || inotify_fd_ofd(pid, v as usize, None).map(|o| o.0) == made.map(|o| o.0));
             // The number had another file by then: ask for that one.
             if opened.is_some() && opened != path && perm_watched() && flags & O_PATH == 0 { perm_after = true; }
             let path = opened.or(path);
@@ -9467,7 +9566,13 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                 // A FIFO that has to wait for its other end is not open yet and has no descriptor (the 0 in the reply is
                 // none): `inotify_fifo_opened` reports it when it is.
                 if v >= 0 && fifo_wait_decode(&r).is_none() {
-                    let created = flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
+                    let real = inotify_file_decode(&r).filter(|_| link.is_none()).and_then(|f| inotify_real_name(f, &p, flags, pid));
+                    // (`pre` is about the link: of the file's own name nothing is known from before.)
+                    let (p, asked, pre) = match real {
+                        Some(n) => { let k = inotify_kind_if_watched(&n); (n, Some(p), k) }
+                        None => (p, None, pre),
+                    };
+                    let created = asked.is_none() && flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
                     if created {
                         if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, IN_CREATE, 0); }
                     }
@@ -9477,9 +9582,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         if may_watch(&p) { inode(&p, IN_OPEN | d); }
                         if flags & O_TRUNC != 0 && pre.is_some() && !created { inode(&p, IN_MODIFY | d); }
                         if files_watched() {
-                            if let Some((o, w)) = inotify_fd_ofd(pid, v as usize, None) {
-                                inotify_note(o, &p, w, isdir == Some(true));
-                            }
+                            if let Some(o) = made { inotify_opened(pid, v as usize, o, &p, asked.as_deref(), isdir == Some(true), before); }
                         }
                     }
                 }
@@ -15382,7 +15485,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
         }
     };
     match installed {
-        Ok(fd) => val_reply(fd as u64),
+        Ok(fd) => {
+            let mut m = val_reply(fd as u64);
+            // (Not for /dev/stdin and the like: that is not the name of the file.)
+            if let Some(w) = inotify_writable(&kind, flags) { inotify_opened_encode(&mut m, desc, w); }
+            if let VnodeKind::MountedFile { port, file_id } = kind { inotify_file_encode(&mut m, port, file_id); }
+            m
+        }
         // Nothing was claimed for a copy of fd N.
         Err(e) if aliased => err_reply(e),
         Err(e) => {
@@ -25265,10 +25374,15 @@ pub mod op {
     /// `open` once the mount is known: the tests that are not about the path, the open and the descriptor.
     fn open_at(port: u32, path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
         if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
-        if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
+        // `inotify_hooks` acts on an open like this one (nothing is created or truncated) only when a watch may be on this path or its
+        // directory (a mount mark: on any path) or a group has to permit it. For any other path the note below is all that it does.
+        let renames = inotify::renames();
+        if renames.is_some() && (inotify::perm_watched() || inotify::may_watch(path)) { return OpenRes::Slow; }
+        if mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
         // (A route that is not direct is refused by `with_direct` itself, before anything is counted or opened.)
-        let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
+        let mut linked = false;
+        let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct_linked(&FSCORE_HOST, path, flags as u64, pid, &mut linked)) else {
             return OpenRes::Slow;
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
@@ -25294,6 +25408,21 @@ pub mod op {
         };
         match installed {
             Ok(fd) => {
+                if inotify::armed() {
+                    // The test above was on the link's name.
+                    let real = if linked { inotify_real_name((port, v as u32), path, flags, pid) } else { None };
+                    let (path, link) = match &real { Some(n) => (&n[..], Some(path)), None => (path, None) };
+                    // Since the test above another thread may have added a watch and then given the file this name.
+                    let isdir = if inotify::may_watch(path) {
+                        let kind = inotify_kind(path);
+                        inotify::inode(path, inotify::IN_OPEN | inotify_dflag(kind));
+                        kind == Some(true)
+                    } else { false };
+                    // The name the file was opened by, for the events of later calls on the descriptor.
+                    if inotify::files_watched() {
+                        if let Some(w) = inotify_writable(&kind, flags) { inotify_opened(pid, fd, (ofd_id, w), path, link, isdir, renames); }
+                    }
+                }
                 OpenRes::Done(fd as isize)
             }
             Err(e) => {
