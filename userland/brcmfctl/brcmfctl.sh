@@ -5,6 +5,9 @@
 #   brcmfctl retry [knob=val ...]   re-pulse WL_REG_ON, redo SDIO init, re-download
 #   brcmfctl diag [lines=N]         chip/PMU/CR4 state + firmware console tail
 #   brcmfctl status
+#   brcmfctl rxstat                 read the firmware's receive counters, signal and roaming thresholds (`fw_rx:` in
+#                                   /proc/net/nic; what the driver counts itself is in `group_rx:`)
+#   brcmfctl join roam=auto|off|linux   the firmware's own roaming, kept for later joins
 #   brcmfctl dp off|rx|on [yield]  data-path bisection: off = associate but hold wifi0's carrier down,
 #                                   rx = carrier up, drop every transmit; yield = sleep 1 ms per pass
 #   brcmfctl dump [N]               hex-dump the next N received data frames (first 64 bytes + length,
@@ -17,7 +20,7 @@
 #   verify=0|1|2 (off, head/tail, whole image) win4b=0|1
 #   SDIO bus: sdclk=kHz hs=0|1 blk=0|1 blksz=N (F1) chunk=N (max bytes per CMD53)
 if [ $# -eq 0 ]; then
-    echo "usage: brcmfctl status | scan | join [ssid=NAME] | diag [lines=N] | retry [knob=val ...] | peek addr=0x.. | poke addr=0x.. val=0x.. | dp on|off|rx [yield|noyield] | dump [N]"
+    echo "usage: brcmfctl status | rxstat | scan | join [ssid=NAME] | diag [lines=N] | retry [knob=val ...] | peek addr=0x.. | poke addr=0x.. val=0x.. | dp on|off|rx [yield|noyield] | dump [N]"
     exit 2
 fi
 # A fresh sequence number makes a repeated command count as new.

@@ -82,7 +82,7 @@ pub struct MockChip {
     /// Frames the firmware queued for the host (whole SDPCM frames).
     pub rxq: VecDeque<Vec<u8>>,
     rx_cursor: usize,
-    fw_seq: u8,
+    pub fw_seq: u8,
     pub window_adv: u8,
     /// The SDIO core with SBSDIO_SB_ACCESS_2_4B_FLAG moves whole 32-bit backplane
     /// words: address bits [1:0] are ignored (an unaligned RAM access starts at the

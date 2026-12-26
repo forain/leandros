@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use super::bus::SdioBus;
 use super::chip::Chip;
-use super::fwil::{FwError, Fwil, RxSink};
+use super::fwil::{BusRx, FwError, Fwil, RxSink};
 use super::sdpcm::{self, Sdpcm, SdpcmError};
 
 pub const DCMD_HDR: usize = 16;
@@ -77,6 +77,8 @@ pub struct BcdcStats {
     pub ctl_stale: u32,
     pub rx_dropped: u32,
     pub rx_badhdr: u32,
+    /// Frames of the event EtherType on the data channel, which nobody gets.
+    pub rx_event_type: u32,
     pub sdpcm_errors: u32,
     /// Control requests that got no answer in `ctl_timeout_us`.
     pub ctl_timeouts: u32,
@@ -305,6 +307,14 @@ impl<B: SdioBus> Brcmf<B> {
 }
 
 impl<B: SdioBus> Fwil for Brcmf<B> {
+    fn bus_rx(&self) -> Option<BusRx> {
+        let (p, s) = (&self.sdpcm.stats, &self.stats);
+        Some(BusRx {
+            frames: p.rx_frames, seq_gaps: p.rx_badseq, glom: p.rx_glom_dropped, bad_header: p.rx_badhdr, aborted: p.rxfail,
+            refused: s.sdpcm_errors, bad_bcdc: s.rx_badhdr, no_room: s.rx_dropped, event_type: s.rx_event_type,
+        })
+    }
+
     fn cmd_get(&mut self, cmd: u32, buf: &mut [u8]) -> Result<usize, FwError> {
         let req = buf.to_vec();
         self.dcmd(cmd, false, &req, req.len(), buf)
@@ -352,6 +362,8 @@ impl<B: SdioBus> Fwil for Brcmf<B> {
                     sink.on_event(&f);
                 } else if f.len() < 14 || u16::from_be_bytes([f[12], f[13]]) != ETH_P_LINK_CTL {
                     sink.on_data(&f);
+                } else {
+                    self.stats.rx_event_type += 1;
                 }
             }
             if n == 0 || elapsed >= budget_us {
