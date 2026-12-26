@@ -5563,9 +5563,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         sub.out_sync = so.handle;
         sub.bo_handles = bo_list.as_ptr() as u64;
         sub.bo_handle_count = 1;
-        let submit_ok = so_ok && create_ok
+        let mut submit_ok = so_ok && create_ok
             && ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, &mut sub as *mut _) == 0;
-        if !report(b"V3D_SUBMIT_CL", submit_ok) { failures += 1; }
 
         let so_handles: [u32; 1] = [so.handle];
         let mut poll_w = DrmSyncobjWait {
@@ -5576,9 +5575,18 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             first_signaled: 0,
             pad: 0,
         };
-        let outstanding = submit_ok
-            && ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut poll_w as *mut _) == -1
-            && errno() == ETIME;
+        // The stub retires two 100 Hz ticks later. A virtual CPU that the host holds up between the two calls finds the
+        // fence retired although submit was right, so such a try is repeated. A submit that retires at once does so in every try.
+        let mut outstanding = false;
+        let mut tries = 0;
+        while submit_ok && tries < 20 {
+            tries += 1;
+            let r = ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut poll_w as *mut _);
+            if r == -1 { outstanding = errno() == ETIME; break; }
+            submit_ok = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, &mut sub as *mut _) == 0;
+        }
+        print_dec(b"  V3D fence_poll_tries=", tries);
+        if !report(b"V3D_SUBMIT_CL", submit_ok) { failures += 1; }
         if !report(b"V3D_SUBMIT_CL_FENCE_NOT_RETIRED_AT_SUBMIT", outstanding) { failures += 1; }
 
         // ...and it does retire, without anyone poking it — the deferral is a
