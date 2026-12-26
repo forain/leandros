@@ -299,15 +299,23 @@ fn memory_writes_make_new_pages_in_runs() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
-/// Long cached reads of files in memory pin their pages (`fscore.readpin=2`).
-fn pinned_reads(e: &Env) {
+/// `fscore.readpin` is one switch for all tests of this file: shared by those that turn it on, alone for the one that needs it off.
+static READPIN_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Long cached reads of files in memory pin their pages (`fscore.readpin=2`), at least until the guard is dropped.
+#[must_use]
+fn pinned_reads(e: &Env) -> std::sync::RwLockReadGuard<'static, ()> {
+    let g = READPIN_USE.read().unwrap_or_else(|p| p.into_inner());
     set_readpin(2);
     e.st.cheap_pins.store(true, Relaxed);
+    g
 }
 
 /// A read of cached bytes does not ask the cache for the size first; one that finds a page missing does, once.
 #[test]
 fn a_cached_read_takes_no_look_at_the_size() {
+    let _alone = READPIN_USE.write().unwrap_or_else(|p| p.into_inner());
+    set_readpin(0);
     for policy in [WritePolicy::Memory, WritePolicy::Back] {
         let e = env(4096);
         let fm = e.fm(policy);
@@ -339,7 +347,7 @@ fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {
         for (absent, cheap) in [(false, false), (false, true), (true, false), (true, true)] {
             let e = env(4096);
             let fm = e.fm(WritePolicy::Memory);
-            if cheap { pinned_reads(&e); }
+            let _pinned = cheap.then(|| pinned_reads(&e));
             let d = pattern(40 * P);
             assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
             e.st.absent_dst.store(absent, Relaxed);
@@ -359,7 +367,7 @@ fn a_pinned_read_to_a_bad_address_is_efault() {
 fn bad_address(cheap: bool) {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Memory);
-    if cheap { pinned_reads(&e); }
+    let _pinned = cheap.then(|| pinned_reads(&e));
     let d = pattern(20 * P);
     assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
     e.st.fail_copy_to.store(true, Relaxed);
@@ -382,7 +390,7 @@ fn a_reader_killed_in_the_copy_leaves_no_pin() {
 fn killed_reader(cheap: bool, policy: WritePolicy, len: usize) {
     let e = env(4096);
     let fm = e.fm(policy);
-    if cheap { pinned_reads(&e); }
+    let _pinned = cheap.then(|| pinned_reads(&e));
     let d = pattern(100 * P);
     assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
     let used = e.st.frames_in_use();
@@ -532,7 +540,7 @@ fn reads_over_runs_and_single_pages() {
 fn runs_and_single_pages(cheap: bool) {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Memory);
-    if cheap { pinned_reads(&e); }
+    let _pinned = cheap.then(|| pinned_reads(&e));
     let mut d = Vec::new();
     // Alternating runs and pages made one at a time, with another file's pages in between.
     for i in 0..12usize {
@@ -901,7 +909,7 @@ fn reads_beside_drops_and_other_readers_keep_their_place() {
     for (cheap, absent) in [(false, false), (true, false), (true, true)] {
         let e = Arc::new(env(2048));
         e.fs.put(INO, d.to_vec());
-        if cheap { pinned_reads(&e); }
+        let _pinned = cheap.then(|| pinned_reads(&e));
         e.st.absent_dst.store(absent, Relaxed);
         // (`pinned_reads` pins for files in memory only; their pages are filled here as those of others are)
         let policy = if cheap { WritePolicy::Memory } else { WritePolicy::Through };
