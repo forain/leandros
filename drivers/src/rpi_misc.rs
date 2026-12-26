@@ -12,8 +12,8 @@
 //!   `[cpufreq] rpi ...`        ARM clock min/cur/max + governor (`pi.cpufreq=0` off,
 //!                              `pi.cpufreq=max` pins the max rate)
 //!
-//! Firmware property calls after boot go through [`fw_tag`], which serialises
-//! them on one lock (the property buffer is a single static).
+//! Firmware property calls after boot go through [`fw_tag`]; `rpi_mailbox` serialises
+//! them and refuses them at once while the firmware does not answer.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use leandros_lib::mmio::{MmioRd, MmioWr};
@@ -27,7 +27,6 @@ const AVS_PHYS: u64 = 0x10_7D54_2000;
 
 static HHDM: AtomicUsize = AtomicUsize::new(0);
 static MBOX_READY: AtomicBool = AtomicBool::new(false);
-static FW_LOCK: Mutex<()> = Mutex::new(());
 static RNG_VIRT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static AVS_VIRT: AtomicUsize = AtomicUsize::new(0);
 static RTC_OK: AtomicBool = AtomicBool::new(false);
@@ -65,35 +64,37 @@ fn line(f: impl FnOnce(&mut Buf)) {
 
 // ── Firmware mailbox, post-boot ──────────────────────────────────────────────
 
-/// One single-tag property call, serialised. None: mailbox unavailable, the
+/// One single-tag property call. None: mailbox unavailable, the
 /// call timed out, or the firmware did not handle the tag.
-pub fn fw_tag(tag: u32, vals: &[u32]) -> Option<[u32; fw::VAL_WORDS]> {
-    if !MBOX_READY.load(Ordering::Acquire) { return None; }
+pub fn fw_tag(tag: u32, vals: &[u32]) -> Option<[u32; fw::VAL_WORDS]> { fw_try(tag, vals).ok().flatten() }
+
+/// [`fw_tag`] that tells a firmware that does not answer (`Err`) from one that refuses the tag (`Ok(None)`).
+fn fw_try(tag: u32, vals: &[u32]) -> Result<Option<[u32; fw::VAL_WORDS]>, ()> {
+    use crate::rpi_mailbox::MboxError;
+    if !MBOX_READY.load(Ordering::Acquire) { return Ok(None); }
     let mut msg = [0u32; fw::MSG_WORDS];
     fw::build(tag, vals, &mut msg);
-    let _g = FW_LOCK.lock();
-    let r = match unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), &msg) } {
-        Ok(r) => r,
+    match unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), &msg) } {
+        Ok(r) => Ok(fw::parse(&r)),
+        // The mailbox has logged that, once.
+        Err(MboxError::Timeout | MboxError::Unavailable) => Err(()),
         Err(e) => {
             static FAILS: AtomicU32 = AtomicU32::new(0);
             if FAILS.fetch_add(1, Ordering::Relaxed) < 4 {
-                line(|b| { b.s("[pimisc] fw_tag ").u(tag as u64).s(" failed: ").s(match e {
-                    crate::rpi_mailbox::MboxError::Timeout => "timeout",
-                    crate::rpi_mailbox::MboxError::BadCode(_) => "badcode",
-                    crate::rpi_mailbox::MboxError::BufOutOfRange(_) => "bufrange",
+                line(|b| { b.s("[pimisc] fw_tag ").x(tag as u64).s(" failed: ").s(match e {
+                    MboxError::BadCode(_) => "badcode",
+                    MboxError::BufOutOfRange(_) => "bufrange",
                     _ => "other" }); });
             }
-            return None;
+            Ok(None)
         }
-    };
-    fw::parse(r)
+    }
 }
 
-/// Raw property call for `kapi_mbox_property`: serialised against `fw_tag`, reply copied out
-/// under the lock. Err(-19): mailbox not up yet; Err(-22): oversize; Err(-5): firmware/timeout.
+/// Raw property call for `kapi_mbox_property`. Err(-19): mailbox not up yet; Err(-22): oversize;
+/// Err(-5): firmware/timeout.
 pub fn fw_raw(words: &[u32], out: &mut [u32]) -> Result<usize, i32> {
     if !MBOX_READY.load(Ordering::Acquire) { return Err(-19); }
-    let _g = FW_LOCK.lock();
     match unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), words) } {
         Ok(r) => { let n = r.len().min(out.len()); out[..n].copy_from_slice(&r[..n]); Ok(n) }
         Err(crate::rpi_mailbox::MboxError::TooLong) => Err(-22),
@@ -114,12 +115,13 @@ fn uvolt_init(cmdline: &str) {
     uvolt_poll();
 }
 
-/// One poll from the board thread (never from IRQ context). `fw_tag` is a
-/// bounded mailbox call under the shared firmware lock; the monitor lock is
-/// not held across it.
+/// One poll from the board thread (never from IRQ context). The monitor lock is
+/// not held across the mailbox call. A firmware that does not answer is no
+/// reason to switch the monitor off: it may come back.
 pub fn uvolt_poll() {
     if UVOLT.lock().disabled() { return; }
-    let r = fw_tag(uvolt::GET_THROTTLED, &uvolt::REQUEST).map(|v| v[0]);
+    let Ok(r) = fw_try(uvolt::GET_THROTTLED, &uvolt::REQUEST) else { return };
+    let r = r.map(|v| v[0]);
     let out = UVOLT.lock().feed(r, sched::monotonic_ns());
     if let Some((m, v)) = out {
         line(|b| uvolt::render(m, v, b));
@@ -136,17 +138,14 @@ static TRIAL_CLEARED: AtomicBool = AtomicBool::new(false);
 /// one-shot firmware reboot flag first (`clear_trial_flag_nonblocking`).
 pub fn set_trial_boot(on: bool) { TRIAL_BOOT.store(on, Ordering::Release); }
 
-/// SET_REBOOT_FLAGS 0, once, best effort, never blocking: skipped when the
-/// mailbox lock is held (the panicking CPU may own it), and the mailbox call
-/// itself is a bounded spin. Safe from panic and watchdog paths.
+/// SET_REBOOT_FLAGS 0, once, best effort: a spin of at most 0.2 s that takes no
+/// lock a dead CPU could keep. Safe from panic and watchdog paths.
 pub fn clear_trial_flag_nonblocking() {
     if !TRIAL_BOOT.load(Ordering::Acquire) || !MBOX_READY.load(Ordering::Acquire) { return; }
     if TRIAL_CLEARED.swap(true, Ordering::AcqRel) { return; }
     let mut msg = [0u32; fw::MSG_WORDS];
     fw::build(0x0003_8064, &[0], &mut msg);
-    if let Some(_g) = FW_LOCK.try_lock() {
-        let _ = unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), &msg) };
-    }
+    let _ = unsafe { crate::rpi_mailbox::property_call_masked(HHDM.load(Ordering::Relaxed), &msg) };
 }
 
 // ── RNG ──────────────────────────────────────────────────────────────────────
@@ -570,6 +569,10 @@ pub fn boot(cmdline: &str, hhdm_offset: u64) {
             MBOX_READY.store(true, Ordering::Release);
         }
         None => serial_debug("[pimisc] fail map mailbox\n"),
+    }
+    if let Some(v) = opt(cmdline, "mbox.dead") {
+        let ok = crate::rpi_mailbox::simulate_dead(v);
+        line(|b| { b.s("[MBOX] TEST mbox.dead=").s(v).s(if ok { ": the firmware will seem to stop" } else { ": not understood, ignored" }); });
     }
     rng_init();
     rtc_init();

@@ -47,6 +47,13 @@ if rustc --edition 2021 -D warnings --test "$ROOT_DIR/drivers/src/rpi_misc_logic
 else
     tail -n 20 "$kdir/hosttest.log"; echo "check-rpi5: rpi_misc_logic host tests FAILED"; rc=1
 fi
+# The same and the property mailbox against a simulated firmware.
+if rustc --edition 2021 -O --test "$ROOT_DIR/drivers/rpi-misc-tests/src/lib.rs" -o "$kdir/rpi-misc-tests" >"$kdir/hosttest.log" 2>&1 \
+   && "$kdir/rpi-misc-tests" -q >>"$kdir/hosttest.log" 2>&1; then
+    echo "check-rpi5: rpi-misc-tests ok ($(grep -o '[0-9]* passed' "$kdir/hosttest.log"))"
+else
+    tail -n 20 "$kdir/hosttest.log"; echo "check-rpi5: rpi-misc-tests FAILED"; rc=1
+fi
 # No code outside the gated seam may write the Command register (every command
 # must pass sdgrant::issue, via send_command or gated_cmd).
 bad="$(grep -n 'REG_COMMAND' "$ROOT_DIR/drivers/src/sdhci.rs" | grep -E '\.w(16|32)\(REG_COMMAND' || true)"

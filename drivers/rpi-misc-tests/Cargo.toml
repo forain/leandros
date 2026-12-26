@@ -1,4 +1,5 @@
-# Host unit tests for the Pi 5 SoC housekeeping logic (drivers/src/rpi_misc_logic.rs):
+# Host unit tests for the Pi 5 SoC housekeeping logic (drivers/src/rpi_misc_logic.rs)
+# and the property mailbox (rpi_mailbox_logic.rs):
 # iproc-rng200, PM watchdog/reset, AVS temperature, firmware tags, cpufreq governor.
 #
 #   cd drivers/rpi-misc-tests && cargo test --target aarch64-apple-darwin

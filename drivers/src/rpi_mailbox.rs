@@ -105,8 +105,6 @@ const MBOX_STATUS0: usize = 0x18; // MAIL0 status
 const MBOX_WRITE: usize = 0x20; // MAIL1 write
 const MBOX_STATUS1: usize = 0x38; // MAIL1 status
 
-const MBOX_FULL: u32 = 1 << 31;
-const MBOX_EMPTY: u32 = 1 << 30;
 const CHAN_PROPERTY: u32 = 8;
 
 /// `soc/dma-ranges`: bus 0xC000_0000 ↔ ARM physical 0, one gigabyte.
@@ -164,11 +162,11 @@ const FB_ALIGN: u32 = 4096;
 
 // ── Property buffer ───────────────────────────────────────────────────────────
 
-/// Words of scratch. 64 × 4 = 256 B = four 64-byte cache lines; the longest
-/// message below is 35 words.
-const BUF_WORDS: usize = 64;
+use crate::rpi_mailbox_logic::{Event, Link, Port, Sim, SimPort, Start, SLOTS, WORDS as BUF_WORDS};
 
-/// The property message buffer, on the `rpi5` path.
+// 64 words = 256 B = four 64-byte cache lines per message; the longest message below is 35 words.
+
+/// The property message buffers, on the `rpi5` path: one per message on its way (`rpi_mailbox_logic`).
 ///
 /// A `static mut` in `.bss` rather than an allocation, because this driver runs
 /// **before `mm::init_with_map`** — there is no buddy allocator, no heap, and
@@ -188,11 +186,11 @@ const BUF_WORDS: usize = 64;
 /// neighbouring static.
 #[cfg(feature = "rpi5")]
 #[repr(C, align(64))]
-struct MboxBuf([u32; BUF_WORDS]);
+struct MboxBuf([[u32; BUF_WORDS]; SLOTS]);
 #[cfg(feature = "rpi5")]
-static mut MBOX_BUF: MboxBuf = MboxBuf([0; BUF_WORDS]);
+static mut MBOX_BUF: MboxBuf = MboxBuf([[0; BUF_WORDS]; SLOTS]);
 
-/// Physical address of the property buffer on the `raspi4b` path.
+/// Physical address of the property buffers on the `raspi4b` path.
 ///
 /// That build links the kernel at physical `0x4008_0000` (see
 /// `linkers/aarch64-direct.ld`; only the `--rpi5` variant rewrites
@@ -202,6 +200,7 @@ static mut MBOX_BUF: MboxBuf = MboxBuf([0; BUF_WORDS]);
 /// see [`scratch_reservation`].
 #[cfg(all(feature = "raspi4b", not(feature = "rpi5")))]
 pub const MBOX_BUF_PHYS: usize = 0x0010_0000;
+const _: () = assert!(SLOTS * BUF_WORDS * 4 <= 4096); // the reserved page
 
 /// The physical page `kernel_main` must keep out of the buddy allocator, if any.
 ///
@@ -218,7 +217,7 @@ pub const fn scratch_reservation() -> Option<(usize, usize)> {
     }
 }
 
-/// `(virtual, physical)` addresses of the property buffer.
+/// `(virtual, physical)` addresses of the first property buffer.
 ///
 /// `hhdm_offset` is passed in rather than read from `mm` because this runs
 /// before `mm::set_hhdm_offset`. On the direct AArch64 path it is
@@ -241,8 +240,10 @@ unsafe fn buf_addrs(hhdm_offset: usize) -> (usize, usize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MboxError {
-    /// The mailbox never accepted the doorbell, or never replied.
+    /// The firmware never replied (the first such call; it is logged).
     Timeout,
+    /// Not sent: the firmware has stopped answering, or other calls kept the mailbox busy for too long.
+    Unavailable,
     /// The firmware wrote back something other than 0x8000_0000 in word 1.
     BadCode(u32),
     /// A tag came back with its success bit clear, or with an unusable value.
@@ -383,36 +384,13 @@ unsafe fn cntvct() -> u64 {
     v
 }
 
-/// Ticks in roughly two seconds, derived from CNTFRQ_EL0 so it is wall-clock
-/// regardless of the counter's rate, with a fallback if firmware left CNTFRQ
-/// zero.
-///
-/// Generous on purpose: `ALLOCATE_BUFFER` can drive an HDMI mode set. Bounded
-/// on purpose too — an unbounded wait on a mailbox that is not there is exactly
-/// how a single expensive hardware boot gets spent learning nothing.
-#[inline]
-unsafe fn timeout_ticks() -> u64 {
+/// Nanoseconds of the generic counter: works before `sched` has a clock. The fallback is for firmware
+/// that left CNTFRQ zero.
+fn now_ns() -> u64 {
     let f: u64;
-    core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack));
-    if f == 0 {
-        200_000_000
-    } else {
-        f * 2
-    }
-}
-
-/// Spin until `f()` is false, or the deadline passes. `true` = condition cleared.
-#[inline]
-unsafe fn spin_until(mut still_blocked: impl FnMut() -> bool) -> bool {
-    let deadline = cntvct().wrapping_add(timeout_ticks());
-    while still_blocked() {
-        // Wrapping compare, same idiom as `uart::putc`'s TX deadline.
-        if cntvct().wrapping_sub(deadline) < (1u64 << 63) {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
-    true
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack)) };
+    let f = if f == 0 { 100_000_000 } else { f };
+    (unsafe { cntvct() } as u128 * 1_000_000_000 / f as u128) as u64
 }
 
 // ── The protocol ──────────────────────────────────────────────────────────────
@@ -427,128 +405,229 @@ pub fn set_mbox_virt(virt: usize) {
     MBOX_VIRT.store(virt, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Send one complete property message and wait for the reply.
+/// The real registers and buffers.
+struct Hw { mbox: usize, virt: usize, bus: u32 }
+
+impl Hw {
+    fn buf(&self, slot: usize) -> usize { self.virt + slot * BUF_WORDS * 4 }
+    /// Clean and invalidate: the request out of our caches before the doorbell, stale (also speculatively
+    /// read) lines away before a reply is read. Nothing writes a buffer between those two.
+    fn sync(&self, slot: usize) {
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            arch_dcache_clean_inval_range(self.buf(slot), BUF_WORDS * 4);
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
+}
+
+impl Port for Hw {
+    fn now_ns(&mut self) -> u64 { now_ns() }
+    fn st0(&mut self) -> u32 { unsafe { rd32(self.mbox, MBOX_STATUS0) } }
+    fn st1(&mut self) -> u32 { unsafe { rd32(self.mbox, MBOX_STATUS1) } }
+    fn read(&mut self) -> u32 { unsafe { rd32(self.mbox, MBOX_READ) } }
+    fn write(&mut self, v: u32) { unsafe { wr32(self.mbox, MBOX_WRITE, v) } }
+    fn doorbell(&self, slot: usize) -> u32 { (self.bus + (slot * BUF_WORDS * 4) as u32) | CHAN_PROPERTY }
+    fn put(&mut self, slot: usize, words: &[u32]) {
+        let dst = self.buf(slot) as *mut u32;
+        for (i, w) in words.iter().enumerate() { unsafe { dst.add(i).mmio_write(*w) } }
+        self.sync(slot);
+    }
+    fn answered(&mut self, slot: usize) -> bool {
+        self.sync(slot);
+        unsafe { (self.buf(slot) as *const u32).add(1).mmio_read() != REQ_CODE }
+    }
+    fn get(&mut self, slot: usize, out: &mut [u32; BUF_WORDS]) {
+        self.sync(slot);
+        let src = self.buf(slot) as *const u32;
+        for (i, w) in out.iter_mut().enumerate() { *w = unsafe { src.add(i).mmio_read() } }
+    }
+}
+
+struct State { link: Link, sim: Sim }
+struct Shared(core::cell::UnsafeCell<State>);
+// SAFETY: only reached through `with_state`, under `STATE_LOCK`.
+unsafe impl Sync for Shared {}
+static STATE: Shared = Shared(core::cell::UnsafeCell::new(State { link: Link::new(), sim: Sim::off() }));
+static STATE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+extern "C" {
+    fn arch_interrupt_save() -> usize;
+    fn arch_interrupt_restore(flags: usize);
+}
+
+/// Run `f` on the mailbox state with interrupts masked. `f` never waits and never logs. A plain flag, not a
+/// `sched` lock: this runs before `sched` is up. `None`: `bounded` and not free within 10 ms (panic: the CPU
+/// that holds it may have been stopped).
+fn with_state<R>(bounded: bool, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    use core::sync::atomic::Ordering;
+    let flags = unsafe { arch_interrupt_save() };
+    let t0 = now_ns();
+    while STATE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if bounded && now_ns().wrapping_sub(t0) > 10_000_000 {
+            unsafe { arch_interrupt_restore(flags) };
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    let r = f(unsafe { &mut *STATE.0.get() });
+    STATE_LOCK.store(false, Ordering::Release);
+    unsafe { arch_interrupt_restore(flags) };
+    Some(r)
+}
+
+/// Install the `mbox.dead=` test failure; false if the value makes no sense.
+pub fn simulate_dead(v: &str) -> bool {
+    let Some(sim) = Sim::parse(v, now_ns()) else { return false };
+    with_state(false, |s| s.sim = sim).is_some()
+}
+
+fn log_event(e: Event) {
+    match e {
+        Event::Died { tag, st0, st1, ms } => {
+            log("[MBOX] firmware stopped answering: tag ");
+            log_h32(tag);
+            log(" no reply in ");
+            log_dec(ms as u32);
+            log(" ms, st0=");
+            log_h32(st0);
+            log(" st1=");
+            log_h32(st1);
+            log("; calls fail at once until it is back\n");
+        }
+        Event::Back { ms, refused } => {
+            log("[MBOX] firmware answers again after ");
+            log_dec((ms / 1000) as u32);
+            log(" s, ");
+            log_dec(refused);
+            log(" calls refused\n");
+        }
+    }
+}
+
+/// How the calling context may wait for the firmware.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    /// Boot, no task or no scheduler yet: spin.
+    Boot,
+    /// A task that may sleep.
+    Sleep,
+    /// A task that holds a `spin::Mutex` or may not be preempted: spin, but let interrupts in.
+    Window,
+    /// Interrupt, panic, or a section that relies on masked interrupts: spin, briefly.
+    Masked,
+}
+
+const SEC: u64 = crate::rpi_mailbox_logic::SEC;
+/// Linux waits one second.
+const REPLY_NS: u64 = SEC;
+/// Boot only: `ALLOCATE_BUFFER` can drive an HDMI mode set.
+const REPLY_EARLY_NS: u64 = 2 * SEC;
+const MASKED_NS: u64 = SEC / 5;
+/// Replies normally take microseconds: poll this long before sleeping between looks.
+const POLL_NS: u64 = 2_000_000;
+
+fn ctx(early: bool) -> Ctx {
+    use sched::irqctx;
+    if early { return Ctx::Boot; }
+    if irqctx::in_interrupt() { return Ctx::Masked; }
+    if !irqctx::has_task() { return Ctx::Boot; }
+    if irqctx::can_sleep() { return Ctx::Sleep; }
+    if irqctx::atomic_depth() != 0 || sched::ksync::irq_save_depth() != 0 { return Ctx::Masked; }
+    Ctx::Window
+}
+
+fn pause(c: Ctx, waited: u64) {
+    match c {
+        Ctx::Sleep if waited > POLL_NS => sched::kthread::sleep_ns(1_000_000),
+        Ctx::Sleep | Ctx::Window if sched::irqs_masked() => sched::kthread::masked_poll_point(),
+        _ => core::hint::spin_loop(),
+    }
+}
+
+/// Send one complete property message and wait for the reply, from any context and any CPU.
 ///
 /// `words` must already be a whole message — total size in bytes at `[0]`,
-/// request code at `[1]`, tags, then a zero end tag. On success the returned
-/// slice is the firmware's reply, read back out of the same buffer.
+/// request code at `[1]`, tags, then a zero end tag. Returns the firmware's reply.
+///
+/// Once the firmware has left one message unanswered, calls fail at once until it is back.
 ///
 /// # Safety
-/// Must be called before `mm::init_with_map`, hence the explicit
-/// `hhdm_offset`; and only from the boot CPU with nothing else touching the
-/// mailbox.
-pub unsafe fn property_call(
-    hhdm_offset: usize,
-    words: &[u32],
-) -> Result<&'static [u32], MboxError> {
+/// `hhdm_offset` must be the kernel's (it is a parameter because the first calls come before
+/// `mm::set_hhdm_offset`), and the mailbox registers must be mapped (see [`set_mbox_virt`]).
+pub unsafe fn property_call(hhdm_offset: usize, words: &[u32]) -> Result<[u32; BUF_WORDS], MboxError> {
+    let early = MBOX_VIRT.load(core::sync::atomic::Ordering::Relaxed) == 0;
+    call(hhdm_offset, words, ctx(early), early)
+}
+
+/// [`property_call`] for the panic and watchdog paths: interrupts stay masked, no scheduler, at most 0.2 s.
+///
+/// # Safety
+/// As [`property_call`].
+pub unsafe fn property_call_masked(hhdm_offset: usize, words: &[u32]) -> Result<[u32; BUF_WORDS], MboxError> {
+    call(hhdm_offset, words, Ctx::Masked, false)
+}
+
+unsafe fn call(hhdm_offset: usize, words: &[u32], ctx: Ctx, early: bool) -> Result<[u32; BUF_WORDS], MboxError> {
     if words.len() > BUF_WORDS {
         return Err(MboxError::TooLong);
     }
-
-    let (buf_virt, buf_phys) = buf_addrs(hhdm_offset);
-    let bus = buf_phys as u64 + BUS_ALIAS;
-
-    // The firmware reads this buffer through the 0xC000_0000 alias, which only
+    let (virt, phys) = buf_addrs(hhdm_offset);
+    // The firmware reads the buffers through the 0xC000_0000 alias, which only
     // covers the low gigabyte. Fail loudly rather than letting the VideoCore
     // DMA-read whatever a truncated 32-bit bus address happens to land on.
-    if buf_phys as u64 + (BUF_WORDS * 4) as u64 > BUS_LIMIT {
-        return Err(MboxError::BufOutOfRange(buf_phys as u64));
-    }
     // 16-byte alignment is structural: the low four bits of the doorbell word
     // carry the channel number.
-    if buf_phys & 0xF != 0 {
-        return Err(MboxError::BufOutOfRange(buf_phys as u64));
+    if phys as u64 + (SLOTS * BUF_WORDS * 4) as u64 > BUS_LIMIT || phys & 0xF != 0 {
+        return Err(MboxError::BufOutOfRange(phys as u64));
     }
-
-    let dst = buf_virt as *mut u32;
-    for (i, w) in words.iter().enumerate() {
-        dst.add(i).mmio_write(*w);
-    }
-
     let mbox = match MBOX_VIRT.load(core::sync::atomic::Ordering::Relaxed) {
         0 => MBOX_BASE_PHYS + hhdm_offset,
         v => v,
     };
+    let mut hw = Hw { mbox, virt, bus: (phys as u64 + BUS_ALIAS) as u32 };
+    let limit = if early { REPLY_EARLY_NS } else { REPLY_NS };
+    // For the turn; once sent, `Link::pump` ends the wait.
+    let patience = if ctx == Ctx::Masked { MASKED_NS } else { 2 * limit };
 
-    // Push the request out of our caches so the VideoCore, reading around them,
-    // sees it. `dsb sy` then orders that against the doorbell store below.
-    arch_dcache_clean_inval_range(buf_virt, BUF_WORDS * 4);
-    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-
-    if !spin_until(|| unsafe { rd32(mbox, MBOX_STATUS1) } & MBOX_FULL != 0) {
-        log("[MBOX] TIMEOUT (send) st0=");
-        log_h32(rd32(mbox, MBOX_STATUS0));
-        log(" st1=");
-        log_h32(rd32(mbox, MBOX_STATUS1));
-        log("\n");
-        return Err(MboxError::Timeout);
-    }
-    // Drop replies a previous kernel (kexec) or caller left in MAIL0: a stale
-    // property-channel word would end the drain below before the firmware has
-    // written our reply, and the buffer would still hold our request.
-    for _ in 0..64 {
-        if rd32(mbox, MBOX_STATUS0) & MBOX_EMPTY != 0 {
-            break;
+    let mut reply = [0u32; BUF_WORDS];
+    let mut slot = None;
+    let mut unsent = MboxError::Unavailable;
+    let t0 = now_ns();
+    let res = loop {
+        let waited = now_ns().wrapping_sub(t0);
+        let step = with_state(ctx == Ctx::Masked, |s| {
+            let mut p = SimPort { p: &mut hw, s: &mut s.sim };
+            let mut ev = s.link.pump(&mut p);
+            let done = match slot {
+                Some(i) => s.link.collect(&mut p, i, &mut reply, ctx == Ctx::Masked && waited >= patience),
+                None => {
+                    let (r, e) = s.link.start(&mut p, words, limit);
+                    if e.is_some() { unsent = MboxError::Timeout; }
+                    ev = ev.or(e);
+                    match r {
+                        Start::Sent(i) => { slot = Some(i); None }
+                        Start::Wait if waited < patience => None,
+                        _ => Some(false),
+                    }
+                }
+            };
+            (ev, done)
+        });
+        let Some((ev, done)) = step else { break Err(MboxError::Unavailable) };
+        if let Some(e) = ev { log_event(e); }
+        match done {
+            Some(true) => break Ok(()),
+            Some(false) => break Err(if slot.is_some() { MboxError::Timeout } else { unsent }),
+            None => pause(ctx, waited),
         }
-        let _ = rd32(mbox, MBOX_READ);
-    }
-    let doorbell = (bus as u32 & !0xF) | CHAN_PROPERTY;
-    wr32(mbox, MBOX_WRITE, doorbell);
+    };
+    res?;
 
-    // Drain until our channel comes back; anything else on MAIL0 belongs to a
-    // channel we do not use and is discarded.
-    //
-    // ONE deadline for the whole drain, deliberately not a fresh `spin_until`
-    // per iteration. An earlier version re-armed the timeout each time round
-    // this loop, which is not a timeout at all: a mailbox window that reads
-    // back as all-zeroes — an unimplemented MMIO stub, or a base address off by
-    // a peripheral — reports "not empty" forever and yields channel 0 forever,
-    // so every iteration saw a fresh two seconds and the boot hung with no
-    // output. Found while trying to *test* the timeout path, which is the only
-    // reason it was found at all.
-    let deadline = cntvct().wrapping_add(timeout_ticks());
-    loop {
-        if cntvct().wrapping_sub(deadline) < (1u64 << 63) {
-            log("[MBOX] TIMEOUT (recv) st0=");
-            log_h32(rd32(mbox, MBOX_STATUS0));
-            log(" st1=");
-            log_h32(rd32(mbox, MBOX_STATUS1));
-            log("\n");
-            return Err(MboxError::Timeout);
-        }
-        if rd32(mbox, MBOX_STATUS0) & MBOX_EMPTY != 0 {
-            core::hint::spin_loop();
-            continue;
-        }
-        if rd32(mbox, MBOX_READ) == doorbell {
-            // The doorbell word carries only the buffer address and channel, so a stale
-            // reply (a request the previous kernel left in flight across kexec, answered
-            // after our start-of-call drain) is indistinguishable from ours. The firmware
-            // overwrites word 1 with RESP_SUCCESS/error; still REQ_CODE means it has not
-            // answered this request yet, so keep waiting for the real reply instead of
-            // returning the request and staying one reply behind on every later call.
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            arch_dcache_clean_inval_range(buf_virt, BUF_WORDS * 4);
-            if (buf_virt as *const u32).add(1).mmio_read() == REQ_CODE {
-                continue;
-            }
-            break;
-        }
-    }
-
-    // Discard any line the CPU speculatively pulled in while waiting, so the
-    // reply we read is the firmware's and not a stale copy. Nothing wrote the
-    // buffer between the doorbell and here, so the "clean" half of civac has
-    // nothing to write back.
-    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    arch_dcache_clean_inval_range(buf_virt, BUF_WORDS * 4);
-
-    let reply = core::slice::from_raw_parts(buf_virt as *const u32, BUF_WORDS);
     // Late callers (set_mbox_virt) log their own decoded values instead.
-    if MBOX_VIRT.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-        log_dump(reply);
+    if early {
+        log_dump(&reply);
     }
-
     if reply[1] != RESP_SUCCESS {
         return Err(MboxError::BadCode(reply[1]));
     }
@@ -856,5 +935,6 @@ fn err_code(e: MboxError) -> u32 {
         MboxError::BufOutOfRange(_) => 0xE000_0002,
         MboxError::NoDisplay => 0xE000_0003,
         MboxError::TooLong => 0xE000_0004,
+        MboxError::Unavailable => 0xE000_0005,
     }
 }
