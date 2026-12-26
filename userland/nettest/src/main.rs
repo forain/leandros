@@ -67,6 +67,9 @@
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
 //!   so_linger_wait          close() waits for a peer that takes nothing until the time is over, not for one that does
 //!   tcp_info_live           TCP_INFO has the round trip time, window and segment size of the connection
+//!   udp6_source             getsockname, /proc/net/udp6 and sock_diag name the source address of a connected IPv6 socket, and
+//!   udp6_source_lo          the datagrams have it: on-link, off-link, link-local, loopback, mapped, in a namespace as podman's
+//!   udp6_pktinfo            IPV6_PKTINFO with sendmsg gives one datagram its source address and interface, or an error
 //!   ping_tool               /bin/ping -c 2 GATEWAY gets 2 replies and writes nothing to stderr (its SOCK_RAW reads carry
 //!                           the IPv4 header; the libc startup prints no debug)
 //!   proc_net_route          /proc/net/route has an UP|GATEWAY default route
@@ -84,6 +87,7 @@ mod opts;
 mod proc;
 mod races;
 mod small;
+mod src6;
 mod sys;
 mod tcp;
 mod udp;
@@ -133,6 +137,8 @@ fn main() {
     if want("tcp_kill_closes") { tcp::kill_closes(); }
     if want("lo_slash8") { tcp::lo_slash8(); }
     if want("udp6_connect_v4") { udp::v6_connect_v4(); }
+    if want("udp6_source") { src6::source(); }
+    if want("udp6_pktinfo") { src6::sendmsg_pktinfo(); }
     if want("udp_any_two_links") { udp::any_two_links(dns, name); }
     if want("raw_close_delivers") { icmp::raw_close_delivers(); }
     if want("icmp_sockopt") { icmp::sockopt(); }
