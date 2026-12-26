@@ -1859,6 +1859,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // whose footer names it (and whose NAT entry points at them).
         let main = ms.sb.main_blkaddr as u64;
         let evict_gen0 = ms.cache.evict_gen;
+        // A node that a record needs may have left the cache (also just now).
+        if ms.cache.meta_out > done { return p1_bail(ms); }
         let mut data_idx: Vec<usize> = Vec::new();
         let mut node_idx: Vec<(usize, u32)> = Vec::new();
         let mut seg_last = (u32::MAX, false);

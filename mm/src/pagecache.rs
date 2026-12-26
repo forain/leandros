@@ -1391,6 +1391,36 @@ pub fn invalidate_clean_range(key: u64, first: u64, last: u64) {
     drop_pages(key, first, last, true);
 }
 
+/// The device has, or is about to get, new contents for the pages `first..=last` of `key`: drop the clean ones nobody else has a
+/// reference to and doom fills in flight. How many cached pages are left, because a mapping, a pin or unwritten data needs them.
+pub fn drop_unused_range(key: u64, first: u64, last: u64) -> usize {
+    let (mut next, mut left) = (first, 0usize);
+    while next <= last {
+        let mut gone = [(0u64, 0usize); DROP_CHUNK];
+        let (mut n, mut seen) = (0usize, 0usize);
+        {
+            let mut c = cache_lock();
+            let Some(fe) = c.files.get_mut(&key) else { return left };
+            fe.atime_ok = 0;
+            for (&pg, p) in fe.pages.range_mut(next..=last).take(DROP_CHUNK) {
+                seen += 1;
+                next = pg + 1;
+                if p.state == ST_FILLING { p.flags |= F_STALE; continue; }
+                // (0: an entry whose frame is gone already)
+                if p.phys != 0 && (p.flags & F_DIRTY != 0 || crate::pageref::get(p.phys) > 1) { left += 1; continue; }
+                gone[n] = (pg, p.phys);
+                n += 1;
+            }
+            for &(pg, _) in &gone[..n] {
+                if let Some(p) = fe.pages.remove(&pg) { note_gone(&p, fe); }
+            }
+        }
+        for &(_, phys) in &gone[..n] { if phys != 0 { crate::pageref::unref_or_free(phys, 0); } }
+        if seen < DROP_CHUNK { break; }
+    }
+    left
+}
+
 // ── reclaim ───────────────────────────────────────────────────────────────────
 
 static DRY: AtomicUsize = AtomicUsize::new(0);
