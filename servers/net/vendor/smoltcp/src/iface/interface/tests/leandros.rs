@@ -606,3 +606,55 @@ fn test_stale_ipv6_neighbor_used_while_refreshing() {
     assert_eq!(at(false)[..3], [(60_500, mac), (61_500, mac), (62_500, mac)]);
     assert_eq!(at(false)[3].1[..2], [0x33, 0x33]);
 }
+
+/// An open connection outlives a time without a default route (the router's lifetime was over and it was heard again
+/// minutes later): what was written meanwhile goes out when the route is back.
+#[test]
+fn test_tcp_survives_a_time_without_default_route() {
+    const ROUTER6: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 7);
+    const FAR6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 1);
+    let (mut iface, mut sockets, _) = setup6();
+    iface.routes_mut().add_default_ipv6_route(ROUTER6).unwrap();
+    know(&mut iface, ROUTER6, Instant::ZERO);
+    let h = connect(&mut iface, &mut sockets, FAR6, 49500);
+    let is_tcp = |f: &[u8]| f[12..14] == [0x86, 0xdd] && f[20] == 6;
+    let sent = run(&mut iface, &mut sockets, 0, 200);
+    let syn = &sent.iter().find(|(_, f)| is_tcp(f)).expect("a SYN").1;
+    let iss = i32::from_be_bytes(syn[58..62].try_into().unwrap());
+    let repr = TcpRepr {
+        src_port: 80,
+        dst_port: 49500,
+        control: TcpControl::Syn,
+        seq_number: TcpSeqNumber(1000),
+        ack_number: Some(TcpSeqNumber(iss.wrapping_add(1))),
+        window_len: 1024,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        payload: &[],
+    };
+    let mut bytes = vec![0u8; repr.buffer_len()];
+    repr.emit(&mut TcpPacket::new_unchecked(&mut bytes), &FAR6.into(), &ME6.into(), &ChecksumCapabilities::default());
+    let ip = IpRepr::Ipv6(Ipv6Repr {
+        src_addr: FAR6,
+        dst_addr: ME6,
+        next_header: IpProtocol::Tcp,
+        payload_len: bytes.len(),
+        hop_limit: 64,
+    });
+    let _ = iface.inner.process_tcp(&mut sockets, ip, &bytes);
+    assert_eq!(state(&sockets, h), (tcp::State::Established, 0));
+    run(&mut iface, &mut sockets, 200, 1000);
+
+    iface.routes_mut().remove_default_ipv6_route();
+    sockets.get_mut::<tcp::Socket>(h).send_slice(b"later").unwrap();
+    let sent = run(&mut iface, &mut sockets, 1000, 400_000);
+    assert!(!sent.iter().any(|(_, f)| is_tcp(f)));
+    assert_eq!(state(&sockets, h), (tcp::State::Established, 0));
+
+    iface.routes_mut().add_default_ipv6_route(ROUTER6).unwrap();
+    know(&mut iface, ROUTER6, Instant::from_millis(400_000));
+    let sent = run(&mut iface, &mut sockets, 400_000, 402_000);
+    assert!(sent.iter().any(|(_, f)| is_tcp(f) && f.ends_with(b"later")));
+}

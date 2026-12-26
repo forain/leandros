@@ -146,7 +146,7 @@ Added in the 2026-11-17 to 11-28 wave (suite names as in `SUITES`; `host:` scrip
 |---|---|
 | `flatpak`, `appstream` | `flatpaktest.py`: a network-free Flatpak run against a local OSTree repo and a `--user` remote of its own (install, run under the real `bubblewrap`, on both architectures); `appstreamtest.py`: the appstream refresh against a local `file://` OSTree `appstream2` branch, using the guest's architecture |
 | `kmodbuild`, `kmodsuite` | `kmodbuildtest.py` builds the modules; `kmodsuitetest.py` boots a private `=m` kernel (build-id checked) and runs the real `kmodctl` to load and unload `virtio_net`, `nvme`, `iwlwifi`, `brcmf` and `sdhci`. Both are in the default list |
-| `v6inject` | `v6injecttest.py`: router advertisements (including the MTU option), DAD claims and a DHCPv6 peer injected from a Linux peer on a second NIC (ten cases) |
+| `v6inject` | `v6injecttest.py`: router advertisements (including the MTU option), DAD claims and a DHCPv6 peer injected from a Linux peer on a second NIC, and a default router that announces itself only when asked or not for a while |
 | `leakdns` | Sixteen leaked uid-1001 user-namespace holders must not break DNS and the stack teardown that follows |
 | `conloss` | `conlosstest.py` and `/bin/conloss`: console lines survive a flood, and `/proc/sysstat` carries the UART drop counters; it compares only its own run's lines, since a shared VM log holds earlier ones |
 | `failevid` | A failing suite saves its serial log, its full output and the host load (and, for a timeout, a CPU sample of the QEMU process) so the failure carries its own evidence |

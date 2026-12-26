@@ -2086,7 +2086,56 @@ static void test_own_source_refused(void) {
     close(s);
 }
 
+/* `routewatch <seconds>`: how often in that time the IPv6 default route was missing, looked at every 100 ms. */
+static int wire_routewatch(int secs) {
+    unsigned char a[16]; int miss = 0, n = 0;
+    for (; n < secs * 10; n++) { miss += !find_router(a); usleep(100000); }
+    printf("ip6route missing %d of %d\n", miss, n);
+    return miss != 0;
+}
+static int wait_router(int want, int secs) {
+    unsigned char a[16];
+    for (int i = 0; i < secs * 10; i++) { if (find_router(a) == want) return 1; usleep(100000); }
+    return 0;
+}
+/* `gap <addr> <port> <name>`: a TCP echo at addr:port behind the default router; the peer stops announcing after the first
+ * byte. Without the route everything new fails at once with ENETUNREACH and IPv4 comes first for `name` (which has an
+ * address of each family); the open connection goes on when the route is back. */
+static int wire_gap(const char *addr, int port, const char *name) {
+    struct sockaddr_in6 d; memset(&d, 0, sizeof d); d.sin6_family = AF_INET6; d.sin6_port = htons(port);
+    if (inet_pton(AF_INET6, addr, &d.sin6_addr) != 1) return 2;
+    int n4, n6, first, r; char b[4], b16[16]; long ms;
+    int t = socket(AF_INET6, SOCK_STREAM, 0), u = socket(AF_INET6, SOCK_DGRAM, 0), v = socket(AF_INET6, SOCK_DGRAM, 0);
+    tmo(t, 20);
+    CHECK("gap: connected", connect(t, (struct sockaddr *)&d, sizeof d) == 0);
+    CHECK("gap: udp with a route", connect(u, (struct sockaddr *)&d, sizeof d) == 0 && send(u, "u", 1, 0) == 1 &&
+                                   sendto(v, "v", 1, 0, (struct sockaddr *)&d, sizeof d) == 1);
+    r = gai_count(name, AF_UNSPEC, 0, &n4, &n6, &first);
+    CHECK("gap: IPv6 first with a route", r == 0 && n4 == 1 && n6 == 1 && first == AF_INET6);
+    CHECK("gap: echo", write(t, "a", 1) == 1 && read(t, b, 1) == 1 && b[0] == 'a');
+    CHECK("gap: the route ends", wait_router(0, 60));
+    int e = connect6_errno(d.sin6_addr.s6_addr, &ms);
+    printf("  connect errno %d after %ld ms\n", e, ms);
+    CHECK("gap: tcp connect ENETUNREACH at once", e == ENETUNREACH && ms < 1000);
+    int w = socket(AF_INET6, SOCK_DGRAM, 0);
+    CHECK("gap: udp connect ENETUNREACH", connect(w, (struct sockaddr *)&d, sizeof d) < 0 && errno == ENETUNREACH);
+    CHECK("gap: send on a connected udp socket ENETUNREACH", send(u, "u", 1, 0) < 0 && errno == ENETUNREACH);
+    CHECK("gap: sendto on a used udp socket ENETUNREACH", sendto(v, "v", 1, 0, (struct sockaddr *)&d, sizeof d) < 0 && errno == ENETUNREACH);
+    r = gai_count(name, AF_UNSPEC, 0, &n4, &n6, &first);
+    CHECK("gap: IPv4 first without a route", r == 0 && n4 == 1 && n6 == 1 && first == AF_INET);
+    CHECK("gap: the open connection takes data", write(t, "b", 1) == 1);
+    CHECK("gap: still no route after all that", !find_router((unsigned char *)b16));
+    CHECK("gap: the route comes back", wait_router(1, 90));
+    CHECK("gap: the open connection goes on", read(t, b, 1) == 1 && b[0] == 'b');
+    CHECK("gap: udp again", send(u, "u", 1, 0) == 1);
+    close(t); close(u); close(v); close(w);
+    printf("ip6gap: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[1], "routewatch")) return wire_routewatch(atoi(argv[2]));
+    if (argc >= 5 && !strcmp(argv[1], "gap")) return wire_gap(argv[2], atoi(argv[3]), argv[4]);
     if (argc >= 3 && !strcmp(argv[1], "mtu")) return wire_mtu(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "bindchk")) return wire_bindchk(argv[2]);
     if (argc >= 4 && !strcmp(argv[1], "banner")) return banner(argv[2], atoi(argv[3]));

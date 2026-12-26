@@ -29,6 +29,7 @@ mod iface;
 mod ip6;
 mod raopt;
 mod rtrlist;
+mod rsolicit;
 mod dhcp6;
 mod dhcp6time;
 mod vifsel;
@@ -7644,6 +7645,14 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d));
                         }
                     }
+                }
+            }
+            // No route to an IPv6 destination any more (the default router's lifetime is over): an error at once, as from
+            // Linux. In the socket the datagram would wait for a route, and its sender for an answer.
+            if let Some(IpEndpoint { addr: IpAddress::Ipv6(a), .. }) = dest.filter(|_| sock_type == SOCK_DGRAM as u8 && !to_dev) {
+                if !a.is_multicast() && !ip6::needs_scope(IpAddress::Ipv6(a)) && !iface::can_route(sid, IpAddress::Ipv6(a)) {
+                    let ns = sock_netns(pid, slot);
+                    if iface::route_select(ns, IpAddress::Ipv6(a)).is_none() { return err_reply(if ns != 0 { -101 } else { no_route_err() }); }
                 }
             }
             let mut stack = stack_for(sid);

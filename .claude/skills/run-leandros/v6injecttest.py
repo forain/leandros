@@ -17,6 +17,11 @@ fe80::50:45ff:fe45:5301, MAC 02:50:45:45:53:01. Phases, checked from the guest:
                     with its own NS from `::`
   mld_link_up       the link goes down and up with the guest's addresses unchanged: the guest reports the
                     solicited-node group of its link-local address (MLDv2, type 143) again
+  ra_renew          a router with a lifetime of 12 s that announces itself only when asked: the default
+                    route is never missing in 60 s, with one solicitation in 4 s at most
+  ra_gap            (`ip6test gap`) it answers no more until 30 s after its last announcement (lifetime
+                    20 s): ENETUNREACH at once, IPv4 first, the open TCP connection goes on, and the route
+                    is back by a solicitation sent after its end
 Prints `v6injecttest: <phase> PASS|FAIL` lines and a final `v6injecttest: PASS|FAIL (<arch>)`. Exit
 0 iff all pass. Frame log: $V6INJECT_OUT/peer-frames.log (default /tmp/v6inject-<arch>). Run id
 `<caller>-v6inject`.
@@ -88,6 +93,13 @@ def ra_body(prefixes, mtu=None, life=0, valid=3600):
     return b
 
 
+def tcp_frame(src, dst, sport, dport, seq, ack, flags, data=b""):
+    t = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff, 0x50, flags, 8192, 0, 0) + data
+    ck = csum(src + dst + struct.pack("!I", len(t)) + b"\0\0\0\x06" + t)
+    t = t[:16] + struct.pack("!H", ck) + t[18:]
+    return GUEST_MAC + PEER_MAC + b"\x86\xdd" + struct.pack("!IHBB", 0x60000000, len(t), 6, 64) + src + dst + t
+
+
 def na_body(target, flags):
     return struct.pack("!BBHI", 136, 0, 0, flags << 24) + target + b"\x02\x01" + PEER_MAC
 
@@ -108,6 +120,12 @@ class Peer:
         self.ns_claim = set()  # ... get a competing NS from ::
         self.boot_prefixes = [1]
         self.boot_mtu = 1400
+        self.life = 0  # router lifetime of the answers to solicitations
+        self.quiet = 0  # answer none for this long after the last announcement (s), from the echo of `a` on
+        self.gap = False
+        self.last_ra = 0.0
+        self.rs_at = []
+        self.next_seq = {}  # guest port -> next sequence number expected / to send
         self.mld = []  # (time, group) of every record in the guest's MLDv2 reports
 
     def logline(self, d, m):
@@ -117,9 +135,10 @@ class Peer:
         self.logline("OUT", what)
         self.sock.sendto(f, self.qaddr)
 
-    def send_ra(self, prefixes, mtu=None, valid=3600):
+    def send_ra(self, prefixes, mtu=None, valid=3600, life=0):
         dst = ALLNODES
-        self.send(v6_frame(mac_for(dst), PEER_LL, dst, ra_body(prefixes, mtu, valid=valid)), f"RA prefixes {prefixes} mtu {mtu} valid {valid}")
+        self.last_ra = time.time()
+        self.send(v6_frame(mac_for(dst), PEER_LL, dst, ra_body(prefixes, mtu, life, valid=valid)), f"RA life {life} prefixes {prefixes} mtu {mtu} valid {valid}")
 
     def mld_report(self, b):
         at, n = 8, struct.unpack("!H", b[6:8])[0]
@@ -129,6 +148,32 @@ class Peer:
             self.mld.append((time.time(), b[at + 4:at + 20]))
             self.logline("IN", f"mld2 record type {b[at]} group {hexs(b[at + 4:at + 20])}")
             at += 20 + 16 * struct.unpack("!H", b[at + 2:at + 4])[0] + 4 * b[at + 1]
+
+    def tcp(self, f):
+        """A minimal echo server behind the router: any address and port, segments in order only."""
+        src, dst, t = f[22:38], f[38:54], f[54:54 + struct.unpack("!H", f[18:20])[0]]
+        sport, dport, seq, ack, off, flags = struct.unpack("!HHIIBB", t[:14])
+        data = t[(off >> 4) * 4:]
+        self.logline("IN", f"tcp {sport} flags {flags:#x} seq {seq} data {data!r}")
+        if flags & 4:
+            return
+        if flags & 2:
+            self.next_seq[sport] = [seq + 1, 1001]
+            self.send(tcp_frame(dst, src, dport, sport, 1000, seq + 1, 0x12), "tcp SYN-ACK")
+            return
+        st = self.next_seq.get(sport)
+        if st is None:
+            return
+        if data and seq == st[0] & 0xffffffff:
+            if data == b"a" and self.quiet:
+                self.gap = True
+            st[0] += len(data)
+            self.send(tcp_frame(dst, src, dport, sport, st[1], st[0], 0x18, data), f"tcp echo {data!r}")
+            st[1] += len(data)
+        elif data:
+            self.send(tcp_frame(dst, src, dport, sport, st[1], st[0], 0x10), "tcp ACK")
+        if flags & 1:
+            self.send(tcp_frame(dst, src, dport, sport, st[1], seq + len(data) + 1, 0x14), "tcp RST")
 
     def run(self):
         threading.Thread(target=self.loop, daemon=True).start()
@@ -143,6 +188,9 @@ class Peer:
             if len(f) >= 70 and f[12:14] == b"\x86\xdd" and f[20] == 0 and f[54] == 58 and f[62] == 143:
                 self.mld_report(f[62:])
                 continue
+            if len(f) >= 74 and f[12:14] == b"\x86\xdd" and f[20] == 6:
+                self.tcp(f)
+                continue
             if len(f) < 62 or f[12:14] != b"\x86\xdd" or f[20] != 58:
                 continue
             src, body = f[22:38], f[54:]
@@ -150,7 +198,11 @@ class Peer:
             self.logline("IN", f"icmp6 type {t} from {hexs(src)}")
             if t == 133:
                 self.rs_seen += 1
-                self.send_ra(self.boot_prefixes, self.boot_mtu)
+                self.rs_at.append(time.time())
+                if self.gap and time.time() - self.last_ra < self.quiet:
+                    continue
+                self.gap = False
+                self.send_ra(self.boot_prefixes, self.boot_mtu, life=self.life)
             elif t == 135 and len(body) >= 24 and src == UNSPEC:
                 tgt = body[8:24]
                 self.dad_ns.append(tgt)
@@ -315,7 +367,29 @@ def main(argv):
             time.sleep(0.2)
         after = sum(t > t_up and g == snm for t, g in peer.mld)
         check("mld_link_up", before and down and up and after, f"before {before} down {down} up {up} after {after}")
-        ok = all(results.values()) and len(results) == 11
+
+        # A router that speaks only when asked. eth0's own router (slirp) must not hide the gaps.
+        sh("echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_ra; "
+           "printf '2001:db8:ff::1 v6gap.test\\n192.0.2.1 v6gap.test\\n' >> /etc/hosts")
+        peer.boot_prefixes, peer.boot_mtu, peer.life = [2], None, 12
+        for n in (1, 3):
+            peer.send_ra([n], valid=0)
+        peer.send_ra([2], life=12)
+        fl = wait_addr(2, lambda f: not f & 0xc40)
+        t1 = time.time()
+        out = sh("/bin/ip6test routewatch 60", 90)
+        t2 = time.time()
+        m = re.search(r"ip6route missing (\d+) of (\d+)", out)
+        rs = [t for t in peer.rs_at if t1 <= t <= t2]
+        least = min((b - a for a, b in zip(rs, rs[1:])), default=0)
+        check("ra_renew", fl is not None and m and m.group(1) == "0" and len(rs) >= 5 and least > 3.5,
+              f"flags {fl} missing {m and m.groups()} solicitations {len(rs)} least gap {least:.1f} s")
+        peer.life, peer.quiet = 20, 30
+        peer.send_ra([2], life=20)
+        out = sh("/bin/ip6test gap 2001:db8:ff::1 7 v6gap.test", 240)
+        print("\n".join("  " + x for x in out.splitlines() if x.startswith(("PASS", "FAIL", "  ", "ip6gap"))), flush=True)
+        check("ra_gap", re.search(r"ip6gap: 15 passed, 0 failed", out), out.strip()[-60:])
+        ok = all(results.values()) and len(results) == 13
     finally:
         peer.stop = True
         time.sleep(0.4)
