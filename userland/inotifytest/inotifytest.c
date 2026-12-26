@@ -859,6 +859,28 @@ static void t_close_dup(void)
     close(ifd);
 }
 
+/* A file that no watch concerns is opened while other files are watched; it is renamed, and only then watched. */
+static void t_open_unwatched(void)
+{
+    touch("ou_other"); touch("ou_a");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int other = watch(ifd, "ou_other", IN_MODIFY | IN_CLOSE_WRITE | IN_OPEN);
+    char a[128], b[128]; path(a, "ou_a"); path(b, "ou_b");
+    int fd = open(a, O_WRONLY);
+    struct got g[8]; int n0 = drain(ifd, g, 8);
+    int r = rename(a, b);
+    int wd = watch(ifd, "ou_b", IN_MODIFY | IN_CLOSE_WRITE | IN_OPEN);
+    ssize_t w = write(fd, "a", 1); close(fd);
+    int n1 = drain(ifd, g, 8);
+    int ok = n1 == 2 && g[0].wd == wd && g[0].mask == IN_MODIFY && g[1].wd == wd && g[1].mask == IN_CLOSE_WRITE;
+    fd = open(b, O_RDONLY);
+    int n2 = drain(ifd, g, 8);
+    report("t_open_unwatched", other > 0 && wd > 0 && other != wd && fd >= 0 && r == 0 && w == 1 && n0 == 0 && ok
+           && n2 == 1 && g[0].wd == wd && g[0].mask == IN_OPEN);
+    close(fd); unlink(b);
+    close(ifd);
+}
+
 static void t_attrib_chmod(void)
 {
     touch("at");
@@ -2260,7 +2282,7 @@ static void l2_l3_cases(void)
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
     t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
-    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup();
+    t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup(); t_open_unwatched();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();

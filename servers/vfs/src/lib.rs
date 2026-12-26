@@ -25265,7 +25265,10 @@ pub mod op {
     /// `open` once the mount is known: the tests that are not about the path, the open and the descriptor.
     fn open_at(port: u32, path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
         if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
-        if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
+        // `inotify_hooks` acts on an open like this one (nothing is created or truncated) only when a watch may be on this path or its
+        // directory (a mount mark: on any path) or a group has to permit it. For any other path the note below is all that it does.
+        if inotify::armed() && (inotify::perm_watched() || inotify::may_watch(path)) { return OpenRes::Slow; }
+        if mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
         // (A route that is not direct is refused by `with_direct` itself, before anything is counted or opened.)
         let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
@@ -25294,6 +25297,10 @@ pub mod op {
         };
         match installed {
             Ok(fd) => {
+                // The name the file was opened by, for the events of later calls on the descriptor.
+                if inotify::files_watched() {
+                    if let Some((o, w)) = inotify_fd_ofd(pid, fd, None) { inotify_note(o, path, w, false); }
+                }
                 OpenRes::Done(fd as isize)
             }
             Err(e) => {
