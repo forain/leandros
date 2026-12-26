@@ -2012,7 +2012,8 @@ impl Serve {
     pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; (f.ino, f.path.clone()) };
         let lc = LazyCred::new(host, pid);
-        if !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
+        // (O_PATH only names the file, which the caller's link does already: Linux asks for no right to it. Every use is checked.)
+        if flags & O_PATH == 0 && !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
         let v = match self.iview(host, ino) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
         // (A gate that decides write opens itself does that in `open_finish_v`, and has to see the flag.)

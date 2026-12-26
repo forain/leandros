@@ -26,6 +26,7 @@ mod phase17;
 mod phase18;
 mod phase19;
 mod phase20;
+mod phase21;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -210,6 +211,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(); return 0; } }
     if argc >= 2 && { let p = *argv.add(1); *p == b'o' && *p.add(1) == b'o' } { return phase4::oom_write(); }
     if argc >= 2 && **argv.add(1) == b'k' { phase18::phase18(); return if FAILS != 0 { 1 } else { 0 }; } // "killunwind"
+    if argc >= 2 && { let p = *argv.add(1); *p == b'o' && *p.add(1) == b'w' } { phase21::phase21(); return if FAILS != 0 { 1 } else { 0 }; } // "owner"
     // FUSE_FS=m: /dev/fuse does not exist before the module's first load; the first open of a 10:229 node loads it.
     #[cfg(target_arch = "x86_64")] const SYS_MKNODAT: usize = 259;
     #[cfg(target_arch = "aarch64")] const SYS_MKNODAT: usize = 33;
@@ -299,14 +301,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     verdict(b"allow_other_off_eacces", as_user(1000, || stat_mode_size(b"/tmp/fusemnt/hello\0").is_none()));
     // Nor by a descriptor that was handed over.
     let h = open(b"/tmp/fusemnt/hello\0".as_ptr(), O_RDONLY, 0);
-    let reopen = || {
-        let mut p = *b"/proc/self/fd/000\0";
-        for (i, d) in [100, 10, 1].iter().enumerate() { p[14 + i] = b'0' + (h / d % 10) as u8; }
-        let f = open(p.as_ptr(), O_RDONLY, 0);
-        if f >= 0 { close(f); } // it would keep the mount busy
-        f >= 0
-    };
-    verdict(b"allow_other_off_reopen", h >= 0 && reopen() && as_user(1000, || !reopen()));
+    let mut p = [0u8; 32];
+    let link = phase21::fd_path(&mut p, b"/proc/self/fd/", h);
+    let reopen = || { let f = open(link, O_RDONLY, 0); if f >= 0 { close(f); } f >= 0 }; // (left open it would keep the mount busy)
+    verdict(b"allow_other_off_reopen", h >= 0 && reopen() && as_user(1000, || !reopen() && get_errno() == 13));
     if h >= 0 { close(h); }
 
     // statfs-free sanity: mount shows up
@@ -342,6 +340,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase17::phase17();
     phase19::phase19();
     phase20::phase20();
+    phase21::phase21();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 
