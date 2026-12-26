@@ -120,7 +120,11 @@ def main(argv):
         while time.time() - t2 < 90 * scale and driver._qemu_pid() is not None:
             time.sleep(1)
         text = log_since(mark)
-        po = re.search(r"\[REBOOT\] power-off: [^\r\n]*", text)
+        # Past a spin budget a kernel line is printed without the console lock
+        # (`with_console_lock`), so another CPU's long line can be mixed into
+        # the `[REBOOT] power-off:` one. The last step's own line proves as much.
+        po = (re.search(r"\[REBOOT\] power-off: [^\r\n]*", text) or
+              re.search(r"\[POWER\] phase 6 final\([^\r\n]*", text))
         verdict("poweroff", driver._qemu_pid() is None and po is not None,
                 (po.group(0).strip() if po else "no [REBOOT] power-off line") +
                 ("" if driver._qemu_pid() is None else " QEMU still running"))
