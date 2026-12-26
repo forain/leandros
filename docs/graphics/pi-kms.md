@@ -78,9 +78,18 @@ Measured on the Pi 5 at 1920x1080 with `/proc/leandros_v3d` (Firefox in a maximi
 | Each blur level clears a full-size texture | every blur pass is as expensive as the largest | `cosmic-comp-leandros`, `0004`: only the part that is read is cleared |
 | A blur capture blits from the linear scan-out buffer, which Mesa copies with the CPU | per capture, a wait for the GPU, then 10 ms in which the compositor queues nothing (measured; that it is this copy follows from Mesa's code); about two captures per frame | `mesa-leandros`, `0005`: the TFU makes the copy |
 
-The frosted glass of the panel and the dock is on by default in COSMIC 1.12 (`frosted_windows`, `system_interface`, `panel`, `applets` in version 2 of the theme configuration; version 1 of it still says `is_frosted = false`). Its look is not changed by the patches.
+The patches do not change how the frosted glass (blur) of windows, panel, dock and applets looks. It stays the largest cost, so **on the Pi 5 it is off by default**; COSMIC 1.12 has it on, and so does LeandrOS on every other machine. Measured on the Pi 5 at 1920x1080 with Firefox:
 
-With `smithay-0001` alone: WebGL 14 to 19 pictures/s, film 48 to 49 % dropped, a redraw of the idle panel 3.8 ms of GPU time instead of 18.5. The other three patches have not been measured on the Pi yet.
+| Packages | Frosted glass | WebGL pictures/s | Film frames dropped |
+|---|---|---|---|
+| original | on | 12.1 | 61 to 68 % |
+| original | off | 46 to 47 | 1 to 2 % |
+| all four patches | on | 27 | 8 to 17 % |
+| all four patches | off (the default) | 58 to 59 | 1 to 2 % |
+
+To turn it on: Settings, Desktop, Appearance. The choice is saved in `~/.config/cosmic` and wins over the default, also after a restart and after `apk upgrade`.
+
+How the default works: when the renderer is v3d, [`/bin/gpu-env`](../../ports/greetd/data/gpu-env) copies the packaged theme defaults (`/usr/share/cosmic/com.system76.CosmicTheme.*`, themes and builders) to `/run/leandros-cosmic`, writes `false` to `frosted_windows`, `frosted_panel`, `frosted_applets` and `frosted_system_interface` there, and puts that directory first in `XDG_DATA_DIRS`. The copy is complete because cosmic-config reads the defaults of a component from one directory only. It is made again after each boot, by root before greetd starts, so the login screen has the same default and a package upgrade cannot undo it. The suite `frosted` checks it.
 
 ## Limitations
 

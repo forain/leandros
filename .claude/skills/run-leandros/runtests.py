@@ -338,6 +338,35 @@ import shlex as _shlex
 COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
                    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
+# Frosted glass (blur) of COSMIC: off by default on the Raspberry Pi 5 (renderer path v3d), on on every other machine, and the
+# user's own value wins on both. Sources the real /bin/gpu-env with a given renderer path, then looks a key up as cosmic-config
+# does: the user's file, else the FIRST data directory that has <component>/v2 (and only that one). `whole`: the Pi's copy has
+# every key of the package. `upgrade`: the package's files still say true, the next boot makes the copy again.
+_FR_TESTS = (
+    ("other_on", "for r in virgl zink iris software; do env_ $r; all true || exit 1; done; case $XDG_DATA_DIRS in *leandros-cosmic*) exit 1;; esac"),
+    ("pi_off", "env_ v3d; all false"),
+    ("pi_nested", "env_ v3d; o=$XDG_DATA_DIRS; . /bin/gpu-env; [ \"$XDG_DATA_DIRS\" = \"$o\" ] && all false"),
+    ("pi_user_on", "env_ v3d; user true; . /bin/gpu-env; all true"),
+    ("other_user_off", "env_ virgl; user false; all false"),
+    ("whole", "for c in $C; do n=0; for f in /usr/share/cosmic/$c/v2/*; do n=$((n+1)); k=${f##*/}; "
+              "case $k in frosted_windows|frosted_panel|frosted_applets|frosted_system_interface) continue;; esac; "
+              "[ \"$(cat $f)\" = \"$(cat $D/cosmic/$c/v2/$k)\" ] || { echo $c $k; exit 1; }; done; [ $n -gt 20 ] || exit 1; done"),
+    ("upgrade", "for c in $C; do for k in $K; do [ \"$(cat /usr/share/cosmic/$c/v2/frosted_$k)\" = true ] || exit 1; done; done; "
+                "rm -rf $D; env_ v3d; all false"),
+    ("readable", "[ \"$(stat -c '%u %a' $D/cosmic/com.system76.CosmicTheme.Dark/v2)\" = '0 755' ] && [ -z \"$(ls -d $D.* 2>/dev/null)\" ]"),
+)
+FROSTED_CHECK = (
+    "__f=0; D=/run/leandros-cosmic; H=/tmp/frosted.$$; K='windows panel applets system_interface'; "
+    "C='com.system76.CosmicTheme.Dark com.system76.CosmicTheme.Light com.system76.CosmicTheme.Dark.Builder com.system76.CosmicTheme.Light.Builder'; "
+    "had=0; [ -d $D ] && had=1; "
+    "env_() { XDG_DATA_DIRS=/usr/local/share:/usr/share; LEANDROS_RENDERER_DECIDED=1; LEANDROS_RENDERER_PATH=$1; . /bin/gpu-env; }; "
+    "user() { for c in $C; do mkdir -p $H/cosmic/$c/v2; for k in $K; do echo $1 > $H/cosmic/$c/v2/frosted_$k; done; done; }; "
+    "look() { if [ -e $H/cosmic/$1/v2/$2 ]; then cat $H/cosmic/$1/v2/$2; return; fi; "
+    "for d in $(echo $XDG_DATA_DIRS | tr : ' '); do if [ -d $d/cosmic/$1/v2 ]; then cat $d/cosmic/$1/v2/$2; return; fi; done; }; "
+    "all() { for c in $C; do for k in $K; do v=$(look $c frosted_$k); [ \"$v\" = $1 ] || { echo \"$c frosted_$k='$v', not $1\"; return 1; }; done; done; }; "
+    "t() { rm -rf $H; __o=$(eval \"$2\" 2>&1) && echo \"frosted: $1: PASS\" || { echo \"frosted: $1: FAIL: $(echo $__o | tail -c 300)\"; __f=1; }; }; "
+    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _FR_TESTS) + " rm -rf $H; [ $had = 1 ] || rm -rf $D; test $__f = 0")
+
 # lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
 # brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
 # (runsv's own pause), not in a tight loop. The throw-away services live in /etc/service/svctest-* and are removed again.
@@ -795,7 +824,7 @@ NIGHT_FIRST = [
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
-                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
+                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -865,6 +894,7 @@ SUITES = {
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
+    "frosted": [FROSTED_CHECK],
     "priv": ["/bin/privtest", "/bin/permtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
