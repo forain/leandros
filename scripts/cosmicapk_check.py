@@ -19,14 +19,14 @@ THEMES = "/usr/share/icons/"
 MACHINE_IDS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 
 # hicolor's index.theme: nothing in the locked set ships it (hicolor-icon-theme is not in world), but
-# per-component app icons land in hicolor/<size>/apps and hicolor/scalable/{apps,status}.
+# per-component app icons land in hicolor/<size>/apps and hicolor/scalable/{apps,status,actions}.
 HICOLOR_INDEX = (
     b"[Icon Theme]\n"
     b"Name=Hicolor\n"
     b"Comment=Fallback icon theme\n"
     b"Hidden=true\n"
     b"Directories=16x16/apps,22x22/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,"
-    b"128x128/apps,192x192/apps,256x256/apps,384x384/apps,512x512/apps,scalable/apps,scalable/status\n"
+    b"128x128/apps,192x192/apps,256x256/apps,384x384/apps,512x512/apps,scalable/apps,scalable/status,scalable/actions\n"
     b"\n"
     b"[16x16/apps]\nSize=16\nContext=Applications\nType=Fixed\n\n"
     b"[22x22/apps]\nSize=22\nContext=Applications\nType=Fixed\n\n"
@@ -40,7 +40,8 @@ HICOLOR_INDEX = (
     b"[384x384/apps]\nSize=384\nContext=Applications\nType=Fixed\n\n"
     b"[512x512/apps]\nSize=512\nContext=Applications\nType=Fixed\n\n"
     b"[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Applications\nType=Scalable\n\n"
-    b"[scalable/status]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Status\nType=Scalable\n"
+    b"[scalable/status]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Status\nType=Scalable\n\n"
+    b"[scalable/actions]\nSize=48\nMinSize=8\nMaxSize=512\nContext=Actions\nType=Scalable\n"
 )
 
 # Files mkfs itself always stages (unconditionally, not only for a from-source COSMIC build).
