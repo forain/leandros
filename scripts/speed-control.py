@@ -21,10 +21,16 @@ import struct
 import sys
 from collections import defaultdict
 
-# The data sections move up by whole 2 MiB each: the control's .text can be a little longer than the head's.
+# .rodata, .data and .bss move up by whole multiples of 2 MiB: the control's .text is longer than the head's by what has no
+# address in the head's kernel, and a move of whole large pages leaves cache sets and page offsets as they are.
 STEP = 0x200000
+SLACK = 0x10000  # for alignment holes between the functions that the linker places itself
 MARK = "Speed-test control"
 KINDS = {".text": "t", ".data": "d", ".bss": "b"}
+# Per architecture: a symbol of the kernel's assembly, and the linker's description of the sections the assembly lies in.
+# The functions of linkers/hot-order.txt lie in front of that block, all other functions behind it.
+ASM = {"x86_64": ("__uaccess_ld_fault", "*(.text .text.msrsafe .text.pm_s3 .text.kexec_purgatory_x86 .text.uaccess)"),
+       "aarch64": ("__exception_vectors", "*(.text .text.el2stub .text.kexec_purgatory .text.uaccess)")}
 
 
 class Kernel:
@@ -40,12 +46,14 @@ class Kernel:
         heads = [struct.unpack_from("<IIQQQQIIQQ", raw, shoff + i * entsize) for i in range(count)]
         text = lambda table, at: raw[heads[table][4] + at:raw.index(b"\0", heads[table][4] + at)].decode()
         self.sections = {}  # name -> address
+        self.ends = {}  # name -> the address behind it
         by_index = []
         for h in heads:
             name = text(names_at, h[0])
             by_index.append(name)
             if h[2] & 2:  # SHF_ALLOC
                 self.sections[name] = h[3]
+                self.ends[name] = h[3] + h[5]
         self.symbols = {}  # name -> (address, size, kind)
         self.marks = {}  # every defined name -> address, sized or not
         for h in heads:
@@ -69,7 +77,8 @@ class Kernel:
 
 def twins(base, head):
     """Name in the base -> name in the head. Names like foo.123 are numbered per build: those are matched by their order when
-    both kernels have equally many."""
+    both kernels have equally many. A function of an `impl` block is also numbered by the block (Msi_, Msj_): where one is
+    added before it, the one name of either kernel that differs in that number only is its twin."""
     plain = lambda s: re.sub(r"\.\d+$", "", s)
     ours, theirs = defaultdict(list), defaultdict(list)
     for s in base:
@@ -84,17 +93,43 @@ def twins(base, head):
                 out[s] = s
             elif same:
                 out[s] = theirs[name][i]
+    loose = lambda s: re.sub(r"([MX])s[0-9A-Za-z]*_", r"\1", plain(s))
+    ours, theirs = defaultdict(list), defaultdict(list)
+    taken = set(out.values())
+    for s in base:
+        if s.startswith("_R") and s not in out:
+            ours[loose(s)].append(s)
+    for s in head:
+        if s.startswith("_R") and s not in taken:
+            theirs[loose(s)].append(s)
+    for name, all_ours in ours.items():
+        if len(all_ours) == 1 and len(theirs.get(name, ())) == 1:
+            out[all_ours[0]] = theirs[name][0]
     return out
 
 
-def placed(base, head, pairs, kind, lowest):
+def assembly(kernel, anchor):
+    """(start, end) of the kernel's assembly in .text. The start is None when no Rust function lies in front of it."""
+    if anchor not in kernel.marks:
+        raise ValueError(f"the kernel has no {anchor}: this script must learn its new layout")
+    low, high = kernel.sections[".text"], kernel.ends[".text"]
+    at = kernel.marks[anchor]
+    # ARM's mapping symbols ($x, $d) say nothing about who wrote what follows them
+    rust = sorted(a for n, a in kernel.marks.items() if n.startswith("_R") and low <= a < high)
+    asm = sorted(a for n, a in kernel.marks.items() if not n.startswith(("_R", "$")) and low <= a < high)
+    before = max((a for a in rust if a < at), default=None)
+    start = None if before is None else min(a for a in asm if a > before)
+    return start, min((a for a in rust if a > at), default=high)
+
+
+def placed(base, head, pairs, kind, lowest, highest=1 << 64):
     """[(address, name)] of what can lie where the head has it, and how much cannot: it is longer than the head's gap."""
     want = sorted((head[w][0], base[s][1], s) for s, w in pairs.items()
-                  if base[s][2] == kind and head[w][2] == kind and head[w][0] >= lowest)
+                  if base[s][2] == kind and head[w][2] == kind and lowest <= head[w][0] < highest)
     out, end, no_room = [], 0, 0
     for i, (at, size, name) in enumerate(want):
         after = want[i + 1][0] if i + 1 < len(want) else None
-        if at < end or (after is not None and after != at and at + size > after):
+        if at < end or at + size > highest or (after is not None and after != at and at + size > after):
             no_room += 1
             continue
         out.append((at, name))
@@ -107,35 +142,65 @@ def script(arch, original, base, head):
     if MARK in original:
         raise ValueError("this linker script is a control's already")
     pairs = twins(base.symbols, head.symbols)
-    lowest = {k: head.sections[s] for s, k in KINDS.items()}
-    first = ""
-    if arch == "x86_64":
-        # Assembly with section names of its own stays in front; the last of it ends with this symbol.
-        last = "__uaccess_ld_fault"
-        if last not in head.marks:
-            raise ValueError(f"the head's kernel has no {last}: this script must learn its new layout")
-        lowest["t"] = head.marks[last]
-        first = "*(.text .text.msrsafe .text.pm_s3 .text.kexec_purgatory_x86 .text.uaccess)\n        "
+    anchor, block = ASM[arch]
+    head_start, head_end = assembly(head, anchor)
+    totals = {k: sum(1 for v in base.symbols.values() if v[2] == k) for k in KINDS.values()}
+
+    # Functions. In front of the assembly lie the hot ones (where the head has any there), behind it the others.
+    hot, hot_no_room, asm_len = [], 0, 0
+    if head_start is not None:
+        base_start, base_end = assembly(base, anchor)
+        asm_len = base_end - base_start if base_start is not None else head_end - head_start
+        rust = {s: v for s, v in base.symbols.items() if s.startswith("_R")}
+        theirs = {s: w for s, w in pairs.items() if s in rust}
+        hot, hot_no_room = placed(rust, head.symbols, theirs, "t", head.sections[".text"], head_start)
+        lowest = max(head_end, head_start + asm_len)
+    elif arch == "x86_64":
+        lowest = head.marks[anchor]
+    else:
+        lowest = head.sections[".text"]
+    done = {s for _, s in hot}
+    rest_pairs = {s: w for s, w in pairs.items() if s not in done}
+    above, no_room = placed(base.symbols, head.symbols, rest_pairs, "t", lowest)
+
+    def lines(syms, sec, up):
+        out = []
+        for at, s in syms:
+            cold = f" .text.unlikely.{s}" if sec == ".text" else ""
+            out.append(f". = 0x{at + up:x}; *({sec}.{s}{cold})")
+        return out
+
+    # What has no address follows the last placed function; .rodata and the data must lie behind all of it.
+    size_of = lambda syms: sum((base.symbols[s][1] + 63) & ~63 for _, s in syms)
+    left = base.ends[".text"] - base.sections[".text"] - asm_len - size_of(hot) - size_of(above)
+    top = max([head.ends[".text"]] + [at + base.symbols[s][1] for at, s in above])
+    moves = max(1, -(-(top + left + SLACK - head.sections[".rodata"]) // STEP))
+
+    text = lines(hot, ".text", 0)
+    if head_start is not None:
+        text += [f". = 0x{head_start:x};", block]
+    elif arch == "x86_64":
+        text.append(block)
+    text += lines(above, ".text", 0)
     out, told = original, []
-    for sec, up in ((".text", 0), (".data", 2 * STEP), (".bss", 3 * STEP)):
+    for sec, up in ((".text", 0), (".data", (moves + 1) * STEP), (".bss", (moves + 2) * STEP)):
         kind = KINDS[sec]
         rest = f"*({sec} {sec}.*)"
         if out.count(rest) != 1:
             raise ValueError(f"the linker script has {rest} {out.count(rest)} times, not once")
-        syms, no_room = placed(base.symbols, head.symbols, pairs, kind, lowest[kind])
-        lines = []
-        for at, s in syms:
-            cold = f" .text.unlikely.{s}" if kind == "t" and arch == "x86_64" else ""
-            lines.append(f"        . = 0x{at + up:x}; *({sec}.{s}{cold})")
-        total = sum(1 for v in base.symbols.values() if v[2] == kind)
-        told.append(f"{sec}: {len(syms)} of {total} placed, {no_room} do not fit")
-        lead = first if kind == "t" else ""
-        out = out.replace(rest, lead + "\n".join(lines).lstrip() + "\n        " + rest)
-    for sec, up in ((".rodata", STEP), (".data", 2 * STEP), (".bss", 3 * STEP)):
+        if kind == "t":
+            body, count, bad = text, len(hot) + len(above), hot_no_room + no_room
+        else:
+            syms, bad = placed(base.symbols, head.symbols, pairs, kind, head.sections[sec])
+            body, count = lines(syms, sec, up), len(syms)
+        told.append(f"{sec}: {count} of {totals[kind]} placed, {bad} do not fit")
+        out = out.replace(rest, "\n        ".join(body + [rest]))
+    for sec, up in ((".rodata", moves * STEP), (".data", (moves + 1) * STEP), (".bss", (moves + 2) * STEP)):
         start = f"    {sec} : AT("
         if out.count(start) != 1:
             raise ValueError(f"the linker script has {start.strip()!r} {out.count(start)} times, not once")
         out = out.replace(start, f"    . = 0x{head.sections[sec] + up:x};\n{start}")
+    told.insert(0, f"{len(hot)} hot functions in front of the assembly; the data lies {moves * 2} MiB up")
     note = f"/* {MARK}: the base with every function at the head's address. Never merge. */\n"
     return note + out, told
 
