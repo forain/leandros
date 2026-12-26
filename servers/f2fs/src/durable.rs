@@ -899,11 +899,18 @@ fn committed_lx_get(port: u32) -> u64 {
 /// Per mount slot: the checkpoint whose commit block was sent with an unknown outcome (0: none), and the last block of its pack.
 /// Stored before `CpSeq::wb_inflight` goes, so that a synchronous checkpoint which has the lock before `cp_finish` knows it too.
 static UNKNOWN: [(atomic::AtomicU64, atomic::AtomicU64); MAX_MOUNTS] = [const { (atomic::AtomicU64::new(0), atomic::AtomicU64::new(0)) }; MAX_MOUNTS];
+/// The same for a checkpoint that failed and had a seal for the last fsync record (0: none), and whether that seal is on the disk.
+static SEAL: [(atomic::AtomicU64, atomic::AtomicBool); MAX_MOUNTS] = [const { (atomic::AtomicU64::new(0), atomic::AtomicBool::new(false)) }; MAX_MOUNTS];
 
 /// `cp_write` ended: from here on `settle` knows everything about it.
 pub(crate) fn note_outcome(port: u32, job: &CpJob, io: &CpIo) {
-    if io.ok || !io.commit_sent { return; }
+    if io.ok { return; }
     if let Some(i) = CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == port) {
+        if job.lx.as_ref().is_some_and(|p| p.has_seal()) {
+            SEAL[i].1.store(io.sealed, atomic::Ordering::SeqCst);
+            SEAL[i].0.store(job.ver, atomic::Ordering::SeqCst);
+        }
+        if !io.commit_sent { return; }
         UNKNOWN[i].1.store(job.lx.as_ref().map_or(0, |p| job.cp_blkno + p.total() - 1), atomic::Ordering::SeqCst);
         UNKNOWN[i].0.store(job.ver, atomic::Ordering::SeqCst);
     }
@@ -912,6 +919,7 @@ pub(crate) fn note_outcome(port: u32, job: &CpJob, io: &CpIo) {
 pub(crate) fn committed_init(slot: usize, ver: u64) {
     COMMITTED[slot].store(ver, atomic::Ordering::SeqCst);
     UNKNOWN[slot].0.store(0, atomic::Ordering::SeqCst);
+    SEAL[slot].0.store(0, atomic::Ordering::SeqCst);
 }
 
 fn pack_blocks(ms: &MountState) -> u32 { (ms.sb.seg_cnt_ckpt / 2) * ms.sb.blocks_per_seg }
@@ -1138,6 +1146,8 @@ pub(crate) struct CpJob {
     pub reg_blocks: [u32; REGS],
     /// Blocks were written in place before this commit, whose first flush covers them (`EvictFlag`).
     pub evicted: bool,
+    /// The checkpoint tried before this one may be on the disk, in the same pack (`DurState::commit_unknown`).
+    pub clear: bool,
     /// In Linux's own form (`lxcp`): the pack. Everything else is in `direct` then, each block where it goes.
     pub lx: Option<lxcp::Pack>,
 }
@@ -1204,7 +1214,10 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.dur.ns.retain(|_, e| e.0 > done);
         ms.dur.ext_free = count_ext_free(ms);
     } else {
+        // What it had to write is still owed (a caller may look before `cp_finish` says so).
+        ms.dirty_writes = ms.dirty_writes.max(1);
         if let Some(i) = CP_SEQ.iter().position(|s| s.port.load(atomic::Ordering::Acquire) == ms.port) {
+            if SEAL[i].0.load(atomic::Ordering::SeqCst) == v { lxcp::sealed(ms, SEAL[i].1.load(atomic::Ordering::SeqCst)); }
             if UNKNOWN[i].0.load(atomic::Ordering::SeqCst) == v {
                 ms.dur.commit_unknown = true;
                 lxcp::unknown(ms, UNKNOWN[i].1.load(atomic::Ordering::SeqCst));
@@ -1428,7 +1441,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
         pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,
-        evicted: ms.cache.evicted.take(), lx: None,
+        evicted: ms.cache.evicted.take(), clear: ms.dur.commit_unknown, lx: None,
     })
 }
 
@@ -1459,12 +1472,21 @@ fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
 
 pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool, pub sealed: bool, pub reg_ns: [u64; REGS], pub reg_cmds: [u32; REGS], pub flush_ns: u64 }
 
+/// Take back the checkpoint with the commit block at `at`, which may be on the disk although its commit failed. The next one writes
+/// over its journal, and a power cut in between would leave a commit block without one: a volume that can only be read. The checkpoint
+/// before it has everything that was promised, as nothing went home and no record was written since.
+fn clear_tried(dev: usize, at: u64) -> bool {
+    static ZERO: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+    dw(dev, at, &ZERO) && dflush(dev)
+}
+
 /// Phase 2 (no filesystem lock needed): direct blocks and the journal, flush,
 /// the commit block, flush, then the journaled blocks home.
 pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
     if let Some(p) = &job.lx { return lxcp::write(job, p, port); }
     let dev = job.dev;
     let mut io = CpIo { ok: true, home_ok: true, commit_sent: false, sealed: false, reg_ns: [0; REGS], reg_cmds: [0; REGS], flush_ns: 0 };
+    if job.clear && !clear_tried(dev, job.cp_blkno) { io.ok = false; io.home_ok = false; return io; }
     // S1 (one write batch, no flush inside): data runs, journal index + images, tail and footer.
     // Unordered among themselves today (the flush below covers them all), so they go out together.
     let j = job.jhome.len();
@@ -1602,13 +1624,11 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
             }
         }
     }
-    if job.lx.as_ref().is_some_and(|p| p.has_seal()) { lxcp::sealed(ms, io.sealed); }
     // The zeros of a failed commit may not be on the medium: write them again next time.
     if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
     if !io.ok && job.evicted { ms.cache.evicted.note(); }
     // (nothing is left to settle if a synchronous checkpoint came in between)
-    note_outcome(ms.port, job, io);
     settle(ms);
     if !io.ok || !io.home_ok { ms.dur.lx_open = false; }
 }
@@ -1641,7 +1661,7 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
     let job_like = CpJob {
         dev, ver: 0, direct: Vec::new(), direct_reg: Vec::new(), jhome: Vec::new(), jimg: Vec::new(),
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
-        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(), evicted: false, lx: None,
+        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(), evicted: false, clear: false, lx: None,
     };
     if total > job_like.pack_cap + 512 * next as u32 { return Err(JErr::Bad); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
@@ -2709,6 +2729,11 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     let fr = core::mem::take(&mut ms.dur.lx_freed_pending);
     ms.dur.lx_freed_inflight.extend(fr);
     let pbase = pack_base(ms, pack);
+    if ms.dur.commit_unknown && !clear_tried(dev, cp_blkno) {
+        settle(ms);
+        ms.dur.lx_open = false;
+        return false;
+    }
     // Phase 1: direct blocks, then the journal (index blocks, then images).
     let mut ok = true;
     for &i in a.iter() {

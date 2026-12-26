@@ -32,8 +32,15 @@ fn holds(f: &F2fsFs, v: u8) -> i32 {
 pub(super) fn run() {
     let mut bad = Vec::new();
     for opts in ["", "lxcp"] {
-        if in_child(|| { unknown_commit(opts); 0 }) != 0 { bad.push(format!("unknown commit, \"{opts}\"")); }
+        for next in [Next::Locked, Next::Emergency, Next::Later] {
+            if in_child(|| { unknown_commit(opts, next); 0 }) != 0 { bad.push(format!("unknown commit, then {next:?}, \"{opts}\"")); }
+        }
+        for at in [0, 3] { if in_child(|| { sync_waits(opts, at); 0 }) != 0 { bad.push(format!("sync at write {at}, \"{opts}\"")); } }
+        if in_child(|| { sync_after_failure(opts); 0 }) != 0 { bad.push(format!("sync after a failed checkpoint, \"{opts}\"")); }
         for at in [0, 3] { if in_child(|| { unmount_waits(opts, at); 0 }) != 0 { bad.push(format!("unmount at write {at}, \"{opts}\"")); } }
+    }
+    for fault in [Fault::Write(0), Fault::Write(1), Fault::Commit] {
+        if in_child(|| { failed_seal(fault); 0 }) != 0 { bad.push(format!("seal of a failed checkpoint, {fault:?}")); }
     }
     if in_child(|| { few_reads(); 0 }) != 0 { bad.push("SIT reads".into()); }
     assert!(bad.is_empty(), "{bad:?}");
@@ -68,9 +75,14 @@ fn few_reads() {
     assert!(SCANS.load(Relaxed) >= 2);
 }
 
-/// The commit of an unlocked checkpoint lands but is reported as failed, and before that checkpoint has the lock again a synchronous
-/// one runs. Then one more. A power cut at every write leaves a sound volume with everything that was promised.
-fn unknown_commit(opts: &str) {
+/// Which checkpoint comes after the one whose commit is not known: a synchronous one before that one has the lock again, the same
+/// without memory, or one after it has ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next { Locked, Emergency, Later }
+
+/// The commit of an unlocked checkpoint lands but is reported as failed, then `next` runs, then one more. A power cut at every write
+/// leaves a sound volume that can be written, with everything that was promised.
+fn unknown_commit(opts: &str, next: Next) {
     let tmp = Tmp::new();
     let (disk, f, port) = mount_opts(tmp.mkfs(), opts);
     let dev = lock_vol(port).unwrap().dev;
@@ -82,12 +94,20 @@ fn unknown_commit(opts: &str) {
     durable::test_faults(dev, false, 1);
     let done = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let (d, g) = (done.clone(), F2fsFs::new(port, false));
-    *IN_GAP.lock().unwrap() = Some(Box::new(move || {
+    let third = move || {
         change(&g, 3);
-        assert!(write_checkpoint(&mut lock_vol(port).unwrap(), false));
+        let mut ms = lock_vol(port).unwrap();
+        assert!(if next == Next::Emergency { durable::cp_emergency(&mut ms, false) } else { write_checkpoint(&mut ms, false) });
         d.store(disk.written(), core::sync::atomic::Ordering::Relaxed);
-    }));
-    assert!(!unlocked(port), "the fault was not injected");
+    };
+    if next == Next::Later {
+        assert!(!unlocked(port), "the fault was not injected");
+        assert!(lock_vol(port).unwrap().dur.commit_unknown);
+        third();
+    } else {
+        *IN_GAP.lock().unwrap() = Some(Box::new(third));
+        assert!(!unlocked(port), "the fault was not injected");
+    }
     let b = done.load(core::sync::atomic::Ordering::Relaxed);
     assert!(b != 0);
     let late = lock_vol(port).unwrap().dur.commit_unknown;
@@ -95,8 +115,9 @@ fn unknown_commit(opts: &str) {
     f.sync_fs(true).unwrap();
     let c = disk.written();
     let (log, flushes) = disk.recorded();
-    let (mut bad, mut n_cuts, mut ro, mut x) = (Vec::new(), 0, 0, 0x9E37_79B9u32);
-    for n in 0..=log.len() {
+    let (mut bad, mut n_cuts, mut x) = (Vec::new(), 0, 0x9E37_79B9u32);
+    // (all of them pass for the others too; each takes a mount and an fsck)
+    for n in (0..=log.len()).step_by(if next == Next::Locked { 1 } else { 4 }) {
         for some in 0..3 {
             let img = lxcptest::cut(&base, &log, &flushes, n, || match some { 0 => true, 1 => false, _ => { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x & 1 != 0 } });
             let v = if n >= c { 4 } else if n >= b { 3 } else { 1 };
@@ -112,9 +133,6 @@ fn unknown_commit(opts: &str) {
                 0
             });
             n_cuts += 1;
-            // Not this test's: without `lxcp` the next try writes over the pack of the one that may be on the disk, also where nothing
-            // comes in between. A cut there leaves a volume that is mounted read-only, with everything that was promised.
-            if r == 1 && opts.is_empty() && n < b { ro += 1; continue; }
             if r != 0 { bad.push((n, some, r)); continue; }
             let what = format!("\"{opts}\", cut {n}/{some}");
             let r = in_child(|| {
@@ -125,7 +143,8 @@ fn unknown_commit(opts: &str) {
             if r != 0 { bad.push((n, some, r)); }
         }
     }
-    std::eprintln!("unknown commit \"{opts}\": {} writes, the second was done at {b}, the third at {c}; {ro} of {n_cuts} cuts read-only, {} bad: {:?}", log.len(), bad.len(), &bad[..bad.len().min(12)]);
+    let ro = bad.iter().filter(|b| b.2 == 1).count();
+    std::eprintln!("unknown commit, then {next:?}, \"{opts}\": {} writes, the second was done at {b}, the third at {c}; {n_cuts} cuts, {} bad ({ro} read-only): {:?}", log.len(), bad.len(), &bad[..bad.len().min(12)]);
     assert!(bad.is_empty());
     assert!(!late, "a commit that was resolved long ago is unknown again");
 }
@@ -156,4 +175,111 @@ fn unmount_waits(opts: &str, at: usize) {
     assert!(t.join().unwrap());
     let r = after_crash(&disk.image(), |f| holds(f, 1));
     assert_eq!(r, 0);
+}
+
+/// A caller that may not sleep asks for a checkpoint while one writes (at its write `at`). It has the answer when that one is on the
+/// disk, not before. (The threads of these tests are such callers.)
+fn sync_waits(opts: &str, at: usize) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_opts(tmp.mkfs(), opts);
+    change(&f, 1);
+    f.sync_fs(true).unwrap();
+    change(&f, 2);
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let a = asked.clone();
+    *AT_WRITE.lock().unwrap() = Some((at, Box::new(move || {
+        let t = std::thread::spawn(move || { kernel_like(); crate::checkpoint_unlocked(port, None, CpWhy::Sync) });
+        for _ in 0..300 { if t.is_finished() { break; } std::thread::sleep(std::time::Duration::from_millis(1)); }
+        *a.lock().unwrap() = Some((t.is_finished(), disk.image(), t));
+    })));
+    assert!(unlocked(port));
+    let (early, img, t) = asked.lock().unwrap().take().unwrap();
+    assert!(t.join().unwrap().is_ok());
+    assert!(!early || after_crash(&img, |f| holds(f, 2)) == 0, "the sync was done before its data was on the disk");
+    assert_eq!(after_crash(&disk.image(), |f| holds(f, 2)), 0);
+}
+
+/// The same between the writes of a checkpoint that failed and its last phase: what it could not write is still to be written.
+fn sync_after_failure(opts: &str) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_opts(tmp.mkfs(), opts);
+    change(&f, 1);
+    f.sync_fs(true).unwrap();
+    change(&f, 2);
+    let img = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let i = img.clone();
+    disk.writes_left.store(0, core::sync::atomic::Ordering::Relaxed);
+    *IN_GAP.lock().unwrap() = Some(Box::new(move || {
+        disk.writes_left.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+        let r = crate::checkpoint_unlocked(port, None, CpWhy::Sync);
+        *i.lock().unwrap() = Some((r, disk.image()));
+    }));
+    assert!(!unlocked(port), "the fault was not injected");
+    let (r, img) = img.lock().unwrap().take().unwrap();
+    assert!(r.is_ok());
+    assert_eq!(after_crash(&img, |f| holds(f, 2)), 0, "a sync that wrote nothing was a success");
+}
+
+/// What fails of a checkpoint: all writes after so many, or only the answer to its commit.
+#[derive(Clone, Copy, Debug)]
+enum Fault { Write(usize), Commit }
+
+/// A checkpoint in Linux's form writes a block in place that the last fsync record has a CRC of, so it seals that record first. It
+/// fails, and before it has the lock again a synchronous one does the same, and there is another such fsync. Then a last checkpoint.
+/// Whatever is on the disk after a power cut, no fsync is lost.
+fn failed_seal(fault: Fault) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_opts(tmp.mkfs(), "lxcp");
+    let dev = lock_vol(port).unwrap().dev;
+    let i = mk(&f, f.root(), "db", false);
+    let h = f.open(i, 2, &cx()).unwrap().0;
+    let put = move |f: &F2fsFs, k: usize, b: u8| { let b = [b; BLOCK_SIZE]; assert_eq!(f.write_file(i, h, (k * BLOCK_SIZE) as u64, b.as_ptr(), b.len(), &cx()), Ok(b.len())); };
+    // Block `k` is new in a record, and changed after it.
+    let grow = move |f: &F2fsFs, k: usize| {
+        let n = durable::RF_COUNT.load(Relaxed);
+        put(f, k, b'A');
+        f.fsync(i, h, false).unwrap();
+        assert_eq!(durable::RF_COUNT.load(Relaxed), n + 1, "the fsync was no record");
+        put(f, k, b'B');
+        assert!(!lock_vol(port).unwrap().cache.unsealed.is_empty());
+    };
+    put(&f, 0, b'A');
+    f.sync_fs(true).unwrap();
+    grow(&f, 1);
+    let base = disk.image();
+    disk.record();
+    match fault { Fault::Write(n) => disk.writes_left.store(n, Relaxed), Fault::Commit => durable::test_faults(dev, false, 1) }
+    let second = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let (s, g) = (second.clone(), F2fsFs::new(port, false));
+    *IN_GAP.lock().unwrap() = Some(Box::new(move || {
+        disk.writes_left.store(usize::MAX, Relaxed);
+        assert!(write_checkpoint(&mut lock_vol(port).unwrap(), false));
+        grow(&g, 2);
+        s.store(disk.written(), Relaxed);
+    }));
+    assert!(!unlocked(port), "the fault was not injected");
+    let b = second.load(Relaxed);
+    assert!(b != 0);
+    f.sync_fs(true).unwrap();
+    let (log, flushes) = disk.recorded();
+    let (mut bad, mut n_cuts, mut x) = (Vec::new(), 0, 0x9E37_79B9u32);
+    for n in 0..=log.len() {
+        for some in 0..8 {
+            let img = lxcptest::cut(&base, &log, &flushes, n, || match some { 0 => true, 1 => false, _ => { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x & 1 != 0 } });
+            let blocks = if n >= b { 3 } else { 2 };
+            let r = in_child(|| {
+                let (_, f, port) = mount_opts(img.clone(), "lxcp");
+                if lock_vol(port).unwrap().read_only { return 1; }
+                let d = read_all(&f, lk(&f, f.root(), "db").unwrap());
+                if d.len() < blocks * BLOCK_SIZE { return 2; }
+                if d.chunks(BLOCK_SIZE).any(|c| !matches!(c[0], b'A' | b'B') || c.iter().any(|x| *x != c[0])) { return 3; }
+                0
+            });
+            n_cuts += 1;
+            if r != 0 { bad.push((n, some, r)); }
+        }
+    }
+    std::eprintln!("failed seal, {fault:?}: {} writes, the second record was done at {b}; {n_cuts} cuts, {} bad: {:?}", log.len(), bad.len(), &bad[..bad.len().min(12)]);
+    assert!(bad.is_empty());
 }

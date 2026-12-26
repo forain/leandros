@@ -5315,6 +5315,9 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // not replace its clean-unmount checkpoint with an ordinary one.
     // A read-only mount that hit an I/O error still has to say so: sync and fsync answer EIO there (Linux).
     if ms.read_only { return !io_err(ms.dev); }
+    // One that is still writing has the changes of before it, and may fail: nothing is known before it has ended.
+    ms.cache.cp.wait_wb_idle();
+    durable::settle(ms);
     if io_err(ms.dev) { return false; }
     // Nothing changed since the last checkpoint (an fsync after an fsync,
     // the periodic tick): the volume is already committed, and on the PC's
@@ -5354,6 +5357,7 @@ fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
     match durable::cp_prepare(ms, umount, true) {
         Ok(mut job) => {
             let io = durable::cp_write(&mut job, ms.port);
+            durable::note_outcome(ms.port, &job, &io);
             if io.ok { cp_seq_done(ms.port, seq); }
             durable::cp_finish(ms, &job, &io);
             if !io.ok { return false; }
