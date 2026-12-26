@@ -172,6 +172,10 @@ decision (an adaptive window that grows only on sequential faults, design D4 opt
 
 ## P2 farun (`mm.farun=0|1`, default 0): built, not measured
 
+Since 2026-12-25 it also covers the pages a fault has just read, and the writable neighbours of a store to a tmpfs file or a
+memfd (`written` bits of `install_cached_run`). `mm.faadapt` still acts on cached pages only: a page that is not in the cache is
+read with a window of `mm.fawin`, and readahead decides how much more goes into the cache.
+
 The cached neighbours of a file fault (forward and backward part of the window) are installed by
 `install_cached_run`: one `try_prepare`, one page-table walk per leaf table (`paging::map_run`), one copy into the
 frame table and, on aarch64, one `dsb ishst; isb` instead of one per page. The faulting page itself still goes
@@ -179,6 +183,11 @@ through `install_cached`. Not yet measured. To decide about the default (quiet h
 cmdline changed between the two sides:
 
 * rows `mmap_fault_cached`, `mmap_sparse`, `mmap_sparse1m`, `exec_small` on root, f2fs, xfs and tmpfs;
-* cells `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, `mm.farun=1 mm.faadapt=1`;
+* rows `memfd_map`, `memfd_rfault`, `memfd_fault`, `memfd_shm` of `/bin/memfdbench`;
+* cells `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, `mm.farun=1 mm.faadapt=1`; the memfd rows also with `memfd.memfs=1`;
+* on x86_64 under KVM and on a Pi 5 (Cortex-A76), where one barrier for a run instead of one a page counts most;
+* the file rows, once for each cell, with `FSROWS` naming the rows (`scripts/perfab/perfab.sh` is quiet by itself, and runs on a
+  Pi 5 too): `PERFAB_L_CMDLINE="mm.farun=1" FSROWS="mmap_cached mmap_sparse mmap_sparse1m exec" scripts/perfab/perfab.sh --no-a --groups fs --reps 5 all`;
+* the memfd rows: boot the image with the words of the cell and run `/bin/memfdbench`, five boots of each cell in turn;
 * flip `mm.farun` if the fault rows gain and nothing loses more than 2 %; flip `mm.faadapt` only if `mmap_sparse1m`
   (time and `rss_pages_per_touch`) also stays level.

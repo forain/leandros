@@ -33,7 +33,7 @@
 //!
 //! Analogue: Linux kernel/rseq.c.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::MAX_CPUS;
 
@@ -78,8 +78,12 @@ const OFF_NODE_ID: usize = 20;
 static CUR_ADDR: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(0)) }; MAX_CPUS];
 static CUR_SIG: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// "Refresh cpu_id and check for an interrupted critical section before the
-/// next return to user space" (Linux TIF_NOTIFY_RESUME, rseq part).
-static RESUME: [crate::Pad<AtomicBool>; MAX_CPUS] = [const { crate::Pad(AtomicBool::new(false)) }; MAX_CPUS];
+/// next return to user space" (Linux TIF_NOTIFY_RESUME, rseq part), and "switch
+/// before it" (`RESUME_RESCHED`, TIF_NEED_RESCHED). One word, so that the
+/// return path has one load for both. Only its own CPU writes an entry.
+static RESUME: [crate::Pad<AtomicU8>; MAX_CPUS] = [const { crate::Pad(AtomicU8::new(0)) }; MAX_CPUS];
+const RESUME_NOTIFY: u8 = 1;
+const RESUME_RESCHED: u8 = 2;
 
 #[inline]
 fn cpu() -> usize { unsafe { crate::cpu_id() }.min(MAX_CPUS - 1) }
@@ -160,22 +164,44 @@ pub(crate) fn on_dispatch(cpu: usize, reg: &RseqReg, limited: bool) {
     let cpu = cpu.min(MAX_CPUS - 1);
     CUR_ADDR[cpu].store(reg.addr, Ordering::Relaxed);
     CUR_SIG[cpu].store(reg.sig, Ordering::Relaxed);
-    RESUME[cpu].store(reg.addr != 0 || limited, Ordering::Relaxed);
+    RESUME[cpu].store(if reg.addr != 0 || limited { RESUME_NOTIFY } else { 0 }, Ordering::Relaxed);
+}
+
+/// The task on this CPU has to give way before it returns to user space (a
+/// wake put a real-time task on this very CPU: no interrupt follows that would
+/// look at `PREEMPT_NEEDED`). The next dispatch here drops it: that is the switch.
+/// `cpu` is the caller's own; an interrupt may set the bit too, hence the RMW.
+pub(crate) fn resched_at_return(cpu: usize) {
+    RESUME[cpu.min(MAX_CPUS - 1)].fetch_or(RESUME_RESCHED, Ordering::Relaxed);
+}
+
+/// Take the request of [`resched_at_return`]. IRQs are masked.
+#[inline]
+pub(crate) fn take_resched() -> bool {
+    let r = &RESUME[cpu()];
+    let v = r.load(Ordering::Relaxed);
+    if v & RESUME_RESCHED == 0 { return false; }
+    r.store(v & !RESUME_RESCHED, Ordering::Relaxed);
+    true
 }
 
 /// Return-to-user hook (from `check_and_deliver_signals`): the cheap gate.
 #[inline]
 pub(crate) fn notify_resume(frame_ptr: usize) {
     let c = cpu();
-    if !RESUME[c].load(Ordering::Relaxed) { return; }
-    RESUME[c].store(false, Ordering::Relaxed);
+    let v = RESUME[c].load(Ordering::Relaxed);
+    if v & RESUME_NOTIFY == 0 { return; }
+    RESUME[c].store(v & !RESUME_NOTIFY, Ordering::Relaxed);
     handle(c, frame_ptr);
 }
 
 /// True when a dispatch since the last [`notify_resume`] asked for another
-/// one (the signal-delivery loop can stop and resume the thread elsewhere).
+/// one (the signal-delivery loop can stop and resume the thread elsewhere), or
+/// a switch is due ([`resched_at_return`]).
 #[inline]
-pub(crate) fn resume_pending() -> bool { RESUME[cpu()].load(Ordering::Relaxed) }
+pub(crate) fn resume_pending() -> bool { resume_pending_on(cpu()) }
+#[inline]
+pub(crate) fn resume_pending_on(cpu: usize) -> bool { RESUME[cpu].load(Ordering::Relaxed) != 0 }
 
 /// Signal-delivery hook: a handler frame is about to capture the user
 /// context, so an interrupted critical section must be aborted first — the
@@ -206,7 +232,7 @@ pub(crate) fn forget_current() {
     let c = cpu();
     CUR_ADDR[c].store(0, Ordering::Relaxed);
     CUR_SIG[c].store(0, Ordering::Relaxed);
-    RESUME[c].store(false, Ordering::Relaxed);
+    RESUME[c].fetch_and(!RESUME_NOTIFY, Ordering::Relaxed);
 }
 
 /// Program counter of the user context in `frame_ptr`.

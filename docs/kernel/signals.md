@@ -34,6 +34,10 @@ Signals 1–64 are tracked as bitmasks: a per-thread `signal_pending` and `signa
 - **AArch64**: from `exception_asm.s` on the EL0 paths only. The EL1 IRQ path deliberately skips it, since that path returns to interrupted kernel code.
 - **x86-64**: on the `syscall_entry` return path, and on every user-committable fault vector, each of which now goes through a full `UserFrame` path.
 
+The first return of a forked child or a new thread and the jump into an executed program run it too. The function goes on until nothing is due: every pending signal gets its frame before user code runs, and what the mask restored by a `sigsuspend` or `ppoll` lets through is taken in the same pass.
+
+A signal for a thread that runs in user mode on another CPU sends that CPU the reschedule IPI (`kick_user_mode`); a thread inside a system call, on its own CPU or with the signal blocked needs none. If the IPI is missed in the short window at the end of a system call, the tick delivers the signal.
+
 For each pending, unmasked signal:
 
 1. **Synchronous signals first.** `SIGILL`, `SIGTRAP`, `SIGBUS`, `SIGFPE`, `SIGSEGV` (`SYNCHRONOUS_MASK`) are dequeued ahead of anything else, as Linux's `dequeue_synchronous_signal` does — otherwise a handler for a queued `SIGCHLD` would return to the faulting instruction, re-fault, and only then see `SIGSEGV`.
@@ -54,7 +58,7 @@ The blocked-set and `SA_RESETHAND` updates happen *inside the handler arm*, next
 
 ### The lock-free signal hint
 
-Every syscall return used to take `RUN_QUEUE` twice (the claim of leader-parked signals and the delivery loop) and every `interrupted()` once more, almost always to find nothing: on the laptop during video playback that was ~150 k of 195 k `RUN_QUEUE` acquisitions per second and ~0.5 CPU of lock spinning. Now each task has `Task::sig_hint: AtomicU32` ("this thread may have signal work"), readable without the lock through a per-CPU pointer to the running task's hint (`CURRENT_SIGHINT`, published at dispatch next to `CURRENT_AS`). `deliver_pending_signals` returns at once when it reads 0, and `has_deliverable_signal` answers `false`.
+Every syscall return used to take `RUN_QUEUE` twice (the claim of leader-parked signals and the delivery loop) and every `interrupted()` once more, almost always to find nothing: on the laptop during video playback that was ~150 k of 195 k `RUN_QUEUE` acquisitions per second and ~0.5 CPU of lock spinning. Now each task has `Task::sig_hint: AtomicU32` ("this thread may have signal work"), readable without the lock through a per-CPU pointer to the running task's hint (`CURRENT_SIGHINT`, published at dispatch next to `CURRENT_AS`). `check_and_deliver_signals` looks at the hint together with everything else that may be due on the way out (restart record, rseq, deferred kicks, CPU time limits and timers; `signal::nothing_due`) and returns at once when nothing is; `deliver_pending_signals` returns at once when the hint reads 0, and `has_deliverable_signal` answers `false`.
 
 The invariant, at every `RUN_QUEUE` release: if the thread has signal work, its hint is non-zero. "Signal work" is `stop_pending`, a saved sigsuspend mask, an unmasked thread- or process-level pending signal, or a group exit owned by another thread. Every write that can make that true happens under `RUN_QUEUE` and sets the hint in the same hold (`Task::sig_kick`, `RunQueue::sig_kick_group`); the hint is cleared only under the lock, by a hold that has just evaluated the whole predicate false. Dispositions are not part of it, so `sigaction` needs no kick. A signal posted concurrently with a lock-free check is caught at the next check, which is the same window the locked check had. Parks that must not sleep through a signal still check under the parking hold, and signal posts still wake the target, so blocking paths are unchanged.
 
@@ -168,6 +172,7 @@ Regression suites (see [../development/testing.md](../development/testing.md)):
 - `sigchldtest`, `waittest` — `SIGCHLD` payloads and wait-status encoding.
 - `jobtest` — job control on a pty: `^Z`/`SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `TOSTOP`, orphaned groups.
 - `timertest` — `SIGALRM` delivery to `pause`/`sigsuspend`/`sigwaitinfo`, `SA_RESTART` on a blocked read, `si_value`, `SIGEV_THREAD_ID`.
+- `syscalltest` — `ret_*`: the time from `kill` to the handler of a computing thread, two signals at one return, the restored mask of `sigsuspend`.
 - `killmt` — `kill -9` of multithreaded processes.
 - `sigtest sigfast [N]` (the plain `sigtest` runs a subset) — reads `/proc/rqhold` around 200 000 raw `gettid` calls to check that the `signal.rs` `RUN_QUEUE` holds are really skipped (report-only for 50 000 `sched_yield` calls), and checks that no signal is lost when the hint is set from another CPU: a thread-directed post, a process-directed one parked on the leader, and an unblock that makes a remotely posted signal deliverable.
 

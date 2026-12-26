@@ -215,8 +215,13 @@ static int c_verifier(void) {
 static int c_strict_ok(void) {
     if (prctl(PR_SET_SECCOMP, 1, 0, 0, 0) != 0) return 1;
     if (write(1, "", 0) != 0) return 2;
-    syscall(SYS_exit, 0);   /* Linux kills for exit_group(), LeandrOS lets it pass */
+    syscall(SYS_exit, 0);
     return 3;
+}
+static int c_strict_exit_group(void) {
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, 0) != 0) return 1;
+    syscall(SYS_exit_group, 0);   /* not in the list of strict mode */
+    return 0;
 }
 static int c_strict_kill(void) {
     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 0, 0) != 0) return 1;
@@ -413,7 +418,7 @@ static int c_esrch_alone(void) {
     errno = 0;
     long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, F_TSYNC_ESRCH, &prog);
     /* Linux takes the flag without TSYNC and gives it no meaning. */
-    return on_linux() ? r != 0 : !(r == -1 && errno == EINVAL);
+    return r != 0;
 }
 
 
@@ -806,6 +811,7 @@ int main(int argc, char **argv) {
     exit0("verifier_rejects", c_verifier);
     exit0("strict_allows_rw_exit", c_strict_ok);
     killed("strict_kills_other_syscall", c_strict_kill, SIGKILL);
+    killed("strict_kills_exit_group", c_strict_exit_group, SIGKILL);
     exit0("action_avail", c_action_avail);
     exit0("trap_sigsys_siginfo_and_emulation", c_trap);
     exit0("trap_nodefer_repeat", c_trap_renter);
@@ -818,7 +824,7 @@ int main(int argc, char **argv) {
     exit0("tsync_divergent_thread_returns_tid", c_tsync_diverge);
     exit0("tsync_esrch_variant", c_tsync_esrch);
     exit0("tsync_propagates_no_new_privs", c_tsync_nnp);
-    exit0("tsync_esrch_without_tsync_einval", c_esrch_alone);
+    exit0("tsync_esrch_without_tsync", c_esrch_alone);
     exit0("max_len_filter_threads_tsync", c_big_filter);
     exit0("full_chain", c_full_chain);
     exit0("proc_status_seccomp", c_proc_status);

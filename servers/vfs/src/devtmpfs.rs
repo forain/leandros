@@ -32,11 +32,13 @@ pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("fscore.pcache=") { fscore::serve::set_pcache_mode(match v { "0" | "off" => 0, "verify" => 2, _ => 1 }); }
         if let Some(v) = t.strip_prefix("fscore.readpin=") { fscore::filemap::set_readpin(match v { "0" | "off" => 0, "2" | "mem" => 2, _ => 1 }); }
+        if let Some(v) = t.strip_prefix("fscore.onecopy=") { fscore::filemap::set_onecopy(match v { "1" | "pin" => 1, "2" | "lock" => 2, _ => 0 }); }
         if let Some(v) = t.strip_prefix("fscore.pattr=") { fscore::serve::set_pattr_mode(match v { "0" | "off" => 0, "2" | "verify" => 2, _ => 1 }); }
         if let Some(v) = t.strip_prefix("fscore.fifoyield=") { crate::FIFO_YIELD.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("fscore.fillg=") { fscore::serve::set_fillg_mode(match v { "0" | "off" => 0, _ => 1 }); }
         if let Some(v) = t.strip_prefix("vfs.fastopen=") { crate::op::set_fastopen(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("procfs.cmdline=") { crate::set_proc_cmdline(v != "0" && v != "off"); }
+        if let Some(v) = t.strip_prefix("procfs.fdinfo=") { crate::set_proc_fdinfo(v != "0" && v != "off"); }
         if t == "vfs.cwdref=1" { crate::cwdref::enable(); }
         if let Some(v) = t.strip_prefix("vfs.bindid=") { crate::set_bindid(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("vfs.fast=") { fscore::vfast::set_mode(match v { "1" | "on" => 1, "2" | "verify" => 2, _ => 0 }); }

@@ -58,7 +58,7 @@ A synthetic filesystem is a tree of attributes and providers declared in tables.
 
 ### Shrinkers and `drop_caches`
 
-`mm::shrink` is a registry of shrinkers ordered by level: 0 dentry and inode names, 1 page cache, 2 filesystem metadata, 3 block layer. `echo N > /proc/sys/vm/drop_caches` runs `shrink_all`, synchronously, so a measurement after it really starts cold. With `mm.kshrink=1` (off by default), when memory stays short after page-cache reclaim, the thread `kshrink` runs the name and metadata levels too, at most every ten seconds. fscore registers `serve_names` (dcache, icache, walk memo and path cache of every mount) and `fs_meta` (`drop_block_caches_counted`, xfs reports counts); f2fs registers `f2fs_cache` for its block cache. Counters are in `/proc/leandros_shrink`; `/proc/vmstat` is minimal; `/proc/diskstats` accounts raw block reads, so tests compare sectors read. Test: suite `droptest`.
+`mm::shrink` is a registry of shrinkers ordered by level: 0 dentry and inode names, 1 page cache, 2 filesystem metadata, 3 block layer. `echo N > /proc/sys/vm/drop_caches` runs `shrink_all`, synchronously, so a measurement after it really starts cold. With `mm.kshrink=1` (off by default), when memory stays short after page-cache reclaim, the thread `kshrink` runs the name and metadata levels too, at most every ten seconds. fscore registers `serve_names` (dcache, icache, walk memo and path cache of every mount; `drop_caches` leaves those of a tmpfs alone, as Linux does, a shortage of memory does not) and `fs_meta` (`drop_block_caches_counted`, xfs reports counts); f2fs registers `f2fs_cache` for its block cache. Counters are in `/proc/leandros_shrink`; `/proc/vmstat` is minimal; `/proc/diskstats` accounts raw block reads, so tests compare sectors read. Test: suite `droptest`.
 
 ### Filesystem modules
 
@@ -78,6 +78,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_F
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
 | `fscore.fillg=` | `1` | `0` turns off the per-shard fill guards (generation counters that stop a racing lookup from caching a stale dentry or inode) |
+| `fscore.onecopy=` | `0` | overwriting cached pages: `0` copies to a buffer and then to the page, `1` straight into the pinned page (as modules do; not files in memory), `2` straight into it under the page-cache lock |
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
 | `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat and open routing memos and negative-lookup shortcuts |

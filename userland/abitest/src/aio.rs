@@ -133,7 +133,7 @@ unsafe fn direct(ctx: u64) {
     sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
 }
 
-/// Writes that io_submit has taken are done also if the process ends, or has another program, at once after it.
+/// Writes that io_submit has taken are done also if the process ends, is killed, or has another program, at once after it.
 unsafe fn owed(name: &[u8], leave: unsafe fn()) {
     #[cfg(target_arch = "x86_64")]
     const O_DIRECT: i64 = 0o40000;
@@ -158,7 +158,7 @@ unsafe fn owed(name: &[u8], leave: unsafe fn()) {
     let mut st = 0;
     waitpid(p, &mut st, 0);
     let mut good = 0;
-    if st & 0x7f == 0 && st >> 8 != 255 {
+    if st & 0x7f == 9 || st & 0x7f == 0 && st >> 8 != 255 {
         for i in 0..N {
             core::ptr::write_bytes(m, 0, LEN);
             let r = one_read(fd, m, LEN, (i * LEN) as i64);
@@ -342,6 +342,13 @@ pub unsafe fn on() {
     for f in [fd, ro, efd] { sc(nr::CLOSE, f, 0, 0, 0, 0); }
     sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
     owed(b"O_DIRECT writes, then exit_group: all are done\0", || { sc(nr::EXIT, 0, 0, 0, 0, 0); });
+    owed(b"O_DIRECT writes, then SIGKILL: all are done\0", || {
+        #[cfg(target_arch = "x86_64")]
+        const GETPID_KILL: (i64, i64) = (39, 62);
+        #[cfg(target_arch = "aarch64")]
+        const GETPID_KILL: (i64, i64) = (172, 129);
+        sc(GETPID_KILL.1, sc(GETPID_KILL.0, 0, 0, 0, 0, 0), 9, 0, 0, 0);
+    });
     owed(b"O_DIRECT writes, then execve: all are done\0", || {
         let a = [b"abitest\0".as_ptr(), b"aionr\0".as_ptr(), core::ptr::null()];
         let env = [core::ptr::null::<u8>()];

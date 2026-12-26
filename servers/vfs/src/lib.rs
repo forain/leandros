@@ -452,24 +452,63 @@ struct TmpVmo {
     maps: u32,
     /// Those of `maps` that were made through a descriptor open for writing.
     wmaps: u32,
+    /// Its place in `TMP_ZOMBIES`, there since it has an `id`: the last name goes under locks where nothing may be allocated.
+    grave: Option<alloc::boxed::Box<Grave>>,
 }
+/// An element of [`Zombies`].
+struct Grave { vmo: Option<TmpVmo>, next: Option<alloc::boxed::Box<Grave>> }
 
 /// Objects whose last descriptor/name went away while VMAs still map them
 /// (the fd is closed right after mmap by most shm users). Faults of those
 /// mappings are served from here; the entry dies with its last VMA.
-static TMP_ZOMBIES: Mutex<alloc::vec::Vec<TmpVmo>> = Mutex::new(alloc::vec::Vec::new());
+static TMP_ZOMBIES: Mutex<Zombies> = Mutex::new(Zombies { first: None });
+
+struct Zombies { first: Option<alloc::boxed::Box<Grave>> }
+impl Zombies {
+    /// Allocates nothing. Err: it has no place, as it never had an identity.
+    fn push(&mut self, mut vmo: TmpVmo) -> Result<(), TmpVmo> {
+        let Some(mut g) = vmo.grave.take() else { return Err(vmo) };
+        g.vmo = Some(vmo);
+        g.next = self.first.take();
+        self.first = Some(g);
+        Ok(())
+    }
+    fn find(&mut self, id: u64) -> Option<&mut TmpVmo> {
+        let mut at = self.first.as_deref_mut();
+        while let Some(g) = at {
+            if g.vmo.as_ref().is_some_and(|v| v.id == id) { return g.vmo.as_mut(); }
+            at = g.next.as_deref_mut();
+        }
+        None
+    }
+    fn take(&mut self, id: u64) -> Option<alloc::boxed::Box<Grave>> {
+        let mut at = &mut self.first;
+        while at.as_ref()?.vmo.as_ref().map_or(true, |v| v.id != id) { at = &mut at.as_mut()?.next; }
+        let mut g = at.take()?;
+        *at = g.next.take();
+        Some(g)
+    }
+}
+
+/// What [`vmo_assign_id`] needs for the VMO in slot `idx`, made before the locks. Err: no memory.
+fn vmo_grave(idx: usize) -> Result<Option<alloc::boxed::Box<Grave>>, ()> {
+    if TMP_VMOS.lock().get(idx).and_then(|v| v.as_ref()).is_some_and(|v| v.id != 0) { return Ok(None); }
+    fscore::room::one(Grave { vmo: None, next: None }).map(Some).map_err(|_| ())
+}
 
 /// Low bits of a VMO identity: the TMP_VMOS slot.
 const VMO_ID_IDX_BITS: u32 = 16;
 static VMO_ID_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// The identity of the VMO in slot `idx`, assigning one if it has none.
-fn vmo_assign_id(vmo: &mut TmpVmo, idx: usize) -> u64 {
+/// The identity of the VMO in slot `idx`, assigning one if it has none. None: it has none, and `grave` (of [`vmo_grave`]) was
+/// not made, as the slot was another file's then.
+fn vmo_assign_id(vmo: &mut TmpVmo, idx: usize, grave: Option<alloc::boxed::Box<Grave>>) -> Option<u64> {
     if vmo.id == 0 {
+        vmo.grave = Some(grave?);
         let serial = VMO_ID_SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         vmo.id = (serial << VMO_ID_IDX_BITS) | idx as u64;
     }
-    vmo.id
+    Some(vmo.id)
 }
 
 /// Slot of a VMO identity (the VMO there must still carry `id`).
@@ -561,7 +600,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
-                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0 }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0, grave: None }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -719,6 +758,9 @@ fn tmp_write_bounce(src: *const u8, n: usize, round: &dyn Fn(*const u8, usize) -
     Ok(w)
 }
 
+/// No errno: see [`tmp_write_round`].
+const TMP_WRITE_SNAP: i64 = i64::MIN;
+
 /// What one round of a tmpfs write did.
 struct TmpWrote {
     n: usize,
@@ -730,6 +772,8 @@ struct TmpWrote {
 
 /// One round of a write to a built-in tmpfs file, under the tmpfs locks. `share`: the shared description whose offset is
 /// used and advanced; else the bytes go to `at` (or to the end of the file with `append`).
+///
+/// `Err(TMP_WRITE_SNAP)`: the slot is not a plain file (`Snap`), nothing was done.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append: bool, fsize: u64,
@@ -743,6 +787,7 @@ fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append
         drop(t);
         kcred = Some(cred_of(pid));
     };
+    if !matches!(tmp[idx].snap(), Snap::No) { return Err(TMP_WRITE_SNAP); }
     match &kcred {
         Some(c) => tmp_kill_setid(&mut tmp, idx, c),
         None => { let o = tmp_owner(&tmp, idx); tmp_kill_filecap(&mut tmp, o) }
@@ -1032,7 +1077,7 @@ fn vmo_free_slot(owner: usize) -> Option<u32> {
 
 /// Tear down a VMO already taken out of `TMP_VMOS` (see `vmo_free_slot`).
 #[must_use = "the dmabuf reference must be dropped, with TMP_FILES released"]
-fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
+fn vmo_free_owned(mut vmo: TmpVmo) -> Option<u32> {
     // Borrowed (dmabuf) VMOs alias frames the DRM layer owns — dropping the
     // slot must forget the page list WITHOUT freeing; the buddy block is
     // freed by the DRM layer once the LAST reference goes, and this slot
@@ -1045,8 +1090,7 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
     // VMAs still name this object (lazy shared mappings with unfaulted pages):
     // keep it findable by id until the last of them goes.
     if vmo.maps > 0 && vmo.id != 0 {
-        TMP_ZOMBIES.lock().push(vmo);
-        return None;
+        match TMP_ZOMBIES.lock().push(vmo) { Ok(()) => return None, Err(v) => vmo = v }
     }
     for phys in vmo.pages.iter() { tmp_page_put(phys); }
     None
@@ -1065,7 +1109,7 @@ pub fn vmo_retain(id: u64, writer: bool) {
             return;
         }
     }
-    if let Some(v) = TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id) { v.maps += 1; }
+    if let Some(v) = TMP_ZOMBIES.lock().find(id) { v.maps += 1; }
 }
 
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
@@ -1082,15 +1126,10 @@ pub fn vmo_release(id: u64, writer: bool) {
     }
     let dead = {
         let mut z = TMP_ZOMBIES.lock();
-        match z.iter().position(|v| v.id == id) {
-            Some(i) => {
-                z[i].maps = z[i].maps.saturating_sub(1);
-                if z[i].maps == 0 { Some(z.swap_remove(i)) } else { None }
-            }
-            None => None,
-        }
+        let last = z.find(id).is_some_and(|v| { v.maps = v.maps.saturating_sub(1); v.maps == 0 });
+        if last { z.take(id) } else { None }
     };
-    if let Some(v) = dead { for phys in v.pages.iter() { tmp_page_put(phys); } }
+    if let Some(v) = dead.and_then(|g| g.vmo) { for phys in v.pages.iter() { tmp_page_put(phys); } }
 }
 
 /// Prepare a lazy mapping (`MAP_SHARED`, or a private alias) of `[off, off+len)` of the tmpfs/memfd
@@ -1106,6 +1145,7 @@ pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
     off.checked_add(len)?.checked_add(4095)?;
+    let grave = vmo_grave(idx).ok()?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if vmos[idx].is_none() {
@@ -1115,7 +1155,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     }
     let vmo = vmos[idx].as_mut().unwrap();
     if vmo.borrowed { return None; }
-    Some(vmo_assign_id(vmo, idx))
+    vmo_assign_id(vmo, idx, grave)
 }
 
 /// Resolve `(pid, fd)` to the owning tmpfs slot index, or `None` if the fd is
@@ -1417,7 +1457,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
             pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0, grave: None,
         });
         // The descriptor's reference, before anybody can take the slot for one to collect.
         let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
@@ -1706,6 +1746,7 @@ fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Resul
     let n = (len + 4095) / 4096;
     let need_pages = first.checked_add(n).ok_or(REFUSED)?;
 
+    let grave = vmo_grave(idx).map_err(|_| -12)?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if *same != 0 && vmos[idx].as_ref().map_or(0, |v| v.id) != *same { return Err(REFUSED); }
@@ -1720,7 +1761,7 @@ fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Resul
     }
 
     let vmo = vmos[idx].as_mut().unwrap();
-    let id = vmo_assign_id(vmo, idx);
+    let id = vmo_assign_id(vmo, idx, grave).ok_or(-12)?;
     *same = id;
     // A borrowed (dmabuf) VMO's page list is IMMUTABLE. Two reasons, and the
     // first one is a pre-existing leak this closes:
@@ -1814,7 +1855,7 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
         }
     }
     let mut z = TMP_ZOMBIES.lock();
-    match z.iter_mut().find(|v| v.id == id) {
+    match z.find(id) {
         Some(vmo) => fill(vmo, p0, off, out),
         None => (0, false),
     }
@@ -1825,7 +1866,7 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
 pub fn vmo_may_map_to(id: u64, end: usize) -> bool {
     let ok = |v: &TmpVmo| !v.borrowed || end.div_ceil(4096) <= v.pages.len();
     if let Some(v) = TMP_VMOS.lock().get(vmo_id_slot(id)).and_then(|v| v.as_ref()).filter(|v| v.id == id) { return ok(v); }
-    TMP_ZOMBIES.lock().iter().find(|v| v.id == id).map_or(true, ok)
+    TMP_ZOMBIES.lock().find(id).map_or(true, |v| ok(v))
 }
 
 /// `/proc/<pid>/maps` name of the VMO `id` into `out` (its tmpfs path; a
@@ -1870,7 +1911,10 @@ pub fn vmo_release_frames(frames: &[usize]) {
 /// Store the offset a read or write of `fd` ended at. Another thread may have closed `fd` meanwhile and even opened
 /// something else under the number: the descriptor is only touched while it still names the same description `id`; the
 /// description of `kind` gets the offset in any case (the caller's [`PosGuard`] keeps it alive).
+///
+/// With a shared offset (`tmpofd`) that one is the only one read, so the descriptor is not looked up.
 fn tmp_pos_store(pid: u32, fd: usize, id: u32, mut kind: VnodeKind, new_pos: usize) {
+    if id != 0 && matches!(kind, VnodeKind::TmpFile { ofd, .. } if ofd != 0) { return tmp_pos_set(&mut kind, new_pos); }
     let mut tbls = TblSlot::new();
     if let Some(t) = find_tbl(pid, &mut tbls) {
         if t.fds.used(fd) && t.fds[fd].ofd == id && matches!(t.fds[fd].kind, VnodeKind::TmpFile { .. }) {
@@ -4258,7 +4302,13 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
-fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) }
+fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) }
+/// `procfs.fdinfo=1`: `fdinfo` and what is in it are on the synth tree too. Off by default until its speed is measured.
+static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub(crate) fn set_proc_fdinfo(on: bool) { PROC_FDINFO_SYNTH.store(on, atomic::Ordering::Relaxed); }
+pub fn proc_fdinfo_synth() -> bool { PROC_FDINFO_SYNTH.load(atomic::Ordering::Relaxed) }
+/// `fdinfo` and everything below it.
+fn proc_fdinfo_name(f: &[u8]) -> bool { f.strip_prefix(b"fdinfo").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 /// `net` and everything below it.
 fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 
@@ -4527,6 +4577,58 @@ pub fn proc_mnt_version(tok: u64) -> u64 {
     let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
     if ns != 0 && sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return u64::MAX; }
     sched::ns::mnt_events(ns)
+}
+
+/// Run `f` on the descriptor table that `/proc/<vname>[/task/<tname>]/fdinfo` shows: the calling thread's own (perhaps private) one
+/// for its own directory, else that of the process. None: no such task, or a leader that has exited.
+fn fdinfo_tbl<R>(vname: &[u8], tname: Option<&[u8]>, mut f: impl FnMut(&mut ProcFdTable) -> R) -> Option<R> {
+    let t = proc_family_tid(vname, tname)?;
+    if sched::leaderless(t) { return None; }
+    if t == sched::current_pid() { return with_tbl(sched::tgid_of(t), f); }
+    let tg = sched::tgid_of(t);
+    loop {
+        let key = leader_key(tg);
+        let r = with_tbl_raw(key, &mut f);
+        if leader_key(tg) == key { return r; } // as in `find_tbl`
+    }
+}
+/// Is descriptor `fd` in `/proc/<vname>[/task/<tname>]/fdinfo`? 0-2 without an entry are the console, which is open.
+pub fn proc_fdinfo_has(vname: &[u8], tname: Option<&[u8]>, fd: usize) -> bool {
+    fdinfo_tbl(vname, tname, |t| t.fds.used(fd) || t.fds.implicit_console(fd)).unwrap_or(false)
+}
+/// The descriptors at or above `from` in that directory, ascending, as many as fit; how many.
+pub fn proc_fdinfo_fds(vname: &[u8], tname: Option<&[u8]>, from: usize, out: &mut [usize; 64]) -> usize {
+    fdinfo_tbl(vname, tname, |t| {
+        let mut n = t.fds.used_fds_from(from, &mut out[..61]);
+        for c in from..3 { if t.fds.implicit_console(c) { out[n] = c; n += 1; } }
+        out[..n].sort_unstable();
+        n
+    }).unwrap_or(0)
+}
+/// The position of an open file of the VFS itself; 0 for what has none.
+fn entry_pos(e: &FdEntry) -> u64 { match e.kind { VnodeKind::TmpFile { ofd, .. } if ofd != 0 => tmp_pos_get(&e.kind) as u64, _ => desc_pos(e) as u64 } }
+/// That of a file on a mount, whose file system keeps it: no table lock may be held.
+fn mounted_pos(k: &VnodeKind) -> Option<u64> { match *k { VnodeKind::MountedFile { port, file_id } => fscore::serve::pos_of(port, file_id as u64), _ => None } }
+/// Text of `/proc/<vname>[/task/<tname>]/fdinfo/<fd>` for the token of [`proc_gated_open`]: position and flags at the time of the read.
+/// ENOENT when the descriptor is closed, or its process is gone or has executed another program since the open.
+pub fn proc_fdinfo_show(vname: &[u8], tname: Option<&[u8]>, fd: usize, tok: u64, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
+    let (kind, flags, pos) = fdinfo_tbl(vname, tname, |t| match t.fds.get(fd) {
+        Some(e) => Some((e.kind, e.flags, entry_pos(e))),
+        None => t.fds.implicit_console(fd).then_some((VnodeKind::None, 2, 0)),
+    }).flatten().ok_or(-2)?;
+    if !proc_token_live(tok) { return Err(-2); }
+    let pos = mounted_pos(&kind).unwrap_or(pos);
+    out.try_reserve(64).map_err(|_| -12)?; // the text is shorter: nothing below allocates
+    let mut num = |lead: &[u8], mut v: u64, base: u64| {
+        let mut d = [0u8; 22]; let mut k = d.len();
+        loop { k -= 1; d[k] = b'0' + (v % base) as u8; v /= base; if v == 0 { break; } }
+        out.extend_from_slice(lead);
+        out.extend_from_slice(&d[k..]);
+    };
+    num(b"pos:\t", pos, 10);
+    num(b"\nflags:\t0", flags as u64, 8);
+    out.extend_from_slice(b"\nmnt_id:\t0\n");
+    Ok(())
 }
 
 /// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot
@@ -8415,7 +8517,14 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
     // trip, so they outlive every server that reads them (the same lifetime
     // argument `KPath` makes on the kernel side).
     let (p0, p1) = path_args(&msg);
-    if p0.is_some() || p1.is_some() {
+    if p0.is_some() || p1.is_some() { return on_paths(msg, caller_pid, p0, p1); }
+    let r = dispatch(msg, caller_pid);
+    if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
+    return r;
+
+    // Not inlined: read, write, close and pipe come through here too and must not pay for the frame of this loop.
+    #[inline(never)]
+    fn on_paths(msg: &Message, caller_pid: u32, p0: Option<(usize, bool)>, p1: Option<(usize, bool)>) -> Message {
         // mntiso-strict: a filesystem that meets a link in a ns-resolved call
         // answers VFS_ELINKRACE; redo the resolution, often enough for a name that is replaced all the time, then ELOOP.
         let was_strict = sched::strict_links();
@@ -8600,11 +8709,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let _ = walks::set(outer);
         sched::set_strict_links(was_strict);
         clear_redir(&redir, resting);
-        return out;
+        out
     }
-    let r = dispatch(msg, caller_pid);
-    if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
-    r
 }
 
 /// Redirects of one call. More than links: a walk is also redirected where it comes to another mount.
@@ -11862,8 +11968,8 @@ impl mm::shrink::Shrinker for NamesShrinker {
     fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
     fn order(&self) -> u8 { 0 }
     fn count(&self) -> usize { 0 }
-    fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
-        mm::shrink::ShrinkStat { freed_pages: 0, objs: fscore::serve::shrink_names_all(), kept: 0 }
+    fn scan(&self, c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
+        mm::shrink::ShrinkStat { freed_pages: 0, objs: fscore::serve::shrink_names_all(c.reason == mm::shrink::Reason::Pressure), kept: 0 }
     }
 }
 struct FsMetaShrinker;
@@ -13519,7 +13625,7 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
     let rest = path.strip_prefix(b"/proc/")?;
     let slash = rest.iter().rposition(|&c| c == b'/')?;
     let (who, digits) = (rest[..slash].strip_suffix(b"/fdinfo")?, &rest[slash + 1..]);
-    if digits.is_empty() || digits.len() > 7 || !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
+    if digits.is_empty() || digits.len() > 7 || (digits.len() > 1 && digits[0] == b'0') || !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
     let n = digits.iter().fold(0usize, |a, &d| a * 10 + (d - b'0') as usize);
     let pid = if who == b"self" || who == b"thread-self" { me } else { proc_parse_num(who).or_else(|| proc_thread_num(who, me))? };
     Some((pid, n))
@@ -13529,13 +13635,9 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
 fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     let kind = vfs_get_node_kind(target, fd);
     let flags = fd_flags(target, fd).unwrap_or(0);
+    let at = with_tbl(sched::tgid_of(target), |t| t.fds.get(fd).map(entry_pos)).flatten().unwrap_or(0);
     if !still() { return Err(PROC_STALE); }
-    let kind = kind.ok_or(-2)?;
-    let pos: u64 = match kind {
-        VnodeKind::TmpFile { pos, .. } => pos as u64,
-        VnodeKind::RamFile { pos, .. } => pos as u64,
-        _ => 0,
-    };
+    let pos = mounted_pos(&kind.ok_or(-2)?).unwrap_or(at);
     let mut buf = [0u8; TMP_BUF_SIZE];
     let mut p = write_lit(&mut buf, 0, b"pos:\t");
     p = write_u64(&mut buf, p, pos);
@@ -15497,15 +15599,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let id = ent.ofd;
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
-            let snap = { let tmp = TMP_FILES.lock(); tmp[idx].snap() };
-            match snap {
-                Snap::No => {}
-                Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System => return err_reply(proc_write_errno(idx)),
-                Snap::Cgroup(_) => return err_reply(-9),
-            }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
-            let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
+            let fsize = sched::fsize_limit_of(pid);
             let share = (ofd != 0 && at.is_none()).then_some(ofd as usize);
             let base = at.unwrap_or_else(|| if share.is_some() { 0 } else { tmp_pos_get(&kind) });
             // One round writes everything, unless a page of the source left
@@ -15520,12 +15615,21 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 };
                 match r {
                     Ok(w) => { done += w.n; new_pos = w.end; if w.last { break; } }
+                    Err(TMP_WRITE_SNAP) => {
+                        let snap = TMP_FILES.lock()[idx].snap();
+                        return match snap {
+                            Snap::Set(w) => snap_write(pid, idx, w, buf, count),
+                            Snap::Proc | Snap::System => err_reply(proc_write_errno(idx)),
+                            Snap::Cgroup(_) | Snap::No => err_reply(-9),
+                        };
+                    }
                     Err(e) if done == 0 => return make_reply(e),
                     Err(_) => break,
                 }
             }
             let n = done;
-            if at.is_some() { return val_reply(n as u64); }
+            // A shared offset was moved by the round, under the lock of the bytes.
+            if at.is_some() || share.is_some() { return val_reply(n as u64); }
             tmp_pos_store(pid, fd, id, kind, new_pos);
             val_reply(n as u64)
         }
@@ -15787,7 +15891,8 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
     let Some(ent) = entry_of(pid, fd, h, tbls, &mut own) else { return err_reply(-9) };
     // A directory's cursor and the offset of a static file or a device are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
-    let dpos = desc_pos(&*ent) as i64;
+    // A regular tmpfs file has its own (`tmpofd`).
+    let dpos = match ent.kind { VnodeKind::TmpFile { ofd, .. } if ofd != 0 => 0, _ => desc_pos(&*ent) as i64 };
     match &mut ent.kind {
         VnodeKind::RamFile { data, .. } => {
             // For a pseudo-directory `pos` is the getdents64 cursor, so
@@ -18711,17 +18816,19 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
         else if gfid != 0 { inotify::IN_ATTRIB | inotify::IN_DELETE_SELF | inotify::IN_MOVE_SELF } else { 0 };
     let ok_mask = (inotify::FAN_EVENTS | inotify::FAN_OPEN_EXEC | fid_ev | inotify::FAN_ONDIR | inotify::FAN_ON_CHILD | if perm { inotify::FAN_PERM } else { 0 }) as u64;
     if mask & !ok_mask != 0 || mask & (inotify::FAN_EVENTS | inotify::FAN_OPEN_EXEC | fid_ev | inotify::FAN_PERM) as u64 == 0 { return err_reply(-22); }
-    let path: Vec<u8> = if path_ptr == 0 {
-        let mut buf = alloc::vec![0u8; 4096];
+    let path = match if path_ptr == 0 {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(4096).is_err() { return err_reply(-12); }
+        buf.resize(4096, 0u8);
         let r = reply_val(&handle_fd_path(pid, dirfd, buf.as_mut_ptr() as usize, buf.len(), None));
         if r <= 0 { return err_reply(if r < 0 { r as i32 } else { -9 }); }
         buf.truncate(r as usize);
-        tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)).to_vec()
+        fscore::room::copy(tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)))
     } else {
         let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
         let raw = &pbuf[..plen];
-        tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec()
-    };
+        fscore::room::copy(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)))
+    } { Ok(p) => p, Err(e) => return err_reply(e) };
     let (id, nlink, isdir) = match inotify_ident(&path) {
         Some(i) => (i.id, i.nlink, i.isdir),
         None if tmpfs_path(&path).map_or(false, |t| is_tmpfs_root(t)) || is_tmpfs_root(&path) => (inotify::path_id(&path), 1, true),
@@ -18730,7 +18837,7 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
     if flags & 8 != 0 && !isdir { return err_reply(-20); }
     let remove = op == inotify::FAN_MARK_REMOVE;
     // A MOUNT / FILESYSTEM mark is on the mount (superblock) the path is on, not on the path.
-    let (mpath, mdev) = if mount { fan_mount_of(&path) } else { (path.clone(), 0) };
+    let (mpath, mdev) = if mount { fan_mount_of(&path) } else { match fscore::room::copy(&path) { Ok(p) => (p, 0), Err(e) => return err_reply(e) } };
     // Asked now: the last event of a deleted inode still carries its handle.
     let gen = if gfid != 0 && !mount && !remove { fh_gen(&path, id) } else { 0 };
     match inotify::fan_mark(inst, remove, &mpath, mask as u32, id, gen, nlink, isdir, mount, fs, mdev, ignore, surv) {
@@ -19949,7 +20056,7 @@ pub fn vmo_punch_hole(id: u64, off: usize, end: usize) -> i64 {
             None => None,
         }
     };
-    let r = named.or_else(|| TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id).map(|v| punch(v, off, end)));
+    let r = named.or_else(|| TMP_ZOMBIES.lock().find(id).map(|v| punch(v, off, end)));
     match r {
         Some(Ok((first, last))) if last > first => { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); 0 }
         Some(Err(e)) => e,
@@ -24223,7 +24330,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     err_reply(-2) // ENOENT
 }
 
-enum FdInfo { Static(&'static [u8]), Pipe(RingId), RamData(*const u8), TmpIdx(usize),
+enum FdInfo<'a> { Static(&'a [u8]), Pipe(RingId), RamData(*const u8), TmpIdx(usize),
               Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgKey), Dev(u32, u32), Node(u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
@@ -24323,6 +24430,20 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::DynamicDevice { port, dev_id, .. } => FdInfo::Dev(*port, *dev_id),
             _ => FdInfo::Bad,
         }
+    };
+    // A memfd is known by the name it was made with; the inode behind it has none.
+    let mut named = [0u8; 7 + 32 + 10];
+    let info = match info {
+        FdInfo::Mounted(port, file_id) => match fscore::fast::memfd_name(port, file_id as u64) {
+            Some((name, n)) => {
+                named[..7].copy_from_slice(b"/memfd:");
+                named[7..7 + n].copy_from_slice(&name[..n]);
+                named[7 + n..17 + n].copy_from_slice(b" (deleted)");
+                FdInfo::Static(&named[..17 + n])
+            }
+            None => info,
+        },
+        i => i,
     };
     match info {
         FdInfo::Bad => err_reply(-9),

@@ -97,35 +97,55 @@ struct Ring {
     news: AtomicU64,
 }
 
-/// By number; with the count of its descriptors.
+/// By number; with the count of its descriptors. One with none is closed, and stays until [`end`] is through with it.
 static RINGS: spin::Mutex<BTreeMap<u32, (Arc<Ring>, u32)>> = spin::Mutex::new(BTreeMap::new());
+/// How many of them are closed.
+static CLOSED: AtomicU32 = AtomicU32::new(0);
 /// Pages by user.
 static USERS: spin::Mutex<Shares> = spin::Mutex::new(Shares::new());
 
 fn key(id: u32) -> u64 { sched::poll_key(sched::poll_class::URING, id) }
 /// Whoever gets a ring must run on until it is dropped.
-fn get(id: u32) -> Option<Arc<Ring>> { RINGS.lock().get(&id).map(|r| r.0.clone()) }
+fn get(id: u32) -> Option<Arc<Ring>> { RINGS.lock().get(&id).filter(|r| r.1 > 0).map(|r| r.0.clone()) }
 
 /// The VFS: one more or one fewer descriptor. It may hold the lock of a descriptor table.
 fn hold(id: u32, more: bool) {
-    let gone = {
+    {
         let mut t = RINGS.lock();
-        let Some(r) = t.get_mut(&id) else { return };
+        let Some(r) = t.get_mut(&id).filter(|r| r.1 > 0) else { return };
         if more { r.1 += 1; return; }
         r.1 -= 1;
         if r.1 > 0 { return; }
-        t.remove(&id)
-    };
+        CLOSED.fetch_add(1, Ordering::Release);
+    }
     // Whoever waits for it finds that it is closed.
     sched::wake_poll_key(key(id));
-    let end = move || { iowork::ring_gone(id); drop(gone); };
-    match sched::workqueue::system() { Some(q) => { let _ = q.queue_fn(end); } None => end() }
+    match sched::workqueue::system() { Some(q) => { let _ = q.queue_fn(move || end(id)); } None => end(id) }
+}
+
+/// Give back what the closed ring `id` has: what is watched for it, then its pages. May sleep. Two at once do no harm.
+fn end(id: u32) {
+    iowork::ring_gone(id);
+    let gone = RINGS.lock().remove(&id);
+    if gone.is_some() { CLOSED.fetch_sub(1, Ordering::Release); }
+}
+
+/// Memory is short: do now what the system queue has not come to yet. False: no ring is closed.
+pub fn end_closed() -> bool {
+    if CLOSED.load(Ordering::Acquire) == 0 { return false; }
+    let mut from = 0;
+    loop {
+        let next = RINGS.lock().range(from..).find(|(_, r)| r.1 == 0).map(|(&id, _)| id);
+        let Some(id) = next else { return true };
+        end(id);
+        from = id + 1;
+    }
 }
 
 /// The VFS: what poll says, and the count of completions.
 fn poll(id: u32) -> (u32, u64) {
     let t = RINGS.lock();
-    let Some((r, _)) = t.get(&id) else { return (0x20, 0) }; // POLLNVAL
+    let Some((r, 1..)) = t.get(&id) else { return (0x20, 0) }; // POLLNVAL
     let s = r.st.lock();
     let mut ev = 0;
     if r.ready(&s) > 0 { ev |= 1; }
@@ -245,7 +265,12 @@ pub fn sys_setup(entries: usize, at: usize) -> isize {
     if !ua::write_user(at, p) { return EFAULT; }
 
     let _end = MustFinish::new();
-    let ring = match create(sq, cq, array) { Ok(r) => r, Err(e) => return e };
+    let ring = match create(sq, cq, array) {
+        // Closed rings may still have their pages.
+        Err(ENOMEM) if end_closed() => create(sq, cq, array),
+        r => r,
+    };
+    let ring = match ring { Ok(r) => r, Err(e) => return e };
     let id = ring.id;
     RINGS.lock().insert(id, (ring, 1));
     let fd = vfs::install_uring(current_pid(), id);

@@ -869,6 +869,22 @@ check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if 
 check("lockdep_is_taken_out_of_the_cmdline", [runtests.split_lockdep(x) for x in (None, "a=1", "lockdep=1", "a=1 lockdep=1 b")] ==
       [(None, None), ("a=1", None), (None, "lockdep=1"), ("a=1 b", "lockdep=1")])
 _seen = set()
+# A test that sets its own command line (set-image-cmdline.sh) keeps the lockdep= of the run, unless it brings its own.
+def _cmdlines(*lines):
+    with tempfile.TemporaryDirectory() as d:
+        img = os.path.join(d, "t.img"); conf = os.path.join(d, "limine.conf"); off = f"{img}@@{2048 * 512}"
+        with open(img, "wb") as f: f.truncate(10 << 20)
+        open(conf, "w").write("timeout: 0\n/x\n\tpath: boot():/kernel\n\tcmdline: root=r lockdep=1 a=1\n")
+        subprocess.run(["mformat", "-i", off, "-T", "16384", "::"], check=True, capture_output=True)
+        subprocess.run(["mcopy", "-o", "-i", off, conf, "::/limine.conf"], check=True, capture_output=True)
+        out = []
+        for l in lines:
+            subprocess.run([os.path.join(HERE, "..", "..", "..", "scripts", "set-image-cmdline.sh"), img, l], check=True, capture_output=True)
+            t = subprocess.run(["mtype", "-i", off, "::/limine.conf"], capture_output=True, text=True, errors="replace").stdout
+            out.append(next(x.split("cmdline:")[1].strip() for x in t.splitlines() if "cmdline:" in x))
+        return out
+if shutil.which("mformat") and shutil.which("mcopy") and shutil.which("mtype"):
+    check("a_set_cmdline_keeps_the_lockdep_of_the_run", _cmdlines("b=2", "lockdep=0 c=3") == ["root=r b=2 lockdep=1", "root=r lockdep=0 c=3"])
 _line = b"[    3.1] [LOCKDEP] lock order inverted: class 0x%x (irqsafe) at a.rs:1 vs b.rs:2\r\n"
 _quiet = (b"[LOCKDEP] on (log)\n[LOCKDEP-SELFTEST] lock order inverted: at a.rs:3\n[LOCKDEP] held at irq-exit on cpu 1:\n"
           b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n[LOCKDEP]   bt: ffffffff80001234 ffffffff80005678\n")

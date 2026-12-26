@@ -112,6 +112,68 @@ impl fscore::synth::DirProvider for NetProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
+/// `/proc/<pid>[/task/<tid>]/fdinfo` with `procfs.fdinfo=1`: a file per open descriptor. Going through the directory, listing it
+/// and opening a file in it ask the rule of `ptrace_may_access`, as on Linux.
+struct FdinfoProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
+/// The descriptor number a name stands for: decimal digits without a zero in front.
+fn fd_name(n: &[u8]) -> Option<usize> {
+    if n.is_empty() || n.len() > 7 || (n.len() > 1 && n[0] == b'0') || !n.iter().all(|d| d.is_ascii_digit()) { return None; }
+    Some(n.iter().fold(0, |a, &d| a * 10 + (d - b'0') as usize))
+}
+fn may_look(v: Nm, t: Option<Nm>) -> Gate {
+    Arc::new(move |_a, cx: &fscore::types::Cx| vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno))
+}
+impl FdinfoProv {
+    fn dir(vname: &[u8], tname: Option<&[u8]>) -> Option<Spec> {
+        let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(vname, tname)?);
+        let t = match tname { Some(n) => Some(Nm::new(n)?), None => None };
+        Some(Spec::dir_with(Arc::new(FdinfoProv { vname: vname.to_vec(), tname: tname.map(<[u8]>::to_vec) })).with_mode(0o555).owned(u, g).gated(may_look(Nm::new(vname)?, t)))
+    }
+    fn file(&self, fd: usize, u: u32, g: u32) -> Option<Spec> {
+        let v = Nm::new(&self.vname)?;
+        let t = match self.tname.as_deref() { Some(n) => Some(Nm::new(n)?), None => None };
+        let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_fdinfo_show(v.s(), t.as_ref().map(Nm::s), fd, tok, o).map_err(errno));
+        Some(Spec::attr_tok(show).gated(may_look(v, t)).owned(u, g).mute(EINVAL).per_caller())
+    }
+}
+impl fscore::synth::DirProvider for FdinfoProv {
+    // Descriptors come and go without a notice.
+    fn per_caller(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        let (fd, tn) = (fd_name(name)?, self.tname.as_deref());
+        if !vfs_server::proc_fdinfo_has(&self.vname, tn, fd) { return None; }
+        let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, tn)?);
+        self.file(fd, u, g)
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
+    // The cursor is the next descriptor number: one that is closed between two reads of the directory shifts nothing.
+    fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> {
+        let mut v = Vec::new();
+        self.entries_from(cursor, 1, &mut v);
+        v.pop()
+    }
+    fn entries_from(&self, cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
+        let tn = self.tname.as_deref();
+        let Some(tid) = vfs_server::proc_family_tid(&self.vname, tn) else { return };
+        let (u, g) = vfs_server::proc_tid_owner(tid);
+        let (mut from, mut fds) = (cursor as usize, [0usize; 64]);
+        while out.len() < max {
+            let n = vfs_server::proc_fdinfo_fds(&self.vname, tn, from, &mut fds);
+            if n == 0 { break; }
+            for &fd in fds[..n].iter().take(max - out.len()) {
+                let Some(sp) = self.file(fd, u, g) else { return };
+                out.push((fd as u64 + 1, alloc::format!("{}", fd).into_bytes(), sp));
+            }
+            from = fds[n - 1] + 1;
+        }
+    }
+    fn ino_of(&self, name: &[u8]) -> u64 {
+        let mut p = Vec::with_capacity(40);
+        if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
+        p.extend_from_slice(b"/fdinfo/"); p.extend_from_slice(name);
+        vfs_server::proc_pid_ino(&self.vname, &p)
+    }
+}
 impl fscore::synth::DirProvider for PidProv {
     // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
     fn per_caller(&self) -> bool { true }
@@ -130,6 +192,7 @@ impl fscore::synth::DirProvider for PidProv {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(Spec::dir_with(Arc::new(NetProv { vname: self.vname.clone(), tname: self.tname.clone() })).with_mode(0o555).owned(u, g));
         }
+        if name == b"fdinfo" && vfs_server::proc_fdinfo_synth() { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
         let file = vfs_server::proc_pid_synth(name)?;
         let tn = self.tname.as_deref();
         // One task resolution serves the liveness check and the owner; names are captured inline (no per-open String clones).
@@ -204,7 +267,7 @@ impl fscore::synth::DirProvider for PidProv {
         if vfs_server::proc_pid_synth(name).is_some() {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
-        if name == b"net" { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+        if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

@@ -256,3 +256,59 @@ fn both_ways_into_a_volume() {
         assert!(t.stat(&a("m/h")).is_err());
     }
 }
+
+/// Every walk of the mount reads the generation of the whole-path entries, so a change of names writes to it once before and once
+/// after, however many cached things it touches. And no path that was kept before the change is served after it.
+#[test]
+fn a_change_of_names_moves_the_path_generation_twice() {
+    let t = T::new();
+    let reg = (S_IFREG >> 12) as u64;
+    for d in ["/d", "/e"] { assert_eq!(t.op(VFS_MKDIR, &[d], &[0o755]), 0); }
+    let warm = |p: &[&str]| for _ in 0..4 { for p in p { let _ = t.stat(p); } };
+    let moved = |what: &str, seen: &[&str], f: &dyn Fn() -> i64| {
+        warm(&["/d", "/e"]);
+        warm(seen);
+        let g = t.sv.__test_cgen();
+        assert!(f() >= 0, "{what}");
+        assert_eq!(t.sv.__test_cgen() - g, 2, "{what}");
+    };
+    moved("mknod", &["/d/a"], &|| t.op(VFS_MKNOD, &["/d/a"], &[0o644, reg, 0]));
+    moved("mkdir", &["/d/k"], &|| t.op(VFS_MKDIR, &["/d/k"], &[0o755]));
+    moved("symlink", &["/d/s"], &|| t.op(VFS_SYMLINK, &["a", "/d/s"], &[]));
+    moved("open", &["/d/o"], &|| t.op(VFS_OPEN, &["/d/o"], &[0o302, 0o644]));
+    for p in ["/d/a", "/d/k", "/d/s", "/d/o"] { assert!(t.stat(p).is_ok(), "{p}"); }
+    moved("link", &["/d/a", "/e/l"], &|| t.op(VFS_LINK, &["/d/a", "/e/l"], &[]));
+    assert_eq!((t.stat("/d/a").unwrap().nlink, t.stat("/e/l").unwrap().nlink), (2, 2));
+    moved("rename to a new name", &["/d/o", "/d/p"], &|| t.op(VFS_RENAME, &["/d/o", "/d/p"], &[0]));
+    assert_eq!(t.stat("/d/o").err(), Some(-2));
+    assert!(t.stat("/d/p").is_ok());
+    moved("rename over a name elsewhere", &["/d/p", "/e/l", "/d/a"], &|| t.op(VFS_RENAME, &["/d/p", "/e/l"], &[0]));
+    assert_eq!(t.stat("/d/p").err(), Some(-2));
+    assert_eq!((t.stat("/d/a").unwrap().nlink, t.stat("/e/l").unwrap().nlink), (1, 1));
+    moved("exchange", &["/d/a", "/e/l"], &|| t.op(VFS_RENAME, &["/d/a", "/e/l"], &[RenameFlags::EXCHANGE as u64]));
+    moved("rename of a directory", &["/d/k", "/e/k"], &|| t.op(VFS_RENAME, &["/d/k", "/e/k"], &[0]));
+    assert_eq!(t.stat("/d/k").err(), Some(-2));
+    assert!(t.stat("/e/k").is_ok());
+    moved("unlink", &["/d/a"], &|| t.op(VFS_UNLINK, &["/d/a"], &[]));
+}
+
+/// drop_caches leaves the names of files in memory (Linux: tmpfs holds its dentries); those of a disk go. Short memory frees both.
+#[test]
+fn drop_caches_keeps_the_names_of_files_in_memory() {
+    for disk in [false, true] {
+        let fs = RamFs::new();
+        fs.probe.back.store(disk, std::sync::atomic::Ordering::Relaxed);
+        let t = T { sv: Serve::new(fs.clone(), "/"), fs: fs.clone(), h: H::new() };
+        assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(t.sv.drop_names() != 0, disk);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = asked.clone();
+        *fs.probe.on_lookup.lock() = Some(Arc::new(move |_: &[u8]| { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), disk as usize);
+        assert!(t.sv.shrink_names() != 0);
+        assert!(t.stat("/d").is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1 + disk as usize);
+    }
+}

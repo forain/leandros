@@ -51,7 +51,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
         // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
-        if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' { return if test_fault_run_edges() { 0 } else { 1 }; }
+        if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
+            let (edges, shared) = (test_fault_run_edges(), test_fault_run_shared());
+            return if edges && shared { 0 } else { 1 };
+        }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
         if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
@@ -2438,6 +2441,50 @@ unsafe fn test_pagecache_shared_across_processes() -> bool {
     unlink(path.as_ptr());
     write(STDOUT_FILENO, b"  child_status=".as_ptr(), 15); print_dec(status as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, ok)
+}
+
+/// Fault-around runs of a shared mapping's stores, new and cached pages of a memfd (its neighbours are mapped writable) and of
+/// a named file (they are not): across a 2 MiB boundary, around a page that is present, and read-only again after mprotect.
+unsafe fn test_fault_run_shared() -> bool {
+    let name = b"fault_run_shared\0";
+    const PAGES: usize = 96;
+    const HUGE: usize = 2 << 20;
+    const MAP_FIXED: i32 = 0x10;
+    let path = b"/root/.memtest-farun-sh\0";
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let area = mmap(core::ptr::null_mut(), 3 * HUGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if area as isize == -1 { return report(name, false); }
+    let edge = (area as usize + HUGE + HUGE - 1) & !(HUGE - 1);
+    for memfd in [true, false] {
+        for before in [1usize, 16, 31, 33, 40] {
+            let fd = if memfd { syscall2(SYS_MEMFD_CREATE_NR, b"memtest-run\0".as_ptr() as usize, 0) as i32 }
+                     else { open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600) };
+            if fd < 0 || syscall2(SYS_FTRUNCATE_NR, fd as usize, PAGES * PAGE) != 0 { chk(false, b"  setup failed\0"); continue; }
+            // Round 0 makes the pages, round 1 maps the cached ones.
+            for round in 0..2u8 {
+                let at = (edge - before * PAGE) as *mut u8;
+                let p = mmap(at, PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+                if p != at { chk(false, b"  fixed map failed\0"); continue; }
+                let old = |pg: usize| if round == 0 { 0 } else { pg as u8 + 1 };
+                chk(core::ptr::read_volatile(p.add(7 * PAGE)) == old(7), b"  wrong byte before the stores\0");
+                for pg in 0..PAGES {
+                    chk(core::ptr::read_volatile(p.add(pg * PAGE)) == old(pg), b"  a page is not its own\0");
+                    core::ptr::write_volatile(p.add(pg * PAGE), pg as u8 + 1 + round);
+                }
+                let mut b = [0u8; 1];
+                chk((0..PAGES).all(|pg| lseek(fd, (pg * PAGE) as _, SEEK_SET) >= 0 && read(fd, b.as_mut_ptr(), 1) == 1 && b[0] == pg as u8 + 1 + round),
+                    b"  a store is not in the file\0");
+                chk(mprotect_raw(p, PAGES * PAGE, PROT_READ) == 0, b"  mprotect failed\0");
+                chk(child_signal(|| core::ptr::write_volatile(p.add(20 * PAGE), 1)) == 11, b"  a store to a read-only map went through\0");
+                munmap(p, PAGES * PAGE);
+            }
+            close(fd);
+        }
+    }
+    unlink(path.as_ptr());
+    munmap(area, 3 * HUGE);
     report(name, ok)
 }
 

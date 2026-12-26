@@ -106,7 +106,7 @@ fn spin_hook(ev: u8, addr: usize, key: Option<&'static LockKey>, loc: Option<&'s
 }
 
 #[inline]
-fn lock(addr: usize, key: Option<&'static LockKey>) -> Lock { Lock { addr, key: key.map_or(0, |k| k as *const _ as usize), nested: false } }
+fn lock(addr: usize, key: Option<&'static LockKey>) -> Lock { Lock { addr, key: key.map_or(0, |k| k as *const _ as usize), nested: false, rank: 0 } }
 
 #[inline]
 fn acquire(l: Lock, kind: u32, loc: Option<&'static Location<'static>>, blocking: bool) {
@@ -322,9 +322,9 @@ fn report(o: &Out) {
 /// Render `/proc/lockdep`: summary, reports, classes with IRQ-usage flags,
 /// order edges.
 pub fn render(s: &mut impl core::fmt::Write) {
-    let _ = writeln!(s, "lockdep {} classes {} edges {} overflow {} edge_full {} stack_overflow {} nonnested {} reports {}",
+    let _ = writeln!(s, "lockdep {} classes {} edges {} overflow {} edge_full {} stack_overflow {} nonnested {} reports {} evicted {} suppressed {}",
         match MODE.load(Relaxed) { 0 => "off", 1 => "log", _ => "strict" },
-        CORE.nclasses(), CORE.nedges(), CORE.overflow(), CORE.edge_full(), CORE.stack_overflow(), CORE.nonnested(), CORE.nreports());
+        CORE.nclasses(), CORE.nedges(), CORE.overflow(), CORE.edge_full(), CORE.stack_overflow(), CORE.nonnested(), CORE.nreports(), CORE.evicted(), CORE.suppressed());
     let mut i = 0;
     while let Some(r) = CORE.report_at(i) { fmt_report(s, &r); i += 1; }
     let _ = writeln!(s, "# classes: addr kind flags(I=blocking-in-irq t=try-only-in-irq O=held-irq-on W=across-window) site");
@@ -419,7 +419,7 @@ pub fn selftest() -> (u32, u32) {
     chk(acq(0x6000, IRQSAFE, task_off, true).has(R_ORDER));
     core.release(0, 0x6000); core.release(0, 0x6100);
     // R6 with a kind: the two orders come from different locks of it, without interrupts. R9: two of a kind, without and with the mark.
-    let of = |addr: usize, nested: bool| { let mut o = Out::new(); core.acquire(1, Lock { addr, key: 0x9000, nested }, PLAIN, 0x20, task_off, true, &mut o); o };
+    let of = |addr: usize, nested: bool| { let mut o = Out::new(); core.acquire(1, Lock { addr, key: 0x9000, nested, rank: 0 }, PLAIN, 0x20, task_off, true, &mut o); o };
     let other = || { let mut o = Out::new(); core.acquire(1, Lock::at(0x9100), PLAIN, 0x21, task_off, true, &mut o); o };
     let _ = of(0x9200, false); chk(other().n == 0);
     core.release(1, 0x9100); core.release(1, 0x9200);

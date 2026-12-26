@@ -60,6 +60,9 @@ pub trait FastFs: Sync {
     fn unpin(&self, _port: u32, _ino: u64) {}
     /// A shared writable mapping stores into page `pgoff` of `ino` (`page_mkwrite`): false = SIGBUS.
     fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
+    /// `MADV_REMOVE`: punch the bytes `[off, off+len)` (page aligned) out of the mapped inode `ino`. 0 or a negative errno;
+    /// EOPNOTSUPP where only a descriptor can punch. The caller drops the range from every mapping afterwards.
+    fn punch(&self, _port: u32, _ino: u64, _off: u64, _len: u64) -> isize { -95 }
     /// The file system of `port` wants a sleeping `page_mkwrite_sleep` before a clean shared page becomes writable
     /// (checked under the address-space lock: must not sleep; false for every file system that has no such call).
     fn page_mkwrite_sleeps(&self, _port: u32, _ino: u64) -> bool { false }
@@ -73,6 +76,8 @@ pub trait FastFs: Sync {
     fn page_mkwrite_sleep(&self, _port: u32, _ino: u64, _pgoff: u64) -> isize { 0 }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
     fn wfault_around(&self, _port: u32) -> bool { false }
+    /// Pages a fault of a shared mapping may bring in at once if that is more than `mm.fawin` (0: no wish).
+    fn fault_window(&self, _port: u32) -> usize { 0 }
     /// Which of the `n` (at most 64) fault-around neighbours from page `pgoff` on may be mapped writable without a store of
     /// their own (bit 0: `pgoff`): pages that are already charged. A page of a file with a name is never charged here, SEEK_DATA,
     /// st_blocks and statfs would show a page nobody wrote.

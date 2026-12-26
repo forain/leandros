@@ -305,6 +305,33 @@ fn pinned_reads(e: &Env) {
     e.st.cheap_pins.store(true, Relaxed);
 }
 
+/// A read of cached bytes does not ask the cache for the size first; one that finds a page missing does, once.
+#[test]
+fn a_cached_read_takes_no_look_at_the_size() {
+    for policy in [WritePolicy::Memory, WritePolicy::Back] {
+        let e = env(4096);
+        let fm = e.fm(policy);
+        e.st.cheap_pins.store(true, Relaxed);
+        let d = pattern(6 * P + 100);
+        e.fs.put(INO, d.clone());
+        if policy == WritePolicy::Memory { assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize); }
+        else { assert!(rd(&fm, d.len() as u64, 0, d.len()) == d); }
+        for (pos, len) in [(0, 1), (0, P), (P + 5, P), (0, 2 * P), (100, 5 * P), (6 * P, P), (0, d.len())] {
+            let n = e.st.stat_sizes.load(Relaxed);
+            assert!(rd(&fm, d.len() as u64, pos as u64, len) == d[pos..(pos + len).min(d.len())], "{pos} {len}");
+            assert_eq!(e.st.stat_sizes.load(Relaxed), n, "{policy:?} {pos} {len}");
+        }
+    }
+    // A file the cache does not know, whose reader has an old size.
+    let e = env(64);
+    let fm = e.fm(WritePolicy::Back);
+    e.st.cheap_pins.store(true, Relaxed);
+    let d = pattern(P + 10);
+    e.fs.put(INO, d.clone());
+    assert!(rd(&fm, d.len() as u64, 0, 3 * P) == d);
+    assert_eq!(e.st.file_size(key(&fm)), Some(d.len() as u64));
+}
+
 /// A truncate between the caller's look at the size and the copy: the read ends at the new end and gives no zeros from behind it.
 #[test]
 fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {
@@ -377,9 +404,10 @@ fn write_places() -> Vec<(usize, usize, bool)> {
     }
     v
 }
-/// The file those writes go to: five pages and 100 bytes.
-fn write_env(cached: bool) -> (Env, Vec<u8>) {
+/// The file those writes go to: five pages and 100 bytes. `locked`: cached pages are written under the store's lock.
+fn write_env(cached: bool, locked: bool) -> (Env, Vec<u8>) {
     let e = env(4096);
+    e.st.locked_writes.store(locked, Relaxed);
     let old = pattern(5 * P + 100);
     e.fs.put(INO, old.clone());
     if cached { rd(&e.fm(WritePolicy::Back), old.len() as u64, 0, old.len()); }
@@ -389,10 +417,10 @@ fn write_env(cached: bool) -> (Env, Vec<u8>) {
 /// A writer that is killed while a page of its buffer is brought in holds no pin there, and readers see each byte old or new.
 #[test]
 fn a_writer_killed_in_the_copy_leaves_no_pin() {
-    for (pos, len, cached) in write_places() {
+    for (pos, len, cached, locked) in write_places().into_iter().flat_map(|(p, l, c)| [(p, l, c, false), (p, l, c, true)]) {
         let mut kills = 0;
         loop {
-            let (e, old) = write_env(cached);
+            let (e, old) = write_env(cached, locked);
             let fm = e.fm(WritePolicy::Back);
             let new = vec![0xA7u8; len];
             e.st.absent_src.store(true, Relaxed);
@@ -420,21 +448,38 @@ fn a_writer_killed_in_the_copy_leaves_no_pin() {
 /// A write to a cached page whose source is there is one copy, which cannot sleep.
 #[test]
 fn a_write_to_a_cached_page_is_one_copy() {
-    let (e, old) = write_env(true);
-    let fm = e.fm(WritePolicy::Back);
-    e.st.kill_in_copy_from.store(1, Relaxed);
+    for (locked, len, dirty) in [(false, 3 * P, 4), (true, 3 * P, 4), (false, 9, 1), (true, 9, 1)] {
+        let (e, old) = write_env(true, locked);
+        let fm = e.fm(WritePolicy::Back);
+        e.st.kill_in_copy_from.store(1, Relaxed);
+        let new = vec![0xA7u8; len];
+        assert_eq!(wr(&fm, old.len() as u64, 100, &new), len as isize);
+        assert_eq!(e.st.kill_in_copy_from.load(Relaxed), 1, "copy_from was called");
+        assert_eq!(rd(&fm, old.len() as u64, 100, len), new);
+        assert_eq!(e.st.dirty_of(key(&fm)), dirty);
+    }
+}
+
+/// With `locked_writes` an overwrite of a file in memory pins nothing (a pin would run into the truncate).
+#[test]
+fn a_locked_write_of_a_memory_file_pins_nothing() {
+    let (e, old) = write_env(false, true);
+    let fm = e.fm(WritePolicy::Memory);
+    assert_eq!(wr(&fm, 0, 0, &old), old.len() as isize);
+    e.st.truncate_at_pin.store(0, Relaxed);
     let new = vec![0xA7u8; 3 * P];
     assert_eq!(wr(&fm, old.len() as u64, 100, &new), new.len() as isize);
-    assert_eq!(e.st.kill_in_copy_from.load(Relaxed), 1, "copy_from was called");
-    assert_eq!(rd(&fm, old.len() as u64, 100, new.len()), new);
-    assert_eq!(e.st.dirty_of(key(&fm)), 4);
+    assert_eq!(e.st.truncate_at_pin.swap(u64::MAX, Relaxed), 0, "a page was pinned");
+    let mut want = old.clone();
+    want[100..100 + new.len()].fill(0xA7);
+    assert_eq!(rd(&fm, old.len() as u64, 0, old.len()), want);
 }
 
 /// The page goes while the rest of the source is brought in: all bytes of the write are in the page that is read in next.
 #[test]
 fn a_page_that_goes_during_a_write_is_written_whole() {
-    for (pos, len) in [(100, 3000), (P, P)] {
-        let (e, old) = write_env(true);
+    for (pos, len, locked) in [(100, 3000, false), (P, P, false), (100, 3000, true), (P, P, true)] {
+        let (e, old) = write_env(true, locked);
         let fm = e.fm(WritePolicy::Back);
         e.st.absent_src.store(true, Relaxed);
         e.st.drop_in_copy_from.store(key(&fm), Relaxed);
@@ -452,8 +497,8 @@ fn a_page_that_goes_during_a_write_is_written_whole() {
 /// A source that ends early: what was counted is there, everything else is as it was, and no page keeps a pin.
 #[test]
 fn a_short_write_shows_no_other_bytes() {
-    for (pos, len, cached, absent) in write_places().into_iter().flat_map(|(p, l, c)| [(p, l, c, false), (p, l, c, true)]) {
-        let (e, old) = write_env(cached);
+    for (pos, len, cached, absent) in write_places().into_iter().flat_map(|(p, l, c)| [(p, l, c, false), (p, l, c, true)]) { for locked in [false, true] {
+        let (e, old) = write_env(cached, locked);
         let fm = e.fm(WritePolicy::Back);
         e.st.absent_src.store(absent, Relaxed);
         e.st.fail_copy_from.store(true, Relaxed);
@@ -476,7 +521,7 @@ fn a_short_write_shows_no_other_bytes() {
         assert_eq!(rd(&fm, want.len() as u64, 0, want.len()), want, "{pos}+{len} cached={cached}: behind the old end");
         truncate(&fm, INO, 0);
         assert_eq!(e.st.frames_in_use(), 0);
-    }
+    } }
 }
 
 /// Reads of pages that lie one after the other in memory and of some that do not, from and to every place in a page.
@@ -735,6 +780,17 @@ fn fault_and_page_mkwrite() {
     assert_eq!(page_mkwrite(&fm, INO, &Cx::root(), 1, one[0] + 8), Err(EAGAIN));
     fm.store.unpin(&one);
     assert_eq!(writeback_sb(&fm, 10), (1, 0));
+}
+
+/// Zeros of a file in memory need no way to memory, bytes read from a disk do (an executable mapping may follow).
+#[test]
+fn a_fault_cleans_no_caches_for_a_file_in_memory() {
+    for (policy, bytes) in [(WritePolicy::Memory, 0), (WritePolicy::Back, 4 * P)] {
+        let e = env(64);
+        e.fs.put(INO, vec![0; 4 * P]);
+        assert_eq!(populate(&e.fm(policy), INO, 4 * P as u64, 0, 4 * P), Some(4 * P));
+        assert_eq!(e.st.stat_flushed.load(Relaxed), bytes);
+    }
 }
 
 #[test]

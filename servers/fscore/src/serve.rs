@@ -596,6 +596,12 @@ impl Stats {
     pub fn get(&self, s: Stat) -> u64 { self.0.iter().map(|c| c.0[s as usize].load(Relaxed)).sum() }
 }
 
+/// A value with cache lines of its own. Every change of names writes these fields of [`Serve`]; every walk reads its neighbours,
+/// which would leave the reader's cache with each write. (128: x86 fetches lines in pairs.)
+#[repr(align(128))]
+struct Apart<T>(T);
+impl<T> core::ops::Deref for Apart<T> { type Target = T; #[inline(always)] fn deref(&self) -> &T { &self.0 } }
+
 pub struct Serve {
     /// Different for every `Serve` since boot (a port is used again after an unmount).
     id: u64,
@@ -635,7 +641,7 @@ pub struct Serve {
     pub lean_read: core::sync::atomic::AtomicBool,
     walk_memo: Mutex<Vec<WMemo>>,
     /// See [`Serve::hold_names`].
-    names: [NameLock; NAME_LOCKS],
+    names: Apart<[NameLock; NAME_LOCKS]>,
     far_names: FarNames,
     ns_gen: AtomicU64,
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
@@ -643,9 +649,9 @@ pub struct Serve {
     ext_epoch: Option<fn() -> u64>,
     /// See [`set_own_names`](Self::set_own_names).
     own_names: Option<fn() -> bool>,
-    inval_seq: AtomicU64,
+    inval_seq: Apart<AtomicU64>,
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
-    cgen: AtomicU64,
+    cgen: Apart<AtomicU64>,
     /// Per-CPU lookup caches: the whole result of a hot `lookup_child` without touching the shared bucket locks.
     lc: LcTab,
     /// Sharded validity of the component entries of `lc` (lane cu4): `ngen[h(dir,name)]` moves when that dentry is
@@ -691,7 +697,7 @@ pub struct Serve {
     syncs: core::sync::atomic::AtomicU32,
     /// The mount writes a local medium (`set_local_rw`): `changes` counts the operations changing it now (`changing`).
     local_rw: core::sync::atomic::AtomicBool,
-    changes: core::sync::atomic::AtomicU32,
+    changes: Apart<core::sync::atomic::AtomicU32>,
 }
 
 /// The permission bits (`r`=4, `w`=2, `x`=1) that owner, group and other ALL grant. A request inside this set
@@ -920,13 +926,13 @@ impl Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
             files: Files::new(paths), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false), aliases: core::sync::atomic::AtomicBool::new(false),
-            maps: crate::filemap::Mappings::counted(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
+            maps: crate::filemap::Mappings::counted(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: Apart(core::sync::atomic::AtomicU32::new(0)),
         };
         let Some(p) = Arc::get_mut(&mut me) else { unreachable!() }; // nobody else has it yet
         p.write(sv);
@@ -1109,6 +1115,9 @@ impl Serve {
         { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
         n
     }
+    /// [`shrink_names`](Self::shrink_names) for a drop_caches(2) of the user. Of files in memory the names stay, as on Linux, where
+    /// tmpfs holds every dentry and inode it has: there is nothing to read again. A shortage of memory frees them.
+    pub fn drop_names(&self) -> usize { if self.info.wpolicy == WritePolicy::Memory { 0 } else { self.shrink_names() } }
     /// drop_caches(2), filesystem half: the fs forgets its generic and private block caches. (dropped, kept).
     pub fn shrink_fs(&self) -> (usize, usize) {
         self.fs.drop_caches(2);
@@ -1469,6 +1478,8 @@ impl Serve {
     /// Test hook: the current `inval_seq` and a lookup-style negative fill of `(dir, name)` against a given `seq`
     /// (what `lookup_child` does after its filesystem call returned Neg).
     #[doc(hidden)] pub fn __test_inval_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
+    /// Test hook: the generation of the whole-path entries.
+    #[doc(hidden)] pub fn __test_cgen(&self) -> u64 { self.cgen.load(SeqCst) }
     #[doc(hidden)] pub fn __test_fill_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq: u64) {
         self.dput_if(dir, name, (0, 0), true, TTL_FOREVER, self.epoch(), Some((seq, host.now_ns(), true, fillg())));
     }
@@ -2193,21 +2204,14 @@ impl Serve {
         self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC).v.retain(|e| e.ino != ino);
         g.fetch_add(1, SeqCst);
     }
-    /// The generation of `ino`'s attribute shard: read it BEFORE the filesystem call whose `PostAttrs` `post_inode` publishes.
+    /// The generation of `ino`'s attribute shard: read it BEFORE the filesystem call whose `PostAttrs` `post_inode_nc` publishes.
     #[inline] pub(crate) fn ig_now(&self, ino: u64) -> u64 { self.igen[gi_ino(ino)].load(SeqCst) }
     /// After a successful mutation of (or in) `ino`: with `fscore.pattr` on and the filesystem's post-op attributes `at`,
     /// replace the cached copy in place; otherwise (and whenever the shard generation moved since `g0`, i.e. another
     /// mutation of a colliding inode finished meanwhile and ours may be the older answer) `drop_inode`. `ep`: the epoch from
     /// before the call; a copy of another epoch is dropped. Counts the
-    /// same `inval_seq` bump as `drop_inode`, so callers' seed arithmetic is unchanged.
-    pub(crate) fn post_inode(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Option<Attr>) {
-        let mode = PATTR.load(Relaxed);
-        let Some(at) = at.filter(|_| mode != 0) else { return self.drop_inode(ino) };
-        self.cgen.fetch_add(1, SeqCst);
-        self.post_inode_in(host, ino, g0, ep, at, mode);
-        self.cgen.fetch_add(1, SeqCst);
-    }
-    /// `post_inode` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`), with attributes or without.
+    /// same `inval_seq` bump as `drop_inode`, so callers' seed arithmetic is unchanged. Inside the caller's own pair of `cgen`
+    /// bumps (`names_change`).
     pub(crate) fn post_inode_nc(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Option<Attr>) {
         let mode = PATTR.load(Relaxed);
         match at.filter(|_| mode != 0) { Some(at) => self.post_inode_in(host, ino, g0, ep, at, mode), None => self.drop_inode_in(ino) }
@@ -2277,19 +2281,31 @@ impl Serve {
     #[inline] pub fn seed_exp(&self, tk: u64, glob: u64, shard: u64) -> u64 { if fillg() { tk + shard } else { tk + glob } }
     /// Test hook (the epoch is read now): a mutator uses `seed_x`, a reply `seed_fill_ep`.
     #[doc(hidden)] pub fn seed_at(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
-        self.seed_gated(host, dir, name, ent, expected, false, self.epoch(), Ia::Auto);
+        self.seed_gated(host, dir, name, ent, expected, false, self.epoch(), Ia::Auto, false);
     }
     /// What a creating mutator reads BEFORE its filesystem call: the name's guard token, `inval_seq` (for the attribute
     /// guard of `Ia::Seq`) and the namespace epoch (`bump_ns_gen` moves neither `ngen` nor `igen`).
     #[inline] pub(crate) fn seed_pre(&self, dir: u64, name: &[u8]) -> (u64, u64, u64) {
         (self.seed_tk(dir, name), self.inval_seq.load(SeqCst), self.epoch())
     }
-    /// `seed_at` with the epoch read before the filesystem call and the attribute guard `ia`.
-    pub(crate) fn seed_x(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, ep: u64, ia: Ia) {
-        self.seed_gated(host, dir, name, ent, expected, false, ep, ia);
+    /// `seed_at` with the epoch read before the filesystem call and the attribute guard `ia`, inside the caller's own pair of
+    /// `cgen` bumps (`names_change`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seed_nc(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, ep: u64, ia: Ia) {
+        self.seed_gated(host, dir, name, ent, expected, false, ep, ia, true);
     }
-    /// The attribute shard generation a LINK's seed expects: the pre-call `gs` plus `post_inode(src)`'s two bumps
-    /// (four when the parent's `post_inode` hit the same shard first).
+    /// After a filesystem call that was to make `(dir, name)`: the directory's attributes `at` (guard `g0`), and the new entry if
+    /// there is one (`None`: the call failed), in one pair of `cgen` bumps. `pre`: `seed_pre` from before the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn name_made(&self, host: &dyn Host, dir: u64, name: &[u8], g0: u64, pre: (u64, u64, u64), at: Option<Attr>, ent: Option<&Entry>) {
+        let (sq, iq, ep) = pre;
+        self.names_change(|| {
+            self.post_inode_nc(host, dir, g0, ep, at);
+            if let Some(e) = ent { self.seed_nc(host, dir, name, e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1)); }
+        });
+    }
+    /// The attribute shard generation a LINK's seed expects: the pre-call `gs` plus `post_inode_nc(src)`'s two bumps
+    /// (four when the parent's `post_inode_nc` hit the same shard first).
     #[inline] pub(crate) fn link_ig(&self, gs: u64, parent: u64, src: u64) -> u64 { gs + if gi_ino(parent) == gi_ino(src) { 4 } else { 2 } }
     /// Current `inval_seq`: read it BEFORE asking the filesystem for entries that `seed_fill` will cache.
     pub fn fill_seq(&self) -> u64 { self.inval_seq.load(SeqCst) }
@@ -2297,15 +2313,17 @@ impl Serve {
     /// from before the request; the insert is dropped when any invalidation ran since (checked under the bucket
     /// lock) and never replaces a live entry, so a stale listing cannot resurrect a name that was just unlinked.
     pub fn seed_fill(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64) {
-        self.seed_gated(host, dir, name, ent, seq, true, self.epoch(), Ia::Auto);
+        self.seed_gated(host, dir, name, ent, seq, true, self.epoch(), Ia::Auto, false);
     }
     /// The namespace epoch to read, with `fill_seq()`, BEFORE the request whose reply `seed_fill_ep` caches.
     pub fn fill_epoch(&self) -> u64 { self.epoch() }
     /// `seed_fill` with the epoch captured before the request (`fill_epoch()`).
     pub fn seed_fill_ep(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, seq: u64, ep: u64) {
-        self.seed_gated(host, dir, name, ent, seq, true, ep, Ia::Auto);
+        self.seed_gated(host, dir, name, ent, seq, true, ep, Ia::Auto, false);
     }
-    fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool, ep: u64, ia: Ia) {
+    /// `nc`: inside the caller's own pair of `cgen` bumps.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_gated(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64, keep: bool, ep: u64, ia: Ia, nc: bool) {
         // A FILL (`keep`, READDIRPLUS) is guarded by the mount-wide counter; a mutator's seed by the name's shard.
         let sh = fillg() && !keep;
         if (if sh { self.ngen[fnv(dir, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != expected {
@@ -2321,14 +2339,14 @@ impl Serve {
         // of the new name bumps `inval_seq` before its `igen`).
         let attr_ok = match ia { Ia::Seq(q) if sh => self.inval_seq.load(SeqCst) == q, _ => true };
         let now = if keep { host.now_ns() } else { 0 };
-        self.cgen.fetch_add(1, SeqCst);
+        if !nc { self.cgen.fetch_add(1, SeqCst); }
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
         if attr_ok && (!self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0) {
             self.iput_in(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)), Some((ig, now, keep, sh)));
         }
         self.dput_in(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)), None);
-        self.cgen.fetch_add(1, SeqCst);
+        if !nc { self.cgen.fetch_add(1, SeqCst); }
     }
     /// An open file left the table: its handle goes, unless another one has it too (`dup_file`).
     fn end_file(&self, ino: u64, fh: Fh, share: Option<&AtomicU32>) {
@@ -3270,8 +3288,9 @@ pub fn drop_block_caches() {
     for s in all() { s.fs.drop_block_caches(); }
 }
 /// drop_caches bit 2, dentry/inode half over every mount: entries freed.
-pub fn shrink_names_all() -> usize {
-    all().map(|s| s.shrink_names()).sum()
+/// `short`: memory is short; else the user asked ([`Serve::drop_names`]).
+pub fn shrink_names_all(short: bool) -> usize {
+    all().map(|s| if short { s.shrink_names() } else { s.drop_names() }).sum()
 }
 /// drop_caches bit 2, filesystem metadata half over every mount: (dropped, kept) slots.
 pub fn shrink_fs_all() -> (usize, usize) {
@@ -3346,6 +3365,11 @@ pub fn with_direct_dev<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let sv = find_if(port, |sv| sv.is_direct())?;
     Some(f(&sv))
+}
+/// The position of open file `fid` of the mount at `port`, from memory (`/proc/<pid>/fdinfo`).
+pub fn pos_of(port: u32, fid: u64) -> Option<u64> {
+    let g = SERVES.read();
+    g.get(port)?.file_info(fid).map(|f| f.3)
 }
 /// The mounts whose files report readiness through `Serve::poll_file` (sysfs, procfs); 0 = none. Every other mounted file
 /// stays "always ready" in the VFS poll probe, which only compares its port with these numbers.

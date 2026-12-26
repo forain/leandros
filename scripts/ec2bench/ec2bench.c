@@ -961,6 +961,38 @@ static void fs_pwrite4k(double secs) {
     close(fd); unlink(p);
     emit("pwrite_4k", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
 }
+// Overwrites of a cached 1 MiB file, `len` bytes a call, by `nt` threads with a file each (kernel knob `fscore.onecopy=`).
+struct ow { char p[480]; size_t len; double secs; uint64_t ops; int err; };
+static void *ow_worker(void *x) {
+    struct ow *w = x;
+    const size_t size = 1u << 20;
+    char *buf = malloc(size);
+    int fd = open(w->p, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (!buf || fd < 0) { w->err = errno ? errno : ENOMEM; if (fd >= 0) close(fd); free(buf); return 0; }
+    memset(buf, 0x3c, size);
+    if (pwrite(fd, buf, size, 0) != (ssize_t)size) w->err = errno ? errno : EIO;
+    uint64_t t0 = now_ns(), lim = (uint64_t)(w->secs * 1e9);
+    while (!w->err && now_ns() - t0 < lim)
+        for (int i = 0; i < 16; i++, w->ops++) {
+            size_t at = (size_t)(w->ops % (size / w->len)) * w->len;
+            if (pwrite(fd, buf + at, w->len, (off_t)at) != (ssize_t)w->len) w->err = errno ? errno : EIO;
+        }
+    close(fd); unlink(w->p); free(buf);
+    return 0;
+}
+static void fs_overwrite(const char *name, size_t len, int nt, double secs) {
+    pthread_t t[4]; struct ow w[4];
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < nt; i++) {
+        char rel[32]; snprintf(rel, sizeof rel, "work/ow%d", i); fs_path(w[i].p, sizeof w[i].p, rel);
+        w[i].len = len; w[i].secs = secs;
+    }
+    uint64_t t0 = now_ns(), ops = 0; int err = 0;
+    for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, ow_worker, &w[i]);
+    for (int i = 0; i < nt; i++) { pthread_join(t[i], 0); ops += w[i].ops; if (w[i].err) err = w[i].err; }
+    double e = (double)(now_ns() - t0) / 1e9;
+    emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 * nt / (double)(ops ? ops : 1), err);
+}
 static void fs_fstat_hot(double secs) {
     char p[512]; fs_path(p, sizeof p, "mid");
     int fd = open(p, O_RDONLY), err = 0;
@@ -1197,6 +1229,10 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("write_fsync")) fs_write_fsync(secs);
     else if (FC("bigappend")) fs_bigappend_fsync(secs);
     else if (FC("pwrite4k")) fs_pwrite4k(secs);
+    else if (FC("overwrite256")) fs_overwrite("overwrite_256_t1", 256, 1, secs);
+    else if (FC("overwrite4k")) fs_overwrite("overwrite_4k_t1", 4096, 1, secs);
+    else if (FC("overwrite4k4")) fs_overwrite("overwrite_4k_t4", 4096, 4, secs);
+    else if (FC("overwrite64k")) fs_overwrite("overwrite_64k_t1", 65536, 1, secs);
     else if (FC("fstat_hot")) fs_fstat_hot(secs);
     else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
     else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);

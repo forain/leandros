@@ -134,6 +134,19 @@ pub unsafe fn test_timer_create_clockids() -> bool {
             }
         }
     }
+    // A clock that does not exist, or whose thread is the caller; the clock comes before the time.
+    for (clk, want) in [(3 as c_long, EOPNOTSUPP), (10, EINVAL), (12, EINVAL), (99, EINVAL), (-1, EINVAL), (-2, EINVAL), (-5, EOPNOTSUPP)] {
+        for flags in [0 as c_long, TIMER_ABSTIME as c_long] {
+            let r = syscall(nr::CLOCK_NANOSLEEP, clk, flags, &past as *const timespec as c_long, 0 as c_long);
+            if r != -(want as c_long) {
+                print_kv(b"  nanosleep_mismatch_clk=\0", clk as u64);
+                print_kv(b"  nanosleep_mismatch_errno=\0", (-r) as u64);
+                ok = false;
+            }
+        }
+    }
+    ok &= syscall(nr::CLOCK_NANOSLEEP, 99 as c_long, 0 as c_long, 0 as c_long, 0 as c_long) == -(EINVAL as c_long);
+    ok &= syscall(nr::CLOCK_NANOSLEEP, 1 as c_long, TIMER_ABSTIME as c_long, 0 as c_long, 0 as c_long) == -(14 as c_long);
     let mut id: c_int = 0;
     let created = raw_timer_create(1, &ev, &mut id) == 0;
     let del1 = syscall(pnr::TIMER_DELETE, id as c_long) == 0;

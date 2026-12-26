@@ -778,7 +778,7 @@ REGRESS2 = [
 NIGHT_FIRST = [
                 *[alone(x) for x in (
                     "aio", "uring", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
-                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
+                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
@@ -856,7 +856,7 @@ SUITES = {
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
-    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 memfd.memfs=1 (set below): file fault-around installed as one run
     "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, or a page copied on write and then made executable, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
@@ -878,6 +878,8 @@ SUITES = {
     "vt": ["/bin/vttest early", "/bin/vttest", "/usr/libexec/leandros-sysbus seat-test", "/bin/ptytest",
            "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
+    "seccomp": ["/bin/seccomptest"],
+    "userret": ["/bin/syscalltest --user-return"],  # work due at the return to user mode; boots with sched.rt=1
     "aio": ["/bin/abitest aio"],  # Linux AIO; boots with aio=1
     "uring": ["/bin/abitest uring"],  # io_uring; boots with io_uring=1
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
@@ -1230,6 +1232,8 @@ SUITES = {
     # /proc/<pid>/comm, prctl names and /bin/ps.
     # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
     "proc": ["/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/pstest", "/bin/procdirfdtest"],
+    # The parts of /proc that are on the tree with an option only (procfs.fdinfo=1, procfs.cmdline=1, set below).
+    "procopt": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest", "/bin/chroottest", "/bin/nstest"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
     # /dev/netctl: permission model, event stream, profiles (runs as root).
@@ -2479,6 +2483,17 @@ def lockdep_state(output):
                                   + ", ".join(f"{n}x {w.strip()}" for n, w in sites) + ")" if full else "")
 
 
+def vfast_wrong(cmdline, output):
+    """vfs.fast=2 compares each fast answer with the general path: what /proc/lockstat says against it, None if nothing. The kernel
+    writes only the first wrong answer to the console, so without this such a run passes."""
+    if "vfs.fast=2" not in (cmdline or "").split():
+        return None
+    m = re.search(r"^vfast mode (\d+) [^\r\n]*\bmismatch (\d+)[^\r\n]*", output, re.M)
+    if not m:
+        return "no counters in /proc/lockstat"
+    return m[0] if int(m[2]) or m[1] != "2" else None
+
+
 def guest_state(output):
     """The mounts, modules, cgroups, settings and processes (by name) in what STATE_SCRIPT printed; None: it is not whole."""
     found = collections.Counter(m[1].rstrip() for m in re.finditer(r"^\+((?:mount|module|cgroup|sysctl|process) .*?)\r?$", output, re.M))
@@ -3052,6 +3067,7 @@ BY_HAND = {
     "sockacceptrep": "ten times one part of /bin/sockrace, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
+    "procopt": "options that are off by default; run it before one of their defaults changes",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
@@ -3225,9 +3241,10 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1"), ("userret", "sched.rt=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
+    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
@@ -3280,7 +3297,7 @@ def main(argv, _claimed=False):
     if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.
@@ -3350,7 +3367,7 @@ def main(argv, _claimed=False):
         if not booted:
             all_ok = False
             continue
-        miss_seen = kill_seen = False
+        miss_seen = kill_seen = vfast_seen = False
         lock_seen, lock_log, lock_sum = set(), (None, 0), ""
         link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
@@ -3531,7 +3548,8 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else "")
+                                      + ("; grep '^vfast mode' /proc/lockstat" if "vfs.fast=2" in (cmdline or "").split() else ""), 60, arch, scale, lost)
                         now = guest_state(q["output"])
                         if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
                             print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
@@ -3547,6 +3565,12 @@ def main(argv, _claimed=False):
                             res.write(f"=== group-kill guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "group-kill-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["kill_" + x.split("=")[0] for x in left]})
+                        if q["status"] == "ok" and (wrong := vfast_wrong(cmdline, q["output"])) and not vfast_seen:
+                            vfast_seen = True
+                            all_ok = False
+                            print(f"=== vfast guard: FAIL {wrong} (after {c}; the first one is on the console: [vfast])", flush=True)
+                            res.write(f"=== vfast guard: FAIL after {c}\n{wrong}\n")
+                            entry["results"].append({"cmd": "vfast-guard", "rc": 1, "status": "ok", "secs": 0, "fails": ["vfast"]})
                         m = re.search(r"# sigfast.*?\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
                         if m and int(m.group(1)) > 0 and not miss_seen:
                             miss_seen = True

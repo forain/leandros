@@ -106,8 +106,14 @@ pub fn set_lockdep_hook(f: LdHook) {
 #[inline(always)]
 pub(crate) fn ld(ev: u8, addr: usize, key: Option<&'static LockKey>, loc: Option<&'static core::panic::Location<'static>>) {
     let h = LD_HOOK.load(Ordering::Relaxed);
-    if h != 0 {
-        let f: LdHook = unsafe { core::mem::transmute(h) };
-        f(ev, addr, key, loc);
-    }
+    if h != 0 { ld_call(h, ev, addr, key, loc); }
+}
+
+/// Out of line: with the checker off, a lock site holds only the load and a branch.
+#[cold]
+#[inline(never)]
+fn ld_call(h: usize, ev: u8, addr: usize, key: Option<&'static LockKey>, loc: Option<&'static core::panic::Location<'static>>) {
+    // SAFETY: only `set_lockdep_hook` stores a value other than 0 here, and it stores an `LdHook`.
+    let f: LdHook = unsafe { core::mem::transmute(h) };
+    f(ev, addr, key, loc);
 }

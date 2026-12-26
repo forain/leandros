@@ -34,7 +34,7 @@ const HELD: Limits = Limits { max: 64 << 20, reserve: 8 << 20, share: 32 << 20 }
 pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64),
     /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send>,
     /** bytes of memory it has besides `run` */ pub bytes: usize,
-    /** a write the program was told is under way: done also if it ends with exit_group or execve ([`finish_owed`]) */ pub owed: bool }
+    /** a write the program was told is under way: done also if it ends with exit_group or execve ([`finish_owed`]) or is killed ([`process_ends`]) */ pub owed: bool }
 
 /// Bytes by user. Its lock is the last one taken.
 static USERS: spin::Mutex<Shares> = spin::Mutex::new(Shares::new());
@@ -84,6 +84,7 @@ static USED: AtomicBool = AtomicBool::new(false);
 pub fn enable() {
     mm::vmm::set_space_end_hook(space_ended);
     sched::set_thread_exit_hook(thread_exits);
+    sched::set_process_end_hook(process_ends);
 }
 
 fn key(serial: u32, place: usize) -> u64 { sched::poll_key(sched::poll_class::IO_WORKER, serial.wrapping_mul(64) | place as u32) }
@@ -139,6 +140,25 @@ pub fn finish_owed() {
     let Some(p) = mine(false) else { return };
     p.st.lock().closing = true;
     p.quiet.wait_event_killable_deadline(|| p.owed.load(Ordering::Acquire) == 0, u64::MAX);
+}
+
+/// The hook of the end of a process: its threads do the writes that are owed and that no worker has begun, as Linux finishes them
+/// after a kill. Whoever queued one comes here later, and the last thread after all others, so none stays behind.
+fn process_ends() {
+    if !USED.load(Ordering::Acquire) || sched::borrows_mm() { return; }
+    let _end = MustFinish::new();
+    let Some(p) = mine(false) else { return };
+    if p.owed.load(Ordering::Acquire) == 0 { return; }
+    let own = IoCred::current();
+    loop {
+        let next = { let mut s = p.st.lock(); s.work.iter().position(|(w, _)| w.owed).and_then(|i| s.work.remove(i)) };
+        let Some((w, _paid)) = next else { break };
+        w.cred.adopt();
+        (w.run)(Ok(w.file.take()));
+        p.is_over(true);
+    }
+    // The parent is told whose process it was.
+    if let Some(c) = own { c.adopt(); }
 }
 
 impl Pool {
@@ -200,7 +220,9 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
 /// watched (ENOMEM), or there can be no poller.
 pub fn watch(fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Box<dyn Watched>, bytes: usize, frame: usize) -> Result<(), (Box<dyn Watched>, isize)> {
     let Some(p) = mine(true) else { return Err((what, EOPNOTSUPP)) };
-    let Some(paid) = Charge::take(core::mem::size_of::<Watch>() + core::mem::size_of_val(&*what) + bytes) else { return Err((what, ENOMEM)) };
+    let n = core::mem::size_of::<Watch>() + core::mem::size_of_val(&*what) + bytes;
+    // A closed ring may still have its part: the close does not wait for it to come back.
+    let Some(paid) = Charge::take(n).or_else(|| if uring::end_closed() { Charge::take(n) } else { None }) else { return Err((what, ENOMEM)) };
     let mut s = loop {
         let mut s = p.st.lock();
         if s.made >> POLLER & 1 != 0 { break s; }
@@ -250,7 +272,7 @@ pub fn ring_gone(ring: u32) {
         i -= 1;
         let Some(p) = POOLS.lock().get(i).cloned() else { continue };
         loop {
-            let w = { let mut s = p.st.lock(); s.watched.iter().position(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
+            let w = { let mut s = p.st.lock(); s.watched.iter().rposition(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
             if w.is_none() { break; }
             p.taken();
         }

@@ -253,8 +253,12 @@ Not measured yet, so both knobs below stay off by default.
 * **Write faults.** The neighbours of a write fault are looked up, allowed (`FastFs::pages_wnear`, a bit per page) and dirtied as one
   run: three lock holds a window, not four a page.
 * **Memfds** (`memfd.memfs=1`): the whole window of a write fault is charged at once. Its pages are in the cache already, so one
-  fault serves 16 pages. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
+  fault serves 32 pages (`FastFs::fault_window`), as many as one of the pool did. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
   with a name are charged by the page, as before.
+* **Mapping the filled pages** (2026-12-25, not measured yet): the second half of the fault looks the neighbours up, asks for them
+  and dirties them as one run too, and with `mm.farun=1` writes their page-table entries as one run, writable ones included. New
+  zeros of a file in memory are no longer cleaned out of the data cache (aarch64); an executable mapping cleans its pages itself.
+  The first mapping of a file asks for its name with a small buffer first.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs
@@ -268,7 +272,8 @@ Not measured yet, so both knobs below stay off by default.
   a program names is in the pool, so what users keep in /tmp does not limit it. A table of their own would be the same
   code again, so what goes away with the defaults is the name index of `tmppool.rs`, not the slots.
 * **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
-  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.
+  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures. Each cell also with
+  `mm.farun=1`: if only that one is level, both defaults change together.
 
 ## Less work per read, overwrite and fsync (2026-12-23)
 
@@ -283,8 +288,20 @@ Written from reading the hot paths, not measured yet. What a call no longer does
   buffer. The size of a file in memory is read again after the pins, so a read beside a truncate ends at the new end.
 * **An overwrite inside one cached page** asks for the size and copies in one lock hold, not two (`filemap::write_pages`).
   That is every policy, f2fs too.
+* **A read of cached bytes** (at most 8 KiB, or any length without `fscore.readpin`) no longer asks the page cache for the file's size
+  first: one lock hold less per call, two become one for a 4 KiB read (`filemap::read_ex`). Every policy.
+* **`drop_caches` leaves the names and attributes of a tmpfs in the cache**, as Linux does (it holds every dentry of a tmpfs), so
+  `stat_cold` finds them there. A shortage of memory still frees them.
+* **Overwrites of cached pages, with `fscore.onecopy=1` or `=2`** (off by default until it is measured). Built-in file systems
+  copy each part to a 4 KiB buffer and from there to the page, under the page-cache lock (`write_copy`). `1` pins the page and copies
+  once with no lock held, for two lock holds (pin, dirty); modules always do this. Files in memory stay with the buffer.
+  `2` copies once under that lock (`pagecache::write_with`), files in memory too: least work, but the lock of the whole cache is held
+  while the program's memory is read. No fault is resolved in either copy: when a page of the source is absent, the part goes
+  through the buffer.
 * **fsync of an open file** is answered before the credentials are fetched and the mutation dispatch runs (`Serve::handle`).
 
 Measure, both architectures, main against the branch, and `fscore.readpin=2` against the default on the same build:
-`FSROWS="seqread_cached seqread_cold randread_4k_cached write_fsync_4k copy_rw" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
-`fs_f2fs/*` must stay within 2 %). stat (`stat_cold`, `stat_hot_t1`) is not changed by this.
+`FSROWS="seqread_cached seqread_cold randread_cached write_fsync copy" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
+`fs_f2fs/*` must stay within 2 %). For `fscore.onecopy=`, 0 against 1 against 2 through `PERFAB_L_CMDLINE`:
+`FSROWS="overwrite256 overwrite4k overwrite4k4 overwrite64k copy" scripts/perfab/perfab.sh --groups fs`; `overwrite_4k_t4` shows what
+the longer lock hold of `2` costs.

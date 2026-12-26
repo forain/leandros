@@ -29,7 +29,8 @@ call-site `Location`), called by `SpinMutex::lock` (before the CAS, `LD_ENTER`),
 a successful `try_lock` (`LD_TRY`), the guard drop and `force_unlock`
 (`LD_EXIT`). `lock`/`try_lock` (and `Mutex::lock`/`try_lock`) are
 `#[track_caller]`. One relaxed load when unset; the kernel installs it only
-with `lockdep=1|strict` (sched/src/lockdep.rs).
+with `lockdep=1|strict` (sched/src/lockdep.rs). The call itself is out of
+line (`ld_call`), so that a lock site holds only the load and a branch.
 
 Lane w6/lockdep (2026-12-24): `held::LockKey`, `lock_keyed` and `try_lock_keyed`: the locks of one kind (one per
 file, pipe, hash bucket) give the hook a common static, so that the checker makes one class of them. `ld_enter` and

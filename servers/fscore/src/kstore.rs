@@ -64,7 +64,12 @@ impl PageStore for KStore {
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::mark_dirty(key, pg, phys) }
     fn write_copy(&self, key: u64, pg: u64, poff: usize, src: &[u8]) -> Option<bool> { Some(pc::write_copy(key, pg, poff, src)) }
-    fn write_pinned(&self) -> bool { false }
+    fn write_pinned(&self) -> bool { crate::filemap::onecopy() == 1 }
+    fn write_from(&self, key: u64, pg: u64, poff: usize, src: *const u8, len: usize) -> Option<Option<usize>> {
+        if crate::filemap::onecopy() != 2 { return None; }
+        // No fault is resolved in this copy, so nothing sleeps or comes back to the page cache under its lock.
+        Some(pc::write_with(key, pg, poff, len, |dst| len - self.copy_from_nofault(dst, src, len).min(len)))
+    }
     fn dirty_filled(&self, key: u64, pg: u64, token: u32) -> Option<bool> { Some(pc::dirty_run(key, pg, 1, token) == 1) }
     fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize { pc::dirty_run(key, pg, n, token) }
     fn end_fill_dirty(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {

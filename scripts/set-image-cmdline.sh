@@ -6,6 +6,7 @@
 #   scripts/set-image-cmdline.sh leandros-limine-x86_64.img "i915.fake=2"
 #   scripts/set-image-cmdline.sh leandros-limine-x86_64.img ""     # clear (keeps root= and leandros.vmimage=)
 #
+# The root=, leandros.vmimage= and lockdep= options of the image stay unless the new line has its own.
 # Needs mtools (mcopy). The next build-all.sh run rewrites the image anyway.
 set -euo pipefail
 img="${1:?image}"
@@ -25,6 +26,14 @@ if not any(t.startswith("leandros.vmimage=") for t in line.split()):
     for l in lines:
         if l.strip().startswith("cmdline:"):
             line = " ".join([t for t in l.split() if t.startswith("leandros.vmimage=")][-1:] + [line]).strip()
+# So does the lockdep= option of the image (a run with the lock checker on): a test that replaces the line runs its guest
+# with the checker too, unless the line brings its own (lockdep=0 turns it off).
+if not any(t.startswith("lockdep=") for t in line.split()):
+    for l in lines:
+        if l.strip().startswith("cmdline:"):
+            ld = [t for t in l.split() if t.startswith("lockdep=")]
+            if ld:
+                line = (line + " " + ld[-1]).strip()
 if not any(t.startswith("root=") for t in line.split()):
     for l in lines:
         if l.strip().startswith("cmdline:"):

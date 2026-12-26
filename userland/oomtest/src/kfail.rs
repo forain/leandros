@@ -91,6 +91,14 @@ const KNOWN: &[&str] = &[
     "open:3", "open:4", "creat:4", "creat:5", "stat:3", "stat:4", "getdents:3", "getdents:4", "xattr:5", "xattr:6",
     "epoll:3", "epoll:4", "unixmsg:3", "unixmsg:4", "udp:2", "udp:3", "tcpsock:2", "tcpsock:3", "pipe:2", "pipe:3",
     "mmap:4", "mmap:5", "memfd:2", "memfd:3", "rw:4", "rw:5", "proc:3", "proc:4", "exec:3", "exec:4",
+    // Swept to the end: every site of these three, those under a lock included. Mostly the path of the call.
+    "unlinkmapped:4", "unlinkmapped:5", "unlinkmapped:6", "unlinkmapped:7", "unlinkmapped:8", "unlinkmapped:9", "unlinkmapped:10",
+    "unlinkmapped:15", "unlinkmapped:16", "unlinkmapped:18", "unlinkmapped:19", "unlinkmapped:20", "unlinkmapped:21", "unlinkmapped:22",
+    "unlinkmapped:23", "unlinkmapped:24", "unlinkmapped:25", "unlinkmapped:26", "unlinkmapped:27", "unlinkmapped:28", "unlinkmapped:29", "unlinkmapped:31",
+    "inotify:6", "inotify:7", "inotify:8", "inotify:9", "inotify:17", "inotify:18", "inotify:19", "inotify:20", "inotify:27", "inotify:28", "inotify:29",
+    "inotify:30", "inotify:31", "inotify:32", "inotify:33", "inotify:34", "inotify:35", "inotify:36", "inotify:37", "inotify:38",
+    "fanotify:6", "fanotify:7", "fanotify:8", "fanotify:9", "fanotify:18", "fanotify:19", "fanotify:20", "fanotify:21", "fanotify:26", "fanotify:27",
+    "fanotify:28", "fanotify:29", "fanotify:31", "fanotify:37", "fanotify:38", "fanotify:39", "fanotify:40",
 ];
 
 /// Known wrong errnos (not panics): the attempt runs, and exactly this rc (or an acceptable one, once fixed) passes.
@@ -214,6 +222,22 @@ fn a_memfd() -> i64 {
     unsafe { close(fd); }
     r
 }
+/// A file of tmpfs that is mapped, loses its name and its descriptor, and is read through the mapping after that.
+fn a_unlinkmapped() -> i64 {
+    let fd = step!(unsafe { open(NEWF.as_ptr(), 0o102 | 0o1000, 0o600) }) as i32;
+    let mut r = rc_of(unsafe { ftruncate(fd, 8192) } as i64);
+    let mut m = std::ptr::null_mut();
+    if r >= 0 {
+        m = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 1, fd, 0) };
+        r = if m as isize == -1 { -(errno() as i64) } else { 0 };
+    }
+    unsafe { unlink(NEWF.as_ptr()); close(fd); }
+    if r < 0 { return r; }
+    // The second page has its first access only now.
+    let ok = unsafe { m.write_volatile(1); m.add(4096).write_volatile(2); m.read_volatile() == 1 && m.add(4096).read_volatile() == 2 };
+    unsafe { munmap(m, 8192); }
+    if ok { 0 } else { -1000 }
+}
 fn a_fork() -> i64 {
     let p = unsafe { fork() };
     if p == 0 { unsafe { _exit(0) } }
@@ -294,14 +318,11 @@ fn a_fanotify() -> i64 {
     r.min(0)
 }
 
-/// Cases without a list of known sites yet: they run in `kfail-locked`, with `kfail.noknown=1` and when `kfail.only` names them.
-const UNSWEPT: &[&str] = &["inotify", "fanotify"];
-
 /// (name, action, runs-as-exec-leaf)
 const CASES: &[(&str, Action)] = &[
     ("open", a_open), ("creat", a_creat), ("stat", a_stat), ("getdents", a_getdents), ("xattr", a_xattr),
     ("epoll", a_epoll), ("unixmsg", a_unixmsg), ("udp", a_udp), ("tcpsock", a_tcpsock), ("pipe", a_pipe),
-    ("mmap", a_mmap), ("memfd", a_memfd), ("fork", a_fork), ("rw", a_rw), ("proc", a_proc),
+    ("mmap", a_mmap), ("memfd", a_memfd), ("unlinkmapped", a_unlinkmapped), ("fork", a_fork), ("rw", a_rw), ("proc", a_proc),
     ("inotify", a_inotify), ("fanotify", a_fanotify),
 ];
 
@@ -461,7 +482,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
     for (name, act) in cases {
-        if let Some(o) = &only { if !o.iter().any(|x| x == name) { continue; } } else if !noknown && UNSWEPT.contains(&name) { continue; }
+        if let Some(o) = &only { if !o.iter().any(|x| x == name) { continue; } }
         let leaf = act.is_none();
         ran += 1;
         // The baseline arms an N that is never reached, so `lastleft` must come back between 1 and N - 1 (the hook counted), and the case itself must work.

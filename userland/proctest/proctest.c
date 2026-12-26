@@ -45,6 +45,7 @@
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
  *   cmdline_after_exec   an open /proc/<pid>/cmdline shows the arguments of the image that runs now
+ *   fdinfo_now           fdinfo/N shows the position at the read; the folder has the open descriptors and no other name
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -4008,6 +4009,8 @@ static void bench(int iters) {
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
+    bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
+    bench_one("getdents /proc/self/fdinfo", 1, "/proc/self/fdinfo", iters);
     bench_one("fork_exit_wait", 6, "", iters / 10 > 0 ? iters / 10 : 1);
 }
 
@@ -4117,6 +4120,57 @@ static pid_t en_run(const char *path) {
     if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
     return c;
 }
+/* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. LeandrOS
+ * with procfs.fdinfo=1, else the open keeps the text. */
+static void fdinfo_now(void) {
+    const char *n = "fdinfo_now";
+    char o[4096] = "", p[96], b[256];
+    pt_slurp("/proc/cmdline", o, sizeof o);
+    struct utsname u;
+    if (uname(&u) == 0 && strstr(u.release, "leandros") && !strstr(o, "procfs.fdinfo=1")) { skip(n, "needs procfs.fdinfo=1"); return; }
+    char f[] = "/tmp/fdinfoXXXXXX";
+    int low = mkstemp(f), at = 0, i = -1, fd = fcntl(low, F_DUPFD_CLOEXEC, 200);   /* a number the folder itself does not get */
+    if (low >= 0) close(low);
+    if (fd < 0 || unlink(f) || write(fd, "abcdef", 6) != 6) { fail(n, "file: %s", strerror(errno)); return; }
+    snprintf(p, sizeof p, "/proc/%d/fdinfo/%d", (int)getpid(), fd);
+    ssize_t r;
+#define FI(c) do { at++; if (!(c)) goto bad; } while (0)
+    FI((i = open(p, O_RDONLY | O_CLOEXEC)) >= 0);
+    FI(lseek(fd, 3, SEEK_SET) == 3);
+    FI((r = pread(i, b, sizeof b - 1, 0)) > 0 && (b[r] = 0, strstr(b, "pos:\t3\n")));
+    FI(lseek(fd, 5, SEEK_SET) == 5);
+    FI((r = pread(i, b, sizeof b - 1, 0)) > 0 && (b[r] = 0, strstr(b, "pos:\t5\n")) && strstr(b, "flags:\t0"));
+    snprintf(b, sizeof b, "/proc/%d/fdinfo", (int)getpid());
+    FI(dir_has_num(b, fd) == 1 && dir_has_num("/proc/self/fdinfo", fd) == 1 && dir_has_num("/proc/thread-self/fdinfo", fd) == 1);
+    snprintf(b, sizeof b, "/proc/self/fdinfo/0%d", fd);
+    FI(access(b, F_OK) && errno == ENOENT);
+    FI(access("/proc/self/fdinfo/x", F_OK) && errno == ENOENT);
+    /* Another user may neither list the folder nor go through it. */
+    if (geteuid() == 0) {
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            snprintf(b, sizeof b, "/proc/%d/fdinfo", (int)getppid());
+            if (open(b, O_RDONLY) >= 0 || errno != EACCES) _exit(2);
+            _exit(open(p, O_RDONLY) >= 0 || errno != EACCES ? 3 : 0);
+        }
+        int s = -1;
+        waitpid(c, &s, 0);
+        FI(s == 0);
+    }
+    close(fd);
+    FI(dir_has_num("/proc/self/fdinfo", fd) == 0);
+    FI(open(p, O_RDONLY) < 0 && errno == ENOENT);
+    FI(pread(i, b, sizeof b, 0) < 0 && errno == ENOENT);
+    close(i);
+    pass(n);
+    return;
+bad:
+    fail(n, "step %d: %s", at, strerror(errno));
+#undef FI
+}
+
 /* An open cmdline is of the image the process runs at the read, also after an exec. LeandrOS: with procfs.cmdline=1, else the open keeps the text. */
 static void cmdline_after_exec(void) {
     const char *n = "cmdline_after_exec";
@@ -4478,6 +4532,7 @@ int main(int argc, char **argv) {
     task_dir();
     task_links();
     cmdline_after_exec();
+    fdinfo_now();
     dead_pid();
     pid_miss_then_live();
     zombie();

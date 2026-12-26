@@ -391,9 +391,8 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
-                let e = e?.0;
-                self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
+                self.name_made(host, p.ino, &name, g0, (sq, iq, ep), e.as_ref().ok().and_then(|r| r.1.dir), e.as_ref().ok().map(|r| &r.0));
+                e?;
                 Ok(0)
             })(),
             VFS_MKNOD => (|| {
@@ -416,9 +415,8 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, nn, a(1) as u32, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
-                let e = e?.0;
-                self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
+                self.name_made(host, p.ino, &name, g0, (sq, iq, ep), e.as_ref().ok().and_then(|r| r.1.dir), e.as_ref().ok().map(|r| &r.0));
+                e?;
                 Ok(0)
             })(),
             VFS_SYMLINK => (|| {
@@ -434,9 +432,8 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(&target), 0o777, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
-                let e = e?.0;
-                self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
+                self.name_made(host, p.ino, &name, g0, (sq, iq, ep), e.as_ref().ok().and_then(|r| r.1.dir), e.as_ref().ok().map(|r| &r.0));
+                e?;
                 Ok(0)
             })(),
             VFS_LINK => (|| {
@@ -480,10 +477,12 @@ impl Serve {
                 let pin = (self.pin(&src)?, self.pin(&p)?);
                 let e = self.fs.link_x(Ino(src.ino), Ino(p.ino), &name, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
-                self.post_inode(host, src.ino, gs, ep, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
-                let e = e?.0;
-                self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 2, 0), ep, Ia::Pre(self.link_ig(gs, p.ino, src.ino)));
+                self.names_change(|| {
+                    self.post_inode_nc(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
+                    self.post_inode_nc(host, src.ino, gs, ep, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
+                    if let Ok((e, _)) = &e { self.seed_nc(host, p.ino, &name, e, self.seed_exp(sq, 2, 0), ep, Ia::Pre(self.link_ig(gs, p.ino, src.ino))); }
+                });
+                e?;
                 if let Some((_, tp)) = &tmpf {
                     // The descriptor now names the file.
                     let nfull = normalize(nf);
@@ -596,13 +595,15 @@ impl Serve {
                 let pin = (self.pin(op)?, self.pin(np)?);
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
                 drop(pin);
-                self.inval_entry(op.ino, on);
-                self.inval_entry(np.ino, nn);
                 let pa = r.as_ref().ok().copied().unwrap_or(crate::PostAttrs::NONE);
-                self.post_inode(host, op.ino, go, ep, pa.dir);
-                if np.ino != op.ino { self.post_inode(host, np.ino, gn, ep, pa.dir2); }
-                self.drop_inode(src.ino);
-                if let Some(d) = &dst { self.drop_inode(d.ino); }
+                self.names_change(|| {
+                    self.inval_entry_in(op.ino, on);
+                    self.inval_entry_in(np.ino, nn);
+                    self.post_inode_nc(host, op.ino, go, ep, pa.dir);
+                    if np.ino != op.ino { self.post_inode_nc(host, np.ino, gn, ep, pa.dir2); }
+                    self.drop_inode_in(src.ino);
+                    if let Some(d) = &dst { self.drop_inode_in(d.ino); }
+                });
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
                 if !ex && dst.as_ref().map_or(false, |d| self.text_runs(d)) { self.text_moved(nf, None, false); }
@@ -799,7 +800,7 @@ impl Serve {
             let pin = match self.pin(&p) { Err(e) if e == ESTALE && budget > 0 => return Ok(None), r => r? };
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             drop(pin);
-            self.post_inode(host, p.ino, g0, ep, res.as_ref().ok().and_then(|r| r.2.dir));
+            self.name_made(host, p.ino, &name, g0, (sq, iq, ep), res.as_ref().ok().and_then(|r| r.2.dir), res.as_ref().ok().map(|r| &r.0));
             let (e, h) = match res.map(|(e, h, _)| (e, h)) {
                 Err(er) if er == EEXIST => {
                     self.inval_entry(p.ino, &name);
@@ -808,7 +809,6 @@ impl Serve {
                 }
                 x => x?,
             };
-            self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
             let (fh, ofl) = match h {
                 Some(h) => h,
                 // (the new name may be removed already, and its number another file's)

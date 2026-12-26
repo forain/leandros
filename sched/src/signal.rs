@@ -345,11 +345,12 @@ pub fn force_noncanonical_sigsegv(frame_ptr: usize) {
     if !user_rip_ok(frame_ptr) { super::exit_group_signal(SIGSEGV); }
 }
 
-/// Called by `fork_ret_to_user` (a child copies its parent's frame).
+/// Called by `fork_ret_to_user`, the first return of a new task (a child copies its parent's frame) and of a new image:
+/// what is due on any return to user mode is due here too (rseq's CPU number, signals, a trace stop, a switch).
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
-    super::ptrace::ptrace_first_return(frame_ptr);
+    check_and_deliver_signals(frame_ptr);
     if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
 }
 
@@ -366,6 +367,7 @@ pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
 /// x86-64 `syscall_entry`).
 #[no_mangle]
 pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
+    if nothing_due(frame_ptr) { return; }
     super::lockdep::syscall_exit();
     // A restartable syscall interrupted by a signal returned EINTR and left
     // its (nr, a0) here. Linux's -ERESTARTSYS rule: re-execute it when the
@@ -380,6 +382,9 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     // A cgroup that has used up its cpu.max stops the thread before that: it
     // may go on on another CPU.
     if super::rseq::resume_pending() {
+        // A real-time task this thread woke on its own CPU runs before it, and a tick put off in the
+        // kernel (a spinlock was held) switches now.
+        if super::rseq::take_resched() { super::preempt_try(); }
         super::cgcpu::throttle_resume();
         super::rseq::notify_resume(frame_ptr);
     }
@@ -397,9 +402,31 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
         // The delivery loop can park a stopped thread and resume it on another
         // CPU; the dispatch re-armed the flag, so honour it before user space.
         if !super::rseq::resume_pending() { break; }
+        if super::rseq::take_resched() { super::preempt_try(); }
+        super::cgcpu::throttle_resume();
         super::rseq::notify_resume(frame_ptr);
         deliver_pending_signals(frame_ptr, &mut None);
     }
+}
+
+/// The usual way back to user space: every check of [`check_and_deliver_signals`] in one place, with one look at the CPU number
+/// and only loads. Interrupts are masked. `false`: something is or may be due, or it is the turn of the sampled check under
+/// the lock; the full path then finds out what (and does the counting for this return).
+#[inline(always)]
+fn nothing_due(frame_ptr: usize) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpu = unsafe { super::cpu_id() };
+    if frame_ptr == 0 || cpu >= super::MAX_CPUS { return false; }
+    if super::lockdep::on() || super::CPU_RLIMIT_SET.load(Relaxed) || super::cpu_timers_armed() { return false; }
+    if super::rseq::resume_pending_on(cpu) || super::percpu::sync_kick_owed(cpu) || !super::sig_quiet_on(cpu) { return false; }
+    if super::current_slot_idx_irqoff().map_or(true, |i| RESTART_NR[i].load(Relaxed) != 0) { return false; }
+    #[cfg(target_arch = "x86_64")]
+    if !user_rip_ok(frame_ptr) { return false; }
+    let c = &SIGFAST[cpu].0[SF_RET_FAST];
+    let n = c.load(Relaxed) + 1;
+    if n % SF_VERIFY_EVERY == 0 { return false; }
+    c.store(n, Relaxed);
+    true
 }
 
 // ── Syscall restart (SA_RESTART) ─────────────────────────────────────────────
@@ -495,20 +522,25 @@ fn leave_if_dying(frame_ptr: usize, pid: super::task::Pid) {
 }
 
 fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
+    while deliver_round(frame_ptr, restart) {}
+}
+
+/// One round of it. `true`: look again, the shared signals of the process included.
+fn deliver_round(frame_ptr: usize, restart: &mut Option<(u64, u64)>) -> bool {
     // Lane percpu sync wake: a wake this syscall deferred is paid on the way
     // out to user space (the task did not block, so this CPU stays busy).
     super::percpu::flush_sync_kick_syscall();
-    if frame_ptr == 0 { return; }
+    if frame_ptr == 0 { return false; }
 
     let pid = super::current_pid();
-    if pid == 0 { return; } // kernel idle task has no signals
+    if pid == 0 { return false; } // kernel idle task has no signals
 
     // Lane sigfast: the common case — nothing pending, no stop, no parked
     // mask, no group exit — decided from the hint alone (see "Signal fast
     // path"), with a sampled locked re-check as a safety net.
     if super::current_sig_quiet() {
         let n = sigfast_note(SF_RET_FAST);
-        if n % SF_VERIFY_EVERY != 0 || !sigfast_verify(pid) { return; }
+        if n % SF_VERIFY_EVERY != 0 || !sigfast_verify(pid) { return false; }
     } else {
         sigfast_note(SF_RET_SLOW);
     }
@@ -520,7 +552,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // all-signals-block window reaches the reactor thread once it re-unblocks.
     {
         let mut rq = super::RUN_QUEUE.lock();
-        let (tgid, mask) = match rq.find_pid(pid) { Some(t) => (t.tgid, t.blocked_signals()), None => return };
+        let (tgid, mask) = match rq.find_pid(pid) { Some(t) => (t.tgid, t.blocked_signals()), None => return false };
         // Lane loginhang: another thread is tearing this group down (exit_group
         // or a non-leader exec) and deferred this one while it was inside the
         // kernel holding a sleeping lock (`GroupKillStep::Deferred`). It has
@@ -604,11 +636,11 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         // before any further work (signal frame writing might block elsewhere).
         let step = {
             let mut rq = super::RUN_QUEUE.lock();
-            let idx = match rq.find_pid_idx(pid) { Some(i) => i, None => return };
+            let idx = match rq.find_pid_idx(pid) { Some(i) => i, None => return false };
             let park = match rq.get(idx) {
                 // A traced thread stops for its tracer instead, but the cgroup freezer holds it too.
                 Some(t) => t.stop_pending && t.state != crate::task::TaskState::Zombie && (t.frozen || !super::ptrace::linked(t)),
-                None => return,
+                None => return false,
             };
             if !park && rq.get(idx).map_or(false, super::ptrace::trap_due) {
                 Step::Trap
@@ -631,14 +663,17 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 let saved = rq.get(idx).and_then(|t| t.saved_sigmask);
                 let unmasked = match rq.get(idx) {
                     Some(t) => t.signal_pending & !t.blocked_signals(),
-                    None => return,
+                    None => return false,
                 };
                 if unmasked == 0 {
                     if let Some(m) = saved {
-                        // The restored mask may unblock something: keep the
-                        // hint set, the next return re-evaluates.
+                        // No handler ran, so the call starts again, as on
+                        // Linux before it puts the mask back. The restored mask
+                        // may unblock something: look again, now.
                         if let Some(t) = rq.get_mut(idx) { t.set_signal_mask(m); t.saved_sigmask = None; t.sig_kick(); }
-                        if rq.get(idx).map_or(false, super::ptrace::arm_due) { continue; }
+                        drop(rq);
+                        if let Some(r) = restart.take() { rewind_syscall(frame_ptr, r); }
+                        return true;
                     } else if rq.get(idx).map_or(false, super::ptrace::arm_due) {
                         drop(rq);
                         super::ptrace::step_arm();
@@ -647,7 +682,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                         // return clears the hint (see "Signal fast path").
                         if let Some(t) = rq.get(idx) { t.sig_hint.store(0, Ordering::Relaxed); }
                     }
-                    return;
+                    return false;
                 }
                 let step = match rq.get(idx) {
                     Some(t) => {
@@ -680,7 +715,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                         let info = t.signal_info[bit as usize];
                         Step::Deliver(sig, action, mask, info)
                     }
-                    None => return,
+                    None => return false,
                 };
                 // `saved` is NOT consumed here: an ignored signal or a stop
                 // (the `continue` paths below) runs no handler, and the saved
@@ -826,6 +861,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 // one-shot SA_RESETHAND. `old_mask`, sampled before any of
                 // this, is what goes into the frame's `uc_sigmask` and what
                 // `rt_sigreturn` puts back.
+                let more;
                 {
                     let mut rq = super::RUN_QUEUE.lock();
                     let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(0);
@@ -845,6 +881,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                             }
                         }
                     }
+                    more = sig_work_locked(&rq, pid);
                 }
 
                 // aarch64: always return through the kernel-provided
@@ -894,8 +931,9 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                     continue;
                 }
 
-                // One signal delivered; re-check for more on the next syscall return.
-                return;
+                // Another signal that this handler's mask leaves open: its frame goes on top, so that its handler runs first
+                // (Linux takes all that are due before it returns). One that comes from here on interrupts the handler.
+                return more;
             }
         }
     }

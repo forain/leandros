@@ -168,5 +168,12 @@ _runs = [run_main("x86_64", ["--cmdline", o, "good", c, "last"], {**_say(on), _b
          (("lockdep=1", "good2", "log"), ("lockdep=1", _bad, "log"), ("lockdep=1", "good2", "off"), ("a=1", _bad, "off"))]
 check("lockdep_findings_fail_the_run", [rc for rc, _ in _runs] == [0, 1, 1, 0] and [o.count("=== lockdep guard: FAIL") for _, o in _runs] == [0, 1, 1, 0]
       and "--- lockdep log classes 9" in _runs[0][1])
+# vfs.fast=2: a fast answer that differs from the general one fails the run although every command passed.
+_ask = runtests.GUARD_QUERY + "; grep '^vfast mode' /proc/lockstat"
+_say = lambda t: {_ask: {"rc": 0, "status": "ok", "secs": 0.1, "output": t}}
+_line = "vfast mode {} hit 9 miss 1 mismatch {} fills 1 neg_fills 0 peek_nopc 0 open_hit 2\n"
+_runs = [run_main("x86_64", ["--cmdline", o, "good", "last"], _say(t)) for o, t in
+         (("vfs.fast=2", _line.format(2, 0)), ("vfs.fast=2", _line.format(2, 1)), ("vfs.fast=2", ""), ("vfs.fast=2", _line.format(0, 0)), ("vfs.fast=1", ""))]
+check("vfast_mismatch_fails_the_run", [rc for rc, _ in _runs] == [0, 1, 1, 1, 0] and [o.count("=== vfast guard: FAIL") for _, o in _runs] == [0, 1, 1, 1, 0])
 print(f"failevidtest: {'FAIL' if fails else 'PASS'} ({fails} failed)")
 sys.exit(1 if fails else 0)

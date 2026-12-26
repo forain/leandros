@@ -162,6 +162,8 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_SETTLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// [`set_thread_exit_hook`].
 static THREAD_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// [`set_process_end_hook`].
+static PROCESS_END_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// See [`register_group_settled_hook`].
 static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -1335,8 +1337,11 @@ static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(Atomi
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
 #[inline]
-pub fn current_sig_quiet() -> bool {
-    let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
+pub fn current_sig_quiet() -> bool { sig_quiet_on(unsafe { cpu_id() }.min(MAX_CPUS - 1)) }
+
+/// The same, for a caller that has the number of its CPU.
+#[inline]
+pub(crate) fn sig_quiet_on(cpu: usize) -> bool {
     let p = CURRENT_SIGHINT[cpu].load(Ordering::Relaxed);
     !p.is_null() && unsafe { (*p).load(Ordering::Acquire) } == 0
 }
@@ -1425,6 +1430,9 @@ pub fn trigger_preempt(cpu: usize) {
         unsafe { arch_cpuidle_kick(cpu); }
         ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
+    } else {
+        // No IPI to ourselves: the way back to user mode switches.
+        rseq::resched_at_return(cpu);
     }
 }
 
@@ -3092,6 +3100,27 @@ fn kvm_kick_cpu(cpu: usize) {
     }
 }
 
+/// The thread in slot `i` has just got signal `signo`: if it runs in user mode on another CPU, interrupt it there, so
+/// that it takes the signal now and not at its next tick (Linux `kick_process`). The interrupt alone does it: its
+/// return to user mode looks at the hint. RUN_QUEUE is held and the hint is set.
+///
+/// Inside a system call the thread looks by itself on its way out, so no interrupt is sent. That way out has no barrier
+/// between the end of the call and the look at the hint (it is the fast path): a signal that arrives within the few ns
+/// in which the CPU may swap the two waits for the tick, as all did before.
+#[track_caller]
+fn kick_user_mode(rq: &runqueue::RunQueue, i: usize, signo: u32) {
+    let Some(t) = rq.get(i) else { return };
+    let Some(cpu) = t.on_cpu() else { return };
+    if cpu >= MAX_CPUS || cpu == unsafe { cpu_id() } || t.blocked_signals() & (1u64 << (signo - 1)) != 0 { return; }
+    // The hint before the look at the call.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if CUR_SYSCALL[cpu].load(Ordering::Relaxed) != NO_SYSCALL { return; }
+    // A signal that is thrown away changes nothing in user mode.
+    if group_discards(rq, t.tgid, signo) && !ptrace::linked(t) { return; }
+    ipi_note(core::panic::Location::caller());
+    unsafe { arch_send_resched_ipi(cpu); }
+}
+
 /// The RUN_QUEUE-held half of `deliver_signal`/`try_deliver_signal`: returns
 /// `(ret, woke, resumed)` for the caller to act on after unlocking. Split out
 /// exactly as `post_signal_process` is split from `deliver_signal_process`,
@@ -3160,6 +3189,7 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
     } else {
         -3 // ESRCH
     };
+    if ret == 0 { if let Some(i) = rq.find_pid_idx(pid) { kick_user_mode(rq, i, signo); } }
     (ret, woke, resumed)
 }
 
@@ -3571,6 +3601,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
     // target. Belt and braces on the one pair of signals that must never fail.
     let unblockable = signal::UNBLOCKABLE & bit != 0;
     let resumed;
+    let mut chosen;
     let ret = {
         // SIGCONT/SIGKILL: resume a stopped group first, so the thread chosen
         // below is runnable and can actually take the signal.
@@ -3579,7 +3610,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
         woke |= made_ready;
         // Prefer a Blocked thread with the signal unmasked; otherwise any
         // unmasked thread; otherwise the leader. A thread inside `exit` last.
-        let mut chosen = pick_signal_thread(rq, tgid, bit);
+        chosen = pick_signal_thread(rq, tgid, bit);
         // The signal is queued at the PROCESS level — on the leader's
         // `shared_signal_pending` — whichever thread is chosen, as Linux keeps
         // it on `signal->shared_pending` and only picks a thread to wake
@@ -3681,6 +3712,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
             },
         }
     };
+    if ret == 0 { if let Some(i) = chosen { kick_user_mode(rq, i, signo); } }
     (ret, woke, resumed)
 }
 
@@ -4986,6 +5018,15 @@ pub fn rlimit_of(pid: Pid, res: usize) -> u64 {
     let rq = RUN_QUEUE.lock();
     let tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
     rq.find_pid(tgid).map_or(task::RLIM_INFINITY, |l| l.rlimits[res][0])
+}
+
+/// Some process was given a finite RLIMIT_FSIZE (never cleared). The default is no limit.
+pub static FSIZE_RLIMIT_SET: AtomicBool = AtomicBool::new(false);
+/// [`rlimit_of`] for `RLIMIT_FSIZE`: no lock until some process was given such a limit.
+#[inline]
+pub fn fsize_limit_of(pid: Pid) -> u64 {
+    if !FSIZE_RLIMIT_SET.load(Ordering::Relaxed) { return task::RLIM_INFINITY; }
+    rlimit_of(pid, task::RLIMIT_FSIZE)
 }
 
 /// RLIMIT_FSIZE check of a write or size change of a regular file by `pid`
@@ -7672,7 +7713,9 @@ static PIDS_REUSED: AtomicBool = AtomicBool::new(false);
 
 /// Pid numbers that a [`ProcessHold`] keeps from being handed out.
 static PID_HOLDS: Mutex<alloc::vec::Vec<Pid>> = Mutex::new(alloc::vec::Vec::new());
-fn pid_held(pid: Pid) -> bool { PID_HOLDS.lock().contains(&pid) }
+/// Also a number that a descriptor table is still entered under: its thread was removed without its exit teardown and the table is
+/// not given back yet (`drop_tables_left`). A new thread of that number would get the table.
+fn pid_held(pid: Pid) -> bool { fdkey::any() && fdkey::override_of(pid).is_some() || PID_HOLDS.lock().contains(&pid) }
 
 /// While it exists, a pid number means the process it was taken for, or nobody: the process may die and be reaped, but its number is
 /// not given to another one. For the short time in which a system call works on a process by number; never across a wait for
@@ -7917,9 +7960,12 @@ pub fn cpu_timers_note(tgid: Pid, armed: bool) {
 /// thread's group has a CPU-clock timer armed.
 #[inline]
 pub fn cpu_timer_check() {
-    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 { return; }
+    if !cpu_timers_armed() { return; }
     cpu_timer_check_slow();
 }
+
+#[inline]
+pub(crate) fn cpu_timers_armed() -> bool { CPU_TIMER_N.load(Ordering::Relaxed) != 0 }
 
 #[inline(never)]
 fn cpu_timer_check_slow() {
@@ -8777,19 +8823,28 @@ pub fn irqs_masked() -> bool {
 }
 
 pub fn preempt_check() {
+    if preempt_try() { return; }
+    // Put off: the way back to user mode asks again, not only the next tick.
+    let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
+    if PREEMPT_NEEDED[id].load(Ordering::Relaxed) { rseq::resched_at_return(id); }
+}
+
+/// [`preempt_check`] without a second try: `false` = no switch is allowed here.
+pub(crate) fn preempt_try() -> bool {
     let id = unsafe { cpu_id() };
     // Hot path is one relaxed load. When preemption is disabled the flag is
     // deliberately LEFT SET rather than swapped out: the tick is deferred to
     // the next check, never dropped.
     if PREEMPT_DISABLE[id.min(MAX_CPUS - 1)].load(Ordering::Relaxed) != 0 {
-        return;
+        return false;
     }
     // Holding a plain spin::Mutex disables preemption, as a spinlock does on
     // Linux; the tick is deferred the same way.
-    if spinheld::held() != 0 { return; }
+    if spinheld::held() != 0 { return false; }
     if PREEMPT_NEEDED[id.min(MAX_CPUS - 1)].swap(false, Ordering::Relaxed) {
         yield_now("preempt");
     }
+    true
 }
 
 /// `preempt_check` for a vCPU thread about to enter its guest: that is its way out of the kernel, so a cgroup that has
@@ -11698,6 +11753,14 @@ pub fn exit(code: i32) -> ! {
     };
     if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
+    if last || dying_ns != 0 {
+        let ends = PROCESS_END_HOOK.load(Ordering::Acquire);
+        if !ends.is_null() {
+            // SAFETY: only `set_process_end_hook` stores here.
+            let hook: fn() = unsafe { core::mem::transmute(ends) };
+            hook();
+        }
+    }
     if pid != tgid { run_exit_teardown(pid); }
     if last {
         // An execve that a kill beat had some threads removed by their CPUs already, and left the rest to the kill:
@@ -12354,7 +12417,7 @@ pub fn replace_address_space(
             t.heap_end      = heap_start;
             // The new program starts with a TLS base of 0 (Linux `start_thread`). The
             // register is what counts: the next switch away from this task saves it
-            // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
+            // over the copy in ctx. exec_return zeroes tpidr_el0 on aarch64;
             // on x86-64 the FS and GS bases are cleared here.
             slot::publish(t);
             #[cfg(target_arch = "aarch64")]
@@ -12388,10 +12451,6 @@ pub fn replace_address_space(
     };
     // The process is the new image in all its parts.
     exec_change_end(current_tgid());
-
-    extern "C" {
-        fn arch_execve_return(entry: usize, user_sp: usize) -> !;
-    }
 
     unsafe {
         // Switch to the new root BEFORE dropping the old address space:
@@ -12430,8 +12489,7 @@ pub fn replace_address_space(
         // A non-canonical ELF entry would #GP the iretq in ring 0.
         #[cfg(target_arch = "x86_64")]
         if entry as u64 >= (1u64 << 47) { exit_group_signal(11); }
-        if ptrace::current_traced() { ptrace::exec_return(entry, user_sp); }
-        arch_execve_return(entry, user_sp);
+        ptrace::exec_return(entry, user_sp);
     }
 }
 
@@ -12789,6 +12847,11 @@ pub fn register_exit_settle_hook(hook: fn()) {
 
 /// Runs in every thread of a process at the start of its [`exit`], where it may sleep.
 pub fn set_thread_exit_hook(hook: fn()) { THREAD_EXIT_HOOK.store(hook as *mut (), Ordering::Release); }
+
+/// Runs in [`exit`] of the last thread of a process, and with `killunwind` of every thread of one that is killed or has called
+/// exit_group: memory and descriptors are still there, no signal ends a wait any more, and no thread is in a system call that the
+/// last one could miss. It may sleep.
+pub fn set_process_end_hook(hook: fn()) { PROCESS_END_HOOK.store(hook as *mut (), Ordering::Release); }
 
 /// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
 /// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's

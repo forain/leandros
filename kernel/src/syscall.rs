@@ -628,6 +628,15 @@ fn exec_file_fill(cap: usize, offset: u64, len: usize) -> isize {
     fscore::fast::fault_fill(e.port, e.ino, len, offset).unwrap_or(-1)
 }
 
+/// mm hook: the fault window the file system of an inode-backed cap wants (0: the default one).
+fn exec_file_fault_window(cap: usize) -> usize {
+    if cap < MMAP_CAP_BASE { return 0; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::fault_window(e.port)
+}
+
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
 fn exec_file_wfault_around(cap: usize) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -765,9 +774,13 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
 fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if file_name_known(cap) { return; }
+    let ask = |b: &mut [u8]| vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, b.as_mut_ptr() as u64, b.len() as u64]), pid, file));
+    // Most names are short: no two zeroed pages for them. One that fills the buffer may be cut.
+    let mut sb = [0u8; 256];
+    let n = ask(&mut sb);
+    if n > 0 && (n as usize) < sb.len() { return file_name_note(cap, &sb[..n as usize]); }
     let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return };
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+    let n = ask(&mut kb);
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
@@ -790,6 +803,15 @@ fn mmap_zap(cap: usize, from: u64) {
         Some(key) => sched::zap_backing_key_all(key, from, u64::MAX),
         None => sched::zap_backing_all(cap, 0, from, u64::MAX),
     };
+}
+
+/// Punch `[off, off + len)` (page aligned) out of the file behind `cap`, to which the caller has a reference: 0 or a negative errno.
+fn mmap_file_punch(cap: usize, off: u64, len: u64) -> isize {
+    let Some(e) = cap.checked_sub(MMAP_CAP_BASE).filter(|&i| i < MAX_MMAP_FILES).and_then(|i| MMAP_FILES.lock()[i]) else { return -95 };
+    let r = fscore::fast::punch(e.port, e.ino, off, len);
+    // Also after a failure, which may have done a part (see `fallocate_on`).
+    if r != -95 { sched::zap_cached_key_all(e.key, off, off + len); }
+    r
 }
 
 /// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
@@ -816,6 +838,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
     mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
+    mm::vmm::set_file_fault_window_hook(exec_file_fault_window);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
@@ -6606,18 +6629,21 @@ const TIMER_ABSTIME: usize = 1;
 /// seconds into the future became a sleep of however long the machine has
 /// been up plus a few seconds, and a wall-clock deadline became decades.
 fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
-    // The _ALARM clocks need CAP_WAKE_ALARM, as in Linux once the time was read.
-    if matches!(clkid as i32, 8 | 9) && rqtp_ptr != 0 {
-        if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
-        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    // Linux's order: the clock, whether it can be slept on, the time, what the clock itself asks for.
+    match clkid as i32 {
+        0..=2 | 7..=9 | 11 => {}
+        // CLOCK_THREAD_CPUTIME_ID, MONOTONIC_RAW, the _COARSE clocks and those behind a descriptor.
+        3..=6 => return -95, // EOPNOTSUPP
+        id if id < 0 && id & 7 == 3 => return -95,
+        id if id < 0 => {}
+        _ => return -22, // EINVAL
     }
-    // MONOTONIC_RAW and the _COARSE clocks cannot be slept on, relative or absolute
-    // (Linux: EOPNOTSUPP once the time was read).
-    if matches!(clkid as i32, 4 | 5 | 6) {
-        if rqtp_ptr != 0 {
-            if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
-        }
-        return -95; // EOPNOTSUPP
+    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
+    if matches!(clkid as i32, 8 | 9) && !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    if (clkid as i32) < 0 {
+        // The CPU clock of a process or a thread; a thread cannot wait for its own.
+        let own = matches!(!(clkid as i32 >> 3) as u32, 0) || sched::pidns::from_cur(!(clkid as i32 >> 3) as u32).ok() == Some(current_pid());
+        if clkid & 4 != 0 && own || cpu_clock(clkid as i32, false).is_none() || flags & TIMER_ABSTIME != 0 { return -22; }
     }
     // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
     let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
@@ -6625,12 +6651,10 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if flags & TIMER_ABSTIME == 0 {
         return sys_nanosleep(rqtp_ptr, rmtp_ptr);
     }
-    if rqtp_ptr == 0 { return 0; }
-    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
         CLOCK_REALTIME => sched::realtime_to_monotonic_ns(ns),
         CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
+        CLOCK_PROCESS_CPUTIME_ID => return -22, // no sleep until an instant of a CPU clock
         _ => ns,
     };
     // A deadline already in the past is not an error; it is a completed sleep.
@@ -7648,7 +7672,14 @@ fn madvise_remove(addr: usize, end: usize) -> isize {
     use mm::vmm::HoleOf;
     let (mut at, mut hole) = (addr, false);
     while at < end {
-        let h = match with_current_address_space(|as_| as_.hole_at(at, end)) {
+        // A kill waits until the reference below is given back.
+        let _end = MustFinish::new();
+        let h = match with_current_address_space(|as_| {
+            let h = as_.hole_at(at, end);
+            // The mapping may go once the address space is let go, and the file's entry with it.
+            if let Ok(Some(mm::vmm::Hole { of: HoleOf::File(cap, _), .. })) = &h { exec_file_retain(*cap); }
+            h
+        }) {
             None => return -22,
             Some(Err(e)) => return e,
             Some(Ok(None)) => { hole = true; break; }
@@ -7666,6 +7697,11 @@ fn madvise_remove(addr: usize, end: usize) -> isize {
             HoleOf::Vmo(id, off) => {
                 let r = vfs::vmo_punch_hole(id, off as usize, off as usize + len);
                 if r != 0 { return r as isize; }
+            }
+            HoleOf::File(cap, off) => {
+                let r = mmap_file_punch(cap, off, len as u64);
+                exec_file_release(cap);
+                if r != 0 { return r; }
             }
         }
         at = h.stop;
@@ -17907,7 +17943,9 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
             // Paths are made caller-relative; synthetic names ("pipe:[7]")
             // are returned as they are.
             let hint = match vfs::fd_mnt(me, fd) { Some((mn, m)) if mn == sched::current_mntns() => m, _ => 0 };
-            return if n > 0 && kb[0] == b'/' { reply(&host_to_view_hint(&kb[..n], hint)) } else { reply(&kb[..n]) };
+            // The name of a memfd is no path.
+            let path = n > 0 && kb[0] == b'/' && !(kb[..n].starts_with(b"/memfd:") && vfs::fd_is_memfd(me, fd));
+            return if path { reply(&host_to_view_hint(&kb[..n], hint)) } else { reply(&kb[..n]) };
         }
     }
 
@@ -21438,9 +21476,14 @@ impl EpollInstance {
 const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
 /// A new `EpollInstance::id` for slot `i`: the slot, and a count above it. Never 0.
 fn ep_id(i: usize) -> u64 {
+    // Only changed under EPOLL_INSTANCES, so it needs no locked addition.
     static COUNT: AtomicU64 = AtomicU64::new(1);
-    COUNT.fetch_add(1, Ordering::Relaxed) << EP_INDEX_BITS | i as u64
+    let n = COUNT.load(Ordering::Relaxed);
+    COUNT.store(n + 1, Ordering::Relaxed);
+    n << EP_INDEX_BITS | i as u64
 }
+/// No slot below this one is free: where the search for a free one starts. Only used under EPOLL_INSTANCES.
+static EP_FREE: AtomicUsize = AtomicUsize::new(0);
 /// The slot of instance `id`.
 fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
 /// Instance `id`, unless it is gone.
@@ -21471,10 +21514,17 @@ fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
     e.waits = e.waits.saturating_sub(1);
     if e.refs == 0 && e.waits == 0 { ep_free(e); }
 }
+/// Only under EPOLL_INSTANCES, so it needs no locked addition.
+fn ep_live_set(f: impl Fn(u64) -> u64) {
+    let n = &sched::wakestat::EP_LIVE;
+    n.store(f(n.load(Ordering::Relaxed)), Ordering::Relaxed);
+}
 fn ep_free(e: &mut EpollInstance) {
     if !e.interests.is_empty() { EP_SLOTS.lock().sub_n(e.payer, e.interests.len()); }
+    let i = ep_index(e.id);
+    if i < EP_FREE.load(Ordering::Relaxed) { EP_FREE.store(i, Ordering::Relaxed); }
     *e = EpollInstance::empty();
-    sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
+    ep_live_set(|n| n.wrapping_sub(1));
 }
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
@@ -21554,6 +21604,8 @@ struct EpollFdTable {
     /// simply not open.
     t: alloc::vec::Vec<EpollFdEntry>,
     extra: alloc::vec::Vec<EpollFdHold>,
+    /// No entry below this one is free.
+    free: usize,
 }
 
 impl EpollFdTable {
@@ -21580,8 +21632,8 @@ impl EpollFdTable {
     /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
     /// instance reference). EMFILE: the table is full; ENOMEM.
     fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Result<usize, isize> {
-        let i = match self.t.iter().position(|e| !e.in_use) {
-            Some(i) => i,
+        let i = match self.t.iter().skip(self.free).position(|e| !e.in_use) {
+            Some(i) => self.free + i,
             None => {
                 if self.t.len() >= MAX_EPOLL_FDS { return Err(-24); }
                 if self.t.len() == self.t.capacity()
@@ -21591,6 +21643,7 @@ impl EpollFdTable {
             }
         };
         self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0, nested: false };
+        self.free = i + 1;
         Ok(i)
     }
 
@@ -21611,6 +21664,7 @@ impl EpollFdTable {
             if self.t[i].extra == 0 {
                 let gone = (ep_index(self.t[i].inst), self.t[i].nested);
                 self.t[i] = EpollFdEntry::EMPTY;
+                self.free = self.free.min(i);
                 return Some(gone);
             }
             // Promote another holder to primary.
@@ -21665,7 +21719,7 @@ impl EpollFdTable {
 }
 
 static EPOLL_FDS: spin::Mutex<EpollFdTable> =
-    spin::Mutex::new(EpollFdTable { t: alloc::vec::Vec::new(), extra: alloc::vec::Vec::new() });
+    spin::Mutex::new(EpollFdTable { t: alloc::vec::Vec::new(), extra: alloc::vec::Vec::new(), free: 0 });
 
 fn epoll_fd_index(epfd: usize) -> Option<usize> {
     if (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&epfd) { Some(epfd - EPOLL_FD_BASE) } else { None }
@@ -22178,7 +22232,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
     const EPOLL_CLOEXEC: usize = 0x8_0000;
     {
         static HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-        if !HOOKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        if !HOOKED.load(core::sync::atomic::Ordering::Relaxed) && !HOOKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             sched::register_dump_hook(dump_epoll_census);
             vfs::ofd::set_release_hook(epoll_ofd_released);
         }
@@ -22189,8 +22243,9 @@ fn sys_epoll_create1(flags: usize) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
     let pid = ep_cur();
-    let i = match ep.iter().position(|e| !e.in_use) {
-        Some(i) => i,
+    let from = EP_FREE.load(Ordering::Relaxed);
+    let i = match ep.iter().skip(from).position(|e| !e.in_use) {
+        Some(i) => from + i,
         None if ep.len() < MAX_EPOLL_INSTANCES => {
             if ep.try_reserve(1).is_err() { return -12; }
             ep.push(EpollInstance::empty());
@@ -22201,14 +22256,16 @@ fn sys_epoll_create1(flags: usize) -> isize {
     let id = ep_id(i);
     match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
         Ok(fd_idx) => {
-            ep[i] = EpollInstance::empty();
-            ep[i].in_use    = true;
-            sched::wakestat::EP_LIVE.fetch_add(1, Ordering::Relaxed);
-            ep[i].owner_pid  = pid;
-            ep[i].owner_tgid = pid;
-            ep[i].refs      = 1;
-            ep[i].id        = id;
-            ep[i].payer     = payer;
+            EP_FREE.store(i + 1, Ordering::Relaxed);
+            ep_live_set(|n| n.wrapping_add(1));
+            // A free slot is empty (`ep_free`).
+            let e = &mut ep[i];
+            e.in_use     = true;
+            e.owner_pid  = pid;
+            e.owner_tgid = pid;
+            e.refs       = 1;
+            e.id         = id;
+            e.payer      = payer;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }

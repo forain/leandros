@@ -113,6 +113,7 @@ pub fn close(port: u32, file_id: u64) {
 }
 pub fn pin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.pin(port, ino); } }
 pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(port, ino); } }
+pub fn punch(port: u32, ino: u64, off: u64, len: u64) -> isize { find(port).map_or(-95, |x| x.1.punch(port, ino, off, len)) }
 pub fn seals(port: u32, file_id: u64) -> Option<u32> { find(port)?.1.seals(port, file_id) }
 pub fn add_seals(port: u32, file_id: u64, bits: u32) -> isize { find(port).map_or(-22, |x| x.1.add_seals(port, file_id, bits)) }
 pub fn deny_map(port: u32, file_id: u64, shared_write: bool) -> bool { find(port).map_or(false, |x| x.1.deny_map(port, file_id, shared_write)) }
@@ -127,6 +128,7 @@ pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8], seals: u32) { if let
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
 pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
+pub fn fault_window(port: u32) -> usize { find(port).map_or(0, |x| x.1.fault_window(port)) }
 pub fn pages_wnear(port: u32, ino: u64, pgoff: u64, n: usize) -> u64 { find(port).map_or(0, |x| x.1.pages_wnear(port, ino, pgoff, n)) }
 /// The mm gate of a store to a clean shared page: 0 writable, 1 SIGBUS, 2 call `page_mkwrite_sleep` first. One lookup.
 pub fn page_mkwrite_gate(port: u32, ino: u64, pgoff: u64) -> u8 {

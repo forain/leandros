@@ -55,7 +55,7 @@ Each CPU runs `scheduler_run_loop` on its own static scheduler context:
 
 ### Preemption and the kernel's interrupt model
 
-The kernel runs **with interrupts masked from syscall entry to syscall exit** (and in fault handlers). Every CPU's tick sets its own `PREEMPT_NEEDED`; `preempt_check` acts on it at the return to user mode, or wherever kernel code opens a window. Remote wake-ups go through `trigger_preempt`, which sends the architecture's reschedule IPI (x86-64 vector 0x40, AArch64 SGI 1).
+The kernel runs **with interrupts masked from syscall entry to syscall exit** (and in fault handlers). Every CPU's tick sets its own `PREEMPT_NEEDED`; `preempt_check` acts on it at the return to user mode, or wherever kernel code opens a window. Remote wake-ups go through `trigger_preempt`, which sends the architecture's reschedule IPI (x86-64 vector 0x40, AArch64 SGI 1). A real-time wake on the own CPU, or a `preempt_check` refused because preemption is off, sets `RESUME_RESCHED` in the per-CPU byte the return path reads anyway (`sched/src/rseq.rs`), so the switch happens at the return to user mode and not at the next tick.
 
 Kernel code is therefore preemptible only at explicit points:
 

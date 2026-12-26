@@ -4,6 +4,7 @@
 //!
 //!   syscalltest [-d DIR]...   extra directories for the file-backed splice cases (default: /tmp, plus /root when root)
 //!   syscalltest --sysret-edge       the x86_64 SYSRET edge cases alone (the other architectures: SKIP)
+//!   syscalltest --user-return       the ret_* cases and rseq_fork_cpu alone, and ret_rt_wake (needs sched.rt=1)
 //!   syscalltest --null-bench [iters] [rounds]   getppid() ns/call, median of the rounds
 //!   syscalltest --pidfd-zombie-stat | --pidfd-zombie-contend | --pidfd-wake-loop <runs> [cpu-hogs]
 //!   syscalltest --rseq-exec-check | --exec-count-check | --comm-check     (children of the cases, by exec)
@@ -11,7 +12,8 @@
 //! splice cases: splice_einval splice_espipe splice_file_pipe splice_pipe_file splice_offsets splice_nonblock
 //! splice_block_wake splice_cat splice_pipe_pipe vmsplice splice_socket splice_socket_race.
 //! rseq cases: rseq_register rseq_cpu_id rseq_abort_signal rseq_abort_preempt rseq_bad_sig rseq_inherit rseq_cs_flags
-//! rseq_mm_cid. pidfd cases: pidfd_open_errors pidfd_poll_exit pidfd_wake_conmon pidfd_zombie_stat
+//! rseq_mm_cid rseq_fork_cpu. Work due at the return to user mode: ret_signal_kill ret_signal_tgkill ret_two_signals
+//! ret_sigsuspend_mask. pidfd cases: pidfd_open_errors pidfd_poll_exit pidfd_wake_conmon pidfd_zombie_stat
 //! pidfd_zombie_contend pidfd_epoll_et pidfd_waitid pidfd_send_signal pidfd_clone pidfd_getfd pidfd_proc_link
 //! pidfd_namespace pidfd_getfd_inet; inet_fork_shared fstat_sock_epoll; vectored I/O (preadv2, preadv2_tty,
 //! pwritev2_append, statx_matches_stat, iov_efault_*), bad user pointers (uaccess_*, kaddr_*) and the VFS ABI cases.
@@ -27,6 +29,7 @@ mod proc;
 mod rseq;
 mod splice;
 mod uaccess;
+mod userret;
 mod vfsabi;
 
 use sys::*;
@@ -100,6 +103,7 @@ fn main() {
     match a1 {
         Some("--rseq-exec-check") => std::process::exit(rseq::rseq_exec_check()),
         Some("--exec-count-check") => std::process::exit(fsio::exec_count_check()),
+        Some("--user-return") => { userret::all(); userret::ret_rt_wake(); std::process::exit(finish()); }
         Some("--comm-check") => std::process::exit(vfsabi::comm_check()),
         Some("--pidfd-zombie-stat") => { pidfd::pidfd_zombie_stat(); std::process::exit(if nfail() != 0 { 1 } else { 0 }); }
         Some("--pidfd-zombie-contend") => { pidfd::pidfd_zombie_contend(); std::process::exit(if nfail() != 0 { 1 } else { 0 }); }
@@ -181,6 +185,7 @@ fn main() {
     rseq::rseq_inherit(me);
     rseq::rseq_cs_flags();
     rseq::rseq_mm_cid();
+    userret::all();
 
     pidfd::pidfd_open_errors();
     pidfd::pidfd_poll_exit();

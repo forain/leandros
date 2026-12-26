@@ -7,10 +7,12 @@
 //! deadlock against the IRQ it is checking). Races between CPUs can only
 //! lose or duplicate a report, never corrupt a table.
 //!
-//! Limits: an acquire makes an order edge only from the lock taken last, and only
+//! Limits: an acquire makes an order edge from every lock held (not only the one taken last), but only
 //! inversions of two classes are looked for, no longer circles. A pair of
 //! classes is reported once: another inversion of the same two kinds shows only
-//! when the first is fixed.
+//! when the first is fixed; the ones left out are counted ([`Core::suppressed`]).
+//! A class without a key (one lock by its address) is given back when the table is full and nothing
+//! has been learned from it (no edge, no IRQ use, no report, not held): see [`Core::evicted`].
 //!
 //! The kernel glue (hooks, context queries, logging, `/proc/lockdep`) lives
 //! in `sched/src/lockdep.rs`; this crate knows nothing about it. A "site" is an
@@ -20,7 +22,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 pub const NCLASS: usize = 8192;
-pub const NEDGE: usize = 4096;
+pub const NEDGE: usize = 8192;
 /// Slots looked at for one key. A lock without a key ([`Lock`]) has a class of its own, by its address, so the locks of objects that
 /// are gone can fill the table in a long run. Each lock and unlock of any other object must not look through all of it then: it would take longer than the work.
 pub const PROBE: usize = 64;
@@ -44,6 +46,8 @@ pub const F_HELD_IRQ_ON: u32 = 2;
 pub const F_ACROSS_WINDOW: u32 = 4;
 /// A BLOCKING acquire in IRQ context (rule 2 counts only these; try-only IRQ users keep just F_IN_IRQ).
 pub const F_IN_IRQ_BLOCK: u32 = 8;
+/// The class is an end of an order edge: the table knows something about it, so its slot is not given back.
+pub const F_LINKED: u32 = 16;
 
 /// Rules (design §5 numbering; 8 = non-nested `irq_restore`).
 pub const R_IRQ_TAKES_PLAIN: u32 = 1;
@@ -55,6 +59,8 @@ pub const R_NMI: u32 = 7;
 pub const R_NONNESTED: u32 = 8;
 /// Two locks of one key held together, and the second acquire was not marked ([`Lock::nested`]).
 pub const R_SAME_KEY: u32 = 9;
+/// A marked acquire with a rank, with a lock of the same key held whose rank is not lower.
+pub const R_RANK: u32 = 10;
 
 pub fn rule_text(rule: u32) -> &'static str {
     match rule {
@@ -66,6 +72,7 @@ pub fn rule_text(rule: u32) -> &'static str {
         R_NMI => "blocking lock or call_once in NMI/#MC",
         R_NONNESTED => "non-nested irq_restore",
         R_SAME_KEY => "second lock of the same kind, not marked as nested",
+        R_RANK => "nested lock of the same kind out of rank order",
         _ => "?",
     }
 }
@@ -83,9 +90,12 @@ pub struct Lock {
     /// The caller holds another lock of the same key and there is a rule which of the two comes first (written at that place).
     /// The locks stay one class: their order towards all other locks is checked as before.
     pub nested: bool,
+    /// With `nested`: the place's order of the locks of the kind (higher is taken later). 0 = no rank, not checked.
+    /// A marked acquire with a rank must be higher than the rank of every lock of the kind held that has one.
+    pub rank: u32,
 }
 impl Lock {
-    pub const fn at(addr: usize) -> Lock { Lock { addr, key: 0, nested: false } }
+    pub const fn at(addr: usize) -> Lock { Lock { addr, key: 0, nested: false, rank: 0 } }
 }
 
 /// Context of an acquire, supplied by the glue.
@@ -150,6 +160,7 @@ struct PerCpu {
     /// Address of the lock and site of the acquire, per held entry.
     addr: [AtomicUsize; HELD_DEPTH],
     site: [AtomicUsize; HELD_DEPTH],
+    rank: [AtomicU32; HELD_DEPTH],
     n: AtomicU32,
     /// Held depth at each nested IRQ entry.
     irq_mark: [AtomicU32; IRQ_NEST_MAX],
@@ -163,7 +174,8 @@ impl PerCpu {
     const fn new() -> Self {
         PerCpu {
             held: [const { AtomicU32::new(0) }; HELD_DEPTH],
-            addr: [const { AtomicUsize::new(0) }; HELD_DEPTH], site: [const { AtomicUsize::new(0) }; HELD_DEPTH], n: AtomicU32::new(0),
+            addr: [const { AtomicUsize::new(0) }; HELD_DEPTH], site: [const { AtomicUsize::new(0) }; HELD_DEPTH],
+            rank: [const { AtomicU32::new(0) }; HELD_DEPTH], n: AtomicU32::new(0),
             irq_mark: [const { AtomicU32::new(0) }; IRQ_NEST_MAX], irq_n: AtomicU32::new(0),
             saves: [const { AtomicUsize::new(0) }; SAVE_DEPTH], save_sites: [const { AtomicUsize::new(0) }; SAVE_DEPTH], save_n: AtomicU32::new(0),
         }
@@ -183,6 +195,8 @@ pub struct Core {
     nreports: AtomicU32,
     overflow: AtomicU32,
     edge_full: AtomicU32,
+    evicted: AtomicU32,
+    suppressed: AtomicU32,
     stack_overflow: AtomicU32,
     nclasses: AtomicU32,
     nedges: AtomicU32,
@@ -225,6 +239,8 @@ impl Core {
             nreports: AtomicU32::new(0),
             overflow: AtomicU32::new(0),
             edge_full: AtomicU32::new(0),
+            evicted: AtomicU32::new(0),
+            suppressed: AtomicU32::new(0),
             stack_overflow: AtomicU32::new(0),
             nclasses: AtomicU32::new(0),
             nedges: AtomicU32::new(0),
@@ -251,8 +267,30 @@ impl Core {
                 if c.key.load(Relaxed) == key { return Some(i); }
             }
         }
+        // Full: give back the slot of a class that knows nothing (a lock of an object that is gone, mostly). The slot stays in its
+        // place, so that no search is cut short.
+        if kind & KEYED == 0 {
+            for i in slots(hash(key), NCLASS) {
+                let c = &self.classes[i];
+                let k = c.key.load(Relaxed);
+                if k == 0 || c.kind.load(Relaxed) & KEYED != 0 { continue; }
+                if c.flags.load(Relaxed) & (F_IN_IRQ | F_ACROSS_WINDOW | F_LINKED) != 0 || c.rep.load(Relaxed) != 0 || self.held_anywhere(i) { continue; }
+                c.flags.store(0, Relaxed);
+                if c.key.compare_exchange(k, key, Relaxed, Relaxed).is_ok() {
+                    c.kind.store(kind, Relaxed);
+                    c.site.store(site, Relaxed);
+                    self.evicted.fetch_add(1, Relaxed);
+                    return Some(i);
+                }
+            }
+        }
         self.overflow.fetch_add(1, Relaxed);
         None
+    }
+
+    /// Is class `ci` on the held stack of any CPU?
+    fn held_anywhere(&self, ci: usize) -> bool {
+        self.cpus.iter().any(|pc| (0..(pc.n.load(Relaxed) as usize).min(HELD_DEPTH)).any(|j| pc.held[j].load(Relaxed) as usize == ci + 1))
     }
 
     fn record(&self, r: &Report, class: Option<usize>) {
@@ -274,12 +312,13 @@ impl Core {
         out.push(r);
     }
 
-    fn push(&self, cpu: &PerCpu, ci: usize, addr: usize, site: usize) {
+    fn push(&self, cpu: &PerCpu, ci: usize, addr: usize, site: usize, rank: u32) {
         let n = cpu.n.load(Relaxed) as usize;
         if n >= HELD_DEPTH { self.stack_overflow.fetch_add(1, Relaxed); return; }
         cpu.held[n].store(ci as u32 + 1, Relaxed);
         cpu.addr[n].store(addr, Relaxed);
         cpu.site[n].store(site, Relaxed);
+        cpu.rank[n].store(rank, Relaxed);
         cpu.n.store(n as u32 + 1, Relaxed);
     }
 
@@ -330,11 +369,11 @@ impl Core {
             }
         }
 
-        // Lock order: previous held class -> this one.
+        // Lock order: every held class -> this one (so that A, C, B and later B, A is seen, and not only C -> B).
         if blocking {
             let n = pc.n.load(Relaxed) as usize;
-            if n > 0 {
-                let p = pc.held[n - 1].load(Relaxed) as usize;
+            for i in (0..n.min(HELD_DEPTH)).rev() {
+                let p = pc.held[i].load(Relaxed) as usize;
                 if p != 0 && p - 1 != ci {
                     self.edge(p - 1, ci, site, out);
                 }
@@ -350,13 +389,28 @@ impl Core {
                         out.push(r);
                     }
                 }
+                if lock.nested && lock.rank != 0 {
+                    for i in (0..n.min(HELD_DEPTH)).rev() {
+                        let r = pc.rank[i].load(Relaxed);
+                        if pc.held[i].load(Relaxed) as usize == ci + 1 && r != 0 && r >= lock.rank {
+                            let first = pc.site[i].load(Relaxed);
+                            if self.first_time(R_RANK, site, first) {
+                                let r = Report { rule: R_RANK, key: lock.key, kind: c.kind.load(Relaxed), site_a: site, site_b: first };
+                                self.record(&r, Some(ci));
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
             }
         }
-        self.push(pc, ci, lock.addr, site);
+        self.push(pc, ci, lock.addr, site, lock.rank);
     }
 
     /// `b` is taken at `site` with `a` held.
     fn edge(&self, a: usize, b: usize, site: usize, out: &mut Out) {
+        self.classes[a].flags.fetch_or(F_LINKED, Relaxed);
+        self.classes[b].flags.fetch_or(F_LINKED, Relaxed);
         let fwd = ((a as u64 + 1) << 32) | (b as u64 + 1);
         let rev = ((b as u64 + 1) << 32) | (a as u64 + 1);
         let mut fwd_at = None;
@@ -384,7 +438,7 @@ impl Core {
         let Some(rev_at) = self.find_edge(rev) else { return };
         let (ca, cb) = (&self.classes[a], &self.classes[b]);
         if (ca.flags.load(Relaxed) | cb.flags.load(Relaxed)) & F_IN_IRQ == 0 && (ca.kind.load(Relaxed) | cb.kind.load(Relaxed)) & KEYED == 0 { return; }
-        if self.edges[rev_at].fetch_or(EDGE_TOLD, Relaxed) & EDGE_TOLD != 0 { return; }
+        if self.edges[rev_at].fetch_or(EDGE_TOLD, Relaxed) & EDGE_TOLD != 0 { self.suppressed.fetch_add(1, Relaxed); return; }
         if let Some(i) = fwd_at { self.edges[i].fetch_or(EDGE_TOLD, Relaxed); }
         let r = Report { rule: R_ORDER, key: cb.key.load(Relaxed), kind: cb.kind.load(Relaxed), site_a: site, site_b: self.edge_sites[rev_at].load(Relaxed) };
         self.record(&r, Some(b));
@@ -413,6 +467,7 @@ impl Core {
                     pc.held[j - 1].store(pc.held[j].load(Relaxed), Relaxed);
                     pc.addr[j - 1].store(pc.addr[j].load(Relaxed), Relaxed);
                     pc.site[j - 1].store(pc.site[j].load(Relaxed), Relaxed);
+                    pc.rank[j - 1].store(pc.rank[j].load(Relaxed), Relaxed);
                 }
                 pc.n.store(n as u32 - 1, Relaxed);
                 return;
@@ -566,6 +621,10 @@ impl Core {
     pub fn nedges(&self) -> u32 { self.nedges.load(Relaxed) }
     pub fn overflow(&self) -> u32 { self.overflow.load(Relaxed) }
     pub fn edge_full(&self) -> u32 { self.edge_full.load(Relaxed) }
+    /// Classes given back to a new lock when the table was full.
+    pub fn evicted(&self) -> u32 { self.evicted.load(Relaxed) }
+    /// Inversions of a pair that was reported before (not reported again).
+    pub fn suppressed(&self) -> u32 { self.suppressed.load(Relaxed) }
     pub fn stack_overflow(&self) -> u32 { self.stack_overflow.load(Relaxed) }
     pub fn nonnested(&self) -> u32 { self.nonnested.load(Relaxed) }
     pub fn nreports(&self) -> u32 { self.nreports.load(Relaxed) }
@@ -655,7 +714,7 @@ mod tests {
     /// A lock of the kind `RING`, taken by a task.
     fn ring(c: &Core, cpu: usize, addr: usize, site: usize, nested: bool, blocking: bool) -> Out {
         let mut o = Out::new();
-        c.acquire(cpu, Lock { addr, key: RING, nested }, PLAIN, site, TASK_OFF, blocking, &mut o);
+        c.acquire(cpu, Lock { addr, key: RING, nested, rank: 0 }, PLAIN, site, TASK_OFF, blocking, &mut o);
         o
     }
 
@@ -1042,13 +1101,111 @@ mod tests {
         });
     }
 
+    /// A table full of locks that are gone: new locks get the slots back, and are checked.
     #[test]
-    fn class_table_overflow_counted() {
+    fn dead_locks_give_their_classes_back() {
         let c = core();
         for i in 0..(NCLASS + 5) { let _ = acq(&c, 0, 0x4000_0000 + i * 8, PLAIN, 130, TASK_OFF, false); c.release(0, 0x4000_0000 + i * 8); }
-        // Each key has a class or is counted. A few find all their slots taken before the last slot of the table is.
-        assert_eq!((c.nclasses() + c.overflow()) as usize, NCLASS + 5);
-        assert!(c.overflow() >= 5 && c.nclasses() as usize > NCLASS * 9 / 10, "{} classes", c.nclasses());
+        // Every key has a class, a few by a slot that was given back.
+        assert_eq!(c.nclasses() as usize + c.evicted() as usize + c.overflow() as usize, NCLASS + 5);
+        assert!(c.evicted() >= 5 && c.overflow() == 0 && c.nclasses() as usize <= NCLASS, "{} evicted {} overflow", c.evicted(), c.overflow());
+        // A new lock after the table was full is checked: an interrupt user and a task user of it.
+        let late = 0x7000_0000;
+        assert!(acq(&c, 0, late, PLAIN, 131, IRQ, true).has(R_IRQ_TAKES_PLAIN));
+    }
+
+    /// Classes that hold something learnt are kept, and so are those on a held stack: then the table is full and the count is overflow.
+    #[test]
+    fn classes_with_edges_or_held_are_not_given_back() {
+        let c = core();
+        // Pairs with an edge; the first of each is held, too.
+        let mut n = 0;
+        let mut i = 0;
+        while n < NCLASS {
+            let (a, b) = (0x4000_0000 + i * 16, 0x4000_0000 + i * 16 + 8);
+            let _ = acq(&c, 0, a, PLAIN, 1, TASK_OFF, true);
+            let _ = acq(&c, 0, b, PLAIN, 2, TASK_OFF, true);
+            c.release(0, b);
+            c.release(0, a);
+            i += 1;
+            n = c.nclasses() as usize;
+        }
+        let linked = |c: &Core| (0..NCLASS).filter(|&s| c.class_at(s).is_some_and(|x| x.2 & F_LINKED != 0)).count();
+        let before = linked(&c);
+        // More locks without a place: they take each other's slots, never those of the classes with an edge.
+        for k in 0..2000 { let _ = acq(&c, 0, 0x6000_0000 + k * 8, PLAIN, 3, TASK_OFF, false); c.release(0, 0x6000_0000 + k * 8); }
+        assert!(c.overflow() > 0, "overflow {}", c.overflow());
+        assert_eq!(linked(&c), before);
+        assert!(before > NCLASS * 9 / 10, "{} linked", before);
+        // A held one stays too.
+        let d = core();
+        for k in 0..NCLASS { let _ = acq(&d, 0, 0x4000_0000 + k * 8, PLAIN, 130, TASK_OFF, false); d.release(0, 0x4000_0000 + k * 8); }
+        let _ = acq(&d, 1, 0x4000_0000, PLAIN, 130, TASK_OFF, false); // held on cpu 1
+        for k in 0..4 * NCLASS { let a = 0x5000_0000 + k * 8; let _ = acq(&d, 0, a, PLAIN, 130, TASK_OFF, false); d.release(0, a); }
+        assert_eq!(d.held_at(1, 0).map(|h| h.0), Some(0x4000_0000));
+    }
+
+    /// A, C, B held and later B then A: the order A before B is known from the first, whatever lies between.
+    #[test]
+    fn an_inversion_against_a_lock_below_the_innermost() {
+        let c = core();
+        // A is used in an interrupt, so its inversions are reported.
+        let _ = acq(&c, 0, 0xa000, IRQSAFE, 1, IRQ, true);
+        c.release(0, 0xa000);
+        let _ = acq(&c, 0, 0xa000, IRQSAFE, 2, TASK_OFF, true);
+        let _ = acq(&c, 0, 0xc000, IRQSAFE, 3, TASK_OFF, true);
+        let _ = acq(&c, 0, 0xb000, IRQSAFE, 4, TASK_OFF, true);
+        c.release(0, 0xb000);
+        c.release(0, 0xc000);
+        c.release(0, 0xa000);
+        let _ = acq(&c, 1, 0xb000, IRQSAFE, 5, TASK_OFF, true);
+        let o = acq(&c, 1, 0xa000, IRQSAFE, 6, TASK_OFF, true);
+        assert_eq!((o.n, o.r[0].rule, o.r[0].site_a, o.r[0].site_b), (1, R_ORDER, 6, 4));
+    }
+
+    /// The second inversion of a pair is not reported, but counted.
+    #[test]
+    fn repeated_inversions_are_counted() {
+        let c = core();
+        let _ = acq(&c, 0, 0xa000, IRQSAFE, 1, IRQ, true);
+        let _ = acq(&c, 0, 0xb000, IRQSAFE, 2, IRQ, true);
+        c.release(0, 0xb000);
+        c.release(0, 0xa000);
+        assert_eq!(c.suppressed(), 0);
+        for k in 0..3 {
+            let _ = acq(&c, 1, 0xb000, IRQSAFE, 5, TASK_OFF, true);
+            let o = acq(&c, 1, 0xa000, IRQSAFE, 6, TASK_OFF, true);
+            assert_eq!(o.n, (k == 0) as usize);
+            c.release(1, 0xa000);
+            c.release(1, 0xb000);
+        }
+        assert_eq!(c.suppressed(), 2);
+    }
+
+    /// The mark with a rank: the order of the marked locks is checked, not only that there is one.
+    #[test]
+    fn the_mark_with_a_rank_is_checked() {
+        let c = core();
+        let ranked = |c: &Core, addr: usize, site: usize, rank: u32| {
+            let mut o = Out::new();
+            c.acquire(0, Lock { addr, key: RING, nested: rank != 0 && addr != 0x100, rank }, PLAIN, site, TASK_OFF, true, &mut o);
+            o
+        };
+        let _ = ranked(&c, 0x100, 1, 5);
+        assert_eq!(ranked(&c, 0x200, 2, 6).n, 0);
+        assert_eq!(ranked(&c, 0x300, 3, 9).n, 0);
+        c.release(0, 0x300); c.release(0, 0x200); c.release(0, 0x100);
+        // Against the rank of a held lock.
+        let _ = ranked(&c, 0x100, 4, 5);
+        let o = ranked(&c, 0x200, 5, 5);
+        assert_eq!((o.n, o.r[0].rule, o.r[0].site_a, o.r[0].site_b), (1, R_RANK, 5, 4));
+        c.release(0, 0x200);
+        let o = ranked(&c, 0x200, 6, 3);
+        assert!(o.has(R_RANK));
+        // A mark without a rank is as before.
+        c.release(0, 0x200); c.release(0, 0x100);
+        let _ = ring(&c, 0, 0x100, 7, false, true);
+        assert_eq!(ring(&c, 0, 0x200, 8, true, true).n, 0);
     }
 
     /// The table is full after a long run: a lock without a class costs a few looks, not one at each slot.
