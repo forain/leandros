@@ -49,6 +49,9 @@
 //! boot, which the harness sees as a missing `OOMTEST:` verdict.
 //!
 //! Prints `<case>: PASS|FAIL ...` and `OOMTEST: PASS` or `OOMTEST: FAIL n`.
+//! While the graphical login runs, init's memory guard ends programs before memory is gone, also those started over ssh. Cases
+//! that need the kernel to do it (hog_read, memfd_fault, sparse_tables, f2fs_dirty) then fail; the output says that the guard is
+//! on and what it ended. Run it without the graphical login (/etc/leandros/text-login).
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
@@ -160,6 +163,17 @@ fn kmem() -> Kmem {
 fn meminfo(key: &str) -> i64 {
     let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1)
+}
+
+/// Is init's memory guard at work? It is while the graphical login it started runs.
+fn guard_on() -> bool {
+    let pid = std::fs::read_to_string("/run/greetd-init.pid").ok().and_then(|s| s.trim().parse::<i32>().ok());
+    pid.map_or(false, |p| p > 0 && std::path::Path::new(&format!("/proc/{p}")).exists())
+}
+/// What the guard has written about its kills.
+fn guard_kills() -> Vec<String> {
+    let log = std::fs::read("/var/log/greetd.log").unwrap_or_default();
+    String::from_utf8_lossy(&log).lines().filter_map(|l| l.find("MEMORY PRESSURE: ").map(|i| l[i..].to_string())).collect()
 }
 
 /// Fork a child that blocks reading `rfd` until its write end closes.
@@ -2982,6 +2996,8 @@ fn main() {
     if want.is_none() || part.is_some() { drop_clean_cache(); } // `after` compares free memory with and without the same cache
     let k = kmem();
     println!("oomtest: total {} MiB, free {} MiB", k.total * 4 / 1024, k.free * 4 / 1024);
+    let guard = guard_on().then(guard_kills);
+    if guard.is_some() { println!("oomtest: the graphical login runs, so init's memory guard may end programs before the kernel does"); }
     let mut f = 0;
     if on("meas") { f += case_meas("meas"); }
     // the taskmax shape: fork from a process that has churned thousands of threads
@@ -3023,6 +3039,10 @@ fn main() {
     if on("pagecache_fill") { f += case_pagecache_fill(); }
     if on("after") { f += case_after(k.free); }
     lap("");
+    if let Some(old) = guard {
+        let new = guard_kills();
+        for l in new.get(old.len()..).unwrap_or(&new) { println!("oomtest: init's memory guard: {l}"); }
+    }
     if f == 0 { println!("OOMTEST: PASS"); } else { println!("OOMTEST: FAIL {f}"); }
     std::process::exit(f as i32);
 }

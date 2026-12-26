@@ -1469,6 +1469,7 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest part1", "/bin/oomtest part2", "/bin/oomtest part3", "/bin/oomtest part4"],  # all cases of a plain run; in one command they need more than 300 s on a Pi 5
+    "oomtest16": [f"/bin/oomtest part{n} 16G" for n in (1, 2, 3, 4)],  # the same in a guest of 16 GB, as a Raspberry Pi 5 or a PC has; the program ignores the second word, which keeps the results apart
     "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
     "oomtables": ["/bin/oomtest sparse_tables"],  # kernel tables of large mappings count for their process (1G guest)
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
@@ -3017,10 +3018,11 @@ class FootTap:
         self.f.flush()
 
 
-# Suites that need a small guest, with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
+# Suites that need a small guest (or, oomtest16, a large one), with its RAM. RAM is set for a whole boot, so such a suite never shares one with others:
 # in a 1G guest procmax runs out of memory and f2fstest trunc_cold outgrows the RAM-sized f2fs block cache.
 SMALL_RAM = {
     "oomtest": "1G",
+    "oomtest16": "16G",
     "oomfloor": "1G",
     "oomtables": "1G",
     "oomkheap": "1G",
@@ -3109,6 +3111,7 @@ BY_HAND = {
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
+    "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
     "deadtimer": "host:deadtimertest.py in regress boots it",
