@@ -24189,8 +24189,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(r) = proc_ns_file(path, sched::current_pid()) {
         let Some((pid, k)) = r else { return err_reply(-2) };
         if sched::proc_stat_of(pid).is_none() { return err_reply(-2); }
+        // Through the link: with the rights an open of it needs (Linux proc_ns_get_link).
+        let ino = match proc_gated(sched::current_pid(), pid, |still| {
+            let ino = sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k));
+            if still() { Ok(ino) } else { Err(PROC_STALE) }
+        }) { Ok(i) => i, Err(e) => return err_reply(e) };
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
-        write_stat_full(stat_ptr, 0o100444, 1, 0, sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k)), u, g);
+        write_stat_full(stat_ptr, 0o100444, 1, 0, ino, u, g);
         return ok_reply();
     }
     if let Some(k) = proc_stat_kind(path) {

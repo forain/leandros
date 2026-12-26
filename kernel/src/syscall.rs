@@ -17731,6 +17731,10 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
         match follow_magic_final(path) { Ok(p) => p, Err(e) => return e }
     } else { path };
+    // What is left as a descriptor here has no path to ask about: a pipe, a socket, the console.
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some((fd, b"")) = proc_own_fd(path.bytes()) { return own_fd_access(fd, mode, flags & 0x200 /* AT_EACCESS */ != 0); }
+    }
     let path_ptr = path.ptr();
 
     const F_OK: usize = 0;
@@ -17755,7 +17759,9 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     // bits, for a filesystem that doesn't implement VFS_ACCESS yet.
     let mut stat_buf = [0u8; STAT_SIZE];
     let msg = make_vfs_msg(vfs::VFS_STAT, &[path_ptr as u64, stat_buf.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&msg, pid)) < 0 {
+    let sr = vfs_reply_val(&vfs::handle(&msg, pid));
+    if sr == -13 { return sr; } // there, but not for this caller
+    if sr < 0 {
         // Fall back to the legacy RamFS/tmpfs probe so anything VFS_STAT
         // cannot describe yet still behaves as it did before.
         return if vfs::get_file_data(path_ptr).is_some() || vfs::is_directory(path_ptr) {
@@ -17777,6 +17783,18 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     if mode & W_OK != 0 && perm & 0o222 == 0 { return -13; }
     if mode & R_OK != 0 && perm & 0o444 == 0 { return -13; }
     0
+}
+
+/// access(2) of the object that the caller's descriptor `fd` holds, by the mode and owner fstat reports. ENOENT: not open.
+fn own_fd_access(fd: usize, mode: usize, eaccess: bool) -> isize {
+    let mut st = [0u64; STAT_SIZE.div_ceil(8)];
+    let at = st.as_mut_ptr() as usize;
+    match fstat_into(fd_handle(fd), at, false) { r if r >= 0 => {} -9 => return -2, r => return r }
+    if mode & 7 == 0 { return 0; }
+    let (uid, gid) = vfs::read_stat_owner(at);
+    let meta = xattr::FileMeta { mode: vfs::read_stat_mode(at) as u16, uid, gid };
+    let cred = if eaccess { vfs::cred_of(current_pid()) } else { vfs::real_cred_of(current_pid()) };
+    if xattr::access_check(&meta, &cred, None, mode & 4 != 0, mode & 2 != 0, mode & 1 != 0) { 0 } else { -13 }
 }
 
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {

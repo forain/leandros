@@ -4641,6 +4641,7 @@ static void fd_links(void) {
         if (i % 12 == 9) w = "anon_inode:[eventfd]";
         if (strcmp(l, w)) { fail(n, "%s: '%s' want '%s'", p, l, w); goto out; }
         if (readlink(p, l, 3) != 3 || strncmp(l, w, 3)) { fail(n, "%s: short buffer", p); goto out; }
+        if (access(p, F_OK)) { fail(n, "access %s (%s): %s", p, w, strerror(errno)); goto out; }
         if (proc_opt("procfs.fd=1") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
     }
     /* No other names than the numbers of what is open. */
@@ -4655,7 +4656,7 @@ static void fd_links(void) {
     step = 1;
     close(fd[0]);
     snprintf(p, sizeof p, "/proc/self/fd/%d", fd[0]);
-    if (!link_errno(p, ENOENT)) { fail(n, "a closed descriptor"); goto out; }
+    if (!link_errno(p, ENOENT) || access(p, F_OK) == 0 || errno != ENOENT) { fail(n, "a closed descriptor"); goto out; }
     snprintf(num, sizeof num, "fd/%d", fd[1]);
     if ((r = link_ended(num))) { fail(n, "ended process: step %d: %s", r, strerror(errno)); goto out; }
     pass(n);
@@ -4673,6 +4674,8 @@ static void fd_rights(void) {
     if (geteuid() != 0) { skip(n, "needs root"); return; }
     int r = link_rights("fd/0", 0);
     if (r) { fail(n, "step %d: %s", r, strerror(errno)); return; }
+    int pp[2];
+    if (pipe2(pp, O_CLOEXEC)) { fail(n, "pipe: %s", strerror(errno)); return; }
     fflush(stdout);
     pid_t c = fork();
     if (c == 0) {
@@ -4689,9 +4692,13 @@ static void fd_rights(void) {
         if (stat(p, &st) || (st.st_mode & 07777) != 0500 || st.st_uid != 0) _exit(7);
         strcat(p, "/987654");      /* not even that it is not there */
         if (lstat(p, &st) == 0 || errno != EACCES || readlink(p, l, sizeof l) >= 0 || errno != EACCES) _exit(8);
+        /* root's pipe is there, but not this user's to open */
+        snprintf(p, sizeof p, "/proc/self/fd/%d", pp[0]);
+        if (access(p, F_OK) || access(p, R_OK) == 0 || errno != EACCES) _exit(9);
         _exit(0);
     }
     int s = -1;
+    close(pp[0]); close(pp[1]);
     waitpid(c, &s, 0);
     if (s) fail(n, "own folder: step %d", WIFEXITED(s) ? WEXITSTATUS(s) : -1); else pass(n);
 }
@@ -4841,6 +4848,7 @@ static void ns_rights(void) {
             if (lstat(p, &st) || st.st_uid != 0 || st.st_mode != (S_IFLNK | 0777)) _exit(2);
             if (readlink(p, a, sizeof a) >= 0 || errno != EACCES) _exit(3);
             if (stat(p, &st) == 0 || errno != EACCES) _exit(4);
+            if (access(p, F_OK) == 0 || errno != EACCES) _exit(8);
             *strrchr(p, '/') = 0;
             if (stat(p, &st) || st.st_mode != (S_IFDIR | 0511)) _exit(5);
             if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(6);
