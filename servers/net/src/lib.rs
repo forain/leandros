@@ -2583,15 +2583,20 @@ fn inet_local_endpoint(pid: u32, fd: usize) -> Option<IpEndpoint> {
         SockState::InetConnected { socket_handle, sid, remote_endpoint } => {
             let addr = {
                 let mut stack = stack_for(sid);
-                stack.as_mut().and_then(|s| {
-                    let bound = s.socket_set.get_mut::<udp::Socket>(socket_handle).endpoint().addr;
-                    bound.or_else(|| remote_endpoint.and_then(|_| stack_src_addr(s, sid)))
-                })
+                stack.as_mut().and_then(|s| udp_src(s, sid, s.socket_set.get(socket_handle), remote_endpoint.map(|r| r.addr)))
             };
             Some(IpEndpoint::new(addr.unwrap_or(IpAddress::v4(0, 0, 0, 0)), bound_port))
         }
         _ => None,
     }
+}
+
+/// The local address of the UDP socket `u` on stack `sid`: the one it is bound to, else the source address towards `peer`.
+fn udp_src(s: &NetStack, sid: Sid, u: &udp::Socket, peer: Option<IpAddress>) -> Option<IpAddress> {
+    u.endpoint().addr.or_else(|| match peer? {
+        IpAddress::Ipv6(_) => u.source().map(IpAddress::Ipv6),
+        IpAddress::Ipv4(_) => stack_src_addr(s, sid),
+    })
 }
 
 /// The IPv4 source address of stack `sid`'s traffic: 127.0.0.1 on loopback,
@@ -4544,6 +4549,7 @@ mod sockfree;
 mod resetq;
 mod tcplimit;
 mod devopt;
+mod pktinfo6;
 mod optrows;
 mod unixdg;
 mod rxcheck;
@@ -6544,13 +6550,14 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
         let Some(s) = new.as_mut() else { return false };
         let Some(mut socket) = new_udp_socket() else { return false };
         if socket.bind(port).is_err() { return false; }
-        socket.set_peer(remote);
         socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
         socket.set_owner(tbl.socks[slot].ofd);
         { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
         socket.set_rx_limit(udp_rx_limit(tbl.socks[slot].ofd));
         if !s.socket_set.try_reserve_slot() { return false; }
-        s.socket_set.add(socket)
+        let h = s.socket_set.add(socket);
+        udp_point(s, h, remote);
+        h
     };
     let queued = stack_for(from).as_mut().and_then(|s| { let q = udpany::take_queued(s, handle); s.remove_socket(handle); q });
     if let Some(q) = queued { udpany::append_queued(to, new_handle, q); }
@@ -6592,7 +6599,16 @@ fn udp_spread(pid: u32, slot: usize, handle: SocketHandle, sid: Sid) -> bool {
 /// (`udp::Socket::set_peer`). Caller may hold SOCK_TABLES.
 fn udp_set_peer(sid: Sid, h: SocketHandle, peer: Option<IpEndpoint>) {
     let mut stack = stack_for(sid);
-    if let Some(s) = stack.as_mut() { s.socket_set.get_mut::<udp::Socket>(h).set_peer(peer); }
+    if let Some(s) = stack.as_mut() { udp_point(s, h, peer); }
+}
+
+/// The peer of UDP socket `h`, and for an IPv6 one the source address of the connection: fixed here, as Linux does at
+/// connect(). A socket that moves to another interface (`udp_migrate`) gets one of that interface.
+fn udp_point(s: &mut NetStack, h: SocketHandle, peer: Option<IpEndpoint>) {
+    let source = match peer { Some(IpEndpoint { addr: IpAddress::Ipv6(d), .. }) => s.interface.get_source_address_ipv6(&d), _ => None };
+    let u = s.socket_set.get_mut::<udp::Socket>(h);
+    u.set_peer(peer);
+    if u.endpoint().addr.is_none() { u.set_source(source); }
 }
 
 /// No route to a destination: ENETDOWN without any NIC, ENETUNREACH else.
@@ -7196,13 +7212,13 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
             // datagrams from now on (`udp::Socket::set_peer`).
             let Some(mut socket) = new_udp_socket() else { break 'r err_reply(-12) };
             if socket.bind(local_port).is_err() { break 'r err_reply(-22); }
-            socket.set_peer(Some(remote_endpoint));
             socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
             socket.set_owner(tbl.socks[slot].ofd);
     { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
             socket.set_rx_limit(udp_rx_limit(tbl.socks[slot].ofd));
             if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
             let handle = s.socket_set.add(socket);
+            udp_point(s, handle, Some(remote_endpoint));
             tbl.socks[slot].state = SockState::InetConnected {
                 socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
             ok_reply()
@@ -7284,7 +7300,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             if len > UDP_MAX_PAYLOAD && len > udp_dgram_limit(pid, fd, addr_ptr, addrlen) { return err_reply(-90); } // EMSGSIZE
             let Some(mut data) = try_zeroed_vec(len) else { return err_reply(-12) };
             if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
-            return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg);
+            return udp_send_gso(pid, fd, addr_ptr, addrlen, data, seg, None);
         }
     }
     // A plain send()/write() with SO_PASSCRED on either end carries the sender's
@@ -7300,7 +7316,7 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             }
         }
     }
-    handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, None)
+    handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, None, None)
 }
 
 /// A datagram up to this long is staged on the kernel stack by a UDP send.
@@ -7324,13 +7340,14 @@ const UDP_MAX_SEGMENTS: usize = 64;
 /// one buffer of several packets to sendmsg: sent as one datagram, that was
 /// a single oversized packet the peer could not parse. Answers the bytes
 /// sent; a failure after the first segment ends the send short.
-fn udp_send_gso(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, data: alloc::vec::Vec<u8>, seg: usize) -> Message {
-    if seg == 0 || data.len() <= seg { return handle_send_k(pid, fd, 0, 0, addr_ptr, addrlen, Some(data)); }
+fn udp_send_gso(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, data: alloc::vec::Vec<u8>, seg: usize,
+                pi: Option<pktinfo6::PktInfo>) -> Message {
+    if seg == 0 || data.len() <= seg { return handle_send_k(pid, fd, 0, 0, addr_ptr, addrlen, Some(data), pi); }
     if data.len() > seg * UDP_MAX_SEGMENTS { return err_reply(-22); }
     let mut sent = 0usize;
     for chunk in data.chunks(seg) {
         let Some(part) = try_copy(chunk) else { return if sent > 0 { val_reply(sent as u64) } else { err_reply(-105) } };
-        let r = net_val(&handle_send_k(pid, fd, 0, 0, addr_ptr, addrlen, Some(part)));
+        let r = net_val(&handle_send_k(pid, fd, 0, 0, addr_ptr, addrlen, Some(part), pi));
         if r < 0 { return if sent > 0 { val_reply(sent as u64) } else { make_reply(r as i64) }; }
         sent += chunk.len();
     }
@@ -7339,7 +7356,7 @@ fn udp_send_gso(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, data: allo
 
 /// The UDP_SEGMENT size a sendmsg control buffer carries (cmsg SOL_UDP /
 /// UDP_SEGMENT, a u16), if any. Other control messages (IP_TOS, IP_PKTINFO)
-/// are ignored, as before.
+/// are ignored, but for IPV6_PKTINFO (`pktinfo6`).
 fn cmsg_udp_segment(ctrl: &[u8]) -> Option<usize> {
     const SOL_UDP: i32 = 17;
     const UDP_SEGMENT: i32 = 103;
@@ -7427,9 +7444,9 @@ fn unix_conn_send(conn_idx: usize, is_a: bool, sock_type: u8, ofd: u32, buf_ptr:
 /// `handle_send`, with the payload optionally already in kernel memory
 /// (`kdata`, then `buf_ptr`/`len` are ignored). Only the AF_INET datagram path
 /// takes it: a multi-iovec `sendmsg` on a UDP socket must leave as ONE
-/// datagram, so `handle_sendmsg` gathers the iovecs first.
+/// datagram, so `handle_sendmsg` gathers the iovecs first. `pi`: IPV6_PKTINFO of a datagram of an AF_INET6 UDP socket.
 fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize,
-                 kdata: Option<alloc::vec::Vec<u8>>) -> Message {
+                 kdata: Option<alloc::vec::Vec<u8>>, pi: Option<pktinfo6::PktInfo>) -> Message {
     let len = match kdata { Some(ref d) => d.len(), None => len };
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     // Shared: a send only reads the table (lane ipcfast: the write lock here
@@ -7522,7 +7539,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // A port connect(AF_UNSPEC) gave up: bind a new one, then send.
             if unported {
                 if let Err(e) = udp_rebind_port(pid, slot) { return err_reply(e); }
-                return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, kdata);
+                return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, kdata, pi);
             }
             // Touch user memory ONLY with every lock released. `buf_ptr`/`addr_ptr`
             // are demand-paged, so reading them can take a page fault, and a fault
@@ -7598,10 +7615,19 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 // A policy rule that refuses the destination: no other interface is tried.
                 if iface::policy(sock_netns(pid, slot), [0; 4], a.0, None) == Some(None) { return err_reply(-101); }
             }
+            // IPV6_PKTINFO's source address and interface.
+            let way = match (&pi, dest) {
+                (Some(p), Some(ep)) => {
+                    let oif = if to_dev { opts.dev } else if !ip6::needs_scope(ep.addr) { 0 } else if addr_ptr != 0 { dscope } else { vif::ifindex(sid) };
+                    match p.way(sock_netns(pid, slot), oif, ep.addr) { Ok(w) => w, Err(e) => return err_reply(e) }
+                }
+                _ => pktinfo6::Way::default(),
+            };
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
-            let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
+            let mc_sid = if way.sid.is_some() && dest.is_some_and(|ep| ep.addr.is_multicast()) { way.sid } else if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
             // A link-local destination is on the interface its scope id names (0: none named, as before).
             let scoped = match dest {
+                _ if way.sid.is_some() => way.sid,
                 Some(ep) if sock_type == SOCK_DGRAM as u8 && !to_dev && remote_endpoint.is_none() && dscope != 0 && ip6::needs_scope(ep.addr) =>
                     match ip6::scope_sid(sock_netns(pid, slot), dscope) { Ok(s) => Some(s), Err(e) => return err_reply(e) },
                 _ => None,
@@ -7615,6 +7641,14 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 (Some(hs), Some(ep), _) => udpany::send_via(sock_netns(pid, slot), hs, (sid, socket_handle), ep.addr),
                 _ => (sid, socket_handle),
             };
+            if way.sid.is_some_and(|t| t != sid) {
+                if mirrors.is_none() && !to_dev && remote_endpoint.is_none() && udp_spread(pid, slot, socket_handle, sid) {
+                    let Some(d) = try_copy(data) else { return err_reply(-105) };
+                    return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d), pi);
+                }
+                // The socket is on this one interface only.
+                if way.strict { return err_reply(-101); }
+            }
             // An unconnected client whose next destination is behind another
             // interface (a resolver asking the servers of two networks): the
             // datagram leaves there, and answers are heard on both.
@@ -7623,7 +7657,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     let to = scoped.or_else(|| iface::route_select(sock_netns(pid, slot), ep.addr));
                     if to.is_some_and(|t| t != sid) && udp_spread(pid, slot, socket_handle, sid) {
                         let Some(d) = try_copy(data) else { return err_reply(-105) };
-                        return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d));
+                        return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d), pi);
                     }
                 }
             }
@@ -7635,6 +7669,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 if let Some(ep) = dest {
                     let to = match mc_sid {
                         Some(m) => Some(m).filter(|&m| m != sid),
+                        // The interface was named: by the scope of a link-local peer, or by IPV6_PKTINFO.
+                        None if way.sid.is_some() || (remote_endpoint.is_some() && ip6::needs_scope(ep.addr)) => None,
                         None if sid != LO && !iface::can_route(sid, ep.addr) =>
                             iface::route_select(sock_netns(pid, slot), ep.addr).filter(|&t| t != sid),
                         None => None,
@@ -7642,7 +7678,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     if let Some(to) = to {
                         if udp_migrate(pid, fd, socket_handle, sid, to) {
                             let Some(d) = try_copy(data) else { return err_reply(-105) };
-                            return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d));
+                            return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d), pi);
                         }
                     }
                 }
@@ -7703,6 +7739,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     meta.hop_limit = if mcast { Some(opts.mc_ttl) }
                                      else if opts.ttl != 0 { Some(opts.ttl) } else { None };
                     meta.meta.tos = opts.tos;
+                    meta.local_address = way.src;
                     // Path-MTU discovery (IP_MTU_DISCOVER): DONT sends without
                     // DF; DO / PROBE refuse a datagram larger than the path.
                     let pd = opts.pmtud_mode();
@@ -7731,7 +7768,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     // straight to the loopback device and nothing is sent.
                     let v6lo = sid == LO && mcast && matches!(endpoint.addr, IpAddress::Ipv6(_));
                     let looped = if (sid != LO || v6lo) && ((mcast && !opts.mc_noloop) || iface::is_broadcast(endpoint.addr)) {
-                        let src = bound.addr.or_else(|| match endpoint.addr {
+                        let src = way.src.or(bound.addr).or_else(|| match endpoint.addr {
                             IpAddress::Ipv6(d) => stack_src_addr6(s, d)
                                 .or(if v6lo { Some(IpAddress::Ipv6(smoltcp::wire::Ipv6Address::LOOPBACK)) } else { None }),
                             _ => stack_src_addr(s, sid),
@@ -7773,8 +7810,14 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let (dest, dscope) = match sa::parse_dest(sock_domain, addr_ptr, addrlen, true) {
                 Ok(a) => (nft_output_dnat(pid, fd, slot, a.ip, IpEndpoint::new(a.ip, a.port)).0, a.scope),
                 Err(e) => return err_reply(e) };
-            if let Err(e) = udp_materialize(pid, slot, Some(dest), dscope, false) { return err_reply(e); }
-            handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, kdata)
+            // Multicast and link-local go to the interface of IPV6_PKTINFO, whatever the route.
+            let (dest, dscope) = match pi {
+                Some(p) if p.ifindex != 0 && dest.is_multicast() => (None, dscope),
+                Some(p) if dscope == 0 => (Some(dest), p.ifindex),
+                _ => (Some(dest), dscope),
+            };
+            if let Err(e) = udp_materialize(pid, slot, dest, dscope, false) { return err_reply(e); }
+            handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, kdata, pi)
         }
         SockState::IcmpUnbound => {
             let (dest_ip, dscope) = match icmp_target(ofd, sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
@@ -8975,7 +9018,10 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
             None if GSO_USED.load(Ordering::Relaxed) => fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize,
             None => 0,
         };
-        return udp_send_gso(pid, fd, a, l, data, seg);
+        let pi = if ctrl.is_empty() || sock_dom(pid, fd) != AF_INET6 { None } else {
+            match pktinfo6::parse(&ctrl) { Ok(p) => p, Err(e) => return err_reply(e) }
+        };
+        return udp_send_gso(pid, fd, a, l, data, seg, pi);
     }
 
     // AF_UNIX datagram / seqpacket: the iovecs are ONE record, as for UDP
@@ -8983,7 +9029,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // as two datagrams.
     if dgram_end.is_some() || (nfd == 0 && cred.is_none() && unix_dgram_connected(pid, fd)) {
         let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(e) => return err_reply(e) };
-        if nfd == 0 && cred.is_none() { return handle_send_k(pid, fd, 0, 0, 0, 0, Some(data)); }
+        if nfd == 0 && cred.is_none() { return handle_send_k(pid, fd, 0, 0, 0, 0, Some(data), None); }
         let (conn_idx, is_a) = dgram_end.unwrap();
         return unix_dgram_send_fds(pid, fd, conn_idx, is_a, &data, &fd_nums[..nfd], cred);
     }

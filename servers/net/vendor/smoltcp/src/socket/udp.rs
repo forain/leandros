@@ -179,6 +179,9 @@ pub struct Socket<'a> {
     /// 4-tuple lookup), so a socket connected after datagrams from others
     /// were queued keeps them, as Linux does.
     peer: Option<IpEndpoint>,
+    /// LEANDROS: the IPv6 source address chosen for `peer` at connect(), which a socket without an address keeps for as long as
+    /// it is connected (Linux's inet6_sk saddr).
+    source: Option<crate::wire::Ipv6Address>,
     /// LEANDROS: SO_REUSEPORT: unicast to a group of such sockets sharing a
     /// port is spread over them by a hash of the flow.
     reuseport: bool,
@@ -217,6 +220,7 @@ impl<'a> Socket<'a> {
             rx_limit: None,
             hop_limit: None,
             peer: None,
+            source: None,
             reuseport: false,
             owner: None,
             bind_seq: 0,
@@ -331,7 +335,7 @@ impl<'a> Socket<'a> {
     /// whose port was picked automatically. `bind` may be called again.
     pub fn unbind_port(&mut self) {
         self.endpoint.port = 0;
-        self.peer = None;
+        self.set_peer(None);
     }
 
     /// LEANDROS: datagrams are still queued to be sent (a closed socket is
@@ -352,9 +356,20 @@ impl<'a> Socket<'a> {
         self.peer
     }
 
-    /// LEANDROS: set or clear the connected peer.
+    /// LEANDROS: set or clear the connected peer; the source address chosen for the last one goes.
     pub fn set_peer(&mut self, peer: Option<IpEndpoint>) {
         self.peer = peer;
+        self.source = None;
+    }
+
+    /// LEANDROS: the source address of a connection (see `source`).
+    pub fn source(&self) -> Option<crate::wire::Ipv6Address> {
+        self.source
+    }
+
+    /// LEANDROS: after `set_peer`.
+    pub fn set_source(&mut self, source: Option<crate::wire::Ipv6Address>) {
+        self.source = source;
     }
 
     /// LEANDROS: for whom the buffers count (`Held::counted_for`).
@@ -468,7 +483,7 @@ impl<'a> Socket<'a> {
     pub fn close(&mut self) {
         // Clear the bound endpoint of the socket.
         self.endpoint = IpListenEndpoint::default();
-        self.peer = None;
+        self.set_peer(None);
         self.reuseport = false;
         self.error = 0;
 
@@ -831,11 +846,17 @@ impl<'a> Socket<'a> {
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, UdpRepr, &[u8])) -> Result<(), E>,
     {
         let endpoint = self.endpoint;
+        let source = self.source;
         let sock_hop_limit = self.hop_limit.unwrap_or(64);
 
         let res = self.tx_buffer.dequeue_with(|packet_meta, payload_buf| {
             let hop_limit = packet_meta.hop_limit.filter(|&h| h != 0).unwrap_or(sock_hop_limit);
-            let src_addr = match packet_meta.local_address.or(endpoint.addr) {
+            // LEANDROS: `source`, for an IPv6 destination.
+            let fixed = match (packet_meta.local_address.or(endpoint.addr), packet_meta.endpoint.addr) {
+                (None, IpAddress::Ipv6(_)) => source.map(IpAddress::Ipv6),
+                (a, _) => a,
+            };
+            let src_addr = match fixed {
                 Some(addr) => addr,
                 None => match cx.get_source_address(&packet_meta.endpoint.addr) {
                     Some(addr) => addr,
