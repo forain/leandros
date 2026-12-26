@@ -10,7 +10,7 @@ by hand, `btd &` as root once `/dev/hci0` exists. Without a controller btd print
 `[btd] no controller: /dev/hci0: errno N` and exits 1. Test hooks: `btd --fd N` (controller on an
 inherited fd, any byte stream), `--sock PATH`, `--keys PATH`. Other flags: `--idle-ms N` (idle ACL
 disconnect, default 5 s), `--grace-ms N` (grace for incoming links from bonded devices, default 20 s),
-`--accept-peripheral` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
+`--accept-peripheral`, `--no-link-policy` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
 `btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off`
 is the command-line client.
 
@@ -83,6 +83,7 @@ Requests (client -> btd):
 | 0x16 | CANCEL_PAIR | bdaddr[6]                 | RESULT(op=0x16); each open PAIR gets status 11 |
 | 0x17 | BLOCK   | bdaddr[6] on:u8               | RESULT(op=0x17) |
 | 0x18 | POWER   | on:u8                         | RESULT(op=0x18), before the change is complete (see INFO) |
+| 0x19 | STATS   | -                             | HCI_STATS, LINK_STATS…, CHAN_STATS… then RESULT(op=0x19); root only (else status 4) |
 
 Replies / events (btd -> client):
 
@@ -96,6 +97,9 @@ Replies / events (btd -> client):
 | 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted, 32 blocked, 64 input channel open) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
 | 0x91 | RESULT         | op:u8 status:u8 |
 | 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead, 3 switched off) name… |
+| 0x93 | HCI_STATS      | events:u32 acl_rx:u32 no_link:u32 acl_tx:u32 (packets from and to the controller; ACL for an unknown handle) |
+| 0x94 | LINK_STATS     | bdaddr[6] flags:u8 (1 LE, 2 secure) rx_packets:u32 rx_bytes:u64 rx_broken:u32 rx_no_chan:u32 tx_packets:u32 tx_bytes:u64 waiting:u32 (ACL packets since the link came up; bytes in the send queue) |
+| 0x95 | CHAN_STATS     | cid:u16 bdaddr[6] psm:u16 open:u8 rx_packets:u32 rx_bytes:u64 rx_dropped:u32 tx_packets:u32 tx_bytes:u64 (SDUs; dropped = channel not open or link not secure) |
 
 Status codes: 0 ok, 1 no controller/not ready, 2 page timeout (unreachable), 3 auth failed,
 4 refused (PSM not supported), 5 security block, 6 no resources, 7 busy, 8 bad request,
@@ -223,7 +227,7 @@ control and interrupt channels for outgoing connects and accepts incoming reconn
 maps devices to a gamepad, keyboard or mouse role, one evdev node each; gamepads are normalised like Linux
 (`-32768..32767` sticks, `0..255` triggers, hat, positional `BTN_SOUTH..`). Quirk paths exist for DS4,
 DualSense, Switch Pro and 8BitDo in Switch mode (`057e:2009`) and a generic path for 8BitDo D-input and Xbox One S
-classic-BT firmware. CLI: `bthid connect ADDR | forget ADDR | list | selftest SECS` (the selftest feeds synthetic
+classic-BT firmware. CLI: `bthid connect ADDR | forget ADDR | list | stats | selftest SECS` (the selftest feeds synthetic
 DS4 reports through the real parser).
 
 The evdev nodes are made through `/dev/uinput` (`servers/evdev/src/uinput.rs`, a Linux ABI subset: `SET_*BIT`,
@@ -232,6 +236,31 @@ created nodes `root:input 0660` like USB ones. MAME sees four stable joystick de
 scanning `event2..15` once a second. Real-hardware status: an 8BitDo pad bonded and connected incoming on the
 Pi; the descriptors in the host tests are reconstructions, not captures. Open: Xbox Wireless on new firmware is
 BLE HID-over-GATT, which needs HOGP (ATT/GATT client and SMP) in btd; LE is scan-only today.
+
+**Connected, but nothing arrives.** Counts show where the reports stop. They are numbers only, and root only because they
+tell when somebody types. Run both, press ten keys, run both again:
+
+```
+btctl stats      # Controller, Link and Channel lines; psm 0x0013 carries the reports
+bthid stats      # per device since bthid started; up to 2 s old
+```
+
+| What grows with the keys | Where it stops |
+|---|---|
+| nothing, `acl-rx` neither | device, radio or HCI transport |
+| `acl-rx`, but only with `no-link`, `broken` or `no channel` | btd: link, reassembly or channel number |
+| `dropped` of the channel | btd: channel not open or link not secure |
+| `rx` of the channel, but not `interrupt` of bthid | socket between btd and bthid |
+| `interrupt`, with `early` or `other` | bthid: device not set up, or no input reports |
+| `reports`, with `silent` | bthid: the report decodes to no change |
+| `events-failed` | `/dev/uinput` |
+| `events-written` | after evdev: compositor or its configuration |
+
+**Keyboard LEDs.** The LEDs of a keyboard's descriptor (Num, Caps, Scroll Lock, Compose, Kana) are LEDs of its evdev
+node. What the desktop writes to them, `bthid` reads back from its uinput fd and sends as an output report
+(`DATA|Output`, `0xa2`) on the interrupt channel, as Linux and BlueZ do.
+
+btd's trace mode is no substitute for the counts: it logs packet contents, and so what is typed.
 
 ## G. Incoming links, page crossing and reconnect
 
@@ -249,6 +278,13 @@ The lanes `pibtreconn`, `pibtacl` and `pibtrole` made this reliable enough to re
   block. The rules are in the [next section](#h-security-rules).
 - **Role.** `ACCEPT_CONN` now accepts as **central** (role `0x00`) by default; `--accept-peripheral`,
   `BTD_ACCEPT_PERIPHERAL=1` or `/etc/btd.accept-peripheral` select the old peripheral role.
+- **Connections we make.** btd does what Linux does here: the default link policy lets a device use sniff mode and
+  switch roles (as far as the controller can; after a reset it refuses both), an L2CAP Information Request goes out
+  before the first channel (4 s at most for the answer), and inquiry and LE scan stop while a connection, pairing
+  or channel is being set up and go on 3 s later. `--no-link-policy`, `BTD_NO_LINK_POLICY=1` or
+  `/etc/btd.no-link-policy` keep the policy at 0, to compare. The log shows role changes (`we are central`) and each link's
+  first six mode changes (`mode sniff … interval N`, in 0.625 ms). Added because input devices were silent on
+  connections made from the Pi and worked on their own; not yet confirmed there.
 - **ACL robustness.** A new `CONN_COMPLETE` drops an older Up link for the same address (stale link), and a
   channel timeout with `acl_avail == 0` and no outstanding credits logs `ACL credit leak, restoring N` and
   resets the pool. `BTD_TRACE=1` or `/etc/btd.trace` (or `--trace`) logs `acl<`/`acl>`/`ncp`/`sig` lines, frames

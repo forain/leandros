@@ -218,8 +218,57 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     chk!(b"close_removes", find_node().is_none());
 
     fails += touchpad_test();
+    fails += led_test();
 
     puts(b"--- uinputtest done ---\n\0".as_ptr());
+    fails
+}
+
+const UI_SET_LEDBIT: c_ulong = 0x40045569;
+const EVIOCGBIT_LED: c_ulong = 0x80024531;
+const EVIOCGLED_2: c_ulong = 0x80024519;
+const KBNAME: &[u8] = b"led test keyboard";
+
+/// Keyboard LEDs: what a client writes to the node, its owner reads.
+unsafe fn led_test() -> i32 {
+    let mut fails = 0;
+    macro_rules! chk { ($n:expr, $c:expr) => { if !report($n, $c) { fails += 1; } } }
+    let ufd = open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK);
+    if ufd < 0 { chk!(b"led_open_uinput", false); return fails; }
+    let mut ok = true;
+    for e in [1, 0x11] { ok &= ioctl(ufd, UI_SET_EVBIT, e) == 0; }
+    ok &= ioctl(ufd, UI_SET_KEYBIT, 30) == 0;
+    chk!(b"led_setledbit", ioctl(ufd, UI_SET_LEDBIT, 0) == 0 && ioctl(ufd, UI_SET_LEDBIT, 1) == 0);
+    chk!(b"led_setledbit_range", ioctl(ufd, UI_SET_LEDBIT, 16) < 0);
+    let mut su = UiSetup { bustype: 5, vendor: 0x1234, product: 0x5679, version: 1, name: [0; 80], ff: 0 };
+    su.name[..KBNAME.len()].copy_from_slice(KBNAME);
+    ok &= ioctl(ufd, UI_DEV_SETUP, &su as *const UiSetup) == 0 && ioctl(ufd, UI_DEV_CREATE) == 0;
+    chk!(b"led_create", ok);
+    let Some(node) = find_named(KBNAME) else { chk!(b"led_node", false); close(ufd); return fails; };
+    let mut p = [0u8; 20];
+    path_of(node, &mut p);
+    let efd = open(p.as_ptr(), O_RDWR | O_NONBLOCK);
+    chk!(b"led_open_node", efd >= 0);
+    let mut evb = [0u8; 4];
+    ioctl(efd, EVIOCGBIT_EV, evb.as_mut_ptr());
+    let mut lb = [0u8; 2];
+    chk!(b"led_bits", ioctl(efd, EVIOCGBIT_LED, lb.as_mut_ptr()) >= 0 && lb == [3, 0] && evb[2] & 2 != 0);
+
+    let put = |e: &[Ev]| write(efd, e.as_ptr() as *const c_void, e.len() * 24) == (e.len() * 24) as isize;
+    let mut got = [ev(9, 9, 9); 4];
+    chk!(b"led_quiet", read(ufd, got.as_mut_ptr() as *mut c_void, 96) < 0);
+    // Caps Lock on, an LED the device does not have, Num Lock already off.
+    let w = put(&[ev(0x11, 1, 1), ev(0x11, 2, 1), ev(0x11, 0, 0), ev(0, 0, 0)]);
+    let r = read(ufd, got.as_mut_ptr() as *mut c_void, 96);
+    chk!(b"led_on_reaches_owner", w && r == 24 && got[0].t == 0x11 && got[0].c == 1 && got[0].v == 1);
+    chk!(b"led_state", ioctl(efd, EVIOCGLED_2, lb.as_mut_ptr()) >= 0 && lb == [2, 0]);
+    let w = put(&[ev(0x11, 1, 1)]);
+    chk!(b"led_same_again", w && read(ufd, got.as_mut_ptr() as *mut c_void, 96) < 0);
+    let w = put(&[ev(0x11, 1, 0)]);
+    let r = read(ufd, got.as_mut_ptr() as *mut c_void, 96);
+    chk!(b"led_off_reaches_owner", w && r == 24 && got[0].c == 1 && got[0].v == 0);
+    close(efd);
+    close(ufd);
     fails
 }
 

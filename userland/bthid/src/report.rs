@@ -24,6 +24,7 @@ pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
+pub const EV_LED: u16 = 0x11;
 
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
@@ -95,9 +96,26 @@ pub struct Field {
     pub app: u32,
 }
 
+/// One LED of a keyboard: a bit of an output report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Led {
+    pub report_id: u8,
+    /// Bit offset in the report payload.
+    pub bit: u32,
+    /// evdev LED_* code.
+    pub code: u16,
+}
+
+/// Longest output report made (more than any LED report, less than the
+/// smallest L2CAP MTU a device may set).
+const MAX_OUTPUT: u32 = 40;
+
 #[derive(Clone, Debug, Default)]
 pub struct Descriptor {
     pub fields: Vec<Field>,
+    pub leds: Vec<Led>,
+    /// Output reports with LEDs: id and length in bits.
+    pub outputs: Vec<(u8, u32)>,
     /// Top-level application collection usages, in order.
     pub apps: Vec<u32>,
     /// True when the descriptor has Report ID items (reports start with one).
@@ -135,6 +153,7 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
     let mut app = 0u32;
     // Next free bit per report id.
     let mut next_bit = [0u32; 256];
+    let mut next_out = [0u32; 256];
     let mut lmin_n = 1usize;
     let mut i = 0;
     while i < d.len() {
@@ -179,6 +198,18 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
                     out.fields.push(Field { report_id: g.id, bit, size, count, flags: v,
                         lmin: g.lmin, lmax, usages: us, app });
                     next_bit[g.id as usize] = bit + size as u32 * count as u32;
+                } else if tag == 0x9 {
+                    let bit = next_out[g.id as usize];
+                    next_out[g.id as usize] = bit.saturating_add(size as u32 * count as u32);
+                    if v & (F_CONST | F_VAR) == F_VAR && size == 1 && role_of_app(app) == Some(Role::Keyboard) {
+                        for k in 0..count as u32 {
+                            let u = usages.get(k as usize).copied()
+                                .or_else(|| umin?.checked_add(k - (usages.len() as u32).min(k)).filter(|&u| Some(u) <= umax));
+                            let Some(code) = u.and_then(led_code) else { continue };
+                            if out.leds.iter().any(|l| l.code == code) { continue; }
+                            out.leds.push(Led { report_id: g.id, bit: bit + k, code });
+                        }
+                    }
                 }
                 usages.clear(); umin = None; umax = None;
             }
@@ -195,6 +226,10 @@ pub fn parse_descriptor(d: &[u8]) -> Descriptor {
             (2, 0x2) => umax = Some(ext(v, g.page)),
             _ => {}
         }
+    }
+    out.leds.retain(|l| next_out[l.report_id as usize] <= 8 * MAX_OUTPUT);
+    for l in &out.leds {
+        if !out.outputs.iter().any(|o| o.0 == l.report_id) { out.outputs.push((l.report_id, next_out[l.report_id as usize])); }
     }
     out
 }
@@ -249,6 +284,11 @@ fn role_of_app(app: u32) -> Option<Role> {
         GD_MOUSE | GD_POINTER => Some(Role::Mouse),
         _ => None,
     }
+}
+
+/// LED page: Num Lock, Caps Lock, Scroll Lock, Compose, Kana -> LED_NUML..LED_KANA.
+fn led_code(u: u32) -> Option<u16> {
+    match u { 0x0008_0001..=0x0008_0005 => Some((u & 0xFFFF) as u16 - 1), _ => None }
 }
 
 fn consumer_key(u: u32) -> u16 {
@@ -347,6 +387,51 @@ pub fn hidp_input(frame: &[u8]) -> Option<&[u8]> {
     }
 }
 
+// ── Counts ──────────────────────────────────────────────────────────────────
+/// What came in from one device and what went on to its evdev nodes. Numbers
+/// only: nothing here says which key was pressed.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Counts {
+    /// Packets on the interrupt and on the control channel.
+    pub interrupt: u32,
+    pub control: u32,
+    /// Of these: came before the device was set up; are no input report.
+    pub early: u32,
+    pub other: u32,
+    /// Input reports decoded, and those of them that changed nothing.
+    pub reports: u32,
+    pub silent: u32,
+    /// Events (SYN_REPORT included) that evdev took, and that it did not take.
+    pub written: u32,
+    pub failed: u32,
+}
+
+impl Counts {
+    /// Counts one packet of a HID channel and decodes it if it is an input report.
+    pub fn packet(&mut self, hid: Option<&mut HidDevice>, interrupt: bool, data: &[u8]) -> Option<Vec<Ev>> {
+        let add = |n: &mut u32| *n = n.wrapping_add(1);
+        add(if interrupt { &mut self.interrupt } else { &mut self.control });
+        let Some(h) = hid else { add(&mut self.early); return None };
+        let Some(r) = hidp_input(data) else { add(&mut self.other); return None };
+        let evs = h.input(r);
+        add(&mut self.reports);
+        if evs.is_empty() { add(&mut self.silent); }
+        Some(evs)
+    }
+
+    pub fn wrote(&mut self, events: usize, ok: bool) {
+        let n = if ok { &mut self.written } else { &mut self.failed };
+        *n = n.wrapping_add(events as u32);
+    }
+}
+
+impl core::fmt::Display for Counts {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "interrupt {} control {} early {} other {} reports {} silent {} events-written {} events-failed {}",
+            self.interrupt, self.control, self.early, self.other, self.reports, self.silent, self.written, self.failed)
+    }
+}
+
 // ── Device state ────────────────────────────────────────────────────────────
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Axis { Lx, Ly, Rx, Ry, L2, R2 }
@@ -362,6 +447,8 @@ pub struct HidDevice {
     last: Vec<(u8, u16, u16, i32)>,
     /// Pressed array-field keys from the previous report, per field index.
     arr: Vec<(usize, Vec<u16>)>,
+    /// Bit n = LED code n is on.
+    leds_on: u16,
 }
 
 impl HidDevice {
@@ -375,7 +462,7 @@ impl HidDevice {
         let gp = |u: u32| desc.fields.iter().any(|f| role_of_app(f.app) == Some(Role::Gamepad)
             && f.flags & F_VAR != 0 && f.usages.contains(&u));
         let z_is_right = !(gp(GD_RX) && gp(GD_RY));
-        HidDevice { quirk, desc, roles, z_is_right, last: Vec::new(), arr: Vec::new() }
+        HidDevice { quirk, desc, roles, z_is_right, last: Vec::new(), arr: Vec::new(), leds_on: 0 }
     }
 
     pub fn has(&self, r: Role) -> bool { self.roles[r as usize] }
@@ -397,6 +484,30 @@ impl HidDevice {
             }
         }
         out.push(Ev { role, ty, code, value });
+    }
+
+    /// `struct input_event`s read back from the keyboard's uinput fd -> packets
+    /// for the interrupt channel, one per output report with LEDs. DATA|Output
+    /// there is what Linux (`hidp_output_report`) and BlueZ send too.
+    pub fn led_reports(&mut self, events: &[u8]) -> Vec<Vec<u8>> {
+        let mut any = false;
+        for e in events.chunks_exact(24) {
+            let (ty, code) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]));
+            if ty != EV_LED || !self.desc.leds.iter().any(|l| l.code == code) { continue; }
+            any = true;
+            if e[20..24] != [0; 4] { self.leds_on |= 1 << code } else { self.leds_on &= !(1 << code) }
+        }
+        if !any { return Vec::new(); }
+        self.desc.outputs.iter().map(|&(id, bits)| {
+            let mut p = Vec::from([HIDP_DATA | HIDP_OUTPUT]);
+            if self.desc.numbered { p.push(id); }
+            let at = p.len();
+            p.resize(at + bits.div_ceil(8) as usize, 0);
+            for l in self.desc.leds.iter().filter(|l| l.report_id == id && self.leds_on >> l.code & 1 != 0) {
+                p[at + l.bit as usize / 8] |= 1 << (l.bit % 8);
+            }
+            p
+        }).collect()
     }
 
     /// Events for a release of everything (disconnect).

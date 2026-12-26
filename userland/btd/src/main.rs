@@ -241,6 +241,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // BTD_ACCEPT_PERIPHERAL=1 / /etc/btd.accept-peripheral / --accept-peripheral select the old peripheral role; central is the default (accept-central knobs are no-ops).
     let mut trace = env_is_set(envp, b"BTD_TRACE=") || marker(b"/etc/btd.trace\0");
     let mut accept_central = !(env_is_set(envp, b"BTD_ACCEPT_PERIPHERAL=") || marker(b"/etc/btd.accept-peripheral\0"));
+    // Link policy 0 again (devices may neither sniff nor switch roles), to compare on real hardware.
+    let mut link_policy = !(env_is_set(envp, b"BTD_NO_LINK_POLICY=") || marker(b"/etc/btd.no-link-policy\0"));
     let mut i = 1;
     while i < argc as isize {
         match arg(argv, i) {
@@ -262,7 +264,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             b"--trace\0" => trace = true,
             b"--accept-central\0" => {} // no-op: central is the default
             b"--accept-peripheral\0" => accept_central = false,
-            _ => { eprintln!("usage: btd [--dev PATH | --fd N] [--name NAME] [--sock PATH] [--keys PATH] [--idle-ms N] [--grace-ms N] [--trace] [--accept-central] [--accept-peripheral]"); return 2; }
+            b"--no-link-policy\0" => link_policy = false,
+            _ => { eprintln!("usage: btd [--dev PATH | --fd N] [--name NAME] [--sock PATH] [--keys PATH] [--idle-ms N] [--grace-ms N] [--trace] [--accept-central] [--accept-peripheral] [--no-link-policy]"); return 2; }
         }
         i += 1;
     }
@@ -316,6 +319,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if let Some(v) = grace_ms { host.incoming_grace_ms = v; }
     host.trace = trace;
     host.accept_central = accept_central;
+    host.link_policy = link_policy;
     if trace || accept_central { eprintln!("[btd] trace={} accept_central={}", trace, accept_central); }
     let mut clients: Vec<Client> = Vec::new();
     let mut next_id: Owner = 1;
@@ -400,6 +404,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
                             // Services on the well-known PSMs are root's (Linux: CAP_NET_BIND_SERVICE below 0x1001).
                             Some(Msg::Listen { psm }) if psm < 0x1001 && c.uid != 0 => {
                                 if !c.out.push(&Msg::Result { op: op::LISTEN, status: status::REFUSED }) { c.dead = true; }
+                            }
+                            // The counts of a keyboard's channel tell when somebody types.
+                            Some(Msg::Stats) if c.uid != 0 => {
+                                if !c.out.push(&Msg::Result { op: op::STATS, status: status::REFUSED }) { c.dead = true; }
                             }
                             Some(m) => {
                                 if matches!(m, Msg::Pair { .. } | Msg::Remove { .. } | Msg::Block { .. } | Msg::Power { .. }) {
