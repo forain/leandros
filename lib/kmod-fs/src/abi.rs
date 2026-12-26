@@ -610,6 +610,9 @@ pub struct KStoreOps {
     pub buffer_account: extern "C" fn(isize),
     /// Background work: evict when memory is short or the cache over its cap. Cheap when there is nothing to do.
     pub housekeep: extern "C" fn(),
+    /// `mm::pagecache::drop_unused_range`: (key, first page, last page) -> cached pages that stay, because a mapping, a pin or
+    /// unwritten data needs them (check `size`, older kernels end above).
+    pub drop_unused_range: extern "C" fn(u64, u64, u64) -> usize,
 }
 
 /// (ctx, offset in the write, destination, bytes)

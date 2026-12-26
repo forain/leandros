@@ -2633,7 +2633,7 @@ fn t_kmodkapi() -> T {
         let (key, mut from) = (u64::MAX - 1, 0u64);
         let mut fr = [0usize; 2];
         t.check((ks.atime_due)(key, 5, 1) == 1 && (ks.is_orphan)(key) == 0 && (ks.frames_from)(key, &mut from, fr.as_mut_ptr(), 2) == 0
-            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0, "the page cache knows nothing of an unknown file");
+            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0 && (ks.drop_unused_range)(key, 0, 9) == 0, "the page cache knows nothing of an unknown file");
         let pool = x::kapi_nofail_new(2);
         t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
         let tok = x::kapi_nofail_enter(pool, 1, 0);

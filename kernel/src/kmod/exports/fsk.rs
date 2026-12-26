@@ -121,6 +121,7 @@ extern "C" fn ks_frames_from(key: u64, from: *mut u64, out: *mut usize, cap: usi
 }
 extern "C" fn ks_buffer_account(delta: isize) { mm::pagecache::buffer_account(delta) }
 extern "C" fn ks_housekeep() { mm::pagecache::maybe_reclaim(); mm::pagecache::purge(); }
+extern "C" fn ks_drop_unused_range(key: u64, first: u64, last: u64) -> usize { mm::pagecache::drop_unused_range(key, first, last) }
 
 static KSTORE_OPS: KStoreOps = KStoreOps {
     size: core::mem::size_of::<KStoreOps>() as u32, _pad: 0,
@@ -138,7 +139,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     end_fill_dirty: ks_end_fill_dirty,
     wt_update: ks_wt_update, note_ctime: ks_note_ctime, atime_checked: ks_atime_checked, atime_due: ks_atime_due,
     set_orphan: ks_set_orphan, is_orphan: ks_is_orphan, orphans: ks_orphans, frames_from: ks_frames_from,
-    buffer_account: ks_buffer_account, housekeep: ks_housekeep,
+    buffer_account: ks_buffer_account, housekeep: ks_housekeep, drop_unused_range: ks_drop_unused_range,
 };
 
 #[no_mangle]
