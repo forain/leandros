@@ -531,7 +531,7 @@ What `pi.kms=2` provides:
 - **Planes.** CRTC A gets two overlay planes (zpos 1 and 2) and a cursor plane on top (up to 256x256 ARGB) after the primary in the same list; a cursor move rewrites
   only `POS0` of the live list, a geometry change builds a new one. The overlay zpos of CRTC A can be changed (stacking order in the list, cursor fixed on top;
   DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`; `pi.kms.yuv=1` adds NV12/P030 video buffers to the overlays, `pi.kms.scale=1` scaling and mirroring (both off by default, untested on hardware).
-- **HDMI1 as a second output (CRTC B).** `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
+- **HDMI1 as a second output (CRTC B).** An empty HDMI0 is reported disconnected only while HDMI1 has a monitor with a readable EDID (without any monitor `HDMI-A-1` stays connected, so there is always one display). `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
   the HSM and BVB firmware clocks; each modeset asks for what the faster of the two running ports needs. CRTC B runs only a mode of its sink whose pixel clock is the one HDMI0 runs now; every
   other mode is refused by the atomic check and not offered (at most four are listed). `pi.kms.crtcb=0` (or `pi.kms.hpd=off`) disables it.
 - **The DRM core above it** treats the two CRTCs as one device: per-CRTC events and `OUT_FENCE_PTR`, refcounted vblank, and atomic commits touching both are all-or-nothing

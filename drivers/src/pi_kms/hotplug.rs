@@ -292,6 +292,12 @@ pub(super) fn sink_view() -> (bool, Vec<u8>, Vec<Mode>, bool) {
     let p = &r[1];
     (p.connected && p.edid_ok, p.raw.clone(), p.list.clone(), p.hdmi)
 }
+/// What the DRM core reports for HDMI-A-1 (`bpolicy::conn_a`).
+pub fn conn_a_connected() -> bool {
+    let b = crtcb::available();
+    let r = RECS.lock();
+    bpolicy::conn_a(r[0].known, r[0].connected, b && r[1].connected && r[1].edid_ok)
+}
 /// HDMI1's TMDS rate, 0 while the port is off (what HDMI0's modeset must leave the shared clocks able to serve).
 pub(super) fn port1_tmds() -> u64 { if P1_UP.load(Ordering::Acquire) { P1_TMDS.load(Ordering::Relaxed) } else { 0 } }
 pub(super) fn drm_is_up() -> bool { P1_UP.load(Ordering::Acquire) }

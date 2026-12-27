@@ -973,7 +973,8 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     if i == 0 {
         c.conn_type = if crate::gpu_kms::internal_panel() { 14 } else { 11 };
         c.type_id = 1;
-        c.connected = true;
+        c.connected = crate::gpu_kms::conn_a_connected();
+        if !c.connected { return Some(c); }
         let (sizes, n) = primary_modes();
         for k in 0..n { c.modes[k] = (sizes[k].0, sizes[k].1, 60); }
         if let Some(t) = crate::gpu_kms::panel_timing() {
@@ -8304,6 +8305,20 @@ impl DrmDeviceInterface {
         conn.connector_type = if crate::gpu_kms::internal_panel() { 14 } else { 11 };
         conn.connector_type_id = 1;
         conn.connection = 1; // Connected
+        if !crate::gpu_kms::conn_a_connected() {
+            conn.connection = 2; // Disconnected: no modes, as for an extra connector
+            conn.mm_width = 0;
+            conn.mm_height = 0;
+            conn.subpixel = 1; // UNKNOWN
+            if conn.encoders_ptr != 0 && conn.count_encoders >= 1 {
+                let e = 1u32;
+                unsafe { sched::uaccess::copy_to_user(conn.encoders_ptr as usize, &e as *const u32 as *const u8, 4); }
+            }
+            conn.count_encoders = 1;
+            conn.count_modes = 0;
+            conn.encoder_id = if CRTC_ACTIVE[0].load(Ordering::Relaxed) != 0 { 1 } else { 0 };
+            return Ok(0);
+        }
 
         let (sizes, n) = primary_modes();
         let (nw, nh) = (sizes[0].0, sizes[0].1);

@@ -569,6 +569,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
         if crate::pi_kms::modeset_ready() {
             gpu_kms::register_modeset_a(&PIKMS_MODESET_A);
             gpu_kms::register_modes_a(pa_modes);
+            gpu_kms::register_conn_a(crate::pi_kms::conn_a_connected);
         }
         if crate::pi_kms::crtcb::available() {
             gpu_kms::register_outputs(&PIKMS_OUTPUTS);

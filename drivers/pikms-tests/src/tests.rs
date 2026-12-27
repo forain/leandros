@@ -907,6 +907,15 @@ mod crtcb {
     }
 
     #[test]
+    fn empty_hdmi0_is_disconnected_only_beside_a_usable_hdmi1() {
+        assert!(!conn_a(true, false, true));
+        assert!(conn_a(true, false, false)); // no monitor at all: one display stays
+        assert!(conn_a(false, false, true)); // not read yet
+        assert!(conn_a(true, true, true));
+        assert!(conn_a(true, true, false));
+    }
+
+    #[test]
     fn offered_lists_compatible_modes_live_first() {
         let live = cea(16);
         let sink = [cea(4), cea(31), cea(16), cea(32), cea(16)];
