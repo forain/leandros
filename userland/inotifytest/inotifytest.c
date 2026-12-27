@@ -27,6 +27,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -1122,10 +1123,13 @@ static void t_link_linked_dir(void)
 /* O_TRUNC on a device or FIFO changes nothing: no MODIFY; on a regular file there is one, also when it is empty. */
 static void t_trunc_special(void)
 {
-    char f[128], e[128]; path(f, "ts_fifo"); path(e, "ts_empty"); touch("ts_empty");
+    char f[128], e[128], d[128]; path(f, "ts_fifo"); path(e, "ts_empty"); path(d, "ts_null"); touch("ts_empty");
     int r = mkfifo(f, 0600), bad = 0;
-    const char *const p[3] = { "/dev/null", f, e };
-    for (int i = 0; i < 3; i++) {
+    /* A node of its own: anybody opens /dev/null. */
+    int nd = mknod(d, S_IFCHR | 0600, makedev(1, 3)) ? -1 : open(d, O_RDWR), dev = nd >= 0;
+    if (dev) close(nd); else printf("  trunc_special%s: no device nodes here (errno %d)\n", tg, errno);
+    const char *const p[3] = { d, f, e };
+    for (int i = !dev; i < 3; i++) {
         struct got g[4]; int ifd = inotify_init1(IN_NONBLOCK), wd = inotify_add_watch(ifd, p[i], IN_OPEN | IN_MODIFY);
         int fd = open(p[i], O_RDWR | O_TRUNC), n = drain(ifd, g, 4);
         int ok = wd > 0 && fd >= 0 && n == (i == 2 ? 2 : 1) && g[0].mask == IN_OPEN && (i != 2 || g[1].mask == IN_MODIFY);
@@ -1134,7 +1138,7 @@ static void t_trunc_special(void)
         close(ifd);
     }
     report("t_trunc_special", r == 0 && !bad);
-    unlink(f); unlink(e);
+    unlink(f); unlink(e); unlink(d);
 }
 
 static void t_attrib_chmod(void)
@@ -2547,31 +2551,74 @@ static void t_fan_no_fd(void)
     close(ffd);
 }
 
-/* A question that its reader does not get (no descriptor, or a bad address) is refused. */
+/* Wait at most 10 s, less than a question stays open, for the end of child `c`. */
+static int child_ends(pid_t c, int *st)
+{
+    for (long end = now_ms() + 10000; now_ms() < end; usleep(1000)) if (waitpid(c, st, WNOHANG) == c) return 1;
+    kill(c, SIGKILL); waitpid(c, st, 0);
+    return 0;
+}
+
+/* A question that its reader does not get (no descriptor, or a bad address, also one after a few good bytes) is refused at once. */
 static void t_fanperm_not_read(void)
 {
     char a[128], buf[512]; int ok = 1;
     wr("nr", "data"); path(a, "nr");
-    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    for (int i = 0; i < 2; i++) {
+    char *two = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *bad = two + 4096;
+    int mp = two == MAP_FAILED ? -1 : mprotect(bad, 4096, PROT_NONE);
+    if (mp) { report("t_fanperm_not_read", 0); return; }
+    for (int i = 0; i < 4; i++) { /* no descriptor; bad address; 8 good bytes before it; readv */
         int ffd = fan_perm_new(FAN_CLASS_CONTENT), st = 0;
         int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, a);
         pid_t c = fork();
         if (c == 0) { close(ffd); _exit(open(a, O_RDONLY) >= 0 ? 0 : 100 + (errno & 0x3f)); }
         struct pollfd pf = { .fd = ffd, .events = POLLIN };
+        struct iovec v = { bad - 8, 512 };
         int pr = poll(&pf, 1, 10000);
         if (!i) fd_room(0);
         errno = 0;
-        ssize_t r = read(ffd, i ? bad : buf, sizeof buf); int e = errno;
+        ssize_t r = i == 3 ? readv(ffd, &v, 1) : read(ffd, i == 0 ? buf : i == 1 ? bad : bad - 8, sizeof buf); int e = errno;
         if (!i) fd_room(-1);
-        waitpid(c, &st, 0);
-        int good = mr == 0 && pr == 1 && r == -1 && e == (i ? EFAULT : EMFILE) && WIFEXITED(st) && WEXITSTATUS(st) == 100 + EPERM;
-        if (!good) printf("  fanperm_not_read%s: %d mr=%d pr=%d r=%zd errno=%d st=%x\n", tg, i, mr, pr, r, e, st);
+        int ended = child_ends(c, &st);
+        errno = 0;
+        ssize_t r2 = read(ffd, buf, sizeof buf); int e2 = errno; /* the event is gone */
+        int good = mr == 0 && pr == 1 && r == -1 && e == (i ? EFAULT : EMFILE) && ended && WIFEXITED(st) && WEXITSTATUS(st) == 100 + EPERM
+            && r2 == -1 && e2 == EAGAIN;
+        if (!good) printf("  fanperm_not_read%s: %d mr=%d pr=%d r=%zd errno=%d ended=%d st=%x then r=%zd errno=%d\n", tg, i, mr, pr, r, e, ended, st, r2, e2);
         ok &= good;
         close(ffd);
     }
-    munmap(bad, 4096);
+    munmap(two, 8192);
     report("t_fanperm_not_read", ok);
+}
+
+/* No question is allowed without an answer: a directory, which a group with O_RDWR descriptors may not be able to open, and a file
+ * that gets another name while the question waits. The reader refuses what comes with a descriptor. */
+static void t_fanperm_no_answer(void)
+{
+    char d[128], f[128], g[128]; int ok = 1;
+    mkd("na_d"); wr("na_f", "data"); path(d, "na_d"); path(f, "na_f"); path(g, "na_g");
+    for (int i = 0; i < 2; i++) {
+        const char *p = i ? f : d; char buf[512]; int st = 0;
+        int ffd = fanotify_init(FAN_CLASS_CONTENT | FAN_NONBLOCK | FAN_CLOEXEC, i ? O_RDONLY : O_RDWR);
+        int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | (i ? 0 : FAN_ONDIR), AT_FDCWD, p);
+        pid_t c = fork();
+        if (c == 0) { close(ffd); _exit(open(p, O_RDONLY) >= 0 ? 0 : 100 + (errno & 0x3f)); }
+        struct pollfd pf = { .fd = ffd, .events = POLLIN };
+        int pr = poll(&pf, 1, 10000), rr = i ? rename(f, g) : 0;
+        errno = 0;
+        ssize_t r = read(ffd, buf, sizeof buf); int e = errno;
+        struct fanotify_event_metadata *m = (void *)buf;
+        int got = r == (ssize_t)sizeof *m, efd = got ? m->fd : -1;
+        if (efd >= 0) { fan_answer(ffd, efd, FAN_DENY); close(efd); }
+        int ended = child_ends(c, &st);
+        int good = mr == 0 && pr == 1 && rr == 0 && (efd >= 0 || r == -1) && ended && WIFEXITED(st) && WEXITSTATUS(st) == 100 + EPERM;
+        if (!good) printf("  fanperm_no_answer%s: %d mr=%d pr=%d rr=%d r=%zd errno=%d fd=%d ended=%d st=%x\n", tg, i, mr, pr, rr, r, e, efd, ended, st);
+        ok &= good;
+        close(ffd);
+    }
+    rmdir(d); unlink(f); unlink(g);
+    report("t_fanperm_no_answer", ok);
 }
 
 static void t_fan_fs_fid(void)
@@ -2602,7 +2649,7 @@ static void t_hl_cases(void)
     t_fan_hardlink();
     t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
-    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read();
+    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read(); t_fanperm_no_answer();
 }
 
 /* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an
@@ -2995,29 +3042,37 @@ static int elf_interp(const char *f, char out[128])
     return -1;
 }
 
-/* The start of a dynamic program executes its ELF interpreter too: FAN_OPEN_EXEC on both. An open of it is no execution. */
+/* Takes all events of `ffd`; adds to n[0] and n[1] the FAN_OPEN and the FAN_OPEN_EXEC of process `pid`. */
+static void open_events(int ffd, pid_t pid, int n[2])
+{
+    static struct fev g[4096 / sizeof(struct fanotify_event_metadata)];
+    for (int k; (k = fan_drain(ffd, g, sizeof g / sizeof *g)) > 0; fan_closeall(g, k))
+        for (int i = 0; i < k; i++) if (g[i].pid == pid) { n[0] += !!(g[i].mask & FAN_OPEN); n[1] += !!(g[i].mask & FAN_OPEN_EXEC); }
+}
+
+/* The start of a dynamic program opens and executes its ELF interpreter too: FAN_OPEN and FAN_OPEN_EXEC. A plain open of it is no
+ * execution. Other processes start programs as well: their events do not count. */
 static void t_fan_exec_interp(void)
 {
     static const char *const progs[] = { "/usr/bin/curl", "/usr/bin/bash", "/bin/bash", "/usr/bin/python3" };
     char in[128]; const char *f = NULL;
     for (unsigned i = 0; !f && i < sizeof progs / sizeof *progs; i++) if (!elf_interp(progs[i], in) && !access(in, X_OK)) f = progs[i];
     if (!f) { printf("t_fan_exec_interp: SKIP (no dynamic program)\n"); return; }
-    struct fev g[8]; int st = -1, hit = 0, opened = 0, ffd = fan_new();
-    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC, AT_FDCWD, in);
+    int st = -1, own[2] = { 0, 0 }, run[2] = { 0, 0 }, ffd = fan_new();
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN | FAN_OPEN_EXEC, AT_FDCWD, in);
     close(open(in, O_RDONLY));
-    int n = fan_drain(ffd, g, 8); opened = n; fan_closeall(g, n);
+    open_events(ffd, getpid(), own);
     pid_t c = fork();
     if (c == 0) {
         int z = open("/dev/null", O_WRONLY); dup2(z, 1); dup2(z, 2);
         char *av[] = { (char *)f, "--version", NULL }; execv(f, av); _exit(127);
     }
     waitpid(c, &st, 0);
-    n = fan_drain(ffd, g, 8);
-    for (int i = 0; i < n; i++) hit += g[i].mask == FAN_OPEN_EXEC && g[i].pid == c;
-    int ok = mr == 0 && st == 0 && opened == 0 && n == 1 && hit == 1;
-    if (!ok) printf("  fan_exec_interp: %s %s mr=%d st=%#x opened=%d n=%d hit=%d\n", f, in, mr, st, opened, n, hit);
+    open_events(ffd, c, run);
+    int ok = mr == 0 && st == 0 && own[0] == 1 && own[1] == 0 && run[0] >= 1 && run[1] == 1;
+    if (!ok) printf("  fan_exec_interp: %s %s mr=%d st=%#x own=%d,%d run=%d,%d\n", f, in, mr, st, own[0], own[1], run[0], run[1]);
     report("t_fan_exec_interp", ok);
-    fan_closeall(g, n); close(ffd);
+    close(ffd);
 }
 
 /* A new message queue is there before its first open is asked about: a refusal gives no descriptor and leaves the queue. Without
