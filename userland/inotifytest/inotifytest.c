@@ -2439,6 +2439,29 @@ static void t_fanperm_create(void)
     unlink(p); rmdir(d);
 }
 
+/* An inode mark made by one name of a program reports that it is run by another one; not that another program is run. */
+static void t_fan_exec_hardlink(void)
+{
+    char a[128], b[128], o[128], cmd[600]; struct fev g[8]; int hit = 0, other = 0, st = 0;
+    path(a, "eh_a"); path(b, "eh_b"); path(o, "eh_o");
+    snprintf(cmd, sizeof cmd, "cat /bin/true > %s; cat /bin/true > %s; chmod 755 %s %s", a, o, a, o);
+    int r = system(cmd); r |= link(a, b);
+    int ffd = fan_new(), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC, AT_FDCWD, a);
+    const char *const run[2] = { b, o };
+    for (int k = 0; k < 2; k++) {
+        pid_t c = fork();
+        if (c == 0) { char *av[] = { "true", NULL }; execv(run[k], av); _exit(127); }
+        waitpid(c, &st, 0); r |= st;
+        int n = fan_drain(ffd, g, 8);
+        for (int i = 0; i < n; i++) if (g[i].mask & FAN_OPEN_EXEC) { if (k) other++; else hit += g[i].pid == c && ends_with(g[i].link, "/eh_b"); }
+        fan_closeall(g, n);
+    }
+    int ok = r == 0 && mr == 0 && hit == 1 && other == 0;
+    if (!ok) printf("  fan_exec_hardlink%s: r=%d mr=%d hit=%d other=%d\n", tg, r, mr, hit, other);
+    report("t_fan_exec_hardlink", ok);
+    close(ffd); unlink(a); unlink(b); unlink(o);
+}
+
 /* The next descriptor of this process is the last one but `room`; -1: as before. */
 static void fd_room(int room)
 {
@@ -2532,7 +2555,7 @@ static void t_hl_cases(void)
     t_fan_hardlink();
     t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
-    t_fan_no_fd(); t_fanperm_not_read();
+    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read();
 }
 
 /* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an

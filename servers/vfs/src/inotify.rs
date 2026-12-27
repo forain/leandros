@@ -1261,12 +1261,15 @@ pub fn fan_open_exec(path: &[u8]) {
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
+    // An inode mark is on the file, whichever of its names it was made by (as in `fan_perm`).
+    let id = if multi_watched() { let _root = crate::root_cred_guard(); crate::inotify_id(path).unwrap_or((0, 0)) } else { (0, 0) };
+    let on_file = |w: &Watch| w.path == path || (id != (0, 0) && w.ino == id);
     each_inst(|i| {
-        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
+        if !i.fan || i.watches.iter().any(|w| !w.mount && on_file(w) && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
         let wd = i.watches.iter().find(|w| {
             if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
             if w.mount { return mnt_match(w, &root, dev); }
-            w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+            on_file(w) || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
         }).map(|w| w.wd);
         let Some(wd) = wd else { return false };
         push_named(i, path, b"", Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })
