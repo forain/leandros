@@ -2415,11 +2415,12 @@ fn is_live(sid: Sid, h: SocketHandle) -> bool { live(&mut stack_for(sid), h).is_
 /// ENETDOWN when it is gone; only then is the entry healed and the call made again, on what it is now.
 /// Also when the entry is in order: another thread moved the socket (`udp_migrate`, connect()) after `op`
 /// had read the entry. An `op` that failed so has moved no data and taken no pending error, so nothing is
-/// done twice. Where ENETDOWN is the true answer, the last call gives it.
+/// done twice. Where ENETDOWN is the true answer, the last call gives it. Inet sockets only: a packet
+/// socket's ENETDOWN is a pending error, taken by the call that reports it.
 fn heal_after(pid: u32, fd: usize, op: impl Fn() -> Message) -> Message {
     for _ in 0..3 {
         let reply = op();
-        if net_val(&reply) != -100 { return reply; }
+        if net_val(&reply) != -100 || !sock_entry(pid, fd).is_some_and(|e| inet_family(&e)) { return reply; }
         heal_stale(pid, fd);
     }
     op()
