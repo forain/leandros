@@ -4693,8 +4693,22 @@ fn t_pctrunc() -> T {
         (f, m) => { if let Some((tok, n)) = f { pc::abort_fill(key, tok, 0, n); } if let Some(m) = m { mm::buddy::free(m, 0); } false }
     };
     let there = || pc::pin_page(key, 0).map(|f| pc::unpin(&[f])).is_some();
-    pc::reclaim_pages(usize::MAX);
-    t.check(!there(), "a clean page goes when room is made");
+    // One call looks at no more than twice the pages cached when it began (a used page goes on the second look). Programs start
+    // while this runs: pages they read in meanwhile use up that look, and the call may end before it reaches this page. So a call
+    // counts only if nothing was read in during it.
+    let goes = || {
+        for _ in 0..200 {
+            let fills = pc::COUNTERS.fills.load(Ordering::Relaxed);
+            let freed = pc::reclaim_pages(usize::MAX);
+            if !there() { return true; }
+            kthread::msleep(10); // a fill is counted a moment after its pages are there
+            let new = pc::COUNTERS.fills.load(Ordering::Relaxed) - fills;
+            say!("pctrunc: still there: {} pages freed, {} read in meanwhile", freed, new);
+            if new == 0 { return false; }
+        }
+        false
+    };
+    t.check(goes(), "a clean page goes when room is made");
     pc::set_size(key, P as u64);
     match pc::hold(key, 0) {
         Some(h) => {
@@ -4707,8 +4721,7 @@ fn t_pctrunc() -> T {
             pc::set_size(key, P as u64);
             t.check(fill1(), "read in again");
             pc::unhold(h);
-            pc::reclaim_pages(usize::MAX);
-            t.check(!there(), "released, it goes like any other");
+            t.check(goes(), "released, it goes like any other");
         }
         None => t.check(false, "a hold"),
     }
