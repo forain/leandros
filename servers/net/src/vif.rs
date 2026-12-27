@@ -218,13 +218,18 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     if ns == 0 { return; }
     claim(ns);
     // Existing lo: flip the bit.
-    {
+    let there = {
         let n = NETNS.lock();
         if let Some(l) = n.get(&ns).and_then(|s| s.lo) {
             let mut v = VIFS.lock();
             if let Some(x) = v[l as usize].as_mut() { x.admin_up = up; }
-            return;
-        }
+            Some(l)
+        } else { None }
+    };
+    if let Some(l) = there {
+        // A UDP server bound while it was down has no socket on it.
+        if up { let _ = crate::udpany::adopt(l); }
+        return;
     }
     if !up { return; }
     // Slots exhausted: namespaces that died since the daemon's last pass.
@@ -254,8 +259,9 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     crate::bump_stack_gen();
     *crate::STACKS[sid as usize].lock() = Some(st);
     crate::bump_stack_gen();
-    // A raw ICMP socket made before the namespace had any stack binds to this first one.
-    let _ = crate::icmpany::adopt(sid);
+    // Wildcard UDP servers and raw ICMP sockets made before belong on it too: the first stack of the
+    // namespace becomes the primary of one that had none.
+    let _ = (crate::udpany::adopt(sid), crate::icmpany::adopt(sid));
 }
 
 /// Daemon pass: free the vifs and stacks of every namespace that died. A

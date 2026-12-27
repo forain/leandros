@@ -38,7 +38,7 @@ impl Wire {
     }
 
     /// Another link in this namespace, with `host` of 192.0.2.0/24.
-    fn link(name: &str, host: [u8; 4]) -> Result<Wire, String> {
+    pub fn link(name: &str, host: [u8; 4]) -> Result<Wire, String> {
         let t = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         check!(t >= 0, "/dev/net/tun: {}", last());
         let w = Wire(Sock::from_raw(t), host);
@@ -69,7 +69,7 @@ impl Wire {
     }
 
     /// A UDP datagram from the peer's port `from` to `to`:`port`.
-    fn datagram(&self, from: u16, to: [u8; 4], port: u16, data: &[u8]) -> Result<(), String> {
+    pub fn datagram(&self, from: u16, to: [u8; 4], port: u16, data: &[u8]) -> Result<(), String> {
         let len = (8 + data.len()) as u16;
         let mut h: Vec<u8> = [from, port, len, 0].iter().flat_map(|v| v.to_be_bytes()).collect();
         let c = sum(&[&PEER, &to, &[0, 17], &len.to_be_bytes(), &h, data]);
@@ -111,7 +111,7 @@ impl Wire {
     }
 
     /// The packets of `protocol` that leave until `ms` are over, from their IP header on.
-    fn packets(&self, protocol: u8, ms: i64) -> Vec<Vec<u8>> {
+    pub fn packets(&self, protocol: u8, ms: i64) -> Vec<Vec<u8>> {
         let (t0, mut all) = (Instant::now(), Vec::new());
         let mut b = [0u8; 2048];
         loop {

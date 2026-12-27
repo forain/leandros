@@ -55,6 +55,13 @@
 //!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
 //!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
 //!   listener_end_and_device a listener that leaves its link while another thread ends it is on no link afterwards
+//!   udp_link_gone           a UDP socket whose link closes during its sends goes on through another link
+//!   udp_spread_link_gone    a UDP socket that sent through two links loses the first: answers through the other arrive, and
+//!                           with none there recv is EAGAIN
+//!   udp_later_link          a wildcard UDP server hears on links that come after its bind, also after it lost all it had
+//!   udp_link_replaced       a wildcard UDP server that ends after its link was replaced leaves nothing on the new one
+//!   udp_unbound_device      a wildcard UDP server bound to an interface and unbound again hears on the next link
+//!   icmp_raw_link_gone      a raw ICMP or ICMPv6 socket loses the link it was made on: it still hears the echoes on lo
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
 //!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
@@ -157,6 +164,12 @@ fn main() {
     if want("unix_bind_twice") { races::unix_bind_twice(); }
     if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("listener_end_and_device") { races::listener_end_and_device(); }
+    if want("udp_link_gone") { races::udp_link_gone(); }
+    if want("udp_spread_link_gone") { races::udp_spread_link_gone(); }
+    if want("udp_later_link") { races::udp_later_link(); }
+    if want("udp_link_replaced") { races::udp_link_replaced(); }
+    if want("udp_unbound_device") { races::udp_unbound_device(); }
+    if want("icmp_raw_link_gone") { races::icmp_raw_link_gone(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }
     if want("tcp_lost_tail") { wire::lost_tail(); }
