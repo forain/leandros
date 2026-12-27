@@ -1518,8 +1518,8 @@ fn t_sync() -> T {
                 let mut pauses = Vec::with_capacity(2048);
                 let mut still = None;
                 while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 {
-                    // The holder may still be on its way to sleep when the first waiter comes: look again until it is asleep.
-                    let asleep = still.as_ref().is_some_and(|s: &Standstill| s.place.is_some_and(|p| p.0 == blocked));
+                    // The holder may still be on its way to sleep when the first waiter comes: look again until it is asleep and off its CPU.
+                    let asleep = still.as_ref().is_some_and(|s: &Standstill| s.place.is_some_and(|p| p.0 == blocked && p.1 == 0 && p.2 == 0));
                     if !asleep && IOM2.waiters().0 != 0 { still = Some(Standstill::of(&IOM2, 0)); }
                     work_seeing_pauses(40_000, &mut pauses);
                     kthread::cond_resched();
