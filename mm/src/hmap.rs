@@ -2,7 +2,9 @@
 //!
 //! Under a spin lock the heap cannot wait for memory, and `BTreeMap::insert` makes its nodes there. Here an entry is a block of
 //! its own ([`Node`]), made by the caller without the lock and only linked in under it. No block grows with the number of
-//! entries: the `B` chains are part of the map itself.
+//! entries: the chains are part of the map itself, `B` groups of `G`. A map with an entry for each process needs about as many
+//! chains as there can be processes: one fork looks into several of them. What goes through all entries looks at one word for
+//! each group and then only at the chains in use, so many chains do not make it slower.
 extern crate alloc;
 use alloc::boxed::Box;
 use spin::Mutex;
@@ -21,35 +23,45 @@ impl<K, V> Node<K, V> {
     pub fn try_new(key: K, val: V) -> Option<Box<Self>> { Box::try_new(Node { key, val, next: None }).ok() }
 }
 
-pub struct HMap<K, V, const B: usize> { heads: [Option<Box<Node<K, V>>>; B], len: usize }
-impl<K: Key, V, const B: usize> HMap<K, V, B> {
-    pub const fn new() -> Self { HMap { heads: [const { None }; B], len: 0 } }
-    /// Numbers that are given out in turn, and block numbers in steps of a power of two, spread over the chains.
-    fn at(k: K) -> usize { (k.bits() ^ (k.bits() >> 12)) % B }
+/// `used`: one word for each group, with a bit for each of its chains that is not empty.
+pub struct HMap<K, V, const B: usize, const G: usize = 1> { heads: [[Option<Box<Node<K, V>>>; G]; B], used: [u64; B], len: usize }
+impl<K: Key, V, const B: usize, const G: usize> HMap<K, V, B, G> {
+    pub const fn new() -> Self {
+        const { assert!(G >= 1 && G <= 64); }
+        HMap { heads: [const { [const { None }; G] }; B], used: [0; B], len: 0 }
+    }
+    /// The chain of `k`: (group, place in it). Numbers that are given out in turn, and block numbers in steps of a power of two,
+    /// spread over the chains.
+    fn at(k: K) -> (usize, usize) { let c = (k.bits() ^ (k.bits() >> 12)) % (B * G); (c / G, c % G) }
+    fn head(&self, k: K) -> Option<&Node<K, V>> { let (g, i) = Self::at(k); self.heads[g][i].as_deref() }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
-        self.heads.iter().flat_map(|h| core::iter::successors(h.as_deref(), |n| n.next.as_deref())).map(|n| (n.key, &n.val))
+        self.heads.iter().zip(&self.used).flat_map(|(h, &u)| chains(u).map(move |i| &h[i]))
+            .flat_map(|h| core::iter::successors(h.as_deref(), |n| n.next.as_deref())).map(|n| (n.key, &n.val))
     }
     /// The entries whose keys have the same `bits` as `k`, for keys of which only a part is looked for.
     pub fn like(&self, k: K) -> impl Iterator<Item = (K, &V)> {
-        core::iter::successors(self.heads[Self::at(k)].as_deref(), |n| n.next.as_deref()).filter(move |n| n.key.bits() == k.bits()).map(|n| (n.key, &n.val))
+        core::iter::successors(self.head(k), |n| n.next.as_deref()).filter(move |n| n.key.bits() == k.bits()).map(|n| (n.key, &n.val))
     }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.iter().map(|e| e.1) }
     /// `f` for each entry.
     pub fn each_mut(&mut self, mut f: impl FnMut(K, &mut V)) {
-        for h in self.heads.iter_mut() {
-            let mut n = h.as_deref_mut();
-            while let Some(e) = n { f(e.key, &mut e.val); n = e.next.as_deref_mut(); }
+        for (h, &u) in self.heads.iter_mut().zip(&self.used) {
+            for i in chains(u) {
+                let mut n = h[i].as_deref_mut();
+                while let Some(e) = n { f(e.key, &mut e.val); n = e.next.as_deref_mut(); }
+            }
         }
     }
     pub fn get(&self, k: K) -> Option<&V> {
-        let mut n = self.heads[Self::at(k)].as_deref();
+        let mut n = self.head(k);
         while let Some(e) = n { if e.key == k { return Some(&e.val); } n = e.next.as_deref(); }
         None
     }
     pub fn get_mut(&mut self, k: K) -> Option<&mut V> {
-        let mut n = self.heads[Self::at(k)].as_deref_mut();
+        let (g, i) = Self::at(k);
+        let mut n = self.heads[g][i].as_deref_mut();
         while let Some(e) = n { if e.key == k { return Some(&mut e.val); } n = e.next.as_deref_mut(); }
         None
     }
@@ -57,8 +69,14 @@ impl<K: Key, V, const B: usize> HMap<K, V, B> {
     /// (chain, least key), so that a search that lets go of the lock in between goes on there. A key that is put in meanwhile may
     /// lie before `at`.
     pub fn next_from(&mut self, at: &mut (usize, usize), f: impl Fn(&V) -> bool) -> Option<(K, &mut V)> {
-        while at.0 < B {
-            let hit = core::iter::successors(self.heads[at.0].as_deref(), |n| n.next.as_deref())
+        while at.0 < B * G {
+            let (g, i) = (at.0 / G, at.0 % G);
+            match chains(self.used[g] >> i).next() {
+                Some(0) => {}
+                Some(n) => *at = (at.0 + n, 0),
+                None => { *at = ((g + 1) * G, 0); continue; }
+            }
+            let hit = core::iter::successors(self.heads[g][at.0 % G].as_deref(), |n| n.next.as_deref())
                 .filter(|n| n.key.bits() >= at.1 && f(&n.val)).map(|n| n.key).min_by_key(|k| k.bits());
             if let Some(k) = hit { at.1 = k.bits(); return self.get_mut(k).map(|v| (k, v)); }
             *at = (at.0 + 1, 0);
@@ -69,40 +87,52 @@ impl<K: Key, V, const B: usize> HMap<K, V, B> {
     /// Link `n` in. An entry its key had comes back, to be freed without the lock.
     pub fn insert(&mut self, mut n: Box<Node<K, V>>) -> Option<Box<Node<K, V>>> {
         let old = self.take(n.key);
-        let h = &mut self.heads[Self::at(n.key)];
+        let (g, i) = Self::at(n.key);
+        let h = &mut self.heads[g][i];
         n.next = h.take();
         *h = Some(n);
+        self.used[g] |= 1 << i;
         self.len += 1;
         old
     }
     /// Unlink the entry of `k`.
     pub fn take(&mut self, k: K) -> Option<Box<Node<K, V>>> {
-        let mut at = &mut self.heads[Self::at(k)];
+        let (g, i) = Self::at(k);
+        let mut at = &mut self.heads[g][i];
         while at.as_ref().is_some_and(|n| n.key != k) { at = &mut at.as_mut().unwrap().next; }
         let mut n = at.take()?;
         *at = n.next.take();
+        if self.heads[g][i].is_none() { self.used[g] &= !(1 << i); }
         self.len -= 1;
         Some(n)
     }
     pub fn remove(&mut self, k: K) -> Option<V> { self.take(k).map(|n| n.val) }
 }
 
+/// A map with an entry for each process or thread: 16384 chains (128 KiB), half of `sched::MAX_TASKS`.
+pub type ByPid<V> = HMap<u32, V, 256, 64>;
+
+/// The chains a word of `HMap::used` names.
+fn chains(used: u64) -> impl Iterator<Item = usize> {
+    core::iter::successors(Some(used), |u| Some(u & u.wrapping_sub(1))).take_while(|&u| u != 0).map(|u| u.trailing_zeros() as usize)
+}
+
 /// Set the value of `k` in the map behind `m`; the old one comes back. An entry that is there is changed in place, and a new one
 /// is allocated without the lock.
-pub fn put<K: Key, V, const B: usize>(m: &Mutex<HMap<K, V, B>>, k: K, v: V) -> Option<V> {
+pub fn put<K: Key, V, const B: usize, const G: usize>(m: &Mutex<HMap<K, V, B, G>>, k: K, v: V) -> Option<V> {
     let v = match swap(m, k, v) { Ok(old) => return Some(old), Err(v) => v };
     let n = Node::new(k, v);
     let old = m.lock().insert(n);
     old.map(|n| n.val)
 }
 /// [`put`], but Err when there is no memory for a new entry.
-pub fn try_put<K: Key, V, const B: usize>(m: &Mutex<HMap<K, V, B>>, k: K, v: V) -> Result<Option<V>, ()> {
+pub fn try_put<K: Key, V, const B: usize, const G: usize>(m: &Mutex<HMap<K, V, B, G>>, k: K, v: V) -> Result<Option<V>, ()> {
     let v = match swap(m, k, v) { Ok(old) => return Ok(Some(old)), Err(v) => v };
     let n = Node::try_new(k, v).ok_or(())?;
     let old = m.lock().insert(n);
     Ok(old.map(|n| n.val))
 }
-fn swap<K: Key, V, const B: usize>(m: &Mutex<HMap<K, V, B>>, k: K, v: V) -> Result<V, V> {
+fn swap<K: Key, V, const B: usize, const G: usize>(m: &Mutex<HMap<K, V, B, G>>, k: K, v: V) -> Result<V, V> {
     match m.lock().get_mut(k) { Some(o) => Ok(core::mem::replace(o, v)), None => Err(v) }
 }
 
@@ -115,7 +145,12 @@ mod tests {
     /// The same answers as a `BTreeMap`, with long chains too.
     #[test]
     fn is_a_map() {
-        let (mut t, mut want, mut x) = (HMap::<u32, u32, 4>::new(), BTreeMap::new(), 1u32);
+        like_a_btreemap(<HMap<u32, u32, 4>>::new());
+        like_a_btreemap(HMap::<u32, u32, 2, 3>::new());
+        like_a_btreemap(HMap::<u32, u32, 3, 64>::new());
+    }
+    fn like_a_btreemap<const B: usize, const G: usize>(mut t: HMap<u32, u32, B, G>) {
+        let (mut want, mut x) = (BTreeMap::new(), 1u32);
         for i in 0..20_000u32 {
             x ^= x << 13; x ^= x >> 17; x ^= x << 5;
             let k = x % 90;
@@ -132,7 +167,11 @@ mod tests {
     /// A search that goes on from its last hit finds each entry once, also when entries go meanwhile.
     #[test]
     fn next_from_goes_on() {
-        let mut t = HMap::<u32, u32, 8>::new();
+        goes_on(<HMap<u32, u32, 8>>::new());
+        goes_on(HMap::<u32, u32, 2, 5>::new());
+        goes_on(HMap::<u32, u32, 4, 64>::new());
+    }
+    fn goes_on<const B: usize, const G: usize>(mut t: HMap<u32, u32, B, G>) {
         for i in (0..100).rev() { t.insert(Node::new(i, i)); }
         let (mut at, mut seen) = ((0, 0), Vec::new());
         while let Some((k, v)) = t.next_from(&mut at, |v| v % 3 == 0) {
@@ -147,13 +186,26 @@ mod tests {
         assert!(seen.into_iter().eq((0..100).filter(|k| k % 3 == 0)));
     }
 
+    /// With a chain for each process the entries of pids given out in turn do not share one, also after the numbers went on.
+    #[test]
+    fn pids_have_a_chain_each() {
+        let mut t = alloc::boxed::Box::new(ByPid::<u32>::new());
+        for first in [1u32, 5000, 300_000, 4_000_000] {
+            for p in first..first + 16000 { t.insert(Node::new(p, p)); }
+            let longest = t.heads.iter().flatten().map(|h| core::iter::successors(h.as_deref(), |n| n.next.as_deref()).count()).max();
+            assert!(longest <= Some(4), "from {first}: {longest:?}");
+            for p in first..first + 16000 { assert_eq!(t.remove(p), Some(p)); }
+            assert!(t.is_empty() && t.used.iter().all(|&u| u == 0));
+        }
+    }
+
     /// All entries of one number, though others share the chain and the numbers.
     #[test]
     fn like_finds_a_part() {
         #[derive(Clone, Copy, PartialEq, Eq)]
         struct K(usize, u32);
         impl Key for K { fn bits(self) -> usize { self.0 } }
-        let mut t = HMap::<K, u32, 2>::new();
+        let mut t = <HMap<K, u32, 2>>::new();
         for i in 0..30 { t.insert(Node::new(K(i as usize % 5, i), i)); }
         let mut v: Vec<u32> = t.like(K(3, 0)).map(|e| *e.1).collect();
         v.sort();
@@ -164,7 +216,7 @@ mod tests {
     /// An entry moves to another key in its own block, and a value that is there is replaced in place.
     #[test]
     fn entries_keep_their_block() {
-        let m = Mutex::new(HMap::<u32, u32, 8>::new());
+        let m = Mutex::new(<HMap<u32, u32, 8>>::new());
         assert_eq!(put(&m, 3, 30), None);
         let p = m.lock().get(3).unwrap() as *const u32;
         assert_eq!((put(&m, 3, 31), try_put(&m, 3, 32)), (Some(30), Ok(Some(31))));
