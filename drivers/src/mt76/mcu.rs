@@ -483,9 +483,12 @@ pub fn parse_response<'a>(cmd: u32, buf: Option<&'a [u8]>, seq: u8) -> Result<Re
             return Err(McuErr::Short);
         }
         let status = u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as i32;
-        // "skip invalid event": the uni event names the command it answers.
-        let ret = if p[0] as u32 != id { -11 } else { status };
-        Ok(Response { ret, payload: p })
+        // "skip invalid event": the uni event names the command it answers;
+        // the wait goes on after one for another command.
+        if p[0] as u32 != id {
+            return Err(McuErr::Again);
+        }
+        Ok(Response { ret: status, payload: p })
     } else if cmd == mcu_ce_query(ce::REG_READ) {
         let p = need(MCU_RXD_LEN)?;
         if p.len() < 8 {

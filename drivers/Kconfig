@@ -76,9 +76,10 @@ config MT7921
 	default n
 	help
 	  Module only (=y is accepted and ignored: there is no built-in form). Loaded by the PCI alias
-	  14c3:0608 / 14c3:7961. Without mt7921.sim=1 it stays dormant on a real card (identifies it, logs,
-	  touches nothing). mt7921.sim=1 runs the operational-mode bring-up and a scan against the in-kernel
-	  mock, which needs the MT7961 firmware files from ports/alpine/firmware.list on the root.
+	  14c3:0608 / 14c3:7961. Without one of the options below it stays dormant on a real card
+	  (identifies it, logs, touches nothing). mt7921.sim=1 runs the operational-mode bring-up and a
+	  scan against the in-kernel mock, which needs the MT7961 firmware files from
+	  ports/alpine/firmware.list on the root.
 	  mt7921=1 mt7921.test=bm1|bm2|bm3 runs one bring-up trial on the real card and hands it back;
 	  mt7921=1 mt7921.net=1 makes the card a Wi-Fi interface (x86_64).
 
