@@ -328,10 +328,10 @@ impl NfsFs {
             for (_, i) in v { if let Some(n) = s.nodes.remove(&i) { s.by_fh.remove(&n.fh); out.push((i, n.cached)); } }
             // Most are in use: do not look through all of them again for each new one.
             s.trim_at = MAX_NODES.max(s.nodes.len() + TRIM / 2);
+            // Under the lock: who misses a node finds the epoch moved and looks the name up again.
+            if !out.is_empty() { self.sv.bump_ns_gen(); }
             out
         };
-        if gone.is_empty() { return; }
-        self.sv.bump_ns_gen();
         for (i, cached) in gone { if cached { self.forget_pages(i); } }
     }
 
@@ -344,9 +344,9 @@ impl NfsFs {
                 let mut s = self.st.lock();
                 for (i, x) in s.nodes.iter().filter(|(i, x)| useless(**i, x)).take(few.len()) { few[n] = (*i, x.cached); n += 1; }
                 for (i, _) in &few[..n] { if let Some(x) = s.nodes.remove(i) { s.by_fh.remove(&x.fh); } }
+                if n != 0 { self.sv.bump_ns_gen(); }
             }
             if n == 0 { return; }
-            self.sv.bump_ns_gen();
             for (i, cached) in &few[..n] { if *cached { self.forget_pages(*i); } }
             if !all { return; }
         }
