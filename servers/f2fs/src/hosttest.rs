@@ -40,6 +40,17 @@ fn kernel_like() {
     }
 }
 
+/// `img` in memory of its own that takes pages only where a block is not all zeros. The test forks thousands of times and leaks
+/// every disk (a mount keeps it): with whole images each fork copied the page tables of gigabytes, and the test ran for many
+/// minutes, most of them in the kernel.
+fn sparse(img: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; img.len()];
+    for (to, from) in v.chunks_mut(4096).zip(img.chunks(4096)) {
+        if from.iter().any(|&b| b != 0) { to.copy_from_slice(from); }
+    }
+    v
+}
+
 /// A RAM disk that can record what is written, block by block.
 /// A read command of more than one block that starts with these eight bytes comes back as a card's did once: from 2048 bytes on
 /// the next 4096 are those that belong 2048 bytes further on. 0: none does. Reset by the command it hits.
@@ -67,9 +78,9 @@ static READS: Lock<Option<Vec<usize>>> = Lock::new(None);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
 impl Disk {
     fn new(img: Vec<u8>) -> &'static Disk {
-        Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None), flushes: Lock::new(Vec::new()), writes_left: core::sync::atomic::AtomicUsize::new(usize::MAX) }))
+        Box::leak(Box::new(Disk { data: Lock::new(sparse(&img)), log: Lock::new(None), flushes: Lock::new(Vec::new()), writes_left: core::sync::atomic::AtomicUsize::new(usize::MAX) }))
     }
-    fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
+    fn image(&self) -> Vec<u8> { sparse(&self.data.lock().unwrap()) }
     /// Record from now on: the blocks written, and how many there were at each flush.
     fn record(&self) { *self.log.lock().unwrap() = Some(Vec::new()); self.flushes.lock().unwrap().clear(); }
     fn recorded(&self) -> (Vec<(usize, Vec<u8>)>, Vec<usize>) { (self.log.lock().unwrap().take().unwrap(), core::mem::take(&mut *self.flushes.lock().unwrap())) }
@@ -148,7 +159,7 @@ impl Tmp {
         let p = self.0.join("new");
         let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", size]).output().unwrap();
         assert!(o.status.success(), "{o:?}");
-        std::fs::read(p).unwrap()
+        sparse(&std::fs::read(p).unwrap())
     }
     /// A volume that Linux's mkfs.f2fs makes, with these features. None: the tool is not here.
     fn linux_mkfs(&self, features: &str, mb: u64) -> Option<Vec<u8>> {
