@@ -149,3 +149,12 @@ patches only when it first extracts the crate, so an edited or newly added patch
 is silently ignored against a cached tree. The staged binaries under
 `~/code/leandros-artifacts/m5-session-ship/<arch>/usr/libexec/busd` then have to
 be rebuilt for the image to pick it up.
+
+## `zpending-calls.patch`
+
+Answers the calls that wait on a client with `org.freedesktop.DBus.Error.NoReply`
+when that client leaves the bus or becomes a monitor, as dbus-daemon and
+dbus-broker do. Without it such a caller waits for ever if it has no time limit
+of its own. Backport of upstream commit 27aedca (first released in 0.6.0) with a
+limit on the recorded calls; drop it when moving to 0.6.0 or later. The patch adds
+`tests/replies.rs`; the differences from upstream are in the patch header.

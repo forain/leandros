@@ -1,0 +1,778 @@
+Pending calls: answer them with org.freedesktop.DBus.Error.NoReply when their callee leaves the bus.
+
+MUST apply after every other patch here: it builds on the reply_error of
+service-unknown-reply.patch and zactivation-child-alive.patch and on the
+send_msg_to_unique_name of wire-stats.patch ("zp" sorts it last).
+
+busd 0.5.0 keeps no record of the calls it passes on. When a client leaves
+with calls unanswered, their callers get nothing, and one without a time limit
+of its own waits for ever. dbus-daemon and dbus-broker answer such a call with
+NoReply ("Remote peer disconnected" is the text of dbus-broker).
+
+Backport of upstream commit 27aedca "Deliver only the replies that answer a
+pending call" by Zeeshan Ali Khan (Fixes #386), first released in busd 0.6.0.
+DROP THIS PATCH when moving to 0.6.0 or later. As there:
+  * a call that expects a reply is recorded with its callee (caller, serial)
+    before it is passed on. Calls with NO_REPLY_EXPECTED and calls to the bus
+    itself are not recorded;
+  * a reply or an error takes the record away, and only goes on if there was
+    one. The bus's own replies always go on;
+  * a second call with the same serial while the first still waits on the same
+    callee is refused with AccessDenied, as in dbus-broker;
+  * when a client leaves, or becomes a monitor, its own calls are forgotten
+    and each call that waits on it gets NoReply, after NameOwnerChanged.
+
+Different from upstream:
+  * bounded: at most 50000 calls of one caller may wait on one callee (the
+    max_replies_per_connection of dbus-daemon's session.conf, there for each
+    connection); the next one is refused with LimitsExceeded. Upstream has no
+    limit in that commit and got quotas later (d7e0b92);
+  * the maps of the standard library instead of foldhash, so Cargo.lock does
+    not change;
+  * a failure to send NameOwnerChanged no longer skips the NoReply errors.
+
+Covered by tests/replies.rs (upstream's, moved from zruntime to tokio) and by
+the unit tests in src/peer/pending_calls.rs.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -68,6 +68,10 @@
+ name = "multiple_conns"
+ path = "tests/multiple_conns.rs"
+ 
++[[test]]
++name = "replies"
++path = "tests/replies.rs"
++
+ [dependencies.anyhow]
+ version = "1.0.82"
+ 
+--- a/src/peer/mod.rs
++++ b/src/peer/mod.rs
+@@ -3,8 +3,11 @@
+ pub use stream::*;
+ mod monitor;
+ pub use monitor::*;
++mod pending_calls;
++pub use pending_calls::*;
+ 
+ use anyhow::Result;
++use std::sync::Arc;
+ use tracing::trace;
+ use zbus::{
+     connection::{self, socket::BoxedSplit},
+@@ -20,6 +23,8 @@
+     conn: Connection,
+     unique_name: OwnedUniqueName,
+     match_rules: MatchRules,
++    /// The calls to the peer that wait for its reply.
++    pending_calls: Arc<PendingCalls>,
+     greeted: bool,
+     canceled_event: Event,
+ }
+@@ -44,6 +49,7 @@
+             conn,
+             unique_name,
+             match_rules: MatchRules::default(),
++            pending_calls: Arc::default(),
+             greeted: false,
+             canceled_event: Event::new(),
+         })
+@@ -57,6 +63,7 @@
+             conn,
+             unique_name,
+             match_rules: MatchRules::default(),
++            pending_calls: Arc::default(),
+             greeted: true,
+             canceled_event: Event::new(),
+         }
+@@ -70,6 +77,11 @@
+         &self.conn
+     }
+ 
++    /// The calls to the peer that wait for its reply.
++    pub fn pending_calls(&self) -> &Arc<PendingCalls> {
++        &self.pending_calls
++    }
++
+     pub fn stream(&self) -> Stream {
+         Stream::for_peer(self)
+     }
+--- /dev/null
++++ b/src/peer/pending_calls.rs
+@@ -0,0 +1,131 @@
++use std::{
++    collections::{BTreeMap, HashSet},
++    mem,
++    num::NonZeroU32,
++    sync::{Mutex, MutexGuard, PoisonError},
++};
++
++use zbus::names::{OwnedUniqueName, UniqueName};
++
++/// The method calls to a peer that wait for its reply: the serials of them, by their caller.
++///
++/// The bus records each call that expects a reply as it passes the call on to its callee, and only
++/// passes on a reply, or an error, that takes the record of a call away. The records let the bus
++/// answer the calls that still wait on a peer when that peer goes.
++///
++/// The records of a peer are shared between the peer and the task that serves it, because a peer
++/// that becomes a monitor goes before its task does.
++#[derive(Debug, Default)]
++pub struct PendingCalls(Mutex<Calls>);
++
++type Calls = BTreeMap<OwnedUniqueName, HashSet<NonZeroU32>>;
++
++/// Why a call can't be recorded.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Refusal {
++    /// A call of the same caller with the same serial waits already.
++    DuplicateSerial,
++    /// [`MAX_PENDING_CALLS`] calls of the same caller wait already.
++    TooMany,
++}
++
++/// How many calls of one caller may wait on one callee at the same time.
++///
++/// This is what the `session.conf` of dbus-daemon has for `max_replies_per_connection`.
++pub const MAX_PENDING_CALLS: usize = 50_000;
++
++impl PendingCalls {
++    /// Record the call of `caller` with `serial`.
++    pub fn add(&self, caller: &UniqueName<'_>, serial: NonZeroU32) -> Result<(), Refusal> {
++        let mut calls = self.calls();
++        let Some(serials) = calls.get_mut(caller.as_str()) else {
++            calls.insert(caller.to_owned().into(), HashSet::from([serial]));
++
++            return Ok(());
++        };
++        if serials.contains(&serial) {
++            return Err(Refusal::DuplicateSerial);
++        }
++        if serials.len() >= MAX_PENDING_CALLS {
++            return Err(Refusal::TooMany);
++        }
++        serials.insert(serial);
++
++        Ok(())
++    }
++
++    /// Take the record of the call of `caller` with `serial` away. `false` if there is none.
++    pub fn remove(&self, caller: &UniqueName<'_>, serial: NonZeroU32) -> bool {
++        self.calls()
++            .get_mut(caller.as_str())
++            .is_some_and(|serials| serials.remove(&serial))
++    }
++
++    /// Forget the calls of `caller`, which goes.
++    pub fn forget(&self, caller: &UniqueName<'_>) {
++        self.calls().remove(caller.as_str());
++    }
++
++    /// Take all of the records away: the caller and the serial of each call.
++    pub fn take(&self) -> impl Iterator<Item = (OwnedUniqueName, NonZeroU32)> {
++        mem::take(&mut *self.calls())
++            .into_iter()
++            .flat_map(|(caller, serials)| {
++                serials
++                    .into_iter()
++                    .map(move |serial| (caller.clone(), serial))
++            })
++    }
++
++    fn calls(&self) -> MutexGuard<'_, Calls> {
++        // Nothing can panic while the lock is held.
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn serial(n: usize) -> NonZeroU32 {
++        NonZeroU32::new(n as u32).unwrap()
++    }
++
++    #[test]
++    fn records() {
++        let calls = PendingCalls::default();
++        let a = UniqueName::try_from(":busd.1").unwrap();
++        let b = UniqueName::try_from(":busd.2").unwrap();
++
++        assert_eq!(calls.add(&a, serial(7)), Ok(()));
++        assert_eq!(calls.add(&a, serial(7)), Err(Refusal::DuplicateSerial));
++        assert_eq!(calls.add(&b, serial(7)), Ok(()));
++
++        // Only the first reply to a call takes its record away.
++        assert!(calls.remove(&a, serial(7)));
++        assert!(!calls.remove(&a, serial(7)));
++        assert_eq!(calls.add(&a, serial(8)), Ok(()));
++
++        calls.forget(&b);
++        let left: Vec<_> = calls.take().collect();
++        assert_eq!(left, [(a.to_owned().into(), serial(8))]);
++        assert_eq!(calls.take().count(), 0);
++    }
++
++    #[test]
++    fn limit() {
++        let calls = PendingCalls::default();
++        let a = UniqueName::try_from(":busd.1").unwrap();
++        let b = UniqueName::try_from(":busd.2").unwrap();
++
++        for n in 1..=MAX_PENDING_CALLS {
++            assert_eq!(calls.add(&a, serial(n)), Ok(()));
++        }
++        let next = serial(MAX_PENDING_CALLS + 1);
++        assert_eq!(calls.add(&a, next), Err(Refusal::TooMany));
++        // The limit is for each caller, and an answered call makes room for another.
++        assert_eq!(calls.add(&b, next), Ok(()));
++        assert!(calls.remove(&a, serial(1)));
++        assert_eq!(calls.add(&a, next), Ok(()));
++    }
++}
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -7,6 +7,7 @@
+ };
+ use std::{
+     collections::{BTreeMap, HashMap},
++    num::NonZeroU32,
+     ops::{Deref, DerefMut},
+     path::PathBuf,
+     sync::Arc,
+@@ -19,7 +20,7 @@
+     message,
+     names::{BusName, OwnedUniqueName, OwnedWellKnownName, UniqueName, WellKnownName},
+     zvariant::Optional,
+-    AuthMechanism, Message, OwnedGuid,
++    AuthMechanism, Connection, Message, OwnedGuid,
+ };
+ 
+ use crate::{
+@@ -27,7 +28,7 @@
+     fdo,
+     match_rules::MatchRules,
+     name_registry::{NameOwnerChanged, NameRegistry},
+-    peer::{Monitor, Peer, Stream},
++    peer::{Monitor, Peer, PendingCalls, Refusal, Stream},
+ };
+ 
+ /// Upper bound on the wait for a spawned service that is still running; the
+@@ -353,10 +354,13 @@
+             None => {
+                 let peer_stream = peer.stream();
+                 let listener = peer.listen_cancellation();
+-                tokio::spawn(
+-                    self.clone()
+-                        .serve_peer(peer_stream, listener, unique_name.clone()),
+-                );
++                let pending_calls = peer.pending_calls().clone();
++                tokio::spawn(self.clone().serve_peer(
++                    peer_stream,
++                    listener,
++                    unique_name.clone(),
++                    pending_calls,
++                ));
+                 peers.insert(unique_name.clone(), peer);
+             }
+         }
+@@ -376,10 +380,13 @@
+             None => {
+                 let peer_stream = peer.stream();
+                 let listener = peer.listen_cancellation();
+-                tokio::spawn(
+-                    self.clone()
+-                        .serve_peer(peer_stream, listener, unique_name.clone()),
+-                );
++                let pending_calls = peer.pending_calls().clone();
++                tokio::spawn(self.clone().serve_peer(
++                    peer_stream,
++                    listener,
++                    unique_name.clone(),
++                    pending_calls,
++                ));
+                 peers.insert(unique_name.clone(), peer);
+             }
+         }
+@@ -486,6 +493,7 @@
+         mut peer_stream: Stream,
+         mut cancellation_listener: EventListener,
+         unique_name: OwnedUniqueName,
++        pending_calls: Arc<PendingCalls>,
+     ) -> Result<()> {
+         loop {
+             let msg = match select(cancellation_listener, peer_stream.next()).await {
+@@ -524,10 +532,29 @@
+ 
+         // Stream is done means the peer disconnected or it became a monitor. Remove it from the
+         // list of peers.
+-        if self.peers_mut().await.remove(&unique_name).is_none() {
+-            // This means peer was turned into a monitor. `Monitoring` iface will emit the signals.
+-            return Ok(());
++        let removed = self.peers_mut().await.remove(&unique_name).is_some();
++        // The replies to the calls that the peer made have nowhere to go now.
++        for peer in self.peers().await.values() {
++            peer.pending_calls().forget(&unique_name);
++        }
++        // Not being in the list means the peer was turned into a monitor. `Monitoring` iface will
++        // emit the signals then.
++        let notified = if removed {
++            self.release_names(&unique_name).await
++        } else {
++            Ok(())
++        };
++        // The calls that still wait on the peer won't get its replies, so the bus answers them. No
++        // call can be added to them any more: that takes the peer to be in the list.
++        for (caller, serial) in pending_calls.take() {
++            self.reply_no_reply(&caller, serial).await;
+         }
++
++        notified
++    }
++
++    /// Release the names of the peer `unique_name`, which is gone, and tell the other peers.
++    async fn release_names(&self, unique_name: &OwnedUniqueName) -> Result<()> {
+         let names_changes = self
+             .name_registry_mut()
+             .await
+@@ -658,22 +685,92 @@
+             }
+         };
+ 
+-        if let Err(e) = self.send_msg_to_unique_name(reply, sender).await {
+-            warn!("Couldn't deliver the {error_name} reply: {e}");
++        self.send_from_bus(reply, sender).await;
++    }
++
++    /// Answer the call of `caller` with `serial`, whose callee is gone, with the error that
++    /// dbus-daemon and dbus-broker send then.
++    async fn reply_no_reply(&self, caller: &OwnedUniqueName, serial: NonZeroU32) {
++        // zbus only builds an error as the reply to the header of a call, and the bus doesn't keep
++        // the calls themselves. This one has all that the error takes of the original.
++        let call = Message::method_call(fdo::DBus::PATH, "Call")
++            .and_then(|b| b.sender(caller))
++            .and_then(|b| b.serial(serial).build(&()));
++        let reply = call.and_then(|call| {
++            Message::error(&call.header(), "org.freedesktop.DBus.Error.NoReply")?
++                .sender(fdo::BUS_NAME)?
++                .build(&"Remote peer disconnected")
++        });
++        match reply {
++            Ok(reply) => self.send_from_bus(reply, caller.into()).await,
++            Err(e) => warn!("Couldn't build a NoReply error: {e}"),
+         }
+     }
+ 
+-    async fn send_msg_to_unique_name(
+-        &self,
+-        msg: Message,
+-        destination: UniqueName<'_>,
+-    ) -> Result<()> {
++    /// Send `msg`, a reply of the bus itself, to `destination`.
++    async fn send_from_bus(&self, msg: Message, destination: UniqueName<'_>) {
+         let conn = self
+             .peers
+             .read()
+             .await
+             .get(destination.as_str())
+             .map(|peer| peer.conn().clone());
++        if let Err(e) = self.deliver(msg, &destination, conn).await {
++            warn!("Couldn't deliver a reply of the bus to {destination}: {e}");
++        }
++    }
++
++    /// Send `msg` to the peer `destination`.
++    ///
++    /// A call that expects a reply is recorded with its callee, and refused with an error if it
++    /// can't be. A reply, or an error, only goes on if it answers a recorded call.
++    async fn send_msg_to_unique_name(
++        &self,
++        msg: Message,
++        destination: UniqueName<'_>,
++    ) -> Result<()> {
++        // The record has to be made while the callee is known to be in the list: `serve_peer` takes
++        // the callee out of it first and answers the recorded calls after that.
++        let routed = {
++            let peers = self.peers.read().await;
++            let peer = peers.get(destination.as_str());
++
++            track(&peers, &msg, peer, &destination).map(|()| peer.map(|peer| peer.conn().clone()))
++        };
++        match routed {
++            Ok(conn) => self.deliver(msg, &destination, conn).await,
++            Err(Untracked::Unsolicited) => {
++                debug!("Dropping {msg:?}, as it answers no pending call");
++
++                Ok(())
++            }
++            Err(Untracked::Refused(refusal)) => {
++                // Monitors still get to see the call.
++                self.deliver(msg.clone(), &destination, None).await?;
++                let (error_name, text) = match refusal {
++                    Refusal::DuplicateSerial => (
++                        "org.freedesktop.DBus.Error.AccessDenied",
++                        "Pending reply with that serial already exists",
++                    ),
++                    Refusal::TooMany => (
++                        "org.freedesktop.DBus.Error.LimitsExceeded",
++                        "Too many calls wait for a reply already",
++                    ),
++                };
++                self.reply_error(&msg, error_name, text.to_string()).await;
++
++                Ok(())
++            }
++        }
++    }
++
++    /// Send `msg` on `conn`, that of the peer `destination` if there is one, and to the monitors.
++    async fn deliver(
++        &self,
++        msg: Message,
++        destination: &UniqueName<'_>,
++        conn: Option<Connection>,
++    ) -> Result<()> {
+         crate::stats::note(&msg, conn.is_some() as u64);
+         match conn {
+             Some(conn) => conn.send(&msg).await.context("failed to send message")?,
+@@ -740,3 +837,55 @@
+         }
+     }
+ }
++
++/// Why a message doesn't go to its destination.
++enum Untracked {
++    /// It's a reply that answers no pending call.
++    Unsolicited,
++    /// It's a call that can't be recorded.
++    Refused(Refusal),
++}
++
++/// Keep the records of pending calls up to date with `msg`, which is about to go to `peer`.
++///
++/// The bus answers each call to it itself, for as long as it runs, so those aren't recorded, and
++/// its own messages always go on.
++fn track(
++    peers: &BTreeMap<OwnedUniqueName, Peer>,
++    msg: &Message,
++    peer: Option<&Peer>,
++    destination: &UniqueName<'_>,
++) -> Result<(), Untracked> {
++    let header = msg.header();
++    let sender = match header.sender() {
++        Some(sender) if sender.as_str() != fdo::BUS_NAME => sender,
++        _ => return Ok(()),
++    };
++
++    match msg.message_type() {
++        message::Type::MethodCall => {
++            let primary = header.primary();
++            match peer {
++                Some(peer)
++                    if destination.as_str() != fdo::BUS_NAME
++                        && !primary.flags().contains(message::Flags::NoReplyExpected) =>
++                {
++                    peer.pending_calls()
++                        .add(sender, primary.serial_num())
++                        .map_err(Untracked::Refused)
++                }
++                _ => Ok(()),
++            }
++        }
++        message::Type::MethodReturn | message::Type::Error => {
++            let answers = header.reply_serial().is_some_and(|serial| {
++                peers
++                    .get(sender.as_str())
++                    .is_some_and(|callee| callee.pending_calls().remove(destination, serial))
++            });
++
++            answers.then_some(()).ok_or(Untracked::Unsolicited)
++        }
++        message::Type::Signal => Ok(()),
++    }
++}
+--- /dev/null
++++ b/tests/replies.rs
+@@ -0,0 +1,280 @@
++use std::{env::temp_dir, future::Future, num::NonZeroU32, sync::Once};
++
++use anyhow::{ensure, Context};
++use busd::bus::Bus;
++use futures_util::{future::join, TryStreamExt};
++use ntest::timeout;
++use rand::{
++    distr::{Alphanumeric, SampleString},
++    rng,
++};
++use tokio::{select, sync::oneshot};
++use tracing::instrument;
++use zbus::{
++    connection,
++    fdo::{DBusProxy, MonitoringProxy},
++    message, Connection, MatchRule, Message, MessageStream,
++};
++
++const PATH: &str = "/org/zbus/Replies";
++const INTERFACE: &str = "org.zbus.Replies";
++
++/// A reply that a peer sends to a caller, for a call that the caller made of another peer, doesn't
++/// get to the caller, and the reply of the callee does.
++#[tokio::test(flavor = "multi_thread")]
++#[instrument]
++#[timeout(30000)]
++async fn forged_reply() {
++    init_tracing();
++
++    with_bus(forged_reply_).await;
++}
++
++/// A call that waits on a peer that goes gets a `NoReply` error from the bus.
++#[tokio::test(flavor = "multi_thread")]
++#[instrument]
++#[timeout(30000)]
++async fn callee_leaves() {
++    init_tracing();
++
++    with_bus(callee_leaves_).await;
++}
++
++/// A call that waits on a peer that becomes a monitor gets a `NoReply` error from the bus.
++#[tokio::test(flavor = "multi_thread")]
++#[instrument]
++#[timeout(30000)]
++async fn callee_becomes_monitor() {
++    init_tracing();
++
++    with_bus(callee_becomes_monitor_).await;
++}
++
++/// A call with the serial of another of its caller that waits on the same callee is refused, and
++/// the callee only answers the first. A call that expects no reply doesn't wait on its callee.
++#[tokio::test(flavor = "multi_thread")]
++#[instrument]
++#[timeout(30000)]
++async fn same_serial() {
++    init_tracing();
++
++    with_bus(same_serial_).await;
++}
++
++async fn forged_reply_(address: String) -> anyhow::Result<()> {
++    let caller = connect(&address).await?;
++    let (callee, mut calls) = callee(&address).await?;
++    let forger = connect(&address).await?;
++
++    let calling = caller.call_method(callee.unique_name(), PATH, Some(INTERFACE), "Call", &());
++    let answering = async {
++        let call = calls.try_next().await?.context("no call")?;
++        // The forger knows the serial, as one that guesses it right does.
++        let forged = Message::method_return(&call.header())?.build(&"forged")?;
++        forger.send(&forged).await?;
++        // By the time that the bus answers the forger, it has passed the forged reply on, if it
++        // does at all.
++        DBusProxy::new(&forger).await?.get_id().await?;
++        let reply = Message::method_return(&call.header())?.build(&"genuine")?;
++        callee.send(&reply).await?;
++
++        anyhow::Ok(())
++    };
++    let (reply, answered) = join(calling, answering).await;
++    answered?;
++    let reply: String = reply?.body().deserialize()?;
++    ensure!(reply == "genuine", "the caller got the `{reply}` reply");
++
++    Ok(())
++}
++
++async fn callee_leaves_(address: String) -> anyhow::Result<()> {
++    let caller = connect(&address).await?;
++    let (callee, mut calls) = callee(&address).await?;
++
++    let calling = caller.call_method(callee.unique_name(), PATH, Some(INTERFACE), "Call", &());
++    let leaving = async {
++        calls.try_next().await?.context("no call")?;
++        drop(calls);
++        callee.clone().close().await?;
++
++        anyhow::Ok(())
++    };
++    let (reply, left) = join(calling, leaving).await;
++    left?;
++    ensure!(
++        is_no_reply(&reply),
++        "the caller got {reply:?}"
++    );
++
++    Ok(())
++}
++
++async fn callee_becomes_monitor_(address: String) -> anyhow::Result<()> {
++    let caller = connect(&address).await?;
++    let (callee, mut calls) = callee(&address).await?;
++
++    let calling = caller.call_method(callee.unique_name(), PATH, Some(INTERFACE), "Call", &());
++    let becoming = async {
++        calls.try_next().await?.context("no call")?;
++        MonitoringProxy::new(&callee)
++            .await?
++            .become_monitor(&[], 0)
++            .await?;
++
++        anyhow::Ok(())
++    };
++    let (reply, became) = join(calling, becoming).await;
++    became?;
++    ensure!(
++        is_no_reply(&reply),
++        "the caller got {reply:?}"
++    );
++
++    Ok(())
++}
++
++async fn same_serial_(address: String) -> anyhow::Result<()> {
++    let caller = connect(&address).await?;
++    let mut replies = MessageStream::from(&caller);
++    let (callee, mut calls) = callee(&address).await?;
++    let callee_name = callee.unique_name().unwrap();
++    let serial = NonZeroU32::new(7).unwrap();
++    let call = |member| {
++        zbus::Result::Ok(
++            Message::method_call(PATH, member)?
++                .destination(callee_name)?
++                .interface(INTERFACE)?
++                .serial(serial),
++        )
++    };
++
++    // Two calls that expect no reply, then two that do, all with the same serial.
++    for member in ["First", "Second"] {
++        let msg = call(member)?
++            .with_flags(message::Flags::NoReplyExpected)?
++            .build(&())?;
++        caller.send(&msg).await?;
++    }
++    for member in ["Third", "Fourth"] {
++        caller.send(&call(member)?.build(&())?).await?;
++    }
++
++    // The callee gets all but the last, which the bus refuses.
++    for member in ["First", "Second", "Third"] {
++        let msg = calls.try_next().await?.context("no call")?;
++        let header = msg.header();
++        let got = header.member().unwrap();
++        ensure!(
++            got == member,
++            "the callee got `{got}` rather than `{member}`"
++        );
++    }
++    let refused = next_reply(&mut replies).await?;
++    let header = refused.header();
++    ensure!(
++        header.message_type() == message::Type::Error
++            && header.error_name().unwrap() == "org.freedesktop.DBus.Error.AccessDenied"
++            && header.sender().unwrap() == busd::fdo::BUS_NAME
++            && header.reply_serial() == Some(serial),
++        "the caller got {refused:?}"
++    );
++
++    // The callee answers the third, which the caller gets, and that one only.
++    let third = Message::method_call(PATH, "Third")?
++        .sender(caller.unique_name().unwrap())?
++        .serial(serial)
++        .build(&())?;
++    for answer in ["first", "second"] {
++        let reply = Message::method_return(&third.header())?.build(&answer)?;
++        callee.send(&reply).await?;
++    }
++    let reply = next_reply(&mut replies).await?;
++    let answer: String = reply.body().deserialize()?;
++    ensure!(answer == "first", "the caller got the `{answer}` reply");
++    // By the time that the bus answers the callee, it has passed the second reply on, if it does at
++    // all, and the caller gets the reply of the bus to its own call after it.
++    DBusProxy::new(&callee).await?.get_id().await?;
++    DBusProxy::new(&caller).await?.get_id().await?;
++    let reply = next_reply(&mut replies).await?;
++    let header = reply.header();
++    ensure!(
++        header.sender().unwrap() == busd::fdo::BUS_NAME,
++        "the caller got {reply:?}"
++    );
++
++    Ok(())
++}
++
++/// A connection that gets the calls of the tests, which it doesn't answer of its own accord.
++async fn callee(address: &str) -> anyhow::Result<(Connection, MessageStream)> {
++    let callee = connect(address).await?;
++    let rule = MatchRule::builder()
++        .msg_type(message::Type::MethodCall)
++        .interface(INTERFACE)?
++        .build();
++    let calls = MessageStream::for_match_rule(rule, &callee, None).await?;
++
++    Ok((callee, calls))
++}
++
++fn is_no_reply(reply: &zbus::Result<Message>) -> bool {
++    matches!(
++        reply,
++        Err(zbus::Error::MethodError(name, ..)) if *name == "org.freedesktop.DBus.Error.NoReply"
++    )
++}
++
++/// The next reply, or error, in `msgs`.
++async fn next_reply(msgs: &mut MessageStream) -> anyhow::Result<Message> {
++    loop {
++        let msg = msgs.try_next().await?.context("no reply")?;
++        if matches!(
++            msg.message_type(),
++            message::Type::MethodReturn | message::Type::Error
++        ) {
++            return Ok(msg);
++        }
++    }
++}
++
++async fn connect(address: &str) -> zbus::Result<Connection> {
++    connection::Builder::address(address)?.build().await
++}
++
++/// Set the tracing subscriber up, once for all the tests of this file, which run in one process.
++fn init_tracing() {
++    static INIT: Once = Once::new();
++    INIT.call_once(busd::tracing_subscriber::init);
++}
++
++/// Run `test` against a bus of its own, at an address that it is given.
++async fn with_bus<F, T>(test: F)
++where
++    F: FnOnce(String) -> T,
++    T: Future<Output = anyhow::Result<()>>,
++{
++    let s = Alphanumeric.sample_string(&mut rng(), 10);
++    let path = temp_dir().join(s);
++    let address = format!("unix:path={}", path.display());
++    let mut bus = Bus::for_address(Some(&address)).await.unwrap();
++    let (stop, stopped) = oneshot::channel::<()>();
++
++    let handle = tokio::spawn(async move {
++        select! {
++            _ = stopped => (),
++            res = bus.run() => match res {
++                Ok(()) => panic!("Bus exited unexpectedly"),
++                Err(e) => panic!("Bus exited with an error: {e}"),
++            }
++        }
++
++        bus
++    });
++
++    let ret = test(address).await;
++    stop.send(()).unwrap();
++    let bus = handle.await.unwrap();
++    bus.cleanup().await.unwrap();
++    ret.unwrap();
++}
