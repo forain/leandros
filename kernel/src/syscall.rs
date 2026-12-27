@@ -869,6 +869,16 @@ fn user_prefix_len(ptr: usize, len: usize, write: bool) -> usize {
     with_current_address_space(|as_| as_.user_prefix(ptr, len, write)).unwrap_or(0)
 }
 
+/// How much of the user buffer `[ptr, ptr+len)`, not all of it writable, a read of `file` gets: up to the first bad address. A
+/// fanotify group must see that address itself (it copies fault-safe and without a lock): the event it cannot store is gone,
+/// its question refused. It gets a page more, which is more than one event takes.
+#[cold]
+#[inline(never)]
+fn read_prefix_len(pid: u32, fd: usize, file: &vfs::FileRef, ptr: usize, len: usize) -> usize {
+    let n = user_prefix_len(ptr, len, true);
+    if vfs::fd_is_fanotify(pid, fd, file) { len.min(n + 4096) } else { n }
+}
+
 /// Slow path of a write whose first attempt `r` was EFAULT or 0: the source
 /// may have an unreadable tail. Retries (through `again`) with the readable
 /// prefix; EFAULT when not a byte is readable. Returns (result, len used,
@@ -5935,7 +5945,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
             let mut len = len;
             let mut bad = !validate_user_buf(base, len);
             if !bad && !write && !user_buf_writable(base, len) {
-                len = user_prefix_len(base, len, true);
+                len = read_prefix_len(pid, fd, file, base, len);
                 bad = len == 0;
             }
             if bad { return if total > 0 { total } else { -14 }; }
@@ -10496,7 +10506,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             if !is_kernel && count != 0 && !g.is_pipe() {
                 if !user_buf_writable(buf_ptr, count) {
                     // Linux copies up to the fault: a short count, EFAULT only for 0 bytes.
-                    count = user_prefix_len(buf_ptr, count, true);
+                    count = read_prefix_len(pid, fd, file, buf_ptr, count);
                     if count == 0 { return -14; }
                 }
                 // Demand-page any not-yet-faulted pages in the destination buffer
@@ -10774,7 +10784,7 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 let mut len = len;
                 if !file.is_pipe() {
                     if !user_buf_writable(base, len) {
-                        len = user_prefix_len(base, len, true);
+                        len = read_prefix_len(pid, fd, &file, base, len);
                         if len == 0 { return if total > 0 { total } else { -14 }; }
                     }
                     prefault_user(base, len);

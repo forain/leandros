@@ -2452,6 +2452,12 @@ fn entry_copy(pid: u32, fd: usize, h: Held) -> Option<FdEntry> {
     entry_of(pid, fd, h, &mut tbls, &mut own).map(|e| *e)
 }
 
+/// Is the open file `r` of a call on `fd` a fanotify group?
+pub fn fd_is_fanotify(pid: u32, fd: usize, r: &FileRef) -> bool {
+    let h = if r.e.is_some() { Some(r) } else { None };
+    matches!(entry_copy(sched::tgid_of(pid), fd, h), Some(FdEntry { kind: VnodeKind::Inotify { inst }, .. }) if inst != 0 && inotify::is_fan(inst))
+}
+
 /// [`entry_copy`], and a reference of its own when the call has none, for a handler that asks the file system.
 fn entry_ref(pid: u32, fd: usize, h: Held) -> Option<(FdEntry, FileRef)> {
     let (mut tbls, mut own) = (TblSlot::new(), None);

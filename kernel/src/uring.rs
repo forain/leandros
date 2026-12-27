@@ -576,7 +576,9 @@ fn at_once(op: &Op, iov: &[[usize; 2]], write: bool, desc: u32) -> Option<isize>
         if full == 0 && !(sock && iov.len() == 1) { continue; }
         let mut len = full;
         if len > 0 {
-            if !write && !user_buf_writable(base, len) { len = user_prefix_len(base, len, true); }
+            if !write && !user_buf_writable(base, len) {
+                len = if sock { user_prefix_len(base, len, true) } else { read_prefix_len(pid, op.fd, &file, base, len) };
+            }
             if len == 0 || !validate_user_buf(base, len) { return Some(if total > 0 { total as isize } else { EFAULT }); }
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
         }
