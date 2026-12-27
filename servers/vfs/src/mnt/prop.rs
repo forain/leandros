@@ -8,8 +8,6 @@
 use super::*;
 
 type Trees = BTreeMap<NsId, MntNs>;
-/// So many mounts at most appear by propagation of one.
-const MAX_COPIES: usize = MNT_MAX;
 
 pub fn on() -> bool { sched::ns::first_mntns() != 0 }
 
@@ -120,7 +118,7 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
 
     // Room for everything.
     let n = recv.len() * s.len();
-    if n > MAX_COPIES { return Err(-28); }
+    if n > mnt_max() { return Err(-28); }
     let mut per: Vec<(NsId, usize)> = Vec::new();
     push(&mut per, (ns, own))?;
     for r in &recv { match per.iter_mut().find(|p| p.0 == r.ns) { Some(p) => p.1 += s.len(), None => push(&mut per, (r.ns, s.len()))? } }
@@ -128,7 +126,7 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
     room.needs.clear();
     for &(ns, add) in &per {
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
-        if t.len() + add > MNT_MAX { return Err(-28); }
+        if t.len() + add > mnt_max() { return Err(-28); }
         let mut none = Vec::new();
         let spare = room.spare.iter_mut().find(|s| s.0 == ns).map_or(&mut none, |s| &mut s.1);
         if !fits(t, spare, add) { ok = false; push(&mut room.needs, (ns, t.len() + add))?; }

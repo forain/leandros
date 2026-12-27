@@ -146,7 +146,7 @@ fn lock_tree(ns: NsId, n: usize) -> Result<Edit, i32> {
     loop {
         let mut g = NS.edit_pins();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
-        if t.len() + n > MNT_MAX { return Err(-28); }
+        if t.len() + n > mnt_max() { return Err(-28); }
         if fits(t, &mut spare, n) {
             NS.touch();
             if moves::outdated() { return Err(-16); }
@@ -695,8 +695,9 @@ fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool, first: 
 
 // ── Mount, bind and umount inside a namespace (lane M1) ─────────────────────
 
-/// Upper bound on mounts per namespace (Linux `fs.mount-max` is 100000).
-pub const MNT_MAX: usize = 1024;
+/// Upper bound on mounts per namespace (Linux `fs.mount-max` is 100000). With `vfs.mnttree=1` the mounts of the whole system are in
+/// one tree, so it has room for more. (Not for any number: a walk looks at every mount, under the lock.)
+fn mnt_max() -> usize { if prop::on() { 4096 } else { 1024 } }
 
 /// Like [`walk`] but returns the final mount's index and how many bytes of
 /// `path` the walk consumed up to and including that mount's mountpoint.
@@ -763,7 +764,7 @@ pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
         let mut g = lock_tree(ns, n)?;
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         n = clone_subtree(t, src, rec, &mut add, base)?;
-        if t.len() + n > MNT_MAX { return Err(-28); }
+        if t.len() + n > mnt_max() { return Err(-28); }
         if n > add.capacity() { drop(g); (add, base) = new_mounts(n)?; continue; }
         if n > t.capacity() - t.len() { continue; }
         let (pid, mp) = attach_point(t, dst)?;
@@ -915,7 +916,7 @@ pub fn open_tree_clone(ns: NsId, src: &[u8], rec: bool, anon: NsId, anon_owner: 
         let gen = moves::gen(ns);
         let mut g = NS.edit();
         let t = &g.get(&ns).ok_or(-22)?.mnts;
-        if t.len() >= MNT_MAX { return Err(-28); }
+        if t.len() >= mnt_max() { return Err(-28); }
         let n = clone_subtree(t, src, rec, &mut add, base)?;
         if n > add.capacity() { drop(g); (add, base) = new_mounts(n)?; continue; }
         if !noted { drop(g); lock_room(&ANON, 1)?.push((anon, is_dir)); noted = true; continue; }
