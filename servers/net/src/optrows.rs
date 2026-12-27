@@ -25,7 +25,7 @@ pub(crate) struct Rows<T: 'static> {
 unsafe impl<T: Copy + Send> Sync for Rows<T> {}
 
 #[inline]
-fn bucket(id: u32) -> usize { (id.wrapping_mul(0x9E37_79B1) >> 22) as usize & (BUCKETS - 1) }
+pub(crate) fn bucket(id: u32) -> usize { (id.wrapping_mul(0x9E37_79B1) >> 22) as usize & (BUCKETS - 1) }
 
 impl<T: Copy + PartialEq> Rows<T> {
     pub(crate) const fn new(default: T) -> Self {

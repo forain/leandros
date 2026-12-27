@@ -20,6 +20,7 @@ use ipc::{Message, port};
 use spin::Mutex;
 
 mod cpflags;
+mod cplaps;
 mod evictflag;
 mod jhomes;
 mod diozc;

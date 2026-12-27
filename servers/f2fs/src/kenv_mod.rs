@@ -43,6 +43,8 @@ pub mod sched {
     pub fn block_on_poll_cancel() { unsafe { kmod_fs::abi::sys_fsk::kapi_poll_cancel() } }
     pub fn monotonic_ns() -> u64 { unsafe { sys::kapi_monotonic_ns() } }
     pub fn clock_ts() -> (i64, i64) { let n = unsafe { sys::kapi_realtime_ns() }; ((n / 1_000_000_000) as i64, (n % 1_000_000_000) as i64) }
+    /// The kernel has no call for it.
+    pub fn thread_cpu_ns(_pid: Pid) -> u64 { 0 }
     pub fn current_pid() -> Pid { unsafe { sys::kapi_current_pid() } }
     /// Only of the calling thread: a request of another one names itself.
     pub fn tgid_of(pid: Pid) -> Pid { if pid == current_pid() { unsafe { sys::kapi_current_tgid() } } else { pid } }

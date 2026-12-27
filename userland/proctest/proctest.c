@@ -40,6 +40,8 @@
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
  *   sys_topology         /sys: topology and caches of the CPUs, node 0
  *   proc_net_netns       /proc/net and /proc/<pid>/net with two network namespaces
+ *   id_net_files         net, uid_map, gid_map, setgroups, oom_score_adj: name, listing, stat, open and read agree;
+ *                        a map read from two user namespaces; another user reads and may not write [root]
  *   task_links           cwd, exe, ns, fd ... of one thread below task/<tid>
  *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
  *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
@@ -177,6 +179,7 @@
 
 static int npass, nfail, nskip;
 static ssize_t proc_get(const char *path, char *b, size_t cap);
+static int pt_slurp(const char *path, char *buf, size_t n);
 
 static void pass(const char *n) { printf("%s: PASS\n", n); npass++; fflush(stdout); }
 static void skip(const char *n, const char *why) { printf("%s: SKIP %s\n", n, why); nskip++; fflush(stdout); }
@@ -817,6 +820,90 @@ static void proc_net_netns(void) {
     waitpid(c, &s, 0);
     if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
     if (s) { fail(n, "child status %x", s); return; }
+    pass(n);
+}
+
+/* The text of `path` is a map line of these three numbers. */
+static int map_is(const char *path, unsigned long in, unsigned long out, unsigned long len) {
+    char b[256];
+    unsigned long v[3];
+    return pt_slurp(path, b, sizeof b) > 0 && sscanf(b, "%lu %lu %lu", &v[0], &v[1], &v[2]) == 3 && v[0] == in && v[1] == out && v[2] == len;
+}
+/* The set files and the network folder of a process: every way to ask names the same object, and who asks decides the text of a map. */
+static void id_net_files(void) {
+    const char *n = "id_net_files";
+    static const struct { const char *f; mode_t m; } e[] = {
+        { "net", S_IFDIR | 0555 }, { "uid_map", S_IFREG | 0644 }, { "gid_map", S_IFREG | 0644 }, { "setgroups", S_IFREG | 0644 }, { "oom_score_adj", S_IFREG | 0644 } };
+    char d[4][64], p[400], b[256], x = 0;
+    struct stat st, fs;
+    snprintf(d[0], sizeof d[0], "/proc/self");
+    snprintf(d[1], sizeof d[1], "/proc/thread-self");
+    snprintf(d[2], sizeof d[2], "/proc/%d", (int)getpid());
+    snprintf(d[3], sizeof d[3], "/proc/%d/task/%d", (int)getpid(), (int)getpid());
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 5; j++) {
+        snprintf(p, sizeof p, "%s/%s", d[i], e[j].f);
+        if (stat(p, &st) || st.st_mode != e[j].m) { fail(n, "%s: mode %o", p, st.st_mode); return; }
+        int f = open(p, O_RDONLY), r = f < 0 ? -1 : fstat(f, &fs);
+        ssize_t k = f < 0 || !j ? 1 : read(f, b, sizeof b);
+        if (f >= 0) close(f);
+        if (r || k <= 0 || fs.st_ino != st.st_ino || fs.st_mode != st.st_mode) { fail(n, "%s: the open file is another one, or empty", p); return; }
+        DIR *o = opendir(d[i]);
+        struct dirent *t;
+        int seen = 0;
+        while (o && (t = readdir(o))) if (!strcmp(t->d_name, e[j].f)) seen += t->d_ino == st.st_ino && t->d_type == (j ? DT_REG : DT_DIR) ? 1 : 100;
+        if (o) closedir(o);
+        if (seen != 1) { fail(n, "%s: listing %d", p, seen); return; }
+    }
+    int first = map_is("/proc/self/uid_map", 0, 0, 4294967295UL), uid = (int)geteuid();
+    int go[2], done[2], s = -1, bad = 0;
+    fflush(stdout);
+    if (pipe2(go, O_CLOEXEC) || pipe2(done, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    pid_t me = getpid(), c = first ? fork() : -1;
+    if (c == 0) {
+        close(go[1]); close(done[0]);
+        snprintf(b, sizeof b, "5 %d 1\n", uid);
+        int own;
+        if (unshare(CLONE_NEWUSER)) _exit(77);
+        if ((own = open("/proc/self/uid_map", O_WRONLY)) < 0 || write(own, b, strlen(b)) != (ssize_t)strlen(b)) _exit(1);
+        close(own);
+        /* Only `uid` has a number here: the first namespace starts at 5 for root, at none for others. */
+        for (int i = 0; i < 3; i++) {
+            if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(2);
+            snprintf(p, sizeof p, "/proc/%d/uid_map", (int)me);
+            if (!map_is(p, 0, uid ? 4294967295UL : 5, 4294967295UL)) _exit(3);
+            if (!map_is("/proc/self/uid_map", 5, uid, 1)) _exit(4);
+        }
+        if (write(done[1], "x", 1) != 1) _exit(5);
+        _exit(0);
+    }
+    close(go[0]); close(done[1]);
+    for (int i = 0; i < 4 && !bad && read(done[0], &x, 1) == 1; i++) {
+        snprintf(p, sizeof p, "/proc/%d/uid_map", (int)me);
+        if (!map_is(p, 0, 0, 4294967295UL)) bad = 1;
+        if (i < 3) {
+            snprintf(p, sizeof p, "/proc/%d/uid_map", (int)c);
+            if (!map_is(p, 5, uid, 1)) bad = 2;
+            if (write(go[1], "x", 1) != 1) bad = 3;
+        }
+    }
+    close(go[1]); close(done[0]);
+    if (c > 0) waitpid(c, &s, 0);
+    if (c > 0 && WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new user namespace)"); return; }
+    if (first && (bad || s)) { fail(n, "two user namespaces: step %d, child status %x", bad, s); return; }
+    if (uid != 0) { skip(n, "(another user: needs root)"); return; }
+    c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        for (int j = 0; j < 5; j++) {
+            snprintf(p, sizeof p, "/proc/%d/%s", (int)me, e[j].f);
+            int f = open(p, O_RDONLY);
+            if (f < 0 || close(f)) _exit(10 + j);
+            if (j && (open(p, O_WRONLY) >= 0 || errno != EACCES)) _exit(20 + j);
+        }
+        _exit(0);
+    }
+    waitpid(c, &s, 0);
+    if (s) { fail(n, "another user: child status %x", s); return; }
     pass(n);
 }
 
@@ -4035,6 +4122,14 @@ static void bench(int iters) {
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
     bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
     bench_one("getdents /proc/self/fdinfo", 1, "/proc/self/fdinfo", iters);
+    bench_one("readlink /proc/self/cwd", 3, "/proc/self/cwd", iters);
+    bench_one("lstat /proc/self/cwd", 7, "/proc/self/cwd", iters);
+    bench_one("readlink /proc/self/root", 3, "/proc/self/root", iters);
+    bench_one("lstat /proc/self/root", 7, "/proc/self/root", iters);
+    bench_one("getdents /proc/self/ns", 1, "/proc/self/ns", iters);
+    bench_one("open+read /proc/self/net/dev", 0, "/proc/self/net/dev", iters);
+    bench_one("open+read /proc/self/uid_map", 0, "/proc/self/uid_map", iters);
+    bench_one("open+read /proc/self/oom_score_adj", 0, "/proc/self/oom_score_adj", iters);
     bench_one("fork_exit_wait", 6, "", iters / 10 > 0 ? iters / 10 : 1);
 }
 
@@ -4316,7 +4411,17 @@ static void cred_dirfd_exec(void) {
         char b;
         write(pv[1], "x", 1);
         if (read(sync[0], &b, 1) != 0) { snprintf(msg, sizeof msg, "no exec"); bad = 1; }
-        else bad = cg_step(d, path, "after setuid-root exec", 0, msg, sizeof msg);
+        /* EOF does not mean that the new ids are in place: exec closes the close-on-exec descriptors before it commits them, on
+         * Linux too (begin_new_exec: do_close_on_exec, later commit_creds). So wait for the owner to change, 2 s at most. It goes
+         * from 1000 to 0 once and never back: a look that still says 1000 after one that said 0 is a stale answer, not the race. */
+        for (int i = 0; !bad && i < 2000; i++) {
+            struct stat a, b;
+            if (fstatat(d, "status", &a, 0) || stat(path, &b)) { snprintf(msg, sizeof msg, "wait for exec: %s", strerror(errno)); bad = 1; break; }
+            if (b.st_uid == 0) break;
+            if (a.st_uid == 0) { snprintf(msg, sizeof msg, "after setuid-root exec: status 0, then dir %u", b.st_uid); bad = 1; break; }
+            usleep(1000);
+        }
+        if (!bad) bad = cg_step(d, path, "after setuid-root exec", 0, msg, sizeof msg);
     }
     if (d >= 0) close(d);
     kill(c, SIGKILL); waitpid(c, NULL, 0); unlink(su);
@@ -5111,6 +5216,7 @@ int main(int argc, char **argv) {
 
     task_dir();
     task_links();
+    id_net_files();
     cmdline_after_exec();
     fdinfo_now();
     fd_links();

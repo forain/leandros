@@ -208,26 +208,40 @@ pub unsafe fn run(path: &[u8]) -> u32 {
     let e = vbl(fd, EVENT, s0, 0xCAFE);
     report(b"vbl_event_past_immediate", e.is_ok() && matches!(read_ev(fd, 30), Some((1, 0xCAFE, _, _))), &mut f);
 
-    // A chain of 8 events: ordered, strictly increasing sequence and time.
-    let mut ok = true;
-    for i in 1..=8u32 { ok &= vbl(fd, REL | EVENT, i, 0x100 + i as i64).is_ok(); }
-    report(b"vbl_event_chain_queued", ok, &mut f);
-    let (mut prev_s, mut prev_t, mut first_t) = (0u32, 0u64, 0u64);
-    let mut good = true;
-    let mut got = 0u32;
-    for i in 1..=8u32 {
-        match read_ev(fd, 400) {
-            Some((1, ud, ts, s)) => {
-                got += 1;
-                if ud != 0x100 + i as u64 { good = false; }
-                if i > 1 && (s.wrapping_sub(prev_s) != 1 || ts <= prev_t) { good = false; }
-                if i == 1 { first_t = ts; }
-                prev_s = s; prev_t = ts;
+    // A chain of 8 events: ordered, strictly increasing sequence and time. The targets are absolute, from one reading of the
+    // counter: relative ones move by a frame when a vblank passes between two of the ioctls. In every try each event comes
+    // in order and never before its target. A CPU held up over a vblank gets an event late, so a try with a late event is
+    // repeated; one try must bring all 8 exactly at their targets.
+    let (mut prev_t, mut first_t) = (0u64, 0u64);
+    let (mut queued, mut good, mut exact) = (true, true, false);
+    let (mut tries, mut late) = (0u64, 0u64);
+    while queued && good && !exact && tries < 10 {
+        tries += 1;
+        let base = match vbl(fd, REL, 0, 0) { Ok(v) => v.seq.wrapping_add(1), Err(_) => { queued = false; break; } };
+        for i in 1..=8u32 { queued &= vbl(fd, EVENT, base.wrapping_add(i), 0x100 + i as i64).is_ok(); }
+        let mut prev_s = base;
+        prev_t = 0;
+        exact = true;
+        for i in 1..=8u32 {
+            match read_ev(fd, 400) {
+                Some((1, ud, ts, s)) => {
+                    let d = s.wrapping_sub(base.wrapping_add(i)) as i32;
+                    if ud != 0x100 + i as u64 || d < 0 { good = false; }
+                    let ds = s.wrapping_sub(prev_s) as i32;
+                    if ds < 0 || (i > 1 && (ts < prev_t || (ds > 0 && ts == prev_t))) { good = false; }
+                    if d != 0 { exact = false; late += 1; }
+                    if i == 1 { first_t = ts; }
+                    prev_s = s; prev_t = ts;
+                }
+                _ => { good = false; break; }
             }
-            _ => { good = false; break; }
         }
     }
-    report(b"vbl_event_chain_monotonic", good && got == 8, &mut f);
+    report(b"vbl_event_chain_queued", queued, &mut f);
+    kv(b"    chain_tries", tries);
+    kv(b"late_events", late);
+    out(b"\n");
+    report(b"vbl_event_chain_monotonic", queued && good && exact, &mut f);
     let span = prev_t.saturating_sub(first_t);
     kv(b"    chain_span_us", span);
     out(b"\n");

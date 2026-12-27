@@ -29,8 +29,8 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use super::bus::{DmaPool, Mmio};
-use super::dma::{parse_rx_normal, Dev, DmaErr, RxFrame, TXD_LEN};
-use super::mcu::{self, ce, event, uni, BssLink, McuRxd};
+use super::dma::{parse_rx_normal, parse_txs, parse_txs_record, Dev, DmaErr, RxFrame, TxStatus, PACKET_ID_FIRST, PACKET_ID_LAST, TXD_LEN};
+use super::mcu::{self, ce, event, uni, BssLink, McuRxd, RxClass};
 use super::op::{self, STA_VIF};
 use super::regs::*;
 use crate::iwl_sae::SaeWait;
@@ -66,8 +66,13 @@ const TX_INFLIGHT: usize = 512;
 const TX_STALL_MS: u64 = 5000;
 /// Without any frame of the AP for this long the link is over, whatever the firmware says.
 const SILENCE_MS: u64 = 10_000;
-/// The same once the firmware reported lost beacons.
+/// The same from the firmware's report of lost beacons on.
 const BEACON_LOSS_MS: u64 = 2000;
+/// The firmware may keep the beacons to itself, so an idle link can be silent: after this long
+/// the AP is asked with an empty frame, which it has to acknowledge ...
+const PROBE_AFTER_MS: u64 = 3000;
+/// ... and again this much later while it does not.
+const PROBE_EVERY_MS: u64 = 500;
 const ROC_MS: u32 = 1000;
 /// A channel time with less than this left is renewed before a frame goes out: answers take up to 500 ms.
 const ROC_LEFT_MS: u64 = 600;
@@ -119,6 +124,8 @@ pub struct TxInfo {
     pub rate: Option<u16>,
     /// An ADDBA request: the hardware fills in the starting sequence number.
     pub addba: bool,
+    /// Ask for a status report (`TxStatus`) under this packet id.
+    pub report: Option<u8>,
 }
 
 /// `mt76_connac2_mac_write_txwi` for an 802.11 frame.
@@ -136,7 +143,10 @@ pub fn build_txd(frame: &[u8], t: &TxInfo) -> [u8; TXD_LEN] {
     if t.protect {
         w[3] |= 1 << 1;
     }
-    w[5] = 1; // packet id: no status report
+    w[5] = match t.report {
+        Some(pid) => pid as u32 | 1 << 10,
+        None => 1, // packet id: no status report
+    };
     if t.addba {
         w[5] |= 1 << 14;
     }
@@ -249,7 +259,11 @@ pub struct Station<B: Mmio, P: DmaPool, E: Env> {
     ptk: bool,
     port: bool,
     last_heard: u64,
-    beacon_loss: bool,
+    /// When the firmware reported lost beacons; `None` once the AP was heard again.
+    beacon_loss: Option<u64>,
+    /// Packet id of the last empty frame, and when the next may go out.
+    probe_pid: u8,
+    probe_next: u64,
     // receive
     guard: Option<wf::RxGuard>,
     /// Data frames of the AP that came before the association was set up here (message 1).
@@ -285,7 +299,8 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
         Station {
             dev, env, mac: info.mac, nss: info.nss.clamp(1, 2), broken: false, count: Counters::default(), scan_seq: 0, roc_token: 0, roc: None,
             bssid: [0; 6], chan: Chan::default(), rates: Vec::new(), rssi: 0, peer: ht::BssHt::default(), qos: false, aid: 0,
-            joined: false, assoc: false, secured: false, pmf: false, ptk: false, port: false, last_heard: 0, beacon_loss: false,
+            joined: false, assoc: false, secured: false, pmf: false, ptk: false, port: false, last_heard: 0, beacon_loss: None,
+            probe_pid: 0, probe_next: 0,
             guard: None, early: Vec::new(), agg: ht::RxAgg::default(), burst: None, mgmt: VecDeque::new(), mgmt_pn: 0, eapol: VecDeque::new(),
             gtk: None, eapol_token: None, tx_ba: TxBa::default(), last_done: 0, last_poll: 0, last_busy: 0,
         }
@@ -314,7 +329,8 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
         self.gtk = None;
         self.eapol_token = None;
         self.tx_ba = TxBa::default();
-        self.beacon_loss = false;
+        self.beacon_loss = None;
+        self.probe_next = 0;
     }
 
     pub fn connected(&self) -> bool {
@@ -403,7 +419,11 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
                 self.count.tx_failed += 1;
             }
         }
-        self.dev.txs.clear();
+        while let Some(p) = self.dev.txs.pop_front() {
+            for s in parse_txs(&p) {
+                self.on_tx_status(s, now);
+            }
+        }
         while let Some(ev) = self.dev.unsol.pop_front() {
             self.on_event(&ev, now);
         }
@@ -418,7 +438,9 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
 
     fn on_event(&mut self, ev: &[u8], now: u64) {
         let Ok(rxd) = McuRxd::parse(ev) else { return };
-        if rxd.eid == event::UNI_ROC {
+        // The two kinds of events have their own numbers: 0x27 is also a debug message.
+        let class = mcu::classify_rx_event(&rxd);
+        if class == RxClass::UniUnsolicited && rxd.eid == event::UNI_ROC {
             if let (Ok(Some(g)), Some(r)) = (mcu::parse_roc_grant(ev), self.roc.as_mut()) {
                 if g.token == r.token && g.status == 0 {
                     r.granted = true;
@@ -426,10 +448,23 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
                     r.until = now + ms as u64;
                 }
             }
-        } else if rxd.eid == event::BSS_BEACON_LOSS {
+        } else if class == RxClass::Unsolicited && rxd.eid == event::BSS_BEACON_LOSS {
             if mcu::parse_beacon_loss(ev).is_ok_and(|(bss, _)| bss == STA_VIF.bss_idx) {
-                self.beacon_loss = true;
+                self.beacon_loss.get_or_insert(now);
             }
+        } else if class == RxClass::Unsolicited && rxd.eid == event::TX_DONE {
+            // `mt7921_mcu_tx_done_event`: the same record at the end of the event.
+            if let Some(s) = ev.get(mcu::MCU_RXD_LEN + 28..).and_then(parse_txs_record) {
+                self.on_tx_status(s, now);
+            }
+        }
+    }
+
+    /// The AP acknowledged the last empty frame: it is there.
+    fn on_tx_status(&mut self, s: TxStatus, now: u64) {
+        if self.assoc && s.acked && s.wcid == AP_WCID && s.pid == self.probe_pid {
+            self.last_heard = now;
+            self.beacon_loss = None;
         }
     }
 
@@ -447,7 +482,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
         let from_ap = wf::addr2(f) == Some(self.bssid);
         if from_ap {
             self.last_heard = now;
-            self.beacon_loss = false;
+            self.beacon_loss = None;
         }
         if wf::is_mgmt(fc) {
             if from_ap {
@@ -669,7 +704,7 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
             f[1] |= (wf::fc::PROTECTED >> 8) as u8;
         }
         let rate = eapol.then(|| lowest_rate(&self.rates, self.chan.two_ghz()));
-        let t = TxInfo { queue, wcid: AP_WCID, tid: if self.qos { tid } else { 0 }, protect: self.ptk, rate, addba: false };
+        let t = TxInfo { queue, wcid: AP_WCID, tid: if self.qos { tid } else { 0 }, protect: self.ptk, rate, ..Default::default() };
         self.dev.tx_data(&build_txd(&f, &t), &f)
     }
 
@@ -691,8 +726,25 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
             _ => None,
         };
         let rate = Some(lowest_rate(&self.rates, self.chan.two_ghz()));
-        let t = TxInfo { queue: LMAC_ALTX0, wcid: AP_WCID, tid: req.unwrap_or(0), protect, rate, addba: req.is_some() };
+        let t = TxInfo { queue: LMAC_ALTX0, wcid: AP_WCID, tid: req.unwrap_or(0), protect, rate, addba: req.is_some(), report: None };
         self.dev.tx_data(&build_txd(&f, &t), &f)
+    }
+
+    /// An empty frame the AP has to acknowledge (`ieee80211_send_nullfunc`), with a report on it.
+    fn tx_probe(&mut self) -> Result<u16, DmaErr> {
+        let (tid, queue) = self.queue_for(7);
+        let st = if self.qos { wf::fc::STYPE_QOS_NULLFUNC } else { wf::fc::STYPE_NULLFUNC };
+        let mut f = [0u8; 26];
+        f[..2].copy_from_slice(&(st | wf::fc::TO_DS).to_le_bytes());
+        f[4..10].copy_from_slice(&self.bssid);
+        f[10..16].copy_from_slice(&self.mac);
+        f[16..22].copy_from_slice(&self.bssid);
+        f[24] = tid;
+        let f = &f[..if self.qos { 26 } else { 24 }];
+        self.probe_pid = if (PACKET_ID_FIRST..PACKET_ID_LAST).contains(&self.probe_pid) { self.probe_pid + 1 } else { PACKET_ID_FIRST };
+        let rate = Some(lowest_rate(&self.rates, self.chan.two_ghz()));
+        let t = TxInfo { queue, wcid: AP_WCID, tid: if self.qos { tid } else { 0 }, rate, report: Some(self.probe_pid), ..Default::default() };
+        self.dev.tx_data(&build_txd(f, &t), f)
     }
 
     /// Wait until the card reported `token` sent (or gave up on it).
@@ -1023,7 +1075,16 @@ impl<B: Mmio, P: DmaPool, E: Env> Station<B, P, E> {
                 return Some(StaFail::fw_assert("the card sends nothing any more"));
             }
             let quiet = now.saturating_sub(self.last_heard);
-            if quiet > if self.beacon_loss { BEACON_LOSS_MS } else { SILENCE_MS } {
+            if (quiet > PROBE_AFTER_MS || self.beacon_loss.is_some()) && now >= self.probe_next {
+                self.probe_next = now + PROBE_EVERY_MS;
+                match self.tx_probe() {
+                    Ok(_) | Err(DmaErr::NoMem | DmaErr::QueueFull | DmaErr::NoToken | DmaErr::BadFrame) => {}
+                    Err(e) => return Some(self.fail(e)),
+                }
+            }
+            // The report counts from its own time: the last frame may be old by then.
+            let lost = self.beacon_loss.is_some_and(|t| now.saturating_sub(t) > BEACON_LOSS_MS);
+            if lost || quiet > SILENCE_MS {
                 return Some(StaFail::new(FailKind::BeaconLoss, format!("nothing heard from the AP for {quiet} ms")));
             }
             if now >= end || stop() {

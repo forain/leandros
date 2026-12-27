@@ -30,8 +30,8 @@
 //! `errors()`), never panics: tests assert the list is empty.
 //!
 //! Not modelled: the RXV rate bits of RX frames (RCPI only; `RxExtra::prxv0`
-//! can set them), beacon offload, TXS (TX status) packets, encryption (the air
-//! sees frames as the host queued them; `deliver` hands over decrypted ones),
+//! can set them), beacon offload, encryption (the air sees
+//! frames as the host queued them; `deliver` hands over decrypted ones),
 //! and an access point's side of a handshake (the tests plug one in through
 //! the `Air` trait).
 
@@ -261,6 +261,10 @@ pub struct Faults {
     pub assert_on: Option<u32>,
     /// Never post TX-free notifications (the host must not leak tokens silently).
     pub no_tx_free: bool,
+    /// Nobody acknowledges what the host sends; TX status reports say so.
+    pub no_ack: bool,
+    /// Never post the TX status reports the host asked for.
+    pub no_txs: bool,
     /// The download ring takes one descriptor per 16 register reads instead of all at once.
     pub slow_fwdl: bool,
 }
@@ -731,6 +735,20 @@ pub fn mk_tx_free(entries: &[(u16, u16, u8, u16)]) -> Vec<u8> {
     b
 }
 
+/// A TX status packet (`PKT_TYPE_TXS`): `(wlan_idx, packet id, acknowledged)`.
+pub fn mk_txs(entries: &[(u16, u8, bool)]) -> Vec<u8> {
+    let mut b = alloc::vec![0u8; 8 + entries.len() * 32]; // bounded: the simulator sends one record, tests a few
+    let total = b.len() as u16;
+    b[0..2].copy_from_slice(&total.to_le_bytes());
+    for (r, &(wcid, pid, acked)) in b[8..].chunks_exact_mut(32).zip(entries) {
+        // MT_TXS0_TX_STATUS_HOST, MT_TXS0_ACK_TIMEOUT
+        r[0..4].copy_from_slice(&(1u32 << 15 | (!acked as u32) << 16).to_le_bytes());
+        r[8..12].copy_from_slice(&((wcid as u32 & 0x3ff) << 16).to_le_bytes());
+        r[15] = pid;
+    }
+    b
+}
+
 /// The RX data-ring encoding of a received 802.11 frame: RXD dwords 0..5, the
 /// P-RXV group (2 dwords, RCPI in every chain byte of the second) and the
 /// frame, 802.11 header intact (no header translation, no pad).
@@ -1074,6 +1092,17 @@ impl<M: DmaMem> Sim<M> {
         self.push_event(ev);
     }
 
+    /// An event as the firmware sends it (`mk_event`).
+    pub fn inject_event(&mut self, ev: Vec<u8>) {
+        self.push_event(ev);
+    }
+
+    /// A TX status or TX-free packet (`mk_txs`, `mk_tx_free`).
+    pub fn inject_tx_report(&mut self, pkt: Vec<u8>) {
+        self.free_q.push_back(pkt);
+        self.deliver();
+    }
+
     /// A received packet as the hardware builds it (`mk_rx_frame_ext`).
     pub fn inject_rx(&mut self, pkt: Vec<u8>) {
         self.push_frame(pkt);
@@ -1269,10 +1298,14 @@ impl<M: DmaMem> Sim<M> {
         let chan = self.cur_chan;
         let resp = self.air.on_tx(&frame, chan);
         let wcid = le32(&txd, 4) as u16 & 0x3ff;
+        let status = le32(&txd, 20);
         self.tx_frames.push(TxFrame { txd, frame });
         if !self.faults.no_tx_free {
             self.tokens.retain(|&t| t != token);
             self.free_q.push_back(mk_tx_free(&[(wcid, token, 0, 1)]));
+        }
+        if status & 1 << 10 != 0 && !self.faults.no_txs {
+            self.free_q.push_back(mk_txs(&[(wcid, status as u8, !self.faults.no_ack)]));
         }
         for f in resp {
             self.push_frame(mk_rx_frame_ch(&f.frame, f.rssi, chan));

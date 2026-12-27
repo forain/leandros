@@ -62,6 +62,7 @@
 //! entries.
 
 use super::*;
+use crate::cplaps::{Laps, Part};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -1298,12 +1299,15 @@ fn cpfail_hit(ms: &MountState) -> bool {
 /// slot in write-back) into a job and mark them clean-but-pinned. Err if
 /// memory or journal space ran out (nothing changed then).
 pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
+    let mut laps = Laps::start();
     if crate::io_err(ms.dev) { return Err(()); }
     settle(ms);
     crate::resv_settle(ms);
-    if lxcp::ready(ms, with_wb)? { return lxcp::prepare(ms, umount, with_wb); }
+    if lxcp::ready(ms, with_wb)? { return lxcp::prepare(ms, umount, with_wb, laps); }
+    laps.lap(Part::Rest);
     crate::lx_cp_prep(ms);
     if cpfail_hit(ms) { return Err(()); }
+    laps.lap(Part::Scan);
     let c = &ms.cache;
     let mut idx: Vec<usize> = Vec::new();
     idx.try_reserve_exact(c.npinned).map_err(|_| ())?;
@@ -1338,6 +1342,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     let pack_cap = pack_room(ms) - 1;
     let ext_n = if total > pack_cap { ((total - pack_cap) as usize + 511) / 512 } else { 0 };
     if ext_n > CPJ_EXT_MAX { return Err(()); }
+    laps.lap(Part::List);
     let mut ext_arr = [0u32; CPJ_EXT_MAX];
     if ext_n > 0 && !pick_ext(ms, &mut ext_arr, ext_n) { return Err(()); }
     let ext_segs = &ext_arr[..ext_n];
@@ -1348,6 +1353,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     // One of the SIT blocks read above failed: which blocks are dead and which segments are free is not known. Nothing
     // has changed yet.
     if crate::io_err(ms.dev) { return Err(()); }
+    laps.lap(Part::Scan);
     let mut tail: Option<Vec<u8>> = None;
     if sums || ms.dur.tail_dirty[pack as usize] {
         let mut t: Vec<u8> = Vec::new();
@@ -1382,6 +1388,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
         v.try_reserve_exact(n * BLOCK_SIZE).map_err(|_| ())?;
         direct.push((ms.cache.meta[direct_idx[k]].blk_no, v));
     }
+    laps.lap(Part::Alloc);
     // Copy and pin.
     for &i in &dead { ms.cache.set_flags(i, false, false); }
     let mut reg_blocks = [0u32; REGS];
@@ -1402,6 +1409,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
         jimg.extend_from_slice(ms.cache.data(i));
         ms.cache.set_flags(i, false, true);
     }
+    laps.lap(Part::Copy);
     // Commit block.
     let (cp_blkno, mut cp_buf) = build_cp_block(ms, umount, pack, &logs);
     w32(&mut cp_buf, CPJ_MAGIC_OFF, CPJ_MAGIC);
@@ -1438,6 +1446,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
             crate::lx_tail_block(ms, &logs, umount, slot, d);
         }
     }
+    laps.done();
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
         pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,

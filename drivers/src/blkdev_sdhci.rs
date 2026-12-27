@@ -35,6 +35,8 @@ fn act() {
 static IO_STATS: crate::iostats::IoStats<8> = crate::iostats::IoStats::new();
 #[inline]
 fn counted(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) -> bool {
+    // As in the generic `blkdev`: the per-thread count of device reads is what makes a page fault a major one.
+    if !write { sched::note_block_read(); }
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
     IO_STATS.timed(dev_idx, k, bytes, f)
 }

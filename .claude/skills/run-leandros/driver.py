@@ -123,6 +123,15 @@ SERIAL_LOG   = f"/tmp/leandros{_TAG}-serial.log"
 # configured" lands right after "login: ", when `start` disconnects) is never
 # in SERIAL_LOG. Truncated at every start.
 SERIAL_FULL_LOG = f"/tmp/leandros{_TAG}-serial-full.log"
+
+
+def full_log_split(text, needle):
+    """(before, after) the first `needle` in text of SERIAL_FULL_LOG, or None. Each character may be there more than once: when the
+    client's socket is full, QEMU (chardev/char.c, qemu_chr_write_buffer) writes the byte to the logfile although the socket
+    refused it, and the 16550 sends it again. One write of more than about 278 bytes is enough. The guest sent it once."""
+    m = re.search("".join(re.escape(c) + "+" for c in needle), text)
+    return (text[:m.start()], text[m.end():]) if m else None
+
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
 # What the lock checker (lockdep=1) printed on the console of the VMs a test started and stopped itself: only while

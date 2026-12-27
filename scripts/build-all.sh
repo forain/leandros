@@ -194,15 +194,13 @@ download_limine() {
     local cache_dir="$LIMINE_CACHE_DIR/limine-$version-binary"
     if [[ -d "$cache_dir" ]]; then return 0; fi
     mkdir -p "$LIMINE_CACHE_DIR"
-    local major_version
-    major_version=$(echo "$version" | cut -d'.' -f1)
-    local url="https://github.com/limine-bootloader/limine/archive/refs/heads/v${major_version}.x-binary.tar.gz"
+    local url="https://github.com/limine-bootloader/limine/archive/refs/tags/v${version}-binary.tar.gz"
     
     (
         cd "$LIMINE_CACHE_DIR" || exit 1
         net_curl -fL -o "limine-$version-binary.tar.gz" "$url"
         tar -xzf "limine-$version-binary.tar.gz"
-        mv "Limine-${major_version}.x-binary" "limine-$version-binary"
+        mv "Limine-${version}-binary" "limine-$version-binary"
         rm "limine-$version-binary.tar.gz"
     )
 }

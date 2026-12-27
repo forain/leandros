@@ -1264,7 +1264,8 @@ static int t_cpu_stat(void)
     CHECK(stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec") == in);
     long long ot = stat_of(bp("cgt_s/other/cpu.stat"), "usage_usec");
     long long all = stat_of(bp("cgt_s/cpu.stat"), "usage_usec"), want = rusage_us(&ru);
-    CHECK(ot >= 170000 && ot < 280000);
+    /* the second burn stops at 600 ms in all, so what the first one ran over is missing here: look at the sum */
+    CHECK(ot > 0 && in + ot >= 570000 && in + ot < 700000);
     CHECK(all >= in + ot - 10 && all <= in + ot + 10);
     CHECK(all > want - want / 20 && all < want + want / 20);
     long long u = stat_of(bp("cgt_s/cpu.stat"), "user_usec"), s = stat_of(bp("cgt_s/cpu.stat"), "system_usec");

@@ -466,9 +466,11 @@ impl Pack {
 }
 
 /// [`cp_prepare`] for this kind, after [`ready`].
-pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
+pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool, mut laps: Laps) -> Result<CpJob, ()> {
+    laps.lap(Part::Rest);
     crate::lx_cp_prep(ms);
     if cpfail_hit(ms) { return Err(()); }
+    laps.lap(Part::Scan);
     let logs = ms.cp.logs;
     let main = ms.sb.main_blkaddr as u64;
     let cp = ms.sb.cp_blkaddr as u64..ms.sb.cp_blkaddr as u64 + 2 * pack_blocks(ms) as u64;
@@ -487,8 +489,10 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
     }
     put.sort_unstable();
     let l = layout(ms, umount);
+    laps.lap(Part::List);
     pack_read(ms, &l, &logs);
     if crate::io_err(ms.dev) || mm::failinj::fail(mm::failinj::F2FS_TAIL) { return Err(()); }
+    laps.lap(Part::Scan);
     // All the memory before anything changes.
     let mut blocks: Vec<u8> = Vec::new();
     blocks.try_reserve_exact((l.total as usize - 1) * BLOCK_SIZE).map_err(|_| ())?;
@@ -506,6 +510,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
         v.try_reserve_exact(r.len() * BLOCK_SIZE).map_err(|_| ())?;
         direct.push((r[0].0, v));
     }
+    laps.lap(Part::Alloc);
     for &i in &dead { ms.cache.set_flags(i as usize, false, false); }
     let mut reg_blocks = [0u32; REGS];
     for (r, (_, v)) in runs().zip(direct.iter_mut()) {
@@ -523,6 +528,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
         seal_mem.extend_from_slice(&ms.cache.eseal.buf);
         Some((ms.cache.eseal.at, seal_mem))
     } else { None };
+    laps.lap(Part::Copy);
     let pack = 1 - ms.dur.durable_pack;
     let (cp_blkno, cp_buf) = head(ms, &l, pack, &logs);
     blocks.extend_from_slice(&cp_buf);
@@ -533,6 +539,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
     }
     snapshot(ms, &l, pack, logs);
     let clear = tried_end(ms);
+    laps.done();
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome: Vec::new(), jimg: Vec::new(), pack_base: 0, pack_cap: 0, ext: Vec::new(),
         cp_blkno, cp_buf, big: false, payload: 0, umount, zero_tail: false, tail: None, ixs: Vec::new(), reg_blocks,

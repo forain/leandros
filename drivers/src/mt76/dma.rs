@@ -60,6 +60,9 @@ pub const TXD_LEN_LAST: u16 = 1 << 15;
 pub const TXD_LEN_MASK: u16 = 0x0fff;
 
 pub const PKT_TYPE_TXS: u32 = 0;
+/// `MT_PACKET_ID_FIRST` and `MT_PACKET_ID_MASK`: the packet ids the card reports on.
+pub const PACKET_ID_FIRST: u8 = 3;
+pub const PACKET_ID_LAST: u8 = 0x7f;
 pub const PKT_TYPE_NORMAL: u32 = 2;
 pub const PKT_TYPE_TXRX_NOTIFY: u32 = 6;
 pub const PKT_TYPE_RX_EVENT: u32 = 7;
@@ -1033,6 +1036,31 @@ pub fn parse_tx_free(b: &[u8]) -> Result<Vec<TxDone>, DmaErr> {
         i += 1;
     }
     Ok(out)
+}
+
+/// One TX status report (`MT_TXS*`): what became of a frame sent with a packet id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxStatus {
+    pub wcid: u16,
+    pub pid: u8,
+    /// The receiver acknowledged the frame (no `MT_TXS0_ACK_ERROR_MASK` bit).
+    pub acked: bool,
+}
+
+/// `mt7921_mac_add_txs`: one record. `None`: too short, a report per PPDU, or
+/// no packet id a host asked for.
+pub fn parse_txs_record(b: &[u8]) -> Option<TxStatus> {
+    if b.len() < 16 || (le32(b, 0) >> 23) & 3 > 1 {
+        return None;
+    }
+    let pid = (le32(b, 12) >> 24) as u8;
+    (pid >= PACKET_ID_FIRST).then(|| TxStatus { wcid: ((le32(b, 8) >> 16) & 0x3ff) as u16, pid, acked: le32(b, 0) & (7 << 16) == 0 })
+}
+
+/// The records of a `PKT_TYPE_TXS` packet: 8 dwords each behind 2 dwords; an
+/// incomplete last one is left out.
+pub fn parse_txs(p: &[u8]) -> impl Iterator<Item = TxStatus> + '_ {
+    p.get(8..).unwrap_or(&[]).chunks_exact(32).filter_map(parse_txs_record)
 }
 
 /// What `mt7921_mac_fill_rx` extracts from the RXD of a NORMAL packet (the

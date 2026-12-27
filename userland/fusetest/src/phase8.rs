@@ -21,12 +21,22 @@ unsafe fn ovl_syncfs(opts: &[u8]) -> isize {
     r
 }
 
-pub(super) const RELEASED: &[u8] = b"/tmp/fuse-released\0";
+/// Shared with the daemons of `daemon8` once `count8` ran: 0 = opens of "rhang" to "trunc" that were answered, 1 = their RELEASEs.
+static mut CNT: *mut u32 = core::ptr::null_mut();
+pub(super) unsafe fn count8() -> bool {
+    let p = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    if p as isize == -1 { return false; }
+    CNT = p as *mut u32;
+    true
+}
+unsafe fn count(i: usize) { if !CNT.is_null() { CNT.add(i).write_volatile(CNT.add(i).read_volatile() + 1); } }
+/// Open files that the daemon has not been told the end of.
+pub(super) unsafe fn unreleased() -> i32 { CNT.read_volatile() as i32 - CNT.add(1).read_volatile() as i32 }
 
 /// A daemon whose root holds the files "hang" (node 2: its OPEN is never answered), "rhang" (3: its READs are never
 /// answered), "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered) and "page" (5: like 3, but a page
-/// long, so that a mapping of it has something to wait for) and "trunc" (6: only an OPEN with O_TRUNC is never answered). A
-/// RELEASE of 3 to 6 leaves the file `RELEASED`. `init`: the flags the daemon answers INIT with.
+/// long, so that a mapping of it has something to wait for) and "trunc" (6: only an OPEN with O_TRUNC is never answered).
+/// Answered OPENs and RELEASEs of 3 to 6 are counted (`unreleased`). `init`: the flags the daemon answers INIT with.
 pub(super) unsafe fn daemon8(fd: i32, init: u32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
@@ -47,10 +57,10 @@ pub(super) unsafe fn daemon8(fd: i32, init: u32) -> ! {
             14 if node == 2 || node == 6 && u32at(rq, 40) & O_TRUNC as u32 != 0 => continue,
             15 => continue,
             16 => { p32(&mut out[16..], 0, u32at(rq, 40 + 16)); blen = 8; }
-            14 if node >= 3 => { p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, if node == 4 { 1 | 16 } else { 1 }); blen = 16; }
+            14 if node >= 3 => { count(0); p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, if node == 4 { 1 | 16 } else { 1 }); blen = 16; }
             14 | 27 => { p64(&mut out[16..], 0, 1); blen = 16; }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
-            18 if node >= 3 => { let f = open(RELEASED.as_ptr(), O_RDWR | O_CREAT, 0o644); if f >= 0 { close(f); } }
+            18 if node >= 3 => count(1),
             28 | 25 | 18 | 29 | 38 => {}
             _ => err = -38,
         }
@@ -64,6 +74,59 @@ pub(super) unsafe fn wait_ms(pid: i32, ms: u32) -> i32 {
     let mut st = 0i32;
     for _ in 0..ms / 10 { if wait4(pid, &mut st, 1, core::ptr::null_mut()) == pid { return (st >> 8) & 0xff; } usleep(10_000); }
     -1
+}
+
+/// A time limit in which the time that a disk stalls does not count, up to 60 s of it: a host whose disk hangs keeps every
+/// process that reads or writes, and cannot be told from a slow kernel by the clock. A disk stalls while it has a request in
+/// flight and completes none, looked at every 100 ms; a disk that is merely busy completes some, and counts.
+pub(super) struct Limit { left: u32, off: u32, n: u32, seen: [(u64, u64); 32] }
+impl Limit {
+    pub(super) fn new(ms: u32) -> Self { Limit { left: ms / 10, off: 6000, n: 0, seen: [(0, 0); 32] } }
+
+    /// Sleep 10 ms; false when the time is over.
+    pub(super) unsafe fn tick(&mut self) -> bool {
+        if self.left == 0 { return false; }
+        usleep(10_000);
+        self.left -= 1;
+        self.n += 1;
+        if self.n % 10 == 0 && self.stalled() && self.off >= 10 { self.off -= 10; self.left += 10; }
+        true
+    }
+
+    /// Some disk had the same requests in flight at the last look, and has them still. (`/proc/diskstats`: one line a disk.)
+    unsafe fn stalled(&mut self) -> bool {
+        static mut BUF: [u8; 8192] = [0; 8192];
+        let buf = &mut *(&raw mut BUF);
+        let n = slurp(b"/proc/diskstats\0", buf);
+        if n <= 0 { return false; }
+        let mut any = false;
+        for (line, seen) in buf[..n as usize].split(|c| *c == b'\n').zip(self.seen.iter_mut()) {
+            let (mut done, mut flying) = (0u64, 0u64);
+            for (i, w) in line.split(|c| *c == b' ').filter(|w| !w.is_empty()).enumerate() {
+                let v = w.iter().fold(0u64, |v, c| v.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as u64));
+                // completed reads, writes, discards and flushes; requests in flight
+                match i { 3 | 7 | 14 | 18 => done = done.wrapping_add(v), 11 => flying = v, _ => {} }
+            }
+            any |= flying > 0 && seen.1 > 0 && seen.0 == done;
+            *seen = (done, flying);
+        }
+        any
+    }
+}
+impl Drop for Limit {
+    fn drop(&mut self) {
+        if self.off < 6000 { say(b"  (the disk stalled: "); num(((6000 - self.off) * 10) as i64); say(b" ms not counted)\n"); }
+    }
+}
+
+/// `wait_ms` for a child that must end in time: see `Limit`.
+pub(super) unsafe fn wait_live(pid: i32, ms: u32) -> i32 {
+    let mut st = 0i32;
+    let mut t = Limit::new(ms);
+    loop {
+        if wait4(pid, &mut st, 1, core::ptr::null_mut()) == pid { return (st >> 8) & 0xff; }
+        if !t.tick() { return -1; }
+    }
 }
 
 /// umount(2) of a writable overlay returns while an open of a file on a hung FUSE lower layer is stuck in the overlay: with and

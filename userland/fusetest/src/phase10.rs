@@ -259,14 +259,14 @@ unsafe fn fuseblk_device() {
     // read and write, and a slow disk does not count against it.
     syscall3(phase11::nr::SYNC, 0, 0, 0);
     let (dp, r) = mount10(M10, b'O', ALL, BLK, VDA);
-    SH.add(8).write_volatile(600);
+    SH.add(8).write_volatile(1200); // longer than the sync below may take, with a disk that stalls
     let (taken, n) = (sh(10), sh(9));
     let um = umount2(M10.as_ptr(), 2);
     for _ in 0..500 { if sh(10) != taken { break; } usleep(10_000); }
     let begun = sh(10) != taken;
     let p = fork();
     if p == 0 { syscall3(phase11::nr::SYNC, 0, 0, 0); exit(0); }
-    let synced = phase8::wait_ms(p, 25_000); // (a disk that stalls takes long, too)
+    let synced = phase8::wait_live(p, 25_000);
     if synced == -1 { kill_child(p); }
     let silent = sh(9) == n;
     say(b"  begun="); num(begun as i64); say(b" sync="); num(synced as i64); say(b" still silent="); num(silent as i64); say(b"\n");

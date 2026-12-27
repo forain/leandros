@@ -30,6 +30,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRV = os.path.join(HERE, "driver.py")
+DOG = "softdog: userspace did not feed"
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 
 
@@ -77,23 +78,27 @@ def main(argv):
 
     def reset_case(name, arg, pid1):
         mark = log_size()
+        ran = {}
         try:
-            driver.serial_run(f"/bin/wdttest {arg}", timeout=15 * scale, arch=arch)
-        except Exception:  # noqa: BLE001  (the shell dies with the system)
-            pass
+            ran = driver.serial_run(f"/bin/wdttest {arg}", timeout=15 * scale, arch=arch)
+        except Exception as e:  # noqa: BLE001  (the shell dies with the system)
+            ran = {"output": repr(e)}
         t1 = time.time()
         text = ""
         while time.time() - t1 < 120 * scale:
             text = log_since(mark)
-            if "softdog: userspace did not feed" in text and re.search(r"login:", text.split("softdog: userspace did not feed", 1)[1]):
+            fired = driver.full_log_split(text, DOG)
+            if fired and driver.full_log_split(fired[1], "login:"):
                 break
             if driver._qemu_pid() is None:
                 break
             time.sleep(2)
-        hit = "softdog: userspace did not feed" in text
+        hit = driver.full_log_split(text, DOG) is not None
         alive = driver._qemu_pid() is not None and driver._qemu_pid() == pid1
         verdict(name, hit and alive, ("softdog line seen" if hit else "NO softdog line") + ("" if alive else ", QEMU EXITED"))
-        if not (hit and alive):
+        if not (hit and alive):  # the next VM starts this log anew: show what tells a missing reset from a missing line
+            print(f"{name}: command status {ran.get('status')} rc {ran.get('rc')} echo {ran.get('echo_ok')} output {ran.get('output', '')[-300:]!r}")
+            print(f"{name}: console since the command, last 6000 characters:\n{text[-6000:]}", flush=True)
             return False
         ok = login()
         up = None
@@ -128,12 +133,14 @@ def main(argv):
             forced, end = "the shutdown did not finish in time: reset without sync", time.time() + 60 + 180 * scale
             while time.time() < end:
                 text = log_since(mark)
-                if forced in text and "login:" in text.split(forced, 1)[1]:
+                done = driver.full_log_split(text, forced)
+                if done and driver.full_log_split(done[1], "login:"):
                     break
                 time.sleep(2)
             text = log_since(mark)
-            hung, reset = "shutdown hangs here" in text, forced in text
-            again = reset and "login:" in text.split(forced, 1)[1] and driver._qemu_pid() == pid
+            done = driver.full_log_split(text, forced)
+            hung, reset = driver.full_log_split(text, "shutdown hangs here") is not None, done is not None
+            again = reset and driver.full_log_split(done[1], "login:") is not None and driver._qemu_pid() == pid
             verdict("hang", hung and again, f"hung={hung} forced_reset={reset} next_login={again}")
         finally:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
@@ -201,12 +208,12 @@ def main(argv):
             if ok:
                 return ""
             t1, text = time.time(), log_since(mark)
-            dog = "softdog: userspace did not feed"
-            while dog in text and "login:" not in text.split(dog, 1)[1] and time.time() - t1 < 120 * scale:
+            split = driver.full_log_split
+            while split(text, DOG) and not split(split(text, DOG)[1], "login:") and time.time() - t1 < 120 * scale:
                 time.sleep(2)
                 text = log_since(mark)
-            said = [ln.strip()[-200:] for ln in text.splitlines() if "storage check" in ln or dog in ln][-4:]
-            again = f"; RESET, next login {'ok' if login() else 'failed'}" if dog in text else ""
+            said = [ln.strip()[-200:] for ln in text.splitlines() if split(ln, "storage check") or split(ln, DOG)][-4:]
+            again = f"; RESET, next login {'ok' if login() else 'failed'}" if split(text, DOG) else ""
             return " | ".join(said + [out[-300:].replace("\n", " | ")]) + again
 
         mark = log_size()

@@ -132,9 +132,12 @@ fn parse_response_rules() {
     assert_eq!(parse_response(uc, Some(&e), 7).unwrap().ret, 0);
     let e = rxd(0x01, 7, 0, 0, &h("03000000 02000000"));
     assert_eq!(parse_response(uc, Some(&e), 7).unwrap().ret, 2);
-    // an uni event for another command is not ours
+    // an uni event for another command is not ours: the wait goes on
     let e = rxd(0x01, 7, 0, 0, &h("02000000 00000000"));
-    assert_eq!(parse_response(uc, Some(&e), 7).unwrap().ret, -11);
+    assert_eq!(parse_response(uc, Some(&e), 7), Err(McuErr::Again));
+    // cut off in the middle
+    let e = rxd(0x01, 7, 0, 0, &h("03000000 000000"));
+    assert_eq!(parse_response(uc, Some(&e), 7), Err(McuErr::Short));
 
     let rr = mcu_ce_query(ce::REG_READ);
     let e = rxd(0x05, 1, 0, 0, &h("78563412 efbeadde"));

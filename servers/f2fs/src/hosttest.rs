@@ -1834,6 +1834,7 @@ mod stubs {
     #[unsafe(no_mangle)] extern "C" fn arch_send_resched_ipi() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_serial_putc() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_serial_write() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_steal_ns() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_timer_arm_deadline() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_timer_check_alive() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_local_page() -> u64 { 0 }

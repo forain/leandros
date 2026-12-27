@@ -97,7 +97,13 @@ int main(void) {
     static const unsigned char q[] = { 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
         7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1 };
     CHECK("sendto_after_dead", sendto(E, q, sizeof q, 0, (struct sockaddr *)&ns, sizeof ns) == (ssize_t)sizeof q);
-    n = recv_ms(E, buf, sizeof buf, 10000);
+    // the answer comes from outside the guest, and a datagram may get lost there: ask up to three times, and say so
+    n = recv_ms(E, buf, sizeof buf, 5000);
+    for (int again = 1; again < 3 && n < 0; again++) {
+        printf("note: no answer from the name server, asking again (%d)\n", again);
+        (void)!sendto(E, q, sizeof q, 0, (struct sockaddr *)&ns, sizeof ns);
+        n = recv_ms(E, buf, sizeof buf, 5000);
+    }
     CHECK("reply_after_dead", n >= 12 && (unsigned char)buf[0] == 0x12 && (unsigned char)buf[1] == 0x34);
 
     printf("udpselftest: %d passed, %d failed\n", npass, nfail);

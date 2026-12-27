@@ -314,6 +314,50 @@ fn an_unwaited_command_leaves_a_stale_answer_that_is_skipped() {
 }
 
 #[test]
+fn an_answer_that_names_another_command_does_not_end_the_wait() {
+    let (mut d, _m, _p, _r) = up();
+    let v = VifLink { bss_idx: 0, omac_idx: 0, band_idx: 0, wmm_idx: 0, link_idx: 0 };
+    let mac = SimConfig::default().mac;
+    let key = mcu_uni_cmd(uni::DEV_INFO_UPDATE);
+    // every sequence number once, so also the right one, but another command
+    let wrong = |s: &mut Sim<SharedMem>| (1..16).for_each(|q| s.inject_event(mk_event(0x01, q, 0, 0, 0, &[uni::STA_REC_UPDATE as u8, 0, 0, 0, 9, 0, 0, 0])));
+    // the real answer comes behind them
+    wrong(&mut d.r.bus);
+    d.mcu_cmd(key, &uni_dev_info(&v, &mac, true)).unwrap();
+    assert_eq!(d.stats.stale_responses, 15);
+    // alone it is no answer
+    d.mcu_polls = 200;
+    d.r.bus.faults.lose_event.push(key);
+    wrong(&mut d.r.bus);
+    assert!(matches!(d.mcu_cmd(key, &uni_dev_info(&v, &mac, true)), Err(DmaErr::McuTimeout { .. })));
+    assert_eq!(d.stats.stale_responses, 30);
+    no_errors(&mut d);
+}
+
+#[test]
+fn tx_status_records_are_read_only_when_complete() {
+    let yes = TxStatus { wcid: 1, pid: 3, acked: true };
+    let p = mk_txs(&[(1, 3, true), (0x3ff, 0x7f, false)]);
+    assert_eq!(parse_txs(&p).collect::<Vec<_>>(), [yes, TxStatus { wcid: 0x3ff, pid: 0x7f, acked: false }]);
+    for n in 0..p.len() {
+        assert_eq!(parse_txs(&p[..n]).count(), n.saturating_sub(8) / 32, "{n} bytes");
+    }
+    // each of the three acknowledgement errors counts
+    for bit in 16..19 {
+        let mut p = mk_txs(&[(1, 3, true)]);
+        p[8 + bit / 8] |= 1 << (bit % 8);
+        assert!(!parse_txs(&p).next().unwrap().acked);
+    }
+    // ids nobody asked for, reports per PPDU
+    for pid in 0..3 {
+        assert_eq!(parse_txs(&mk_txs(&[(1, pid, true)])).count(), 0);
+    }
+    let mut p = mk_txs(&[(1, 3, true)]);
+    p[8 + 3] |= 1;
+    assert_eq!(parse_txs(&p).count(), 0);
+}
+
+#[test]
 fn a_failing_status_is_an_error_but_mcu_send_returns_it() {
     let (mut d, _m, _p, _r) = up();
     // BSS before a device: the firmware state machine says no

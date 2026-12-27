@@ -8,7 +8,7 @@ use crate::fw_tests::{patch_file, ram_file};
 use crate::mcu;
 use crate::op;
 use crate::regs::*;
-use crate::sim::{mk_rx_frame_ext, AirFrame, RxExtra, Sim, SimConfig};
+use crate::sim::{mk_event, mk_rx_frame_ext, mk_tx_free, mk_txs, AirFrame, RxExtra, Sim, SimConfig};
 use crate::sta::{build_txd, channel_of, Env, Station, TxInfo, AP_WCID, GROUP_WCID};
 use crate::wifi_ht as ht;
 use std::cell::{Cell, RefCell};
@@ -62,7 +62,7 @@ impl crate::sim::Air for ApAir {
             let _ = self.ap.borrow_mut().tx_mgmt(frame, chan);
         } else {
             let body = &frame[wf::hdr_len(fc)..];
-            if body[6..8] == [0x88, 0x8e] { self.ap.borrow_mut().on_msg2_or_4(&body[8..]); }
+            if body.get(6..8) == Some(&[0x88, 0x8e]) { self.ap.borrow_mut().on_msg2_or_4(&body[8..]); }
         }
         self.replies()
     }
@@ -322,6 +322,7 @@ fn a_firmware_that_stops_ends_the_link_at_once() {
 fn a_network_that_went_away_is_beacon_loss() {
     let mut r = rig(ApCfg::new(Sec::Open));
     r.join(Sec::Open).unwrap();
+    r.sim().faults.no_ack = true;
     r.sim().inject_beacon_loss(0);
     let t0 = r.env.clock.get();
     let e = r.run(60_000).unwrap();
@@ -333,6 +334,120 @@ fn a_network_that_went_away_is_beacon_loss() {
     let t0 = r.env.clock.get();
     assert_eq!(r.run(60_000).unwrap().kind, FailKind::BeaconLoss);
     assert!((10_000..10_100).contains(&(r.env.clock.get() - t0)));
+    // Beacons kept back by the firmware: its report comes long after the last frame, and
+    // still leaves the AP time to answer.
+    r.st.leave(&mut r.sess, false);
+    r.join(Sec::Open).unwrap();
+    assert!(r.run(8000).is_none());
+    r.sim().inject_beacon_loss(0);
+    r.sim().faults.no_ack = false;
+    assert!(r.run(60_000).is_none());
+}
+
+/// The empty frames sent since the last call.
+fn probes(r: &mut Rig) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let sent = std::mem::take(&mut r.sim().tx_frames);
+    sent.into_iter().filter(|t| t.frame[0] & 0x7f == 0x48).map(|t| (t.txd, t.frame)).collect()
+}
+
+#[test]
+fn an_idle_link_stays_as_long_as_the_ap_acknowledges() {
+    let mut r = rig(ApCfg::new(Sec::Psk));
+    r.join(Sec::Psk).unwrap();
+    probes(&mut r);
+    assert!(r.run(2900).is_none());
+    assert!(probes(&mut r).is_empty(), "nothing to ask yet");
+    assert!(r.run(60_000).is_none());
+    let p = probes(&mut r);
+    assert!((15..=21).contains(&p.len()), "one about every three seconds: {}", p.len());
+    // To the AP, not encrypted, at the lowest rate, with a report under a packet id.
+    let (txd, f) = &p[0];
+    let mut want = vec![0x48, 0x01, 0, 0];
+    for a in [AP, STA, AP] { want.extend_from_slice(&a); }
+    want.extend_from_slice(&[0, 0]);
+    assert_eq!(f, &want);
+    assert_eq!((dw(txd, 1) & 0x3ff, dw(txd, 2) >> 31, dw(txd, 3) & 2), (AP_WCID as u32, 1, 0));
+    assert_eq!((dw(txd, 5), dw(&p[1].0, 5)), (3 | 1 << 10, 4 | 1 << 10));
+    // A report of lost beacons alone does not end it either.
+    r.sim().inject_beacon_loss(0);
+    assert!(r.run(5000).is_none());
+    r.clean();
+}
+
+#[test]
+fn packet_ids_stay_in_their_range() {
+    let mut r = rig(ApCfg::new(Sec::Open));
+    r.join(Sec::Open).unwrap();
+    assert!(r.run(500_000).is_none());
+    let ids: Vec<u32> = probes(&mut r).iter().map(|p| dw(&p.0, 5) & 0xff).collect();
+    assert!(ids.len() > 130 && ids.iter().all(|i| (3..=127).contains(i)));
+    assert!(ids.contains(&127) && ids.iter().filter(|i| **i == 3).count() == 2);
+}
+
+#[test]
+fn only_a_report_on_the_last_empty_frame_keeps_the_link() {
+    let mut r = rig(ApCfg::new(Sec::Open));
+    r.join(Sec::Open).unwrap();
+    // The frames leave the card, but nothing says that they were acknowledged.
+    r.sim().faults.no_txs = true;
+    let t0 = r.env.clock.get();
+    let mut lost = None;
+    while lost.is_none() && r.env.clock.get() < t0 + 20_000 {
+        // Another station, ids nobody used, a failure, cut-off packets, an unknown token.
+        let ok = mk_txs(&[(AP_WCID, 3, true)]);
+        for p in [mk_txs(&[(GROUP_WCID, 3, true), (AP_WCID, 100, true), (AP_WCID, 1, true), (AP_WCID, 3, false)]), ok[..39].to_vec(), ok[..8].to_vec(), mk_tx_free(&[(AP_WCID, 0x7000, 0, 1)])] {
+            r.sim().inject_tx_report(p);
+        }
+        // An event of that kind that is too short for a record.
+        r.sim().inject_event(mk_event(mcu::event::TX_DONE, 0, 0, 0, 0, &[0; 43]));
+        // After the second empty frame a report on the first says nothing.
+        if r.env.clock.get() > t0 + 4000 { r.sim().inject_tx_report(ok); }
+        lost = r.run(200);
+    }
+    assert_eq!(lost.unwrap().kind, FailKind::BeaconLoss);
+    assert!((10_000..10_100).contains(&(r.env.clock.get() - t0)));
+}
+
+#[test]
+fn a_report_inside_an_event_counts_as_well() {
+    let mut r = rig(ApCfg::new(Sec::Open));
+    r.join(Sec::Open).unwrap();
+    r.sim().faults.no_txs = true;
+    for _ in 0..10 {
+        probes(&mut r);
+        assert!(r.run(3100).is_none());
+        let pid = dw(&probes(&mut r).last().unwrap().0, 5) as u8;
+        let mut p = vec![0; 28];
+        p.extend_from_slice(&mk_txs(&[(AP_WCID, pid, true)])[8..36]);
+        p.resize(88, 0);
+        r.sim().inject_event(mk_event(mcu::event::TX_DONE, 0, 0, 0, 0, &p));
+        assert!(r.run(10).is_none());
+    }
+}
+
+#[test]
+fn events_of_the_other_kind_with_the_same_number_are_not_mixed_up() {
+    let mut r = rig(ApCfg::new(Sec::Open));
+    // A debug message (0x27) that would read as a grant of channel time.
+    r.sim().faults.roc_never_granted = true;
+    let mut g = vec![0u8; 24];
+    g[6] = 20;
+    g[9] = 1;
+    g[20..24].copy_from_slice(&1000u32.to_le_bytes());
+    for tok in 1..4 {
+        g[9] = tok;
+        r.sim().inject_event(mk_event(mcu::event::DBG_MSG, 0, 0, 0, 0, &g));
+    }
+    assert_eq!(r.join(Sec::Open).unwrap_err().kind, FailKind::Timeout);
+    r.st.leave(&mut r.sess, true);
+    r.sim().faults.roc_never_granted = false;
+    r.join(Sec::Open).unwrap();
+    // An event of the new kind with the number of the beacon loss, and one cut off.
+    r.sim().faults.no_ack = true;
+    r.sim().inject_event(mk_event(mcu::event::BSS_BEACON_LOSS, 0, mcu::MCU_UNI_CMD_UNSOLICITED_EVENT, 0, 0, &[0, 1, 0, 0]));
+    r.sim().inject_event(mk_event(mcu::event::BSS_BEACON_LOSS, 0, 0, 0, 0, &[0]));
+    r.sim().inject_beacon_loss(3);
+    assert!(r.run(5000).is_none());
 }
 
 /// The parent's association response has no HT; these set up the link as if it had.

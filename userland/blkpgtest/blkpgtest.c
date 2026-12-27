@@ -3,11 +3,14 @@
  * on the new partition (leandros-install mkhome), mount it, write and read a
  * file, EBUSY while mounted/open, unmount; delete the partition from the table,
  * BLKRRPART, the mount now fails; BLKPG add/del likewise, also after a lazy unmount.
+ * /dev is right when BLKPG returns, also while other threads look nodes up.
  * Output: "case: PASS|FAIL", final "blkpgtest: PASS|FAIL". */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BLKRRPART_ 0x125F
@@ -112,6 +116,41 @@ static void why(const char *n, int e, const char *part) {
 
 static int try_mount(const char *src, const char *tgt) { return mount(src, tgt, "f2fs", 0, NULL); }
 
+/* Look nodes up all the time: a lookup brings /dev in line with a change too, and may be doing so when BLKPG returns. */
+static atomic_int stop;
+static void *looker(void *part) {
+	struct stat st;
+	while (!atomic_load(&stop)) { stat(part, &st); stat("/dev/null", &st); }
+	return NULL;
+}
+
+/* After each BLKPG add the node is there, after each del it is gone. */
+static void node_rounds(int fd, const char *part) {
+	enum { ROUNDS = 300, LOOKERS = 3 };
+	pthread_t t[LOOKERS];
+	int n = 0, missing = 0, left = 0, err = 0, done = 0;
+	time_t over = time(NULL) + 20;
+	while (n < LOOKERS && pthread_create(&t[n], NULL, looker, (void *)part) == 0) n++;
+	rep("node_lookers", n == LOOKERS);
+	for (int i = 0; i < ROUNDS && !err && time(NULL) < over; i++, done++) {
+		if (blkpg(fd, 1, 2, P2_START * SS, P2_LEN * SS) != 0) { err = errno; why("node_add", err, part); break; }
+		missing += access(part, F_OK) != 0;
+		/* udevd may have the new partition open for a moment */
+		time_t end = time(NULL) + 10;
+		while (blkpg(fd, 2, 2, 0, 0) != 0) {
+			if (errno != EBUSY || time(NULL) > end) { err = errno; why("node_del", err, part); break; }
+			usleep(1000);
+		}
+		if (!err) left += access(part, F_OK) == 0;
+	}
+	atomic_store(&stop, 1);
+	while (n > 0) pthread_join(t[--n], NULL);
+	printf("nodes: %d rounds, %d missing after add, %d left after del\n", done, missing, left);
+	rep("node_rounds", !err && done > 0);
+	rep("node_there_after_add", missing == 0);
+	rep("node_gone_after_del", left == 0);
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) { fprintf(stderr, "usage: blkpgtest <diskname e.g. vdd>\n"); return 2; }
 	char disk[64], p2[96], cmd[256];
@@ -198,6 +237,9 @@ int main(int argc, char **argv) {
 		if (r != 0) why("blkpg_del_lazy", errno, p2);
 		rep("blkpg_del_lazy", r == 0);
 	}
+
+	/* 6: the node comes and goes with the partition */
+	node_rounds(fd, p2);
 	close(fd);
 	printf("blkpgtest: %s\n", fails ? "FAIL" : "PASS");
 	return fails ? 1 : 0;
