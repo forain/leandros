@@ -74,8 +74,10 @@ static GROUP_RX: Mutex<String> = Mutex::new(String::new());
 static FW_RX: Mutex<String> = Mutex::new(String::new());
 /// `brcmf.roam=` of the command line, the `roam` knob until `join roam=` sets another.
 static ROAM: Mutex<cfg::Roam> = Mutex::new(cfg::Roam::Auto);
-/// `brcmf.pm=` and `brcmf.btc=` of the command line: the `pm` and `btc` knobs until `join` sets others.
-static PM: Mutex<(Option<u32>, Option<u32>)> = Mutex::new((None, None));
+/// `brcmf.pm=` and `brcmf.btc=` of the command line: the `pm` and `btc` knobs until `join` sets others. Power save is 2
+/// (PM_FAST) as in Linux: with the firmware's own 0 the radio never leaves Wi-Fi and Bluetooth, on the same antenna,
+/// loses key presses and stalls for seconds.
+static PM: Mutex<(Option<u32>, Option<u32>)> = Mutex::new((Some(2), None));
 /// Received frames discarded because the link was down, and at a change of network.
 static RX_LINK_DOWN: AtomicU64 = AtomicU64::new(0);
 static RX_SETTLED: AtomicU64 = AtomicU64::new(0);

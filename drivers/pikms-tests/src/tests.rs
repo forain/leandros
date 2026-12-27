@@ -350,6 +350,16 @@ mod modeset {
     }
 
     #[test]
+    fn both_ports_share_the_faster_ones_clocks() {
+        let r = |a, b| { let p = clk::plan_both(a, b); (p.hsm_hz, p.bvb_hz) };
+        // 1080p60 beside 4K30, whichever port starts last: the clocks of 4K30.
+        assert_eq!(r(148_500_000, 297_000_000), (299_970_000, 150_000_000));
+        assert_eq!(r(297_000_000, 148_500_000), (299_970_000, 150_000_000));
+        // The other port is off: this one's clocks alone.
+        assert_eq!(r(148_500_000, 0), (149_985_000, 75_000_000));
+    }
+
+    #[test]
     fn hsm_is_lowered_after_a_smaller_mode() {
         // 1080p60 booted at 150 MHz: 720p60 wants 74.25 MHz * 1.01 -> floor 120 MHz.
         let want = clk::plan(74_250_000).hsm_hz;
