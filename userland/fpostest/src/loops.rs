@@ -55,17 +55,28 @@ fn at(fd: i32, off: usize) -> u8 {
 /// Workers open the device, ask which file it has and write that file's letter while they have it open, while the main
 /// thread binds one file after the other and takes them away again. An open device keeps its file, so no letter may
 /// ever get into the other file.
+/// A file that is taken away stays until the last of them has closed. Workers that take turns may never leave such a moment by themselves,
+/// so after some refused bindings they are asked to let go once: then the file must be gone. The number of bindings ends the test, not the time.
 fn swap_while_open(o: &mut Out, dir: &str) {
+    const BINDS: usize = 30;
     let n = free_loop();
     let dev = format!("/dev/loop{n}");
     let names = [format!("{dir}/fpos-la"), format!("{dir}/fpos-lb")];
     let files = [image(&names[0], b'a', SZ), image(&names[1], b'b', SZ)];
     let (stop, wrote, odd) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
-    let mut binds = 0;
+    // Odd: the workers are to close the device and wait for the next number. `gone` counts those that did.
+    let (ask, gone) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (mut binds, mut busy, mut asked, mut kept) = (0, 0, 0, 0);
     std::thread::scope(|s| {
         for w in 0..WORKERS {
-            let (dev, stop, wrote, odd) = (&dev, &stop, &wrote, &odd);
+            let (dev, stop, wrote, odd, ask, gone) = (&dev, &stop, &wrote, &odd, &ask, &gone);
             s.spawn(move || while !stop.load(SeqCst) {
+                let a = ask.load(SeqCst);
+                if a % 2 == 1 {
+                    gone.fetch_add(1, SeqCst);
+                    while ask.load(SeqCst) == a { std::thread::sleep(std::time::Duration::from_micros(50)); }
+                    continue;
+                }
                 let Ok(fd) = try_open(dev) else { std::thread::yield_now(); continue };
                 if let Ok(st) = status(fd) {
                     let name = &st[56..120];
@@ -82,20 +93,30 @@ fn swap_while_open(o: &mut Out, dir: &str) {
                 if w != 0 { std::thread::sleep(std::time::Duration::from_micros(300)); }
             });
         }
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < end {
+        // (The minute is for a device that never lets go.)
+        let t = std::time::Instant::now();
+        while t.elapsed().as_secs() < 5 || binds < BINDS && t.elapsed().as_secs() < 60 {
             let fd = opn(&dev, O_RDWR);
-            if ctl(fd, SET_FD, files[binds % 2] as usize) == 0 { binds += 1; }
+            if ctl(fd, SET_FD, files[binds % 2] as usize) == 0 { (binds, busy) = (binds + 1, 0); } else { busy += 1; }
             std::thread::sleep(std::time::Duration::from_micros(200));
             ctl(fd, CLR_FD, 0);
             unsafe { close(fd); }
+            if busy < 20 { continue; }
+            ask.fetch_add(1, SeqCst);
+            asked += 1;
+            while gone.load(SeqCst) < asked * WORKERS as u64 { std::thread::sleep(std::time::Duration::from_micros(50)); }
+            let fd = opn(&dev, O_RDWR);
+            if status(fd).err() != Some(6) { kept += 1; }
+            unsafe { close(fd); }
+            busy = 0;
+            ask.fetch_add(1, SeqCst);
         }
         stop.store(true, SeqCst);
     });
     let wrong: Vec<usize> = [b'a', b'b'].iter().zip(&names).map(|(c, p)| slurp(p).iter().filter(|x| *x != c).count()).collect();
     let (wrote, odd) = (wrote.load(SeqCst), odd.load(SeqCst));
-    o.say(wrong == [0, 0] && odd == 0 && binds > 1 && wrote > 0, "loop swap", "threads",
-          format!("{binds} bindings, {wrote} writes, {odd} failed: {} and {} bytes of the other file", wrong[0], wrong[1]));
+    o.say(wrong == [0, 0] && odd == 0 && binds >= BINDS && kept == 0 && wrote > 0, "loop swap", "threads",
+          format!("{binds} bindings, {wrote} writes, {odd} failed, {kept} of {asked} times still bound after the last close: {} and {} bytes of the other file", wrong[0], wrong[1]));
     let fd = opn(&dev, O_RDWR);
     let e = status(fd).err().unwrap_or(0);
     o.say(e == 6, "loop autoclear", "last close", format!("status errno {e}"));
