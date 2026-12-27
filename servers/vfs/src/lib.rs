@@ -2726,8 +2726,9 @@ pub(crate) fn mounted_file_raw(pid: u32, fd: usize) -> Option<(u32, u32, u32)> {
 /// bit with some AF_UNIX connection's or pipe's key was woken by each of its
 /// round trips (vfstag `signalfd_read`, ~60 000 wakes a second).
 ///
-/// `ring`: gets the ring if `fd` is a pipe, for [`pipe_ready`].
-pub fn fd_wake_tag(pid: u32, fd: usize, write: bool, ring: &mut Option<RingId>) -> Option<sched::PollTag> {
+/// `ring`: gets the ring if `fd` is a pipe, for [`pipe_ready`]. Not when the number names another description than the
+/// call's `file` by now (a dup2 by another thread): then the operation itself has to look again.
+pub fn fd_wake_tag(pid: u32, fd: usize, file: &FileRef, write: bool, ring: &mut Option<RingId>) -> Option<sched::PollTag> {
     use sched::{poll_class, poll_tag};
     let caller = pid;
     let pid = sched::tgid_of(pid);
@@ -2738,7 +2739,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool, ring: &mut Option<RingId>) 
     let local = |tag: u64| Some(fd_poll_tag(&kind, tag, None));
     let (port, dev_id, open_id) = match &kind {
         VnodeKind::Pipe { ring: id, is_write, rdwr, .. } => {
-            *ring = Some(*id);
+            if file.e.as_ref().map_or(false, |x| x.ofd != 0 && x.ofd == tbl.fds[fd].ofd) { *ring = Some(*id); }
             let b = sched::poll_key_bit(pipe_end_key(*id, *is_write));
             return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*id)) } else { b });
         }

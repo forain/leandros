@@ -21384,7 +21384,7 @@ fn vfs_block_hint(pid: u32, fd: usize, file: &vfs::FileRef, write: bool) -> (sch
     vfs_block_hint_ring(pid, fd, file, write, &mut None)
 }
 fn vfs_block_hint_ring(pid: u32, fd: usize, file: &vfs::FileRef, write: bool, ring: &mut Option<vfs::RingId>) -> (sched::PollTag, u64) {
-    match if file.is_held() { None } else { vfs::fd_wake_tag(pid, fd, write, ring) } {
+    match if file.is_held() { None } else { vfs::fd_wake_tag(pid, fd, file, write, ring) } {
         Some(tag) => (tag, u64::MAX),
         None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
     }
