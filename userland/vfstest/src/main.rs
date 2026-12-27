@@ -5011,11 +5011,13 @@ unsafe fn test_mount_table_tmpfs() -> bool {
     let n = slurp_b(b"/proc/self/mountinfo\0");
     let mut ok = buf_b_contains(n, b" / /tmp rw,nosuid,relatime - tmpfs tmpfs rw\n");
     ok = ok && buf_b_contains(n, b" / /dev/shm rw,nosuid,relatime - tmpfs tmpfs rw\n");
+    // In a mount tree the line has the times option as well: show_vfsmnt() prints show_mnt_opts() (Linux fs/proc_namespace.c).
+    let line = |n: usize, plain: &[u8], tree: &[u8]| buf_b_contains(n, plain) || buf_b_contains(n, tree);
     let n = slurp_b(b"/proc/mounts\0");
-    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n");
-    ok = ok && buf_b_contains(n, b"tmpfs /run/user tmpfs rw,nosuid 0 0\n");
+    ok = ok && line(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n", b"tmpfs /tmp tmpfs rw,nosuid,relatime 0 0\n");
+    ok = ok && line(n, b"tmpfs /run/user tmpfs rw,nosuid 0 0\n", b"tmpfs /run/user tmpfs rw,nosuid,relatime 0 0\n");
     let n = slurp_b(b"/etc/mtab\0");
-    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n");
+    ok = ok && line(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n", b"tmpfs /tmp tmpfs rw,nosuid,relatime 0 0\n");
     report(name, ok)
 }
 
