@@ -6,6 +6,9 @@
  *   proctest [-d DIR]...   directories for the rename/unlink cases (default
  *                          /tmp, plus /root when root)
  *
+ *   proctest sockq PID...  a tool, no test: each socket and eventfd of the
+ *                          processes with its unread bytes and poll events
+ *
  * accounting:
  *   wait4_rusage         wait4 fills utime/stime/maxrss/minflt/nvcsw for the
  *                        child (and the grandchild it waited for)
@@ -4995,6 +4998,37 @@ static void root_link(void) {
     pass(n);
 }
 
+/* `proctest sockq PID...`: "sockq <pid> fd <n> <link> unread=<bytes, -1: none to tell> revents=0x<poll>" for each socket and
+ * eventfd of the processes. It looks through pidfd_getfd and reads nothing, so it does not disturb them. */
+static int sockq(int n, char **pids) {
+    int bad = 0;
+    for (int i = 0; i < n; i++) {
+        int pid = atoi(pids[i]), pfd = (int)syscall(434 /* pidfd_open */, pid, 0);
+        char dir[64], path[384], link[128];
+        snprintf(dir, sizeof dir, "/proc/%d/fd", pid);
+        DIR *d = pfd < 0 ? NULL : opendir(dir);
+        if (!d) { printf("sockq %d: %s\n", pid, strerror(errno)); bad = 1; if (pfd >= 0) close(pfd); continue; }
+        for (struct dirent *e; (e = readdir(d));) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+            ssize_t l = readlink(path, link, sizeof link - 1);
+            if (l < 0) continue;
+            link[l] = 0;
+            if (strncmp(link, "socket:", 7) && !strstr(link, "eventfd")) continue;
+            int fd = (int)syscall(438 /* pidfd_getfd */, pfd, atoi(e->d_name), 0), len = -1;
+            if (fd < 0) { printf("sockq %d fd %s %s: %s\n", pid, e->d_name, link, strerror(errno)); bad = 1; continue; }
+            if (ioctl(fd, FIONREAD, &len) != 0) len = -1;
+            struct pollfd p = { .fd = fd, .events = POLLIN | POLLOUT };
+            poll(&p, 1, 0);
+            printf("sockq %d fd %s %s unread=%d revents=%#x\n", pid, e->d_name, link, len, p.revents);
+            close(fd);
+        }
+        closedir(d);
+        close(pfd);
+    }
+    return bad;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -5006,6 +5040,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--exec-check")) return 42;
     if (argc > 1 && !strcmp(argv[1], "--sleep")) { sleep(30); return 0; }
     if (argc == 2 && !strcmp(argv[1], "core")) { setvbuf(stdout, NULL, _IOLBF, 0); core_files(); return nfail ? 1 : 0; }
+    if (argc > 2 && !strcmp(argv[1], "sockq")) return sockq(argc - 2, argv + 2);
     const char *dirs[8];
     int ndirs = 0, o;
     while ((o = getopt(argc, argv, "d:")) != -1) {

@@ -42,7 +42,7 @@ this page is the explanation.
 - **cosmic-initial-setup's Network pages need the system bus.** They `unwrap()` `zbus::Connection::system()`; it works only with `DBUS_SYSTEM_BUS_ADDRESS` set as in the session, not from a bare shell.
 - **Headless portal Screenshot needs a stored grant.** The portal asks the user through an
   Access dialog first; without an answer (or a "screenshot" entry in the permission store) the
-  non-interactive call returns response 2 after 25 s. With the grant the cosmic backend's
+  non-interactive call waits for the dialog, without a time limit. With the grant the cosmic backend's
   screencopy capture works (`leandros-sysbus portal screenshot`, 1280x800 PNG).
 - **Firefox video decode is hardware only where a driver exists.** On the laptop, VA-API decodes H.264 and HEVC (the RDD process burns no CPU); on the Pi 5, HEVC goes through the V4L2 decoder ([v4l2-hevc.md](../graphics/v4l2-hevc.md)) at about 2 % CPU. Elsewhere (QEMU guests, other codecs, 10-bit HEVC) it decodes in software and is heavy. A first greetd login after boot
   once failed on the laptop and was not reproduced (diagnostics are in

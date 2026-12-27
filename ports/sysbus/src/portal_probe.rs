@@ -144,7 +144,7 @@ pub async fn run(conn: zbus::Connection, what: &str, timeout_s: u64) -> (u32, u3
         // A non-interactive Screenshot makes xdg-desktop-portal ask the user
         // (Access.AccessDialog, answered by a cosmic dialog) unless the
         // permission store already holds "yes" for the caller; with nobody to
-        // click it the request times out after 25 s with response 2. Record the
+        // click it the request waits without a time limit. Record the
         // grant the way the dialog's "Allow" would (table "screenshot", id
         // "screenshot", host app id "").
         check!("PermissionStore grants screenshot", async {
