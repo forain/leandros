@@ -15326,6 +15326,8 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
         let (set, clr) = vfs::ms_set_clear(flags);
+        // Linux ignores MS_REC here: one mount changes, not those below it (do_reconfigure_mnt, do_remount).
+        let rec = flags & MS_REC != 0 && sched::ns::first_mntns() == 0;
         // Without MS_BIND the volume changes, too. (Linux asks for CAP_SYS_ADMIN over the user namespace that mounted it.)
         if flags & MS_BIND == 0 {
             let data = || -> Result<alloc::string::String, isize> {
@@ -15340,20 +15342,20 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                     .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, if sched::ns::first_mntns() != 0 { None } else { Some(flags) }, &data)).unwrap_or(0);
                 if r != 0 { return r; }
                 if own { return volume_remounted(mns, &e, &target, set, clr); }
-                return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+                return ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
             }
             if let Some(sb) = tmpfs_at(mns, &target) {
                 if !vfs::mnt::sb_admin(sb) { return -1; }
                 let was = vfs::mnt::sb_ro(sb);
                 let r = tmpfs_sb_remount(sb, flags & 1 != 0, None, &data);
                 if r != 0 { return r; }
-                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
                 // Refused for the mount (a locked flag): then the file system is as before.
                 if r != 0 { tmpfs_sb_remount(sb, was, None, &|| Ok(alloc::string::String::new())); }
                 return r;
             }
         }
-        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
     }
     let moves = flags & (MS_REMOUNT | MS_MOVE | MS_BIND) == MS_MOVE && sched::ns::first_mntns() != 0;
     if (flags & (MS_REMOUNT | MS_MOVE) != 0 && !moves) || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
