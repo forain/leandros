@@ -87,7 +87,8 @@
 //!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
 //!        fpostest -M <dir>...       file systems mounted from loop devices, one in a file on the other (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
-//!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
+//!        fpostest -x <file|fd> [how [ready]]  read it once from every thread and end (fusetest: a file that never answers).
+//!                                     `ready`: a descriptor that gets one byte when every thread is in its read, before the end.
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
 //!                                   then it sleeps; `pclose`: the same with pread); `texec`: another thread does the exec
@@ -1562,16 +1563,33 @@ fn main() {
     if let (Some("-x"), Some(f)) = (a.first().map(|s| s.as_str()), a.get(1)) {
         let fd = f.parse().unwrap_or_else(|_| opn(f, O_RDONLY)); // a number: an inherited descriptor
         let at = a.get(2).map_or(false, |h| h == "pclose");
-        let rd = move || { let mut b = [0u8; 16]; unsafe { if at { pread(fd, b.as_mut_ptr(), 16, 0) } else { read(fd, b.as_mut_ptr(), 16) } } };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BEGUN: AtomicUsize = AtomicUsize::new(0);
+        static BACK: AtomicUsize = AtomicUsize::new(0);
+        let rd = move || {
+            let mut b = [0u8; 16];
+            BEGUN.fetch_add(1, Ordering::SeqCst);
+            let r = unsafe { if at { pread(fd, b.as_mut_ptr(), 16, 0) } else { read(fd, b.as_mut_ptr(), 16) } };
+            BACK.fetch_add(1, Ordering::SeqCst);
+            r
+        };
         let ts: Vec<_> = (0..WORKERS).map(|_| std::thread::spawn(rd)).collect();
         if let Some(how) = a.get(2) {
             let exec = || { use std::os::unix::process::CommandExt; let e = std::process::Command::new("/bin/fpostest").arg("-9").exec(); panic!("exec: {e}"); };
+            // The start of a thread can take seconds on a slow disk; from the count to the read it is a few instructions.
+            while BEGUN.load(Ordering::SeqCst) < WORKERS { std::thread::sleep(std::time::Duration::from_millis(5)); }
             std::thread::sleep(std::time::Duration::from_millis(300));
+            if matches!(how.as_str(), "close" | "pclose") { unsafe { close(fd); } }
+            // No byte when a read came back: the caller sees the end of the pipe, or runs out of time.
+            if let Some(w) = a.get(3).and_then(|w| w.parse().ok()) {
+                if BACK.load(Ordering::SeqCst) == 0 { unsafe { write(w, b"r".as_ptr(), 1); } }
+                unsafe { close(w); }
+            }
             match how.as_str() {
                 "exit" => std::process::exit(7),
                 "exec" => exec(),
                 "texec" => { let _ = std::thread::spawn(exec).join(); }
-                "close" | "pclose" => { unsafe { close(fd); } loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+                "close" | "pclose" => loop { std::thread::sleep(std::time::Duration::from_secs(60)); },
                 _ => {} // wait for the threads; the caller ends the process
             }
         }
