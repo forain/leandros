@@ -91,21 +91,25 @@ static KNOB: AtomicU8 = AtomicU8::new(0);
 /// Live watch count. Every hook starts with one load of this.
 static ARMED: AtomicU32 = AtomicU32::new(0);
 /// Live watches that ask for any inode event (ACCESS/MODIFY/ATTRIB/CLOSE_*/OPEN),
-/// and for ACCESS alone: the write/read/open hooks cost nothing below them.
+/// for ACCESS alone and for CREATE: the write/read/open hooks cost nothing below them.
 static FILEW: AtomicU32 = AtomicU32::new(0);
 static ACCESSW: AtomicU32 = AtomicU32::new(0);
+static CREATEW: AtomicU32 = AtomicU32::new(0);
 const FILE_BITS: u32 = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
 fn track(old: u32, new: u32) {
     let (o, n) = (old & FILE_BITS != 0, new & FILE_BITS != 0);
     if n && !o { FILEW.fetch_add(1, Relaxed); } else if o && !n { FILEW.fetch_sub(1, Relaxed); }
     let (o, n) = (old & IN_ACCESS != 0, new & IN_ACCESS != 0);
     if n && !o { ACCESSW.fetch_add(1, Relaxed); } else if o && !n { ACCESSW.fetch_sub(1, Relaxed); }
+    let (o, n) = (old & IN_CREATE != 0, new & IN_CREATE != 0);
+    if n && !o { CREATEW.fetch_add(1, Relaxed); } else if o && !n { CREATEW.fetch_sub(1, Relaxed); }
 }
 /// Identity for a mount-root path that has no inode record (a built-in tmpfs root).
 pub fn path_id(p: &[u8]) -> Id { (0xFFFF_FFFF, fnv(p)) }
 pub fn multi_watched() -> bool { MULTI.load(Relaxed) != 0 }
 pub fn files_watched() -> bool { FILEW.load(Relaxed) != 0 }
 pub fn access_watched() -> bool { ACCESSW.load(Relaxed) != 0 }
+pub fn creates_watched() -> bool { CREATEW.load(Relaxed) != 0 }
 /// Watches whose inode has (or had) more than one name: their self events are
 /// matched by (st_dev, st_ino), so every hook must resolve the identity.
 static MULTI: AtomicU32 = AtomicU32::new(0);
@@ -1187,18 +1191,17 @@ fn perm_wait(inst: u32, id: u32, verdict: &AtomicI32) -> i32 {
     }
 }
 
-/// The reader opened event fd `fd` for permission event `id`; an event with
-/// no fd cannot be answered, so it is allowed.
+/// The reader opened event fd `fd` (>= 0) for permission event `id`. One that gets no fd cannot be answered: [`fan_refuse`].
 pub fn fan_bind(inst: u32, id: u32, fd: i32) {
-    let mut wake_it = false;
-    {
-        let mut st = STATE.lock();
-        if let Some(e) = st.insts.get_mut(&inst).and_then(|i| i.pend.iter_mut().find(|e| e.id == id)) {
-            e.fd = fd;
-            if fd < 0 { e.verdict.store(1, Relaxed); wake_it = true; }
-        }
+    if let Some(e) = STATE.lock().insts.get_mut(&inst).and_then(|i| i.pend.iter_mut().find(|e| e.id == id)) { e.fd = fd; }
+}
+
+/// The reader did not get permission event `id`: refused with EPERM, unless it is answered already.
+pub fn fan_refuse(inst: u32, id: u32) {
+    if let Some(e) = STATE.lock().insts.get(&inst).and_then(|i| i.pend.iter().find(|e| e.id == id)) {
+        if e.verdict.load(Relaxed) == 0 { e.verdict.store(-1, Relaxed); }
     }
-    if wake_it { sched::wake_poll_key(pkey(inst)); }
+    sched::wake_poll_key(pkey(inst));
 }
 
 /// The errnos a FAN_DENY can carry, as on Linux: EPERM, EIO, EAGAIN, EBUSY, ETXTBSY, ENOSPC, EDQUOT.
@@ -1253,12 +1256,15 @@ pub fn fan_open_exec(path: &[u8]) {
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
+    // An inode mark is on the file, whichever of its names it was made by (as in `fan_perm`).
+    let id = if multi_watched() { let _root = crate::root_cred_guard(); crate::inotify_id(path).unwrap_or((0, 0)) } else { (0, 0) };
+    let on_file = |w: &Watch| w.path == path || (id != (0, 0) && w.ino == id);
     each_inst(|i| {
-        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
+        if !i.fan || i.watches.iter().any(|w| !w.mount && on_file(w) && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
         let wd = i.watches.iter().find(|w| {
             if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
             if w.mount { return mnt_match(w, &root, dev); }
-            w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+            on_file(w) || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
         }).map(|w| w.wd);
         let Some(wd) = wd else { return false };
         push_named(i, path, b"", Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })

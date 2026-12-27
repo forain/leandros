@@ -2452,6 +2452,12 @@ fn entry_copy(pid: u32, fd: usize, h: Held) -> Option<FdEntry> {
     entry_of(pid, fd, h, &mut tbls, &mut own).map(|e| *e)
 }
 
+/// Is the open file `r` of a call on `fd` a fanotify group?
+pub fn fd_is_fanotify(pid: u32, fd: usize, r: &FileRef) -> bool {
+    let h = if r.e.is_some() { Some(r) } else { None };
+    matches!(entry_copy(sched::tgid_of(pid), fd, h), Some(FdEntry { kind: VnodeKind::Inotify { inst }, .. }) if inst != 0 && inotify::is_fan(inst))
+}
+
 /// [`entry_copy`], and a reference of its own when the call has none, for a handler that asks the file system.
 fn entry_ref(pid: u32, fd: usize, h: Held) -> Option<(FdEntry, FileRef)> {
     let (mut tbls, mut own) = (TblSlot::new(), None);
@@ -9346,8 +9352,8 @@ fn node_ino(path: &[u8], ino: u64) -> u64 {
     find_mount_port(path).and_then(fscore::serve::get).map_or(ino, |sv| sv.node_of_path(&FSCORE_HOST, path, ino))
 }
 
-/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind.
-struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool }
+/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind (`special`: a device, FIFO or socket).
+struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool, special: bool }
 
 #[cfg(target_arch = "x86_64")]
 const ST_NLINK_OFF: usize = 16;
@@ -9362,7 +9368,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
         if let Some(i) = tmp_find(&tmp, path) {
             let o = tmp_owner(&tmp, i);
             let dev = tmpfs_dev_of(path).unwrap_or(0);
-            return Some(InoIdent { id: (dev, tmp[o].ino as u64), nlink: if tmp[i].is_dir { 1 } else { tmp_nlink(&tmp, i) }, isdir: tmp[i].is_dir });
+            return Some(InoIdent { id: (dev, tmp[o].ino as u64), nlink: if tmp[i].is_dir { 1 } else { tmp_nlink(&tmp, i) }, isdir: tmp[i].is_dir, special: tmp[i].is_fifo || tmp[i].is_sock || tmp[i].devtype != 0 });
         }
     }
     if tmpfs_path(path).is_some() { return None; }
@@ -9376,7 +9382,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
     let nlink = rd64(ST_NLINK_OFF);
     #[cfg(target_arch = "aarch64")]
     let nlink = unsafe { ((st.as_ptr() as usize + ST_NLINK_OFF) as *const u32).read_unaligned() } as u64;
-    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000 })
+    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000, special: matches!(mode & 0o170000, 0o010000 | 0o020000 | 0o060000 | 0o140000) })
 }
 
 fn inotify_kind(path: &[u8]) -> Option<bool> { inotify_ident(path).map(|i| i.isdir) }
@@ -9440,6 +9446,18 @@ fn file_real_name((port, fid): (u32, u32), path: &[u8], follow: bool, pid: u32) 
     // (The walk may have met a link to another mount.)
     if r.is_none() { let _ = sched::link_redirect_take(); }
     r
+}
+
+/// The name to report for the directory entry `path` (the entry itself, not where it leads): the one without links, as in
+/// [`inotify_real_name`]. Only with a watch somewhere: it walks the path.
+fn inotify_entry_name(path: Vec<u8>, pid: u32) -> Vec<u8> {
+    if tmpfs_path(&path).is_some() { return path; }
+    let Some(sv) = find_mount_port(&path).and_then(fscore::serve::get) else { return path };
+    match sv.name_at(&FSCORE_HOST, &path, false, pid) {
+        Some((_, real)) if real != path && (inotify::on_name(&real) || !inotify::on_name(&path)) => real,
+        Some(_) => path,
+        None => { let _ = sched::link_redirect_take(); path }
+    }
 }
 
 /// Does the printed name `p` of an open file of kind `kind` say that the file is unlinked? A name can end in the same words by itself:
@@ -9665,7 +9683,8 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         let isdir = if created { Some(false) } else if pre.is_some() { pre } else { inotify_kind_if_watched(&p) };
                         let d = inotify_dflag(isdir);
                         if may_watch(&p) { inode(&p, IN_OPEN | d); }
-                        if flags & O_TRUNC != 0 && pre.is_some() && !created { inode(&p, IN_MODIFY | d); }
+                        // (O_TRUNC means nothing to a device or FIFO.)
+                        if flags & O_TRUNC != 0 && pre.is_some() && !created && !inotify_ident(&p).is_some_and(|i| i.special) { inode(&p, IN_MODIFY | d); }
                         if files_watched() {
                             if let Some(o) = made { inotify_opened(pid, v as usize, o, &p, asked.as_deref(), isdir == Some(true), before); }
                         }
@@ -9685,9 +9704,14 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let r = dispatch_inner(msg, pid, h);
             if reply_val(&r) >= 0 {
                 if let Some(p) = path {
-                    if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, mask, 0); }
+                    // (Only a watch that asks for new names is worth the walk.)
+                    if creates_watched() {
+                        let p = inotify_entry_name(p, pid);
+                        if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, mask, 0); }
+                    }
                 }
                 if let Some(t) = target {
+                    let t = inotify_entry_name(t, pid);
                     if may_watch(&t) {
                         if let Some(i) = inotify_ident(&t) { promote(i.id, &t); inode_id(&t, Some(i.id), IN_ATTRIB); }
                     }
@@ -14732,13 +14756,9 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
 
     // /dev/mqueue/<name>: an open of a POSIX message queue (mqueue mount).
     if let Some((ns, name)) = mqueue::path_name(path) {
-        if rm.ask {
-            let r = mqueue::may_open_path(pid, ns, name, flags);
-            if r != 0 { return err_reply(r as i32); }
-            let r = rm.ask(path, || false);
-            if r != 0 { return err_reply(r); }
-        }
-        let r = mqueue::open_path(pid, ns, name, flags, mode);
+        let wanted = rm.ask;
+        let mut ask = || rm.ask(path, || false);
+        let r = mqueue::open_path(pid, ns, name, flags, mode, if wanted { Some(&mut ask) } else { None });
         return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
     }
 
@@ -19766,14 +19786,22 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
             break;
         }
         if gfid != 0 && !inotify::fan_take(inst, &ev) { continue; } // another reader has it
+        let permid = ev.permid();
         if gfid == 0 && !ev.path.is_empty() {
             let mut z = ev.path.clone();
             z.push(0);
             let r = reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0));
             if r >= 0 { efd = r as i32; }
+            // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
+            // An event here holds a name, not the file: when only that name does not open (any more), an event that asks nothing
+            // comes with FAN_NOFD. A question without a descriptor could not be answered.
+            else if permid != 0 || !matches!(r, -2 | -20 | -21) {
+                if permid != 0 { inotify::fan_refuse(inst, permid); }
+                if done == 0 { return err_reply(r as i32); }
+                break;
+            }
         }
-        let permid = ev.permid();
-        if permid != 0 { inotify::fan_bind(inst, permid, efd); }
+        if permid != 0 { if efd >= 0 { inotify::fan_bind(inst, permid, efd); } else { inotify::fan_refuse(inst, permid); } }
         let mut md = [0u8; MD];
         md[..4].copy_from_slice(&(len as u32).to_le_bytes());
         md[4] = 3; // FANOTIFY_METADATA_VERSION
@@ -19785,6 +19813,7 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         let bad = unsafe { sched::uaccess::copy_raw(buf.add(done), md.as_ptr(), MD) != 0
                            || sched::uaccess::copy_raw(buf.add(done + MD), info.as_ptr(), info.len()) != 0 };
         if bad {
+            if permid != 0 { inotify::fan_refuse(inst, permid); }
             if efd >= 0 { let _ = handle_close(pid, efd as usize, true); }
             return err_reply(-14); // also after other events, as on Linux
         }

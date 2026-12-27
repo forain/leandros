@@ -296,22 +296,12 @@ fn find(mqs: &[Option<Mq>], ns: u64, name: &[u8]) -> Option<usize> {
 /// mqd. `attr` = (mq_maxmsg, mq_msgsize) when the caller passed one.
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false)
+    open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false, None)
 }
 
-/// The answer of [`open_path`] as far as it is known before the open: an existing queue is checked, a new one is not.
-pub fn may_open_path(pid: u32, ns: u64, name: &[u8], oflag: u32) -> isize {
-    let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    let cred = crate::cred_of(pid);
-    let mqs = MQS.lock();
-    match find(&mqs, ns, name).and_then(|s| mqs[s].as_ref()) {
-        Some(_) if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 => -17, // EEXIST
-        Some(q) => q.may_open(&cred, oflag),
-        None => if oflag & O_CREAT == 0 { -2 } else { 0 },
-    }
-}
-
-fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool) -> isize {
+/// `ask`: asked with the queue there and its rights checked, before there is a descriptor. A refusal leaves a new queue in
+/// place, as Linux.
+fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool, ask: Option<&mut dyn FnMut() -> i32>) -> isize {
     let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
     let (payer, limit) = if oflag & O_CREAT == 0 { (0, 0) } else {
         reap();
@@ -320,6 +310,11 @@ fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Optio
     // The maker's ids must be known in the user namespace that owns the queues' namespace.
     let view = sched::ns::view_of_ns(sched::ns::owner_userns(NS_KIND_IPC, ns as _));
     let mapped = { let v = xattr::IdView { ns: view.ns, n: view.n, ext: view.ext }; v.maps_k(0, cred.euid) && v.maps_k(1, cred.egid) };
+    // Linux reserves the descriptor first: without one nobody is asked and no queue is made.
+    if ask.is_some() {
+        let mut tbls = TblSlot::new();
+        if let Err(e) = get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| t.alloc_fd().map(|_| ()).ok_or(t.no_fd)) { return e as isize; }
+    }
     // Before the lock: memory for a queue that may have to be made.
     let mut own = Vec::new();
     if oflag & O_CREAT != 0 {
@@ -379,6 +374,10 @@ fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Optio
             }
         }
     };
+    if let Some(ask) = ask {
+        let r = ask();
+        if r != 0 { put(id, |_| {}, sched::wake_poll_key); return r as isize; }
+    }
     let r = install_fd(pid, id, oflag);
     // Without a descriptor there is no new queue either.
     if r < 0 { put(id, |q| q.unlinked |= made, sched::wake_poll_key); }
@@ -402,12 +401,12 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
 }
 
 /// Open the queue `name` of `ns` by its path (read it for QSIZE).
-pub fn open_path(pid: u32, ns: u64, name: &[u8], oflag: u32, mode: u32) -> isize {
+pub fn open_path(pid: u32, ns: u64, name: &[u8], oflag: u32, mode: u32, ask: Option<&mut dyn FnMut() -> i32>) -> isize {
     if oflag & O_DIRECTORY != 0 { return -20; }
     let name = match clean_name(name) { Ok(n) => n, Err(-22) => return -21, Err(e) => return e };
     // Kernel exec open: never a program, and nothing goes into the process's table.
     if exec_regular_only() { return if find(&MQS.lock(), ns, name).is_some() { -13 } else { -2 }; }
-    open_named(ns, pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None, true)
+    open_named(ns, pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None, true, ask)
 }
 
 /// One more reference. False: the queue is gone.

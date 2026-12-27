@@ -2848,6 +2848,12 @@ impl Serve {
     /// The name without links of open file `fid`, which `full` was opened as: with the same prefix. None: `full` has no link in
     /// it, or it leads to another file by now.
     pub fn real_name(&self, host: &dyn Host, full: &[u8], follow: bool, pid: u32, fid: u64) -> Option<Vec<u8>> {
+        let (ino, name) = self.name_at(host, full, follow, pid)?;
+        if self.file_info(fid)?.0 != ino { return None; }
+        Some(name)
+    }
+    /// The inode at `full` and its name without links, with the same prefix. None: there is none, or `full` has no link in it.
+    pub fn name_at(&self, host: &dyn Host, full: &[u8], follow: bool, pid: u32) -> Option<(u64, Vec<u8>)> {
         let (rel, lc) = (self.rl(full), LazyCred::new(host, pid));
         let mut canon = Vec::new();
         let node = match self.walk_fast(host, rel, follow, &lc, None) {
@@ -2859,8 +2865,7 @@ impl Serve {
             // (A caller with a root of its own, or a name with "..".)
             None => self.walk_for(host, rel, full, follow, lc.cred(), lc.cx(), None, Some(&mut canon), false).ok()?,
         };
-        if self.file_info(fid)?.0 != node.ino { return None; }
-        Some(self.real_path(full, &canon))
+        Some((node.ino, self.real_path(full, &canon)))
     }
     fn open_direct_x(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode, linked: &mut bool) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
