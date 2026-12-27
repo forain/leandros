@@ -7958,6 +7958,10 @@ fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<Run, i32> {
         _ => Run::Look,
     })
 }
+/// Whether a backing path is the root of a mounted file system, by its name only: nothing is asked.
+fn fs_root(backing: &[u8]) -> bool {
+    mnt::is_sb_root(backing) || reg().by_prefix(backing).is_some()
+}
 fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
@@ -8038,7 +8042,8 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         }
         // (The root of a mount is not in the directory its source is in.)
         let up = if x.ns_prefix_len == cur.len() { 0 } else { x.backing.iter().rposition(|&b| b == b'/').unwrap_or(0) };
-        let t = if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
+        // (The root of a file system is never a link, and one whose server doesn't answer must not be asked: umount comes by here.)
+        let t = if first && up == 0 && fs_root(&x.backing) { None } else if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
         if let Some(mut t) = t {
             if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
             let mut link = true;
