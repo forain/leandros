@@ -102,6 +102,21 @@ touch $end; wait $q; rm -f $end; echo ENDS=$k
 echo BELOW=$(grep -c '^line$' $f); rm -f $f
 up $1 $2; echo ABOVE=$(grep -c '^line$' $f); rm -f $f; umount $2 >/dev/null; echo UM=$?
 '''
+# Volume $1 is mounted at $2; 40 times an unmount that has zeros to write is killed after 0 to 195 ms, and the volume mounted again. (For busybox sh.)
+KILLED = r'''
+i=0; busy=0; late=0; lost=0
+mount -t vfat -o rw $1 $2 || exit 1
+while [ $i -lt 40 ]; do
+  truncate -s 12M $2/gap; echo $i > $2/round
+  umount $2 2>/dev/null & p=$!
+  sleep 0.$(printf %03d $((i*5))); kill -9 $p 2>/dev/null; wait $p 2>/dev/null; r=$?
+  umount $2 2>/dev/null || [ $r != 137 ] || late=$((late+1))
+  if ! mount -t vfat -o rw $1 $2; then busy=$((busy+1)); n=0; until mount -t vfat -o rw $1 $2 2>/dev/null || [ $n -gt 100 ]; do sleep 0.1; n=$((n+1)); done; fi
+  [ "$(cat $2/round)" = $i ] && [ "$(stat -c %s $2/gap)" = 12582912 ] || lost=$((lost+1))
+  rm -f $2/gap $2/round; i=$((i+1))
+done
+umount $2; echo UM=$?; echo ROUNDS=$i BUSY=$busy LATE=$late LOST=$lost
+'''
 HASH = TOOLS + r'''cd "$1" || exit 1; find . -type f -exec sha256sum {} + | sort -k 2; echo ==HASHED=='''
 FULL = TOOLS + r'''
 cd "$1" || exit 1
@@ -208,6 +223,13 @@ def main():
         o = sh(f"{m}; truncate -s 20M /mnt/x/gap; umount /mnt/x & p=$!; sleep 0.2; kill -9 $p; wait $p; echo KILLED; umount /mnt/x; {m}; echo MNT=$?; "
                 "stat -c 'SIZE %s' /mnt/x/gap; head -c 20971520 /dev/zero | /bin/busybox.static cmp - /mnt/x/gap && echo ZEROS; rm /mnt/x/gap; umount /mnt/x; echo UM=$?", 300)
         check("w32: a killed unmount loses nothing", all(x in o for x in ("KILLED", "MNT=0", "SIZE 20971520", "ZEROS", "UM=0")), o[-300:])
+        # The same at every moment of the unmount. When umount(2) says that nothing is mounted there, the device can be mounted at once: the
+        # killed one may still be writing in the kernel, and mount(2) waits for that. LATE: rounds in which the kill came after the mount left the table.
+        script("killed", KILLED)
+        o = run(f"/bin/busybox.static sh /tmp/killed.sh {dev['w32']} /mnt/x", 600)
+        said = dict(re.findall(r"(ROUNDS|BUSY|LATE|LOST|UM)=(\d+)", o))
+        print(f"  w32: killed unmounts: {said}")
+        check("w32: a volume can be mounted again right after a killed unmount", [said.get(k) for k in ("ROUNDS", "BUSY", "LOST", "UM")] == ["40", "0", "0", "0"], o[-400:])
         # A file opened while MNT_DETACH writes the zeros keeps the mount: what is written to it afterwards is there.
         # STRAY: the unmount was done first, so the file was opened in the directory below.
         o = sh(f"{m}; echo first > /mnt/x/late; sync; truncate -s 20M /mnt/x/gap; umount -l /mnt/x & p=$!; sleep 0.05; "

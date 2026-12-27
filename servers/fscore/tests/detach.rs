@@ -36,6 +36,25 @@ fn sync_waits_for_the_unmounts_under_way_and_for_no_later_ones() {
     });
     assert_eq!(looks, 3);
 
+    // A mount of that device waits for the same two marks, and not for another device's.
+    let other = Finalizing::new(Some(8));
+    let mut marks = vec![Finalizing::new(Some(7))];
+    let mut looks = 0;
+    assert!(detach::wait_dev(7, &mut || {
+        looks += 1;
+        match looks { 1 => marks.push(Finalizing::new(Some(7))), 2 | 3 => { marks.pop(); } _ => panic!("the device is free") }
+        true
+    }));
+    assert_eq!((looks, detach::dev_busy(7)), (3, false));
+    // Killed meanwhile: it gives up and says so. Without an unmount it does not even sleep, nor for a daemon.
+    let mut looks = 0;
+    assert!(!detach::wait_dev(8, &mut || { looks += 1; looks < 4 }));
+    assert_eq!(looks, 4);
+    drop(other);
+    let daemon = Finalizing::of(Who::Served(8, 4));
+    assert!(detach::wait_dev(8, &mut || panic!("nothing to wait for")) && detach::dev_busy(8));
+    drop(daemon);
+
     // The mount of a daemon or a network server: it is known by its port, takes no device and does not hold a reboot.
     assert_eq!((Who::of(Some(3), 4, false), Who::of(None, 4, true), Who::of(Some(3), 4, true)), (Who::Dev(3), Who::Port(4), Who::Served(3, 4)));
     let mut nodev = Some(Finalizing::of(Who::Port(4)));

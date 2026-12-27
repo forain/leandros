@@ -97,6 +97,13 @@ pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| 
 pub fn finalizing_begin(who: Who) -> u64 { push(&mut FINALIZING.lock(), who, NO_PORT) }
 /// Unmounts of block-device mounts under way (plain umount or reaper), without those that wait for a daemon.
 pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
+/// mount(2) of block device `dev` waits for an unmount of it that is under way, as Linux waits for a superblock that is dying: whoever
+/// killed an umount(2), or did not see it end, finds no list that has the mount any more. Not for a lazily unmounted one that is in use, nor for a
+/// daemon: the device is busy then. `pause` sleeps for a moment; false: give up (a kill), and so says this.
+pub fn wait_dev(dev: usize, pause: &mut dyn FnMut() -> bool) -> bool {
+    while FINALIZING.lock().iter().any(|e| e.0 == Who::Dev(dev)) { if !pause() { return false; } }
+    true
+}
 /// The mark `nr` goes, and no other: one teardown may be marked twice (by the umount that was killed and by the reaper), in any
 /// order, and [`settle`] waits for the reaper's.
 pub fn finalizing_end(nr: u64) {
