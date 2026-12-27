@@ -2102,6 +2102,8 @@ fn by_link(t: &mut T) {
     let swap = || { let _ = fs::rename(&f, &x); let _ = fs::rename(&g, &f); let _ = fs::rename(&x, &g); };
     let len = o.metadata().map_or(0, |m| m.len());
     let mut bad = [0u32; 6];
+    // The first bad link: what linkat said, the number of the new name and of the descriptor's file; and whether the round before left its name.
+    let (mut first, mut left) = (None, None);
     beside(swap, || {
         bad[0] += (fs::metadata(&link).map_or(0, |m| m.ino()) != ino(&h)) as u32;
         bad[1] += (unsafe { access(l.as_ptr(), 1) } == 0) as u32;
@@ -2109,10 +2111,12 @@ fn by_link(t: &mut T) {
         bad[3] += (unsafe { truncate(l.as_ptr(), 5) } != 0) as u32;
         bad[4] += (unsafe { utimensat(-100, l.as_ptr(), [1i64, 0, 1, 0].as_ptr(), 0) } != 0) as u32;
         let r = unsafe { linkat(-100, l.as_ptr(), -100, new.as_ptr(), 0x400) };
-        bad[5] += (r != 0 || fs::metadata(format!("{a}/new")).map_or(0, |m| m.ino()) != ino(&h)) as u32;
-        let _ = fs::remove_file(format!("{a}/new"));
+        let e = if r == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) };
+        let got = fs::metadata(format!("{a}/new")).map(|m| m.ino()).map_err(errno_of);
+        if e != 0 || got != Ok(ino(&h)) { bad[5] += 1; first.get_or_insert((e, got, ino(&h), left)); }
+        left = fs::remove_file(format!("{a}/new")).err().map(errno_of);
     });
-    for (n, b) in ["stat", "access", "chmod", "truncate", "utimens", "link"].iter().zip(bad) { t.check(&format!("mo_link_{n}"), b == 0, b); }
+    for (n, b) in ["stat", "access", "chmod", "truncate", "utimens", "link"].iter().zip(bad) { t.check(&format!("mo_link_{n}"), b == 0, (b, first.filter(|_| *n == "link"))); }
     let m = |f: &fs::File| f.metadata().map(|m| (m.mode() & 0o7777, m.len(), m.mtime())).unwrap_or((0, 0, 0));
     t.check("mo_link_own_file", m(&h) == (0o604, 5, 1), m(&h));
     t.check("mo_link_other_file", { let o = m(&o); o.0 == 0o755 && o.1 == len && o.2 != 1 }, m(&o));
