@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 29] = ["vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
+const EXTRA: [&str; 30] = ["bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -95,6 +95,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kmodload" => t_kmodload(),
             "kmodkapi" => t_kmodkapi(),
             "sleepstress" => t_sleepstress(),
+            "bootsleep" => t_bootsleep(),
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
@@ -1737,6 +1738,45 @@ fn sleep_beside_masked(t: &mut T) {
     stop.store(1, Ordering::Release);
     th.join();
     let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
+}
+
+// ── bootsleep ───────────────────────────────────────────────────────────────
+
+/// One thread sleeps 100 ms at a time while the system boots. It is alone, so that no other test thread has a timer of its own that
+/// would hide a missed one. A wake-up 20 ms late or more is reported with what tells the causes apart: when the thread was made
+/// ready and how long it then waited for a CPU, how long the host kept each CPU from running, and how many timer ticks each took.
+/// Judged is only what the host's steal time does not explain.
+fn t_bootsleep() -> T {
+    const SLEEPS: usize = 80;
+    const LATE_NS: u64 = 20_000_000;
+    let mut t = T::new("bootsleep");
+    let steal = || -> [u64; 4] { core::array::from_fn(sched::cpu_steal_ns) };
+    let ticks = || -> [u32; 4] { core::array::from_fn(sched::local_ticks) };
+    let me = sched::current_pid();
+    let ready_at = || (0..mm::tasktab::cap()).map(|i| &sched::slot::SCHED[i])
+        .find(|s| s.m_pid.load(Ordering::Relaxed) == me && s.state.load(Ordering::Relaxed) != 0).map_or(0, |s| s.ready_since.load(Ordering::Relaxed));
+    let (mut late, mut unexplained, mut worst) = (0, 0, 0);
+    for i in 0..SLEEPS {
+        let (s0, k0) = (steal(), ticks());
+        let due = now() + 100_000_000;
+        kthread::sleep_until(due);
+        let woke = now();
+        let (ready, s1, k1) = (ready_at(), steal(), ticks());
+        let by = woke.saturating_sub(due);
+        worst = worst.max(by);
+        if by < LATE_NS { continue; }
+        late += 1;
+        let stolen: [u64; 4] = core::array::from_fn(|c| s1[c].saturating_sub(s0[c]));
+        let left = by.saturating_sub(stolen.iter().copied().max().unwrap_or(0));
+        if left >= LATE_NS { unexplained += 1; }
+        say!("bootsleep: LATE sleep {} at {} ms: {} us late, made ready {} us after it was due, then {} us without a CPU; host kept cpu0-3 from running {:?} us, their ticks {:?}",
+            i, due / 1_000_000, by / 1000, ready.saturating_sub(due) / 1000, woke.saturating_sub(ready.max(due)) / 1000,
+            stolen.map(|n| n / 1000), core::array::from_fn::<u32, 4, _>(|c| k1[c].wrapping_sub(k0[c])));
+    }
+    sched::wedge::for_each_late_tick(|cpu, l| say!("bootsleep: late tick of cpu {}: {} ms, at {} ms, pid {}, idle {}, pc {:#x}, stolen {:?} ms", cpu, l.gap_ms, l.at_ms, l.pid, l.idle, l.pc, l.stolen_ms));
+    t.check(unexplained == 0, &format!("sleeps of 100 ms during the boot end in time ({} of {} were 20 ms late or more, {} of them not by the host's steal time; the worst {} us)",
+        late, SLEEPS, unexplained, worst / 1000));
+    t
 }
 
 // ── workqueue ───────────────────────────────────────────────────────────────

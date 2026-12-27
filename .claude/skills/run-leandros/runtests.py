@@ -1626,6 +1626,9 @@ SUITES = {
     "guiwalk": ["host:../../../ports/leandros-installer/test/guiwalk.py"],
     # lane sleepwake: ktest=sleepstress (6 kthreads loop msleep, a busy-waiting watcher reports a stuck sleeper). Opt-in.
     "sleepstress": ["host:sleepstresstest.py"],
+    # How late a sleep of 100 ms ends during the boot: 21 boots with 80 sleeps, 51 with the one of ktest=sync. By hand, with --keep-output.
+    # The round in each command keeps them apart: the farm runs equal commands once.
+    "bootsleeprep": [f"host:bootsleeptest.py bootsleep 3 round{i}" for i in range(7)] + [f"host:bootsleeptest.py sync 3 round{i}" for i in range(17)],
     # lane ksyncsleep: ktest=ksyncsleep (IRQ-completion waits under a spin::Mutex sleep, not spin). Opt-in.
     "ksyncsleep": ["host:ksyncsleeptest.py"],
     # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
@@ -3125,6 +3128,7 @@ BY_HAND = {
     "oomkfragrep": "ten times oomkfrag",
     "umountbusyrep": "thirty times umountbusy, which is in regress: look with it for a rare failure",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
+    "bootsleeprep": "72 boots; for timed wake-ups that come late during the boot, read with --keep-output",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
     "epolloncerep": "twenty times two cases of /bin/epolltest, which is in regress; for an event that two threads report now and then",
