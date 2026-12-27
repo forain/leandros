@@ -4665,7 +4665,11 @@ pub fn proc_id_open(file: &[u8], vname: &[u8], tname: Option<&[u8]>, caller: u32
     let k = match file { b"uid_map" => 0, b"gid_map" => 1, b"setgroups" => 2, _ => 3 };
     if k < 3 {
         let op = sched::ns::snapshot(caller, sched::tgid_of(tid)).ok_or(-1)?;
-        if !sched::ns::open_allowed(&op, k) { return Err(-1); }
+        if !sched::ns::open_allowed(&op, k) {
+            // Linux asks for the rights of the file (0644) first: EACCES for whoever is not its owner.
+            let own = op.capable(0, sched::caps::CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(caller, op.fsuid(), tid);
+            return Err(if own { -1 } else { -13 });
+        }
         return Ok(ProcSetter { set: ProcSet::Map(k), op });
     }
     let set = if file == b"loginuid" { ProcSet::LoginUid(tid) } else { ProcSet::Oom(tid, sched::task_start_ns(tid).ok_or(-2)?) };
