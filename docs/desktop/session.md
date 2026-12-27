@@ -289,7 +289,9 @@ instead of hanging the plugin.
 
 - **Frontend:** the `xdg-desktop-portal-leandros` package (xdg-desktop-portal 1.22, from the
   public `forain/leandros-apk` repository: Alpine's build plus a fix for a Camera-teardown crash
-  where a PipeWire loop was freed while the main thread held its recursive mutex) and
+  where a PipeWire loop was freed while the main thread held its recursive mutex, and two backports
+  from upstream: a client that left the bus while a permission dialog was open blocked the main
+  thread, and with it every portal, until the dialog was answered) and
   `xdg-permission-store`, installed from the image lock like every other package. It stays at the
   version of Alpine's own xdg-desktop-portal (`ports/alpine/pins`).
 - **Backend:** Alpine's `xdg-desktop-portal-cosmic` package, unmodified, at the version of the
