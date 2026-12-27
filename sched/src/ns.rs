@@ -834,7 +834,8 @@ fn put_line(a: u32, b: u32, c: u32, out: &mut [u8], n: &mut usize) {
 /// parent's, when the reader sits in `map_ns` itself); unmapped -> 4294967295.
 pub fn map_text_for(kind: usize, map_ns: NsId, reader_ns: NsId, out: &mut [u8]) -> usize {
     let mut n = 0;
-    if map_ns == 0 { put_line(0, 0, u32::MAX, out, &mut n); return n; }
+    // The first namespace starts at kernel id 0: a reader in another one sees its own number for it.
+    if map_ns == 0 { put_line(0, from_k(kind, reader_ns, 0).unwrap_or(u32::MAX), u32::MAX, out, &mut n); return n; }
     let l = if reader_ns == map_ns { parent(map_ns) } else { reader_ns };
     let c = MAP_N[kind][map_ns as usize].load(Acquire) as usize;
     for i in 0..c {
