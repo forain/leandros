@@ -22,10 +22,12 @@ Prints `powerctl_<step>: PASS|FAIL` and a summary; exit 0 iff all passed.
 import os
 import hostclean
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -177,6 +179,32 @@ def run(arch, scale):
         return
     ser = driver._Serial()
 
+    def picture(name):
+        """The screen as /tmp/leandros-<run id>-<name>.png: save_evidence of runtests.py takes it along when the test fails."""
+        base = driver.SERIAL_FULL_LOG.replace("-serial-full.log", f"-{name}")
+        try:
+            nms.shot(base + ".ppm")
+            with open(base + ".ppm", "rb") as f:
+                data = f.read()
+            m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+            w, h, px = int(m.group(1)), int(m.group(2)), data[m.end():]
+            chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))  # noqa: E731
+            rows = b"".join(b"\0" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+            with open(base + ".png", "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+            shots.append(base + ".png")
+        except Exception as e:  # noqa: BLE001
+            print(f"powerctl_login: no picture {name}: {e}", flush=True)
+        finally:
+            if os.path.exists(base + ".ppm"):
+                os.unlink(base + ".ppm")
+
+    shots = []
+    # What the keys met on their way: the counts of the keyboard and of each VT, and the CPU time of who should read them.
+    counts = ("cat /proc/uptime /proc/vtstat; for p in /proc/[0-9]*; do case \"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null)\" in "
+              "*greetd*|*cosmic-*) cut -d' ' -f1-3,14,15,22 $p/stat;; esac; done")
+
     def session_login():
         # The greeter process exists long before its window takes keys (a fixed pause lost the
         # keystrokes under load: the panel never came). Keys cannot be observed, the result can:
@@ -185,18 +213,32 @@ def run(arch, scale):
         if not wait_proc("cosmic-greeter", 180):
             return False
         ser.pump(4 * scale)
+        seen = [("before the first key", sh(counts))]
         for attempt in range(5):
             if attempt:
+                seen.append((f"after attempt {attempt}", sh(counts)))
+                if attempt == 1:
+                    picture("login-first")
                 nms.key("ret")
                 if wait_proc("cosmic-panel", 20):
-                    return True
+                    return logged_in()
             nms.typ("leandro")
             nms.key("ret")
             if wait_proc("cosmic-panel", 60 if attempt < 4 else 120):
-                return True
+                return logged_in()
+        picture("login-last")
+        seen.append(("at the end", sh(counts)))
+        for when, text in seen:
+            print(f"powerctl_login: {when}\n{text}", flush=True)
+        print("powerctl_login: greetd.log\n" + sh("tail -n 150 /var/log/greetd.log", 60), flush=True)
         ser.close()  # the stall dump logs in over ssh and reads the console log; release the serial socket
         stall_dump("no cosmic-panel after the greeter login")
         return False
+
+    def logged_in():
+        while shots:
+            os.unlink(shots.pop())
+        return True
 
     ubus = f"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
     usys = f"/bin/sudo -u leandro /usr/bin/env {ubus} /usr/libexec/leandros-sysbus power"

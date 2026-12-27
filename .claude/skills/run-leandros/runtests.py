@@ -2083,6 +2083,15 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
                             f.seek(sz - EV_LOG_MAX)
                         _ev_write(os.path.join(d, "host-" + os.path.basename(p)), f.read())
         step(serial)
+        def pictures():
+            # those a host suite left for this (powerctltest: the login screen)
+            import glob
+            for p in sorted(glob.glob(f"/tmp/leandros*{rid}*.png")) if cmd.startswith("host:") and rid else []:
+                if os.path.getmtime(p) >= snap["t"]:
+                    with open(p, "rb") as f:
+                        _ev_write(os.path.join(d, os.path.basename(p)), f.read(EV_LOG_MAX))
+                    os.unlink(p)
+        step(pictures)
         def qerr():
             import glob
             ps = ([driver.QEMU_STDERR_LOG] if shared_vm else []) + (
