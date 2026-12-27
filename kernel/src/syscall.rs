@@ -15673,7 +15673,9 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             Err(vfs::mnt::UMOUNT_OTHER) => continue, // it has the name since the look above
             Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => {
                 // Another umount may have taken the mount since the path was looked up: the name counts, not what it led to.
-                let now = if sched::ns::first_mntns() != 0 { KPath::from_ns(target.ns_bytes().to_vec()).ok() } else { None };
+                let now = if sched::ns::first_mntns() != 0 {
+                    match fscore::room::copy(target.ns_bytes()) { Ok(p) => KPath::from_ns(p).ok(), Err(e) => return e as isize }
+                } else { None };
                 follow_exists(now.as_ref().unwrap_or(&target)).err().unwrap_or(-22)
             }
             Err(e) => e as isize,
