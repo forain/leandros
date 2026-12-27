@@ -2725,7 +2725,9 @@ pub(crate) fn mounted_file_raw(pid: u32, fd: usize) -> Option<(u32, u32, u32)> {
 /// the reader: a blocked signalfd read whose group tag happened to share a
 /// bit with some AF_UNIX connection's or pipe's key was woken by each of its
 /// round trips (vfstag `signalfd_read`, ~60 000 wakes a second).
-pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
+///
+/// `ring`: gets the ring if `fd` is a pipe, for [`pipe_ready`].
+pub fn fd_wake_tag(pid: u32, fd: usize, write: bool, ring: &mut Option<RingId>) -> Option<sched::PollTag> {
     use sched::{poll_class, poll_tag};
     let caller = pid;
     let pid = sched::tgid_of(pid);
@@ -2735,9 +2737,10 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
     let kind = tbl.fds[fd].kind;
     let local = |tag: u64| Some(fd_poll_tag(&kind, tag, None));
     let (port, dev_id, open_id) = match &kind {
-        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
-            let b = sched::poll_key_bit(pipe_end_key(*ring, *is_write));
-            return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*ring)) } else { b });
+        VnodeKind::Pipe { ring: id, is_write, rdwr, .. } => {
+            *ring = Some(*id);
+            let b = sched::poll_key_bit(pipe_end_key(*id, *is_write));
+            return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*id)) } else { b });
         }
         VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, pair.slot() as u32)),
         VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, slot.index() as u32)),
