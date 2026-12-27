@@ -734,7 +734,8 @@ static void hardening_suite(void) {
         if (pv != 3 && mount_("/oldroot/", "/newroot", NULL, M_BIND | M_REC) != 0) _exit(8);
         if (pv == 3) {
             /* bwrap 0.12 setup, exactly: relative /proc bind first, then the old root rbind-ed
-             * through descriptors, then every mount under /newroot remounted nosuid,nodev,ro. */
+             * through descriptors, then every mount under /newroot remounted nosuid,nodev,ro. Like bwrap it keeps
+             * the flags a mount has: they are locked in a user namespace, and dropping one is EPERM. */
             if (mkdir("/proc", 0755) != 0) { printf("  mkdir /proc errno=%d\n", errno); _exit(90); }
             if (mount_("oldroot/proc", "proc", NULL, M_BIND | M_REC | (1UL << 15)) != 0) { printf("  proc bind errno=%d\n", errno); _exit(91); }
             { char sp[64], dp[64];
@@ -756,7 +757,9 @@ static void hardening_suite(void) {
                   while (q[k] && q[k] != ' ' && q[k] != '\n' && k < sizeof mp - 1) { mp[k] = q[k]; k++; }
                   mp[k] = 0;
                   unescape(mp);
-                  if (mount_("none", mp, NULL, (1UL << 15) | M_BIND | 32 | 2 | 4 | 1) != 0 && errno != EACCES) { printf("  remount %s errno=%d\n", mp, errno); _exit(95); }
+                  char *op = q + k + (q[k] == ' '), *ne = strstr(op, "noexec");
+                  unsigned long keep = ne && ne < op + strcspn(op, " \n") ? 8 : 0; /* MS_NOEXEC */
+                  if (mount_("none", mp, NULL, (1UL << 15) | M_BIND | 32 | 2 | 4 | 1 | keep) != 0 && errno != EACCES) { printf("  remount %s errno=%d\n", mp, errno); _exit(95); }
               }
               close(sfd); close(dfd); }
             /* bwrap 0.12 mounts onto O_PATH descriptors of /newroot/<x>, whose backing is also
