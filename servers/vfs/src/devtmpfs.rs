@@ -5,7 +5,8 @@
 //! and creates / removes the nodes (Linux `devtmpfs_create_node` / `devtmpfs_delete_node`): a node that the
 //! kernel made is removed only while it is still the same kind and rdev, so a user's replacement, mknod or
 //! rename survives and a chmod does not protect a stale node. Registrations call [`changed`] (settles at
-//! once, so "register returned" implies "open works"); block changes and `/dev` lookups settle lazily.
+//! once, unless another task is settling: that one repeats); the block ioctls call [`changed_wait`], so that the nodes are
+//! right when they return; other block changes and `/dev` lookups settle lazily.
 
 use super::*;
 use alloc::collections::BTreeMap;
@@ -23,7 +24,8 @@ type Rm = fn(&[u8], bool, u64) -> bool;
 static ON: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static BACK: spin::Once<(Mk, Rm)> = spin::Once::new();
-static DRAIN: Mutex<()> = Mutex::new(());
+/// Held while settling. It sleeps: [`desired`] may read a partition table.
+static DRAIN: sched::iolock::IoMutex<()> = sched::iolock::IoMutex::new(0, "devtmpfs", ());
 /// Nodes this module made: name -> (is_block, rdev).
 static TRACK: Mutex<BTreeMap<Vec<u8>, (bool, u64)>> = Mutex::new(BTreeMap::new());
 
@@ -59,6 +61,16 @@ pub fn mark_dirty() { DIRTY.store(true, Ordering::Release); }
 pub fn changed() {
     mark_dirty();
     if on() { settle(); }
+}
+
+/// A device table changed: /dev shows it when this returns, also if another task is settling and has read the tables already
+/// (Linux: `devtmpfs_submit_req` waits for the node to be made or removed). For callers that may sleep and hold no lock.
+pub fn changed_wait() {
+    mark_dirty();
+    if !on() { return; }
+    let _g = DRAIN.lock();
+    // Clean: a pass that began after the change has ended.
+    if DIRTY.load(Ordering::Acquire) { settle_locked(); }
 }
 
 /// Is there something to settle (a flagged change or a disk the registry has not seen)?
@@ -125,10 +137,16 @@ fn split_parent(name: &[u8]) -> (Vec<u8>, &[u8]) {
 
 /// Bring /dev in line with the device tables. A concurrent caller returns at once: the holder repeats until clean.
 pub fn settle() {
-    let Some(&(mk, rm)) = BACK.get() else { return };
     let Some(_g) = DRAIN.try_lock() else { return };
+    settle_locked();
+}
+
+/// [`settle`], under `DRAIN`.
+fn settle_locked() {
+    let Some(&(mk, rm)) = BACK.get() else { return };
     for _ in 0..4 {
-        DIRTY.store(false, Ordering::Release);
+        // Before the tables are read, and with the changes that were flagged so far.
+        DIRTY.swap(false, Ordering::AcqRel);
         let want = desired();
         let mut gone: Vec<Vec<u8>> = Vec::new();
         let mut made: Vec<Vec<u8>> = Vec::new();

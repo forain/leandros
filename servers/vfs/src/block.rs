@@ -2128,7 +2128,7 @@ pub fn ioctl(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize) 
     if cmd == BLKDISCARD && dev != LOOP_CONTROL { return if wr { discard(dev, arg) } else { -9 }; }
     let r = ioctl_inner(pid, ofd_id, wr, dev, cmd, arg);
     // (loop ioctls: LOOP_SET_STATUS64 PARTSCAN rescans too) A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
-    if cmd == BLKRRPART || cmd == BLKPG || cmd == CDROMEJECT || cmd == SG_IO || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed(); }
+    if cmd == BLKRRPART || cmd == BLKPG || cmd == CDROMEJECT || cmd == SG_IO || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed_wait(); }
     r
 }
 

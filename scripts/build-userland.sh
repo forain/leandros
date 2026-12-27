@@ -179,7 +179,7 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building blkzctest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/blkzctest" userland/blkzctest/blkzctest.c -lpthread
     echo "[userland] Building blkpgtest..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/blkpgtest" userland/blkpgtest/blkpgtest.c
+    "$CCT" -O2 -s -Wall -o "${OUT}/blkpgtest" userland/blkpgtest/blkpgtest.c -lpthread
     echo "[userland] Building xfsrotest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/xfsrotest" userland/xfsrotest/xfsrotest.c
     echo "[userland] Building fsmodhold..."
