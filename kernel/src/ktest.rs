@@ -1503,6 +1503,7 @@ fn t_sync() -> T {
             &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}{}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during, still));
 
         // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
+        let blocked = sched::slot::state_code(sched::task::TaskState::Blocked);
         let mut own = 0;
         let mut seen = None;
         for _ in 0..3 {
@@ -1517,7 +1518,9 @@ fn t_sync() -> T {
                 let mut pauses = Vec::with_capacity(2048);
                 let mut still = None;
                 while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 {
-                    if still.is_none() && IOM2.waiters().0 != 0 { still = Some(Standstill::of(&IOM2, 0)); }
+                    // The holder may still be on its way to sleep when the first waiter comes: look again until it is asleep.
+                    let asleep = still.as_ref().is_some_and(|s: &Standstill| s.place.is_some_and(|p| p.0 == blocked));
+                    if !asleep && IOM2.waiters().0 != 0 { still = Some(Standstill::of(&IOM2, 0)); }
                     work_seeing_pauses(40_000, &mut pauses);
                     kthread::cond_resched();
                 }
@@ -1536,7 +1539,6 @@ fn t_sync() -> T {
             if own >= 100_000_000 { break; }
         }
         t.check(own >= 100_000_000, &format!("iolock: a wait of {} us for a sleeping holder is over the limit", own / 1000));
-        let blocked = sched::slot::state_code(sched::task::TaskState::Blocked);
         t.check(seen.is_some_and(|(s, pid)| pid != 0 && s.owner == pid && s.place.is_some_and(|p| p.0 == blocked && p.1 == 0 && p.2 == 0)),
             &format!("iolock: the report of a wait names the sleeping holder {}", seen.map_or(String::new(), |(s, _)| s.text())));
     }
