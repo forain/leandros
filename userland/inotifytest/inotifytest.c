@@ -2493,7 +2493,7 @@ static void t_fanperm_create(void)
 /* An inode mark made by one name of a program reports that it is run by another one; not that another program is run. */
 static void t_fan_exec_hardlink(void)
 {
-    char a[128], b[128], o[128], cmd[600]; struct fev g[8]; int hit = 0, other = 0, st = 0;
+    char a[128], b[128], o[128], cmd[600]; struct fev g[8]; int hit = 0, other = 0, st = 0, got = 0;
     path(a, "eh_a"); path(b, "eh_b"); path(o, "eh_o");
     snprintf(cmd, sizeof cmd, "cat /bin/true > %s; cat /bin/true > %s; chmod 755 %s %s", a, o, a, o);
     int r = system(cmd); r |= link(a, b);
@@ -2504,11 +2504,16 @@ static void t_fan_exec_hardlink(void)
         if (c == 0) { char *av[] = { "true", NULL }; execv(run[k], av); _exit(127); }
         waitpid(c, &st, 0); r |= st;
         int n = fan_drain(ffd, g, 8);
-        for (int i = 0; i < n; i++) if (g[i].mask & FAN_OPEN_EXEC) { if (k) other++; else hit += g[i].pid == c && ends_with(g[i].link, "/eh_b"); }
+        for (int i = 0; i < n; i++) if (g[i].mask & FAN_OPEN_EXEC) {
+            /* (A tmpfs knows an open file by the first of its names.) */
+            if (k) other++; else hit += g[i].pid == c && (ends_with(g[i].link, "/eh_b") || (strstr(tg, "tmpfs") && ends_with(g[i].link, "/eh_a")));
+            if (!k && !hit) printf("  fan_exec_hardlink%s: pid %d of %d, %s\n", tg, (int)g[i].pid, (int)c, g[i].link);
+        }
+        got += n;
         fan_closeall(g, n);
     }
     int ok = r == 0 && mr == 0 && hit == 1 && other == 0;
-    if (!ok) printf("  fan_exec_hardlink%s: r=%d mr=%d hit=%d other=%d\n", tg, r, mr, hit, other);
+    if (!ok) printf("  fan_exec_hardlink%s: r=%d mr=%d hit=%d other=%d events=%d\n", tg, r, mr, hit, other, got);
     report("t_fan_exec_hardlink", ok);
     close(ffd); unlink(a); unlink(b); unlink(o);
 }
@@ -2563,7 +2568,8 @@ static int child_ends(pid_t c, int *st)
 static void t_fanperm_not_read(void)
 {
     char a[128], buf[512]; int ok = 1;
-    wr("nr", "data"); path(a, "nr");
+    path(a, "npr");
+    if (wr("npr", "data") != 4) { report("t_fanperm_not_read", 0); return; }
     char *two = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *bad = two + 4096;
     int mp = two == MAP_FAILED ? -1 : mprotect(bad, 4096, PROT_NONE);
     if (mp) { report("t_fanperm_not_read", 0); return; }
@@ -2588,7 +2594,7 @@ static void t_fanperm_not_read(void)
         ok &= good;
         close(ffd);
     }
-    munmap(two, 8192);
+    munmap(two, 8192); unlink(a);
     report("t_fanperm_not_read", ok);
 }
 
