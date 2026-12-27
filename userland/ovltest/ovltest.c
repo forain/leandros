@@ -235,6 +235,15 @@ static void build_tree(void)
     }
 }
 
+#define KEEP "/mnt/ovlk"
+/* Has the machine a mount tree (vfs.mnttree=1)? */
+static int tree_on(void)
+{
+    char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
+    return strstr(cl, "vfs.mnttree=1") != NULL;
+}
+
 static void group_M(const char *tag)
 {
     char c[NAME_N], o[1200], l1[256], l2[256], u[256], w[256];
@@ -304,7 +313,18 @@ static void group_M(const char *tag)
         if (n > 0) mi[n] = 0;
         T("mountinfo_overlay", n > 0 && strstr(mi, " overlay ") != NULL);
         { char base[160]; snprintf(base, sizeof base, "%s", B); char *sl = strrchr(base, '/'); if (sl) *sl = 0;
-          T("lower_mount_umount_ebusy", umount(base) == -1 && errno == EBUSY); }
+          if (!tree_on()) T("lower_mount_umount_ebusy", umount(base) == -1 && errno == EBUSY);
+          else {
+              /* In a mount tree as on Linux: the overlay has private clones of its layers' mounts (fs/overlayfs/super.c,
+               * clone_private_mount), so the lower's own mount is not busy, and the files stay readable. A bind keeps the
+               * file system for the groups that follow. */
+              mkdir(KEEP, 0755);
+              T("lower_kept", mount(base, KEEP, NULL, MS_BIND, NULL) == 0);
+              T("lower_mount_umount", umount(base) == 0);
+              T("lower_umounted_readable", content_is("M/shadow", "lower1"));
+              T("lower_back", mount(KEEP, base, NULL, MS_BIND, NULL) == 0 && umount(KEEP) == 0);
+              rmdir(KEEP);
+          } }
         um();
     }
     T("umount_unmounted_einval", umount(l1) == -1);
