@@ -22,7 +22,7 @@ the Mac GPU QEMU, or the box). Exit 0 iff the underlying test passes.
              process gives them their keyboard, no other program of the session gets it, a switch of the terminal and back
   coreutils  coreutils-test.py against a fresh brush guest (no GPU)
 """
-import json, os, subprocess, sys, tempfile
+import json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -31,13 +31,17 @@ arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
 rid = os.environ.get("LEANDROS_RUN_ID", "virglsess")
 out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"virgl-{name}-{arch}")
 os.makedirs(out, exist_ok=True)
+# The video suite makes its AV1 clip on the host. The Mac of the farm has no ffmpeg: not applicable there (runtests counts
+# this line as a skip on macOS alone), a failure anywhere else.
+if name == "video" and sys.platform == "darwin" and not shutil.which("ffmpeg"):
+    print("virglsessiontest: SKIP (video: no ffmpeg on this macOS host to make the AV1 test clip; `brew install ffmpeg` brings it)")
+    sys.exit(0)
 # The run-wide cmdline may carry nvrm.desktop=0 (added for drmsmoke/venustest in the same invocation); the
 # session VMs need the desktop on, so boot a private image copy without that knob.
 _rc = os.environ.get("LEANDROS_RUN_CMDLINE", "")
 # seatdesk: the desktop with a seat process, both options are off by default.
 _add = ["seat=1", "greeter=user"] if name == "seatdesk" else []
 if "nvrm.desktop=0" in _rc.split() or _add:
-    import shutil
     _src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
     _img = os.path.join(out, f"session-{arch}.img")
     shutil.copyfile(_src, _img)
