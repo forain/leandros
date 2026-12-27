@@ -62,7 +62,7 @@ pub fn open() -> Result<(), i32> {
     publish(&d);
     let t = d.timeout_s;
     drop(d);
-    crate::klog_line(format_args!("[WDT] /dev/watchdog opened: userspace feeds, timeout {} s ({})",
+    crate::klog_line(format_args!("[WDT] /dev/watchdog opened: userspace feeds, timeout {} s ({})\n",
         t, if has_hw() { "hardware" } else { "softdog" }));
     Ok(())
 }
@@ -102,9 +102,9 @@ pub fn release() {
     let t = d.timeout_s;
     drop(d);
     match r {
-        Release::Stopped => crate::klog_line(format_args!("[WDT] /dev/watchdog closed (magic close): kernel feeding resumes")),
+        Release::Stopped => crate::klog_line(format_args!("[WDT] /dev/watchdog closed (magic close): kernel feeding resumes\n")),
         Release::Unclean => crate::klog_line(format_args!(
-            "[WDT] /dev/watchdog closed WITHOUT the magic close: not stopping, reset in {} s unless reopened and fed", t)),
+            "[WDT] /dev/watchdog closed WITHOUT the magic close: not stopping, reset in {} s unless reopened and fed\n", t)),
     }
 }
 
