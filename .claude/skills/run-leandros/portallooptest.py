@@ -7,11 +7,11 @@ the permission store end, a client makes the bus start them again and asks for a
 Without an answer it writes down, for the portal, both backends and the bus: every thread (name, state, wchan, syscall),
 the descriptors, the unread bytes of each socket. LeandrOS has no /proc/<pid>/stack, so there are no stacks.
 
-Then one hang is made on purpose: a permission dialog that nobody answers, and another client that leaves the bus. The
-portal's worker holds the lock of the request while it waits for the dialog, and its main thread takes that lock for each
-client that leaves. That is a fault of the portal, not of the kernel: reported as KNOWN, it does not fail the test.
+Then a permission dialog is left open that nobody answers, and another client leaves the bus. The portal's worker holds the
+lock of the request while it waits for the dialog; up to 1.22.1-r1 its main thread took that lock for each client that left
+and hung for good.
 
-FAIL: a hang or an error in the loop, or no usable dump. All of the output: $FFSESSION_OUT/run-<tag>/post.txt.
+FAIL: a hang in the loop or with the dialog, an error in the loop, or no usable dump. All of the output: $FFSESSION_OUT/run-<tag>/post.txt.
 """
 import os
 import re
@@ -41,7 +41,7 @@ def verdict(text):
     if not dialog:
         bad.append("the part with the dialog did not start")
     elif dialog[1] == "1":
-        pl.append("KNOWN the portal hangs when a client leaves the bus during an unanswered permission dialog")
+        bad.append("the portal hangs when a client leaves the bus during an unanswered permission dialog")
     return not bad, pl + ["BAD " + b for b in bad] + [l for l in lines if re.match(r"D |DUMP-", l)]
 
 
