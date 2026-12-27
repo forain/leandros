@@ -14732,13 +14732,9 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
 
     // /dev/mqueue/<name>: an open of a POSIX message queue (mqueue mount).
     if let Some((ns, name)) = mqueue::path_name(path) {
-        if rm.ask {
-            let r = mqueue::may_open_path(pid, ns, name, flags);
-            if r != 0 { return err_reply(r as i32); }
-            let r = rm.ask(path, || false);
-            if r != 0 { return err_reply(r); }
-        }
-        let r = mqueue::open_path(pid, ns, name, flags, mode);
+        let wanted = rm.ask;
+        let mut ask = || rm.ask(path, || false);
+        let r = mqueue::open_path(pid, ns, name, flags, mode, if wanted { Some(&mut ask) } else { None });
         return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
     }
 
