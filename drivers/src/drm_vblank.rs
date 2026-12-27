@@ -179,9 +179,10 @@ fn deliver(c: usize, seq: u32, ts: u64) {
         }
     }
     for &(cookie, ev_type) in &due[..n] {
-        ext_event_complete_typed(cookie, ev_type, seq, ts);
+        // The reference first: a program that has read its event finds it dropped. The event is out of `ev`, so nobody else drops it.
         N_EVENTS[c].fetch_add(1, Ordering::Relaxed);
         put(c);
+        ext_event_complete_typed(cookie, ev_type, seq, ts);
     }
     wake(c);
 }
