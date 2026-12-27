@@ -7926,13 +7926,21 @@ fn readlink_at(backing: &[u8], max: usize) -> Option<Vec<u8>> {
 /// leads to the caller's own root from there, so the namespace the path ends in is returned too, first. When that is
 /// namespace 0 the rest of the path is not resolved: its file systems follow links by themselves.
 pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
-     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
+    -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
+{
+    ns_resolve_links_for(ns, ns_path, follow, false)
+}
+/// [`ns_resolve_links`]. `strict_call`: a strict call on the path follows, and the caller resolves it again without this when that
+/// answers `VFS_ELINKRACE`. In the first tree the names on a FUSE mount are not asked for links then: its server sees each question,
+/// and Linux looks a name up once for one call.
+fn ns_resolve_links_for(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict_call: bool)
+    -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
     // Again when a rename moved mounts that a component may have led to.
     let own = sched::current_mntns();
     for _ in 0..mnt::moves::TRIES {
         let at = (mnt::moves::gen(ns), mnt::moves::gen(own));
-        let r = ns_resolve_once(ns, ns_path, follow);
+        let r = ns_resolve_once(ns, ns_path, follow, strict_call);
         if (mnt::moves::gen(ns), mnt::moves::gen(own)) == at && !matches!(r, Err(mnt::moves::VFS_EMOVED)) { return r; }
     }
     Err(-16)
@@ -7969,7 +7977,17 @@ fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<Run, i32> {
 fn fs_root(backing: &[u8]) -> bool {
     mnt::is_sb_root(backing) || reg().by_prefix(backing).is_some()
 }
-fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+/// Whether the rest of a path, from `cur` on to `to`, lies in one FUSE mount that lets links be followed.
+fn ns_all_fuse(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<bool, i32> {
+    let (Some(a), Some(b)) = (mnt::translate(ns, cur), mnt::translate(ns, to)) else { return Ok(false) };
+    if a.mnt_id != b.mnt_id || b.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Ok(false); }
+    let Some(port) = route_port_of(&a.backing).filter(|p| fuse_port(p.0)) else { return Ok(false) };
+    if route_port_of(&b.backing) != Some(port) { return Ok(false); }
+    mnt::moves::pass(ns, &b.backing)?;
+    bindpin_verify(ns, b.mnt_id)?;
+    Ok(true)
+}
+fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict_call: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
     let own = sched::current_mntns();
@@ -7988,7 +8006,14 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let first = sched::ns::first_mntns() != 0;
     // So many components at most are looked at with one call.
     let mut span = usize::MAX;
+    // The way has just come to the root of a mount.
+    let mut entered = false;
     loop {
+        if core::mem::take(&mut entered) && strict_call && !todo.iter().any(|c| c == b"." || c == b"..") {
+            let mut to = cur.clone(); // bounded: PATH_MAX and the links followed
+            for c in todo.iter().rev() { to.push(b'/'); to.extend_from_slice(c); }
+            if ns_all_fuse(ns, &cur, &to)? { cur = to; break; }
+        }
         if first {
             let dots = |c: &Vec<u8>| c == b"." || c == b"..";
             // (Whether the last one is followed is decided below.)
@@ -8051,6 +8076,7 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         let up = if x.ns_prefix_len == cur.len() { 0 } else { x.backing.iter().rposition(|&b| b == b'/').unwrap_or(0) };
         // (The root of a file system is never a link, and one whose server doesn't answer must not be asked: umount comes by here.)
         let t = if first && up == 0 && fs_root(&x.backing) { None } else if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
+        entered = first && up == 0 && t.is_none() && !last;
         if let Some(mut t) = t {
             if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
             let mut link = true;
@@ -8715,7 +8741,8 @@ fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut O
     Ok(())
 }
 
-fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>)
+/// `again`: the call was made before and met a link that was not followed here.
+fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>, again: bool)
     -> Result<(), i32>
 {
     let (idx, follow) = match spec { Some(s) => s, None => return Ok(()) };
@@ -8750,7 +8777,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if sched::current_mntns() != 0 || foreign.is_some() { sched::set_strict_links(true); }
         // (O_CREAT | O_EXCL makes the name itself.)
         let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL && sched::ns::first_mntns() != 0;
-        let rr = ns_resolve_links(ns, &cx.ns_path, follow && !excl)?;
+        let rr = ns_resolve_links_for(ns, &cx.ns_path, follow && !excl, !again && !sched::landlock::watched())?;
         // That namespace is gone, and with it the flags of the mount.
         if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
         if let Some((end, nsp, backing, mid)) = rr {
@@ -8922,7 +8949,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             let own = sched::current_mntns();
             let gens = |ns| mnt::moves::gen(ns);
             let (gen, any) = (gens(own), gens(mnt::moves::ANY));
-            let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0) {
+            let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0, attempt != 0) {
                 Err(mnt::moves::VFS_EMOVED) if again < mnt::moves::TRIES => { again += 1; forget(&b0, &b1); continue; }
                 Err(e) => err_reply(e),
                 Ok(()) => {
@@ -8930,7 +8957,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     if first && p1.is_some() { sched::set_strict_links(false); }
                     (now[0], work[0]) = walks::get();
                     let _ = walks::set((now[1], work[1]));
-                    match rewrite_one(&mut m, p1, &mut b1, &mut i1) {
+                    match rewrite_one(&mut m, p1, &mut b1, &mut i1, attempt != 0) {
                     Err(mnt::moves::VFS_EMOVED) if again < mnt::moves::TRIES => { again += 1; forget(&b0, &b1); continue; }
                     Err(e) => err_reply(e),
                     Ok(()) => {
