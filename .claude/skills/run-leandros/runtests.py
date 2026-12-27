@@ -582,6 +582,12 @@ def rawline_run(c, timeout, arch):
     return r
 
 
+def rounds(n, *cmds):
+    """`cmds` n times, for a repeat suite of host: commands. The farm runs equal commands of a job once, so each gets its round as
+    an argument, which the scripts ignore."""
+    return [f"{c} round{i}" for i in range(n) for c in cmds]
+
+
 # Long suites split into parts that run as separate commands (lane slowsplit), so a merge-queue shard
 # never waits on one 20-minute suite. Every case runs exactly once across the parts of a suite
 # (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern; harnesstest
@@ -1592,7 +1598,7 @@ SUITES = {
     "keptlog": ["host:stoplocktest.py --only keptlog"],  # klog.keep=1: the end of the kernel log survives a reset (own boots)
     "resetlog": ["host:stoplocktest.py --only resetlog"],  # ramlog=: the last lines of a shutdown, by itself (own boot)
     "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
-    "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
+    "stoprep": rounds(5, "host:stoplocktest.py", "host:stackoverflowtest.py"),  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],
     "conloss": ["host:conlosstest.py"],
@@ -1652,7 +1658,7 @@ SUITES = {
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
-    "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
+    "ktestrep": rounds(8, "host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"),
     # An epoll wait that loses a wakeup now and then, twenty times in one boot; also with --cmdline 'sched.killunwind=1 lockdep=1'. By hand.
     "epollracerep": ["/bin/epolltest race"] * 20,
     # One event that two threads report, and the number of a blocked accept, many times in one boot. By hand.
@@ -1668,7 +1674,7 @@ SUITES = {
     "futexrep": ["/bin/futextest"] * 10,
     # Wake latency ten times on a machine that does nothing else (FleetCI runs this command alone): `--machine mac`.
     "smpwakerep": ["/bin/smpwaketest"] * 10,
-    "conlossrep": ["host:conlossnoisetest.py"] * 10,
+    "conlossrep": rounds(10, "host:conlossnoisetest.py"),
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
@@ -1806,7 +1812,7 @@ SUITES = {
     # over ssh and https.
     "ssh": PARTS["host:sshsmoke.py"],
     "sshstream": [SSHP + "sshdcfg2 --sections stream"],  # the streamlocal section alone
-    "sshstream10": [SSHP + "sshdcfg2 --sections stream"] * 10,
+    "sshstream10": rounds(10, SSHP + "sshdcfg2 --sections stream"),
     "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
     "oldgreetd": ["host:oldgreetdtest.py"],
@@ -3131,6 +3137,10 @@ BY_HAND = {
     "oomkfragrep": "ten times oomkfrag",
     "umountbusyrep": "thirty times umountbusy, which is in regress: look with it for a rare failure",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
+    "stoprep": "stoplock and stackoverflow (both in regress) five times, for a failure once in a while",
+    "ktestrep": "boot self-tests of regress eight times, for a verdict that gets lost now and then",
+    "conlossrep": "conlossnoise (in regress) ten times, for damage that shows only now and then",
+    "sshstream10": "one part of sshsmoke (in regress) ten times, for a failure once in a while",
     "bootsleeprep": "72 boots; for timed wake-ups that come late during the boot, read with --keep-output",
     "portalloop": "starts the desktop portal again and again for 15 minutes, for a hang seen once on a Pi 5; run it after a change to futexes, "
                   "unix sockets, busd or the portal",

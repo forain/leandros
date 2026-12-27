@@ -958,6 +958,10 @@ check("mamesession_keeps_the_focus_lines", mamesession.focus_trace("\n".join(_dr
 check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRITE_WRAP
       and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True, errors="replace").stdout == mamesession.COMP_WRAP)
 
+# The farm runs equal commands of a job once: a repeat suite of host: commands tells them apart (runtests.rounds).
+twice = [n for n, cmds in runtests.SUITES.items() if len(h := [c for c in cmds if c.startswith("host:")]) != len(set(h))]
+check(f"no_suite_repeats_an_equal_host_command {twice or ''}".rstrip(), not twice)
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

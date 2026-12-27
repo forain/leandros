@@ -45,7 +45,7 @@ def boot():
     """Own VM on a clone of the image with `fsync.console=1`; returns (rc, env updates)."""
     import imgclone
     repo = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-    arch = os.environ.get("LEANDROS_TEST_ARCH") or (sys.argv[1] if len(sys.argv) > 1 else "x86_64")
+    arch = os.environ.get("LEANDROS_TEST_ARCH") or next((a for a in sys.argv[1:] if a in ("x86_64", "aarch64")), None) or "x86_64"
     run_id = os.environ.get("LEANDROS_RUN_ID", "")
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"conlossnoise-{run_id or arch}")
     os.makedirs(out, exist_ok=True)

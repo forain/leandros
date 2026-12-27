@@ -38,7 +38,7 @@ def serial_log(env):
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
+    arch = next((a for a in sys.argv[1:] if a in ("x86_64", "aarch64")), None) or os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     tmp = tempfile.mkdtemp(prefix="kmodkapi-")
     img, root = os.path.join(tmp, "boot.img"), os.path.join(tmp, "root.img")
