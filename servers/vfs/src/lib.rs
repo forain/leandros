@@ -3957,6 +3957,13 @@ fn tmpfs_dev_of(path: &[u8]) -> Option<u64> {
     TMPFS_ROOTS.iter().position(|&x| x == r).map(tmpfs_root_dev)
 }
 
+/// How much of the backing path `root` of a mount is the way to its file system, whose own root is "/".
+fn fs_root_len(root: &[u8], fstype: &str) -> usize {
+    if fstype == "sysfs" && alias::under(root, b"/sys") { return 4; }
+    // (The root volume's prefix is "/", which is not on the way.)
+    reg().route(root).filter(|r| !r.partial && !r.door && r.plen > 1).map_or(0, |r| r.plen.min(root.len()))
+}
+
 /// The mount registry (fscore): the one source of `st_dev`, fsid and mount ids, and the
 /// lock-free routing snapshot. `MOUNTS` keeps the legacy strings (device, options).
 static REG: fscore::Registry = fscore::Registry::new();
@@ -11575,10 +11582,12 @@ fn write_mountinfo_lines(w: &mut Text) {
     }
 }
 
-/// `/etc/mtab`: the mount table of the initial namespace. Not under `/proc`, so not routed through its generators.
+/// `/etc/mtab`: the mount table of the initial namespace, with `vfs.mnttree=1` that of the caller (Linux systems have a link to
+/// /proc/self/mounts there). Not under `/proc`, so not routed through its generators.
 fn gen_etc_mtab() -> Option<VnodeKind> {
     let mut t = Text::new();
-    write_mtab_lines(&mut t);
+    let ns = if sched::ns::first_mntns() != 0 { sched::ns::shown_mntns(sched::current_mntns()) } else { 0 };
+    gen_mount_view(ns, false, &mut t);
     proc_snapshot_text(b"/tmp/.mtab", &t)
 }
 
@@ -12393,6 +12402,9 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>, first: bool) -> Resul
         add(p, p, fs, fs.as_bytes(), 0, 0)?;
     }
     if first && alias::id_at(b"/sys").is_none() { add(b"/sys", b"/sys", "sysfs", b"sysfs", 0, 0)?; }
+    if first && alias::id_at(mqueue::MQ_DIR).is_none() {
+        add(mqueue::MQ_DIR, mqueue::MQ_DIR, "mqueue", b"mqueue", mnt::MNT_NOSUID | mnt::MNT_NODEV | mnt::MNT_NOEXEC, 0)?;
+    }
     // The flags that count at a mount point: those of the file system that stands on the mount there, when one does.
     let shown = |mp: &[u8], src: &[u8]| { let fl = alias::shown_flags(mp); alias::id_at(mp).map_or(fl, |id| flags_on(id, src, fl)) };
     for (mp, src, fs, dev, made) in alias::entries()? {

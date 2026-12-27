@@ -1534,6 +1534,9 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
                 if c == b'/' { cnt += 1; if cnt == 4 { at = i; break; } }
             }
             if at >= m.root.len() { b"/" } else { &m.root[at..] }
+        } else if info && tree {
+            // As Linux: from the root of the file system, not from where that is.
+            match &m.root[crate::fs_root_len(&m.root, m.fstype)..] { b"" => b"/", r => r }
         } else { &m.root };
         if info {
             push_u32(out, m.id);
