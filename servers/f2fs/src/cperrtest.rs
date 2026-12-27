@@ -43,6 +43,7 @@ pub(super) fn run() {
         if in_child(|| { failed_seal(fault); 0 }) != 0 { bad.push(format!("seal of a failed checkpoint, {fault:?}")); }
     }
     if in_child(|| { few_reads(); 0 }) != 0 { bad.push("SIT reads".into()); }
+    for opts in ["", "lxcp"] { if in_child(|| { laps(opts); 0 }) != 0 { bad.push(format!("times of the first phase, \"{opts}\"")); } }
     assert!(bad.is_empty(), "{bad:?}");
 }
 
@@ -73,6 +74,28 @@ fn few_reads() {
     let (kept, all) = sit_reads(3, false);
     assert!(kept < all / 2 && kept < scan);
     assert!(SCANS.load(Relaxed) >= 2);
+}
+
+/// Every part of the first phase has its time, and the total is their sum. (The clock here goes on with every look at it, and there is
+/// no CPU time.)
+fn laps(opts: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let tmp = Tmp::new();
+    let (_disk, f, port) = mount_opts(tmp.mkfs(), opts);
+    let mut max = [0; 6];
+    for v in 1..4 {
+        change(&f, v);
+        for p in &crate::vfs_server::F2FS_CP1 { p[0][0].store(0, Relaxed); }
+        assert!(unlocked(port));
+        let last = crate::vfs_server::F2FS_CP1.each_ref().map(|p| p[0][0].load(Relaxed));
+        assert!(last.iter().all(|&ns| ns > 0), "{last:?}");
+        assert_eq!(last[5], last[..5].iter().sum::<u64>());
+        for (k, p) in crate::vfs_server::F2FS_CP1.iter().enumerate() {
+            let m = p[0][1].load(Relaxed);
+            assert!(m >= last[k] && m >= max[k]);
+            max[k] = m;
+        }
+    }
 }
 
 /// Which checkpoint comes after the one whose commit is not known: a synchronous one before that one has the lock again, the same
