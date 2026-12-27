@@ -1201,6 +1201,14 @@ pub fn fan_bind(inst: u32, id: u32, fd: i32) {
     if wake_it { sched::wake_poll_key(pkey(inst)); }
 }
 
+/// The reader did not get permission event `id`: refused with EPERM, unless it is answered already.
+pub fn fan_refuse(inst: u32, id: u32) {
+    if let Some(e) = STATE.lock().insts.get(&inst).and_then(|i| i.pend.iter().find(|e| e.id == id)) {
+        if e.verdict.load(Relaxed) == 0 { e.verdict.store(-1, Relaxed); }
+    }
+    sched::wake_poll_key(pkey(inst));
+}
+
 /// The errnos a FAN_DENY can carry, as on Linux: EPERM, EIO, EAGAIN, EBUSY, ETXTBSY, ENOSPC, EDQUOT.
 const DENY_ERRNOS: [i32; 7] = [1, 5, 11, 16, 26, 28, 122];
 

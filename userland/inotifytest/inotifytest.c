@@ -21,8 +21,10 @@
 #include <signal.h>
 #include <sys/inotify.h>
 #include <sys/fanotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -2437,6 +2439,71 @@ static void t_fanperm_create(void)
     unlink(p); rmdir(d);
 }
 
+/* The next descriptor of this process is the last one but `room`; -1: as before. */
+static void fd_room(int room)
+{
+    static struct rlimit was; struct rlimit r;
+    if (room < 0) { setrlimit(RLIMIT_NOFILE, &was); return; }
+    getrlimit(RLIMIT_NOFILE, &was);
+    int f = dup(0); close(f);
+    r = was; r.rlim_cur = f + room;
+    setrlimit(RLIMIT_NOFILE, &r);
+}
+
+/* An event that finds no descriptor: the read fails with the errno (or ends after the events before it), and the event is gone. */
+static void t_fan_no_fd(void)
+{
+    char a[128], b[128], buf[512]; struct fev g[8];
+    touch("nf_a"); touch("nf_b"); path(a, "nf_a"); path(b, "nf_b");
+    int ffd = fan_new();
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, a) | fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, b);
+    close(open(a, O_RDONLY)); close(open(b, O_RDONLY));
+    fd_room(0); errno = 0;
+    ssize_t r = read(ffd, buf, sizeof buf); int e = errno;
+    fd_room(-1);
+    int n = fan_drain(ffd, g, 8), ok = mr == 0 && r == -1 && e == EMFILE && n == 1 && ends_with(g[0].link, "/nf_b");
+    if (!ok) printf("  fan_no_fd%s: mr=%d r=%zd errno=%d n=%d\n", tg, mr, r, e, n);
+    fan_closeall(g, n);
+    close(open(a, O_RDONLY)); close(open(b, O_RDONLY));
+    fd_room(1);
+    r = read(ffd, buf, sizeof buf);
+    fd_room(-1);
+    struct fanotify_event_metadata *m = (void *)buf;
+    int one = r == (ssize_t)sizeof *m && m->fd >= 0;
+    if (one) close(m->fd);
+    errno = 0; n = read(ffd, buf, sizeof buf); e = errno;
+    if (!(one && n == -1 && e == EAGAIN)) printf("  fan_no_fd%s: second r=%zd n=%d errno=%d\n", tg, r, n, e);
+    report("t_fan_no_fd", ok && one && n == -1 && e == EAGAIN);
+    close(ffd);
+}
+
+/* A question that its reader does not get (no descriptor, or a bad address) is refused. */
+static void t_fanperm_not_read(void)
+{
+    char a[128], buf[512]; int ok = 1;
+    wr("nr", "data"); path(a, "nr");
+    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 2; i++) {
+        int ffd = fan_perm_new(FAN_CLASS_CONTENT), st = 0;
+        int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, a);
+        pid_t c = fork();
+        if (c == 0) { close(ffd); _exit(open(a, O_RDONLY) >= 0 ? 0 : 100 + (errno & 0x3f)); }
+        struct pollfd pf = { .fd = ffd, .events = POLLIN };
+        int pr = poll(&pf, 1, 10000);
+        if (!i) fd_room(0);
+        errno = 0;
+        ssize_t r = read(ffd, i ? bad : buf, sizeof buf); int e = errno;
+        if (!i) fd_room(-1);
+        waitpid(c, &st, 0);
+        int good = mr == 0 && pr == 1 && r == -1 && e == (i ? EFAULT : EMFILE) && WIFEXITED(st) && WEXITSTATUS(st) == 100 + EPERM;
+        if (!good) printf("  fanperm_not_read%s: %d mr=%d pr=%d r=%zd errno=%d st=%x\n", tg, i, mr, pr, r, e, st);
+        ok &= good;
+        close(ffd);
+    }
+    munmap(bad, 4096);
+    report("t_fanperm_not_read", ok);
+}
+
 static void t_fan_fs_fid(void)
 {
     char d[128], p[160]; path(d, "ffs"); mkdir(d, 0755); snprintf(p, sizeof p, "%s/f1", d);
@@ -2465,6 +2532,7 @@ static void t_hl_cases(void)
     t_fan_hardlink();
     t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
+    t_fan_no_fd(); t_fanperm_not_read();
 }
 
 /* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an

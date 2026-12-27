@@ -19766,13 +19766,20 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
             break;
         }
         if gfid != 0 && !inotify::fan_take(inst, &ev) { continue; } // another reader has it
+        let permid = ev.permid();
         if gfid == 0 && !ev.path.is_empty() {
             let mut z = ev.path.clone();
             z.push(0);
             let r = reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0));
             if r >= 0 { efd = r as i32; }
+            // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
+            // An event here holds a name, not the file: when only that name does not open (any more), the event comes with FAN_NOFD.
+            else if !matches!(r, -2 | -20 | -21) {
+                if permid != 0 { inotify::fan_refuse(inst, permid); }
+                if done == 0 { return err_reply(r as i32); }
+                break;
+            }
         }
-        let permid = ev.permid();
         if permid != 0 { inotify::fan_bind(inst, permid, efd); }
         let mut md = [0u8; MD];
         md[..4].copy_from_slice(&(len as u32).to_le_bytes());
@@ -19785,6 +19792,7 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         let bad = unsafe { sched::uaccess::copy_raw(buf.add(done), md.as_ptr(), MD) != 0
                            || sched::uaccess::copy_raw(buf.add(done + MD), info.as_ptr(), info.len()) != 0 };
         if bad {
+            if permid != 0 { inotify::fan_refuse(inst, permid); }
             if efd >= 0 { let _ = handle_close(pid, efd as usize, true); }
             return err_reply(-14); // also after other events, as on Linux
         }
