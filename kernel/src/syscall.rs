@@ -15560,7 +15560,9 @@ fn volume_at(mns: sched::ns::NsId, target: &[u8]) -> Option<(vfs::MountEntry, bo
 /// (`f2fs_ro=force`). What a volume from boot had for itself is every mount's own since the tree was made.
 fn volume_remounted(mns: sched::ns::NsId, e: &vfs::MountEntry, target: &[u8], set: u8, clr: u8) -> isize {
     const RELATIME: usize = 1 << 21;
-    vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(0));
+    // A tmpfs that is nosuid itself was made where one always is (`vfs::tmpfs_always_nosuid`), and stays so for every bind of it.
+    let keep = if e.fstype == "tmpfs" && e.nosuid { 2 } else { 0 }; // MS_NOSUID
+    vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(keep));
     vfs::set_mount_atime(e.port, RELATIME, true);
     vfs::set_mount_own(e.port, Some(false), false);
     match vfs::mnt::setattr(mns, target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
