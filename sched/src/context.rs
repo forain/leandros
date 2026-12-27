@@ -480,7 +480,8 @@ kthread_trampoline:
 // uses FPU state (the kernel is soft-float) nor a user FS or GS base, so the switch
 // into it saves the task's and restores nothing, and the switch out of it
 // restores the task's and saves nothing: one FXSAVE and one FXRSTOR per task
-// switch instead of two of each, and no RDMSR/WRMSR pair for the scheduler.
+// switch instead of two of each. The FS base goes by RDFSBASE/WRFSBASE
+// (`enable_sse` sets CR4.FSGSBASE on every CPU): WRMSR would serialize.
 // Interrupts are off from the first CLI to the POPFQ: between the two SWAPGS
 // `gs:` is not this CPU's block. (An NMI, #MC or #DF does not rely on it.)
 .macro CPU_SWITCH name, savefs, savefpu, restfpu, restfs
@@ -488,10 +489,7 @@ kthread_trampoline:
 .type   \name, @function
 \name:
 .if \savefs
-    mov   ecx, 0xC0000100
-    rdmsr
-    shl   rdx, 32
-    or    rax, rdx
+    rdfsbase rax
     mov   [rdi + 56], rax
 .endif
 
@@ -586,12 +584,9 @@ kthread_trampoline:
 
 .if \restfs
     mov   rax, [rsi + 56]
-    mov   rdx, rax
-    shr   rdx, 32
-    mov   ecx, 0xC0000100
 .global \name\()_fs_load
 \name\()_fs_load:
-    wrmsr
+    wrfsbase rax
 .endif
 
     ret
