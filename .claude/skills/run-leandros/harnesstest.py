@@ -973,6 +973,22 @@ check("serial_line_not_there", driver.full_log_find("[REBOOT] restart: quiesce=1
       "[init] power-off requested by pid 1\n[REBOOT] bus mastering off\n", *_po) is None)
 check("short_serial_line_is_exact", driver.full_log_find("log in: ", "login:") is None)
 
+# A watchdog report counts as a pause of the host only with evidence (hostpause.py); everything else stays a fault.
+import hostpause
+_T = "[9.1] \n[WDOG] cpu2 took no timer tick for ~3 s (kicked): pid=13 in syscall\n"
+_NO, _OVER = "[WDOG]   cpu2 NMI sample: no answer in 2 ms\n", "\n[WDOG] cpu2 ticks again after 3592 ms: pid=13, taken by the host for 746 ms"
+def _wdog(s): return tuple(len(x) for x in hostpause.wdog(s))
+check("hostpause_forgives_a_cpu_the_host_did_not_run",
+      _wdog(_T + _NO + _OVER + "\n") == _wdog(_T + _T + _NO + _NO + _OVER + "\n") == (0, 0, 1)
+      and _wdog(_T + "[WDOG]   cpu2 holds FD_TABLES\n" + _OVER + ", executed for 3 ms, host 1\n") == (0, 0, 1) and _wdog("no report") == (0, 0, 0))
+_RIP = "[WDOG]   cpu2 NMI sample: kernel RIP=0xffffffff80001234 RSP=0x1 IF=0\n"
+_bad = {"the NMI was answered": _T + _RIP + _OVER, "it was answered once": _T + _NO + _T + _RIP + _OVER, "nothing is known": _T + _OVER,
+        "the kernel says it ran": _T + _OVER + ", executed for 3500 ms, host 0", "no answer but it ran": _T + _NO + _OVER + ", host 0",
+        "a soft lockup": "[WDOG] cpu1 soft lockup: pid=4", "an unknown line": _T + _NO + "[WDOG] cp" + _OVER, "an end without a beginning": _OVER + ", host 1"}
+_wrong = [k for k, s in _bad.items() if _wdog(s + "\n")[0] != 1]
+check(f"hostpause_keeps_every_other_report_a_fault {_wrong or ''}".rstrip(), not _wrong)
+check("hostpause_keeps_a_cpu_that_never_ticks_again_open", _wdog(_T + _NO) == (0, 1, 0) and _wdog(_T + _NO + _OVER.replace("cpu2", "cpu3") + "\n") == (1, 1, 0))
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

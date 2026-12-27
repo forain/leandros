@@ -212,10 +212,12 @@ static int wait_for(pid_t pid, int ms, int opts) {
     }
 }
 
+/* Until this process has used `ms` of CPU time, however long that takes on a busy machine; at most 60 s. */
 static void burn_ms(int ms) {
-    long long end = now_ms() + ms;
+    long long end = now_ms() + 60000;
     volatile unsigned long x = 0;
-    while (now_ms() < end) for (int i = 0; i < 10000; i++) x += i;
+    struct timespec t;
+    while (now_ms() < end && clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 && t.tv_sec * 1000LL + t.tv_nsec / 1000000 < ms) for (int i = 0; i < 10000; i++) x += i;
     (void)x;
 }
 

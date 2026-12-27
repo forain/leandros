@@ -3,7 +3,8 @@
 
 The module-API self test (kernel/src/ktest.rs t_kmodkapi: the kapi_* exports, registry records, gates) runs in the
 kernel when `ktest=kmodkapi` is on the command line. This boots a clone of the Limine image with that knob and
-requires `[KTEST] {KT} PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` tick warning.
+requires `[KTEST] {KT} PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` report but
+of a CPU that the host did not run (hostpause.py).
 Suite `runtests.py <arch> kmodkapi --suite kmodkapi`, and part of the default run.
 Usage: LEANDROS_RUN_ID=<lane> python3 kmodkapitest.py [aarch64|x86_64]
 """
@@ -12,6 +13,7 @@ import os, re, shutil, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver
+import hostpause
 import imgclone
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -56,7 +58,10 @@ def main():
                          (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
             if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(src, dst)
-        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, (f"ktest={KT} " + os.environ.get("KTEST_CMDLINE", "")).strip()], capture_output=True, text=True, errors="replace")
+        line = f"ktest={KT} " + os.environ.get("KTEST_CMDLINE", "")
+        # So that the report of a silent CPU says whether the host ran it; x86_64 has the NMI for that.
+        if arch == "aarch64" and "sched.tickcyc" not in line: line += " sched.tickcyc=1"
+        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, line.strip()], capture_output=True, text=True, errors="replace")
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
         env.update({"LEANDROS_RUN_ID": f"{caller}-{KT}" if caller else KT,
                     "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
@@ -77,7 +82,9 @@ def main():
             log = serial_log(env) or log
             if EXPECT and re.search(EXPECT, log):
                 break
-            if driver.full_log_find(log, f"[KTEST] {KT} PASS", f"[KTEST] {KT} FAIL") or "[WDOG]" in log:
+            faults, silent, _ = hostpause.wdog(log)
+            # A CPU that is silent still may be one that the host paused: its next tick tells.
+            if faults or (not silent and driver.full_log_find(log, f"[KTEST] {KT} PASS", f"[KTEST] {KT} FAIL")):
                 break
             time.sleep(5)
         else:
@@ -91,13 +98,17 @@ def main():
             m = re.search(EXPECT, log)
             check(f"{KT}: expected report /{EXPECT}/", m is not None, log[-300:])
             # The report ends the CPU's work for good; two seconds later the watchdog rightly says so, and a slow poll reads that too.
-            check("no [WDOG] tick warning before the report", "[WDOG]" not in (log[:m.start()] if m else log))
+            faults, silent, pauses = hostpause.wdog(log[:m.start()] if m else log)
+            check("no [WDOG] tick warning before the report", not faults + silent, "; ".join(faults + silent)[:400])
+            for p in pauses: print(f"the host paused a CPU: {p[:300]}")
             print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
             return 1 if fails else 0
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]
         check(f"{KT} PASS line", driver.full_log_find(log, f"[KTEST] {KT} PASS") is not None, "; ".join(fails_in_log[:3]) or log[-200:])
         check("no failed check", not fails_in_log, "; ".join(fails_in_log[:3]))
-        check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
+        faults, silent, pauses = hostpause.wdog(log)
+        check("no [WDOG] tick warning during the test", not faults + silent, "; ".join(faults + silent)[:400])
+        for p in pauses: print(f"the host paused a CPU: {p[:300]}")
     finally:
         try: drv("stop", timeout=60, env=env)
         except Exception: pass

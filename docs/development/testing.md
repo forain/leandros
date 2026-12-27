@@ -254,6 +254,14 @@ Related practices:
 - **A test can race too.** `waittest`'s `wait_on_process_group` "kernel flake" was a race in the test (the child's `setpgid(0,0)` against the parent's `waitpid(-pid)`), deterministic on one host. Before blaming a change, run the same test against the unmodified kernel (one way: `mcopy` a baseline `kernel.elf` into a copy of the boot image).
 - **Suspect the harness when output looks like escape codes.** A coreutils score of 51/105 was the harness: it returned before the command ran and dropped the one output line glued to a bracketed-paste sequence. The true score was 104/105 ([methodology](methodology.md)).
 
+## A pause of the host is not a fault of the kernel
+
+A loaded host stops a vCPU for up to seconds. A test with a limit in wall time then fails without a fault. In this order:
+
+- **Do not measure wall time** where the guest's own progress can be judged: burn CPU time (`CLOCK_PROCESS_CPUTIME_ID`), read a counter where it cannot move on (`timer_getoverrun` inside the handler), wait for the line that says the step is done instead of sleeping.
+- **Ask the kernel's record** where time is the subject: `host 1` in `# late_tick` (`/proc/rqhold`) and in `[WDOG] cpuN ticks again` ([debugging](debugging.md#stall-diagnostics-wdog-and-timer)). `hostpause.py` judges the serial log for the host-side tests; `smpwaketest` measures anew when such a pause covers a late wait. Without evidence of a pause the failure stands, as do a lost wakeup, a CPU that answers the NMI and one that never ticks again.
+- **Repeat** only where the fault would show in every round, and say so in the test (`conloss_atomic`).
+
 ## See also
 
 - [Workflow](workflow.md) — the driver and runners.

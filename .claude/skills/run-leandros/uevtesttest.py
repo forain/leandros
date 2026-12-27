@@ -15,6 +15,13 @@ def drv(*a, timeout=200, env=None):
     return p.returncode, p.stdout + p.stderr
 def sh(c, t=60): return drv("run", c, str(t), timeout=t + 60)[1]
 def qmp(op, **kw): return drv("qmp", op, json.dumps(kw), timeout=60)[1]
+def wait_for(path, text, secs=120):
+    """The guest's file once it holds `text`: the guest may be paused for long at any point."""
+    end = time.time() + secs
+    while True:
+        r = sh(f"cat {path}", 60)
+        if text in r or time.time() > end: return r
+        time.sleep(1)
 def plug(i): qmp("device_add", driver="usb-kbd", bus="xhs.0", id=f"hk{i}"); time.sleep(1.5)
 def unplug(i): qmp("device_del", id=f"hk{i}"); time.sleep(1.5)
 
@@ -31,17 +38,16 @@ try:
     r = sh("uevtest user", 30)
     print(r.strip()[-400:])
     if "uevtest user: PASS" not in r: ok = False; print("FAIL user")
-    sh("rm -f /tmp/uevgo /tmp/ct.log /tmp/ov.log; (uevtest ctrunc 90 >/tmp/ct.log 2>&1 &) ; (uevtest overflow 300 >/tmp/ov.log 2>&1 &) ; true", 20)
-    time.sleep(3)
+    sh("rm -f /tmp/uevgo /tmp/ct.log /tmp/ov.log; (uevtest ctrunc 600 >/tmp/ct.log 2>&1 &) ; (uevtest overflow 1200 >/tmp/ov.log 2>&1 &) ; true", 20)
+    for f in ("ct", "ov"): wait_for(f"/tmp/{f}.log", "listening")
     plug(0)
-    time.sleep(3)
-    r = sh("cat /tmp/ct.log", 20)
+    r = wait_for("/tmp/ct.log", "ctrunc: n=")
     print(r.strip()[-200:])
     if "ctrunc: n=" not in r or "PASS" not in r: ok = False; print("FAIL ctrunc")
     unplug(0)
     for i in range(1, CYCLES + 1): plug(i); unplug(i)
-    sh("touch /tmp/uevgo", 20); time.sleep(3)
-    r = sh("cat /tmp/ov.log", 20)
+    sh("touch /tmp/uevgo", 60)
+    r = wait_for("/tmp/ov.log", "overflow:")
     print(r.strip()[-300:])
     if "overflow:" not in r or "PASS" not in r: ok = False; print("FAIL overflow")
 finally:

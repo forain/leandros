@@ -17,6 +17,7 @@ it that long, so the threshold sits above the injection), the guest finishes. `B
 no throttle, no stalls) as `BENCH name=ms`.
 Usage: LEANDROS_RUN_ID=<id> python3 blkstealtest.py [aarch64|x86_64]
 """
+import hostpause
 import imgclone
 import os, random, re, shutil, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -162,11 +163,8 @@ def main():
             # A starved vCPU cannot tick or answer the NMI sample: that is the injected host
             # steal, not a kernel fault. A CPU that has no tick but ANSWERS the NMI (IRQs masked,
             # spinning) is the bug.
-            wl = []
-            for m in re.finditer(r"\[WDOG\] (cpu\d+) took no timer tick[^\n]*", log):
-                nm = re.search(re.escape(m.group(1)) + r" NMI sample: ([^\n]*)", log[m.end():m.end() + 600])
-                if not (nm and "no answer" in nm.group(1)):
-                    wl.append(m.group(0) + " | " + (nm.group(1) if nm else "no NMI line"))
+            faults, silent, _ = hostpause.wdog(log)
+            wl = faults + silent
             nall = log.count("took no timer tick")
             holds = [int(x) for x in re.findall(r"\[F2FS\] long hold (\d+) ms", log)]
             print(f"WDOG: {nall} lines, {len(wl)} on CPUs that were not host-stalled; long holds: {sorted(holds)[-5:]}")
