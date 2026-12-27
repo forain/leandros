@@ -9704,8 +9704,11 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let r = dispatch_inner(msg, pid, h);
             if reply_val(&r) >= 0 {
                 if let Some(p) = path {
-                    let p = inotify_entry_name(p, pid);
-                    if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, mask, 0); }
+                    // (Only a watch that asks for new names is worth the walk.)
+                    if creates_watched() {
+                        let p = inotify_entry_name(p, pid);
+                        if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, mask, 0); }
+                    }
                 }
                 if let Some(t) = target {
                     let t = inotify_entry_name(t, pid);

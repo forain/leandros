@@ -91,21 +91,25 @@ static KNOB: AtomicU8 = AtomicU8::new(0);
 /// Live watch count. Every hook starts with one load of this.
 static ARMED: AtomicU32 = AtomicU32::new(0);
 /// Live watches that ask for any inode event (ACCESS/MODIFY/ATTRIB/CLOSE_*/OPEN),
-/// and for ACCESS alone: the write/read/open hooks cost nothing below them.
+/// for ACCESS alone and for CREATE: the write/read/open hooks cost nothing below them.
 static FILEW: AtomicU32 = AtomicU32::new(0);
 static ACCESSW: AtomicU32 = AtomicU32::new(0);
+static CREATEW: AtomicU32 = AtomicU32::new(0);
 const FILE_BITS: u32 = IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
 fn track(old: u32, new: u32) {
     let (o, n) = (old & FILE_BITS != 0, new & FILE_BITS != 0);
     if n && !o { FILEW.fetch_add(1, Relaxed); } else if o && !n { FILEW.fetch_sub(1, Relaxed); }
     let (o, n) = (old & IN_ACCESS != 0, new & IN_ACCESS != 0);
     if n && !o { ACCESSW.fetch_add(1, Relaxed); } else if o && !n { ACCESSW.fetch_sub(1, Relaxed); }
+    let (o, n) = (old & IN_CREATE != 0, new & IN_CREATE != 0);
+    if n && !o { CREATEW.fetch_add(1, Relaxed); } else if o && !n { CREATEW.fetch_sub(1, Relaxed); }
 }
 /// Identity for a mount-root path that has no inode record (a built-in tmpfs root).
 pub fn path_id(p: &[u8]) -> Id { (0xFFFF_FFFF, fnv(p)) }
 pub fn multi_watched() -> bool { MULTI.load(Relaxed) != 0 }
 pub fn files_watched() -> bool { FILEW.load(Relaxed) != 0 }
 pub fn access_watched() -> bool { ACCESSW.load(Relaxed) != 0 }
+pub fn creates_watched() -> bool { CREATEW.load(Relaxed) != 0 }
 /// Watches whose inode has (or had) more than one name: their self events are
 /// matched by (st_dev, st_ino), so every hook must resolve the identity.
 static MULTI: AtomicU32 = AtomicU32::new(0);
