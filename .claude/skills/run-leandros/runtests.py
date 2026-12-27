@@ -333,12 +333,12 @@ _CA_TESTS = (
     ("audit", r"""o=$(apk audit 2>&1); r=$?; echo "$o" | tail -n 3; test $r = 0 && ! echo "$o" | grep -E '^[A-Za-z+-]+ (usr/share/zoneinfo/|(usr/)?bin/new[ug]idmap|usr/sbin/unix_chkpwd)'"""),
     ("pam_reinstall", r"""if apk info -e linux-pam-leandros >/dev/null; then apk fix --reinstall linux-pam-leandros && [ -u /usr/sbin/unix_chkpwd ] && [ -O /usr/sbin/unix_chkpwd ]; else echo "linux-pam-leandros is not in this image"; fi"""),
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
-    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
+    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | grep -E '^(ERROR|WARNING)'; echo "$o" | tail -n 3)"; n=1; fi; done; [ $n = 0 ] || echo "marked broken: $(awk '/^P:/ {p = substr($0, 3)} /^f:.*[fs]/ {print p}' /lib/apk/db/installed)"; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex
-COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
+COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 2000)\"; __f=1; }; }; "
                    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
 # Frosted glass (blur) of COSMIC: off by default on the Raspberry Pi 5 (renderer path v3d), on on every other machine, and the

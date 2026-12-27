@@ -223,13 +223,35 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("; ")
 }
 
-/// The end of apk's output, after the errors it named earlier: the end alone may only say "1 error".
-fn failure_lines(out: &str) -> String {
+/// The end of apk's output, after the errors it named earlier: the end alone may only say "1 error". A warning counts too: a
+/// file or a directory whose owner or mode could not be set is only a warning in apk's text, but one of its errors.
+/// `broken`: the packages marked as broken, named when the text has no reason (apk counts them again in every change).
+fn failure_lines(out: &str, broken: &[String]) -> String {
     let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let end = lines.len().saturating_sub(3);
-    let mut msg: Vec<&str> = lines[..end].iter().copied().filter(|l| l.starts_with("ERROR") || l.contains("error:")).take(3).collect();
+    let named = |l: &&str| l.starts_with("ERROR") || l.starts_with("WARNING") || l.contains("error:");
+    let mut msg: Vec<&str> = lines[..end].iter().copied().filter(named).take(3).collect();
     msg.extend(&lines[end..]);
-    msg.join("; ")
+    let mut msg = msg.join("; ");
+    if !broken.is_empty() && !lines.iter().any(named) {
+        msg.push_str("; broken by an earlier change: ");
+        msg.push_str(&broken.join(" "));
+    }
+    msg
+}
+
+/// The packages that apk's database marks as broken: a file (f) or a script (s) failed.
+fn broken_packages(db: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut name = "";
+    for l in db.lines() {
+        if let Some(n) = l.strip_prefix("P:") {
+            name = n;
+        } else if l.strip_prefix("f:").is_some_and(|f| f.contains(['f', 's'])) {
+            v.push(name.to_string());
+        }
+    }
+    v
 }
 
 fn filter_ok(filter: u64, installed: bool) -> bool {
@@ -515,7 +537,8 @@ async fn helper(ctx: &Ctx, verb: &str, names: &[String], default_status: u32) ->
         ctx.set_pct(100);
         return Ok(());
     }
-    let msg = failure_lines(&out);
+    let broken = std::fs::read_to_string("/lib/apk/db/installed").map(|db| broken_packages(&db)).unwrap_or_default();
+    let msg = failure_lines(&out, &broken);
     let low = out.to_lowercase();
     let pk = match code {
         crate::pkop::EXIT_BUSY => ERR_BUSY,
@@ -848,6 +871,23 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_reason_of_a_failure_is_in_the_message() {
+        let end = "Executing a-1.post-install\nExecuting b-1.trigger\n1 error; 9 MiB in 3 packages\n";
+        let text = |l: &str| format!("(1/1) Installing htop (3.5.3-r0)\n{l}\n{end}");
+        let short = "Executing a-1.post-install; Executing b-1.trigger; 1 error; 9 MiB in 3 packages";
+        for l in ["WARNING: failed to update directory usr/bin: owner", "ERROR: a-1.post-install: exited with error 1"] {
+            assert_eq!(failure_lines(&text(l), &["b".into()]), format!("{l}; {short}"));
+        }
+        assert_eq!(failure_lines(&text(""), &[]), short);
+        assert_eq!(failure_lines(&text(""), &["b".into()]), format!("{short}; broken by an earlier change: b"));
+    }
+
+    #[test]
+    fn broken_packages_are_those_with_a_failed_file_or_script() {
+        assert_eq!(broken_packages("P:a\nf:S\n\nP:b\nf:fS\n\nP:c\nf:s\n\nP:d\nf:x\n\nP:e\nF:usr\n"), ["b", "c"]);
+    }
+
     #[test]
     fn names_and_lines() {
         assert_eq!(split_name_ver("htop-3.4.1-r0"), Some(("htop".into(), "3.4.1-r0".into())));
