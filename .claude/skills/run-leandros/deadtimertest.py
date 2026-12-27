@@ -46,10 +46,10 @@ for b in boots:
     cpu, m = b.split(":")
     red = (int(m) & 3) == 0
     ok, why = False, ""
-    # The stall kills the tick only when it lands in the race window. Red (fixmask 0): retry the boot
-    # only when the tick came out alive. Fix 2 only: the guest itself re-arms the stall up to 12 times
-    # in one boot; a boot retries only on its INCONCLUSIVE verdict (the stall never killed the tick),
-    # any other failure stops at once.
+    # The stall kills the tick only when no earlier poll deadline is pending: that one's interrupt re-arms the
+    # tick (about two stalls in three). Without fix 1 the guest itself repeats the stall up to 12 times in one
+    # boot; a boot is tried again only on its INCONCLUSIVE verdict (the stall never killed the tick), any other
+    # failure stops at once.
     racy = (int(m) & 1) == 0  # without fix 1 the death only happens when the stall lands in the window
     fix2only = (int(m) & 3) == 2
     retry = False
@@ -82,7 +82,7 @@ for b in boots:
                 # guest from ever reaching a shell: that is the same defect, so it is red too.
                 ok = rc != 0 and ("FAIL: tick is dead" in log or (cpu == "0" and "dead_local_tick: cpu" not in log))
                 why = "red as expected" if ok else "expected red (tick is dead) but got rc=%d" % rc
-                retry = not ok and rc == 0  # guest passed: the tick came out alive
+                retry = not ok and "dead_local_tick: INCONCLUSIVE" in log
             else:
                 ok = rc == 0
                 why = "green" if ok else "rc=%d" % rc

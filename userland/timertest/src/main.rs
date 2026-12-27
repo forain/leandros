@@ -1636,10 +1636,21 @@ unsafe fn test_dead_local_tick() -> bool {
         }
         write(1, b"dead_local_tick: INCONCLUSIVE: the stall never killed the tick\n".as_ptr(), 63);
         return report(name, false);
-    } else if rate < 50 {
-        return fail(b"tick is dead (no fix active)");
-    } else if rec != 0 {
-        return fail(b"dead_recovered != 0 without recovery");
+    } else {
+        // Neither fix: the stall is repeated for the same reason, until the tick is dead.
+        let (mut rate, mut attempt) = (rate, 0u64);
+        loop {
+            print_kv(b"dead_local_tick: attempt = \0", attempt);
+            print_kv(b"dead_local_tick:   killed in all = \0", stat(b"stall_killed").unwrap_or(0));
+            print_kv(b"dead_local_tick:   alive_rate = \0", rate);
+            if rate < 50 { return fail(b"tick is dead (no fix active)"); }
+            if stat(b"dead_recovered") != Some(0) { return fail(b"dead_recovered != 0 without recovery"); }
+            if attempt >= 11 || !rearm_stall(c) { break; }
+            attempt += 1;
+            rate = match run_attempt(c) { Some(r) => r, None => return fail(b"worker could not pin to the CPU (sched_setaffinity failed)") };
+        }
+        write(1, b"dead_local_tick: INCONCLUSIVE: the stall never killed the tick\n".as_ptr(), 63);
+        return report(name, false);
     }
     report(name, true)
 }
