@@ -5847,8 +5847,8 @@ fn v3d_va_free(va: u64) {
 // HOW IT DEFERS. `drm_tick` is already registered as a 100 Hz scheduler tick
 // hook (`servers/drm`'s `init`) and is already the thing that paces page-flip
 // completions for exactly this reason. A submitted fence is queued here with a
-// due tick of `now + 1` and retired by the tick hook, so it is outstanding for
-// at least one full tick (~10 ms) and userspace can observe it as outstanding.
+// due time (`V3D_STUB_LATENCY_NS`) and retired by the tick hook, so it is
+// outstanding for at least 10 ms and userspace can observe it as outstanding.
 // The tick hook is the closest structural analogue this kernel has to the GPU
 // completion interrupt that will replace it: it runs in interrupt-driven
 // context, it is not the submitting thread, and it retires in issue order.
@@ -5864,24 +5864,20 @@ fn v3d_va_free(va: u64) {
 // single relaxed load when nothing is in flight. `idletest` asserts that an
 // idle system issues no wakes at all, and taking a `Mutex` per tick to discover
 // an empty queue would put a lock acquisition on the idle path for no reason.
-/// How many 100 Hz ticks a stub submission stays outstanding.
+/// The least time a stub submission stays outstanding.
 ///
-/// TWO, not one, and the reason is a race rather than a preference. Retirement
-/// fires when `sched::ticks() >= due`, so `due = now + 1` means "at the next
-/// tick edge" — which can be 10 ms away or 10 µs away, depending on where in
-/// the tick the submit landed. A test that submits and then immediately polls
-/// the out-fence, expecting to find it outstanding, would fail whenever the
-/// submit happened to land just before an edge: rare, timing-dependent, and
-/// indistinguishable from a real regression. `now + 2` puts a full tick under
-/// the floor, so the fence is outstanding for at least 10 ms however the submit
-/// is aligned. Latency is not a property a stub has to optimise.
-const V3D_STUB_LATENCY_TICKS: u64 = 2;
+/// Counted on the monotonic clock, not in `sched::ticks()`: that counter moves
+/// only in the boot CPU's timer interrupt. While the host holds that CPU up it
+/// stands still, then jumps, so a due tick taken from the old value has passed
+/// at once and the fence retired right behind its submit. The tick hook finds
+/// the fence due at the first tick after this time: 10 to 20 ms.
+const V3D_STUB_LATENCY_NS: u64 = 10_000_000;
 
 /// Next fence id. Monotonic, never reused, starts at 1 because 0 is
 /// "no fence" everywhere in this file.
 static V3D_FENCE_NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// (fence, due tick), oldest first. Drained only from the front.
+/// (fence, due time in monotonic ns), oldest first. Drained only from the front.
 static V3D_INFLIGHT: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// `V3D_INFLIGHT.len()`, readable without the lock. See IDLE COST above.
@@ -5898,7 +5894,7 @@ fn v3d_submit_fence() -> Option<u64> {
     let mut q = V3D_INFLIGHT.lock();
     if q.len() >= MAX_V3D_INFLIGHT { return None; }
     let fence = V3D_FENCE_NEXT.fetch_add(1, Ordering::Relaxed);
-    q.push_back((fence, sched::ticks().wrapping_add(V3D_STUB_LATENCY_TICKS)));
+    q.push_back((fence, sched::monotonic_ns() + V3D_STUB_LATENCY_NS));
     V3D_INFLIGHT_N.store(q.len(), Ordering::Relaxed);
     Some(fence)
 }
@@ -5908,13 +5904,13 @@ fn v3d_submit_fence() -> Option<u64> {
 ///
 /// Retires strictly from the front, so the watermark
 /// `syncobj_retire_fence` publishes never skips an unfinished fence. The `>=`
-/// comparison is on a monotonic tick counter, and the queue is short, so this
+/// comparison is on the monotonic clock, and the queue is short, so this
 /// is a couple of compares per tick in the worst case.
 fn v3d_tick() {
     // Real V3D (Pi 5): polled IRQ fallback, hang timer, dependency re-checks.
     if let Some(v) = crate::v3d_class::ops() { (v.tick)(); }
     if V3D_INFLIGHT_N.load(Ordering::Relaxed) == 0 { return; }
-    let now = sched::ticks();
+    let now = sched::monotonic_ns();
     let mut highest = 0u64;
     {
         // try_lock, not lock: this runs in tick context and a submitting thread
@@ -12753,6 +12749,7 @@ impl DrmDeviceInterface {
         // Real V3D (Pi 5, probed): back the GPU address with PTEs in THIS open's page table
         // (per-client contexts). Inactive (QEMU, stub, failed probe) leaves this path exactly as
         // it was.
+        let mut cleaned = 0usize;
         if let Some(v) = crate::v3d_class::registered() {
             // 0 mapped, 1 driver inactive (leave the path as it was), -12 no memory for this
             // client's table (fail closed), < 0 failed.
@@ -12764,7 +12761,13 @@ impl DrmDeviceInterface {
                 // ENOMEM for every failure: EINTR would make drmIoctl() retry forever.
                 return Err(DriverError::Errno(12));
             }
+            if r == 0 { cleaned = va_bytes as usize; }
         }
+        // The zeroes were written through the cacheable linear map, but userspace maps the BO
+        // uncached: a line still dirty hides them from it (it reads what the last owner left in
+        // memory) and may later be written back over its data. `map_bo` cleaned what it mapped;
+        // the rest of the block can be mapped by userspace too.
+        v3d_cpu_cache_flush(mm::phys_to_virt(phys) as usize + cleaned, alloc_bytes as usize - cleaned);
 
         // Object then handle, exactly as RESOURCE_CREATE_BLOB does it: the
         // handle IS the object's one initial reference (`BO LIFETIME`).

@@ -5516,6 +5516,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // have: this is what actually proves the non-round size was rounded UP.
         let mut mbo = DrmV3dMmapBo { handle: cbo.handle, flags: 0, offset: 0 };
         let mut map_ok = false;
+        let (mut not_zero, mut lost) = (0u64, 0u64);
         if create_ok && ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &mut mbo as *mut _) == 0 && mbo.offset != 0 {
             let span = 8192usize; // two pages: 4160 bytes rounds up to two
             let p = mmap(core::ptr::null_mut(), span, PROT_READ | PROT_WRITE,
@@ -5524,13 +5525,42 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
                 let b = p as *mut u8;
                 // Zeroed at creation, so this also checks we do not hand a
                 // client whatever the buddy allocator last had in these pages.
-                let was_zero = *b.add(0) == 0 && *b.add(span - 1) == 0;
-                *b.add(0) = 0x5A;
-                *b.add(span - 1) = 0xA5;
-                map_ok = was_zero && *b.add(0) == 0x5A && *b.add(span - 1) == 0xA5;
+                for i in 0..span { if b.add(i).read_volatile() != 0 { not_zero += 1; } }
+                b.add(0).write_volatile(0x5A);
+                b.add(span - 1).write_volatile(0xA5);
+                lost = (b.add(0).read_volatile() != 0x5A) as u64 + (b.add(span - 1).read_volatile() != 0xA5) as u64;
+                map_ok = not_zero == 0 && lost == 0;
             }
         }
+        print_dec(b"  V3D bo_bytes_not_zero=", not_zero);
+        print_dec(b"  V3D bo_bytes_lost=", lost);
         if !report(b"V3D_MMAP_BO_ROUNDTRIP", map_ok) { failures += 1; }
+
+        // Again with memory that is known to be dirty: fill a BO through its uncached mapping, free it, create the next
+        // one. The allocator gives the same pages back, so zeroes that only reached the CPU cache show up as the old bytes.
+        // Three pages, so the block (four) has a tail that is mappable but outside the size asked for.
+        let (mut rounds, mut stale) = (0u64, 0u64);
+        for _ in 0..32 {
+            let mut c = DrmV3dCreateBo { size: 3 * 4096, flags: 0, handle: 0, offset: 0 };
+            if ioctl(fd, DRM_IOCTL_V3D_CREATE_BO, &mut c as *mut _) != 0 { break; }
+            let mut m = DrmV3dMmapBo { handle: c.handle, flags: 0, offset: 0 };
+            let words = 4 * 4096 / 8;
+            if ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &mut m as *mut _) == 0 {
+                let p = mmap(core::ptr::null_mut(), words * 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset as i64);
+                if p as isize > 0 {
+                    let w = p as *mut u64;
+                    for i in 0..words { if w.add(i).read_volatile() != 0 { stale += 1; } }
+                    for i in 0..words { w.add(i).write_volatile(0x5A5A_5A5A_5A5A_5A5A); }
+                    munmap(p, words * 8);
+                    rounds += 1;
+                }
+            }
+            let mut gc = [c.handle, 0u32];
+            ioctl(fd, DRM_IOCTL_GEM_CLOSE_FF, gc.as_mut_ptr());
+        }
+        print_dec(b"  V3D bo_reuse_rounds=", rounds);
+        print_dec(b"  V3D bo_reuse_stale_words=", stale);
+        if !report(b"V3D_BO_REUSED_MEMORY_IS_ZERO", rounds == 32 && stale == 0) { failures += 1; }
 
         let mut mbo_bad = DrmV3dMmapBo { handle: 0xDEAD_BEEF, flags: 0, offset: 0 };
         let mmap_enoent = ioctl(fd, DRM_IOCTL_V3D_MMAP_BO, &mut mbo_bad as *mut _) == -1
@@ -5575,7 +5605,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             first_signaled: 0,
             pad: 0,
         };
-        // The stub retires two 100 Hz ticks later. A virtual CPU that the host holds up between the two calls finds the
+        // The stub retires at a tick 10 to 20 ms later. A virtual CPU that the host holds up between the two calls finds the
         // fence retired although submit was right, so such a try is repeated. A submit that retires at once does so in every try.
         let mut outstanding = false;
         let mut tries = 0;
@@ -5591,7 +5621,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
         // ...and it does retire, without anyone poking it — the deferral is a
         // real completion path, not a value nothing ever changes. A generous
-        // 2 s deadline; the stub retires within two 100 Hz ticks.
+        // 2 s deadline; the stub retires within 20 ms.
         let s0 = monotonic_ns();
         let mut done_w = DrmSyncobjWait {
             handles: so_handles.as_ptr() as u64,
