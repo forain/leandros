@@ -6906,6 +6906,8 @@ fn tcp_unconnect(tbl: &mut ProcSockTable, slot: usize, lock: u8, addr: IpAddress
 /// one before it sends or connects again (Linux autobinds the same way).
 /// Nothing to do for any other socket.
 fn udp_rebind_port(pid: u32, slot: usize) -> Result<(), i32> {
+    // Almost every socket has its port: no search for a free one, which reads every table.
+    if SOCK_TABLES.read().of(pid).and_then(|t| t.socks.get(slot)).map_or(false, |e| e.in_use && e.bound_port != 0) { return Ok(()); }
     let mut resv = [0u16; MAX_TIME_WAIT];
     let nresv = time_wait_snapshot(&mut resv);
     let mut tbls = SOCK_TABLES.lock();
@@ -7131,7 +7133,7 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
     // holding a bound local address. Decided once, here, and recorded in
     // the socket state so every later send/recv/poll/close looks in the
     // same socket set: an established flow stays on its interface.
-    let (bound_addr, dgram_ofd, ofd) = {
+    let (bound_addr, dgram_ofd, ofd, portless) = {
         let tbls = SOCK_TABLES.read();
         let e = tbls.of(pid)
             .and_then(|t| t.socks.get(slot).filter(|e| e.in_use).cloned());
@@ -7140,7 +7142,8 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
             _ => None,
         }),
          e.as_ref().filter(|e| is_inet(e.domain) && e.sock_type == SOCK_DGRAM as u8).map(|e| e.ofd),
-         e.map_or(0, |e| e.ofd))
+         e.as_ref().map_or(0, |e| e.ofd),
+         e.map_or(true, |e| e.bound_port == 0))
     };
     if let Some(ofd) = dgram_ofd {
         // A broadcast peer needs SO_BROADCAST (Linux ip4_datagram_connect).
@@ -7169,12 +7172,14 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
 
     // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.
     let mut resv = [0u16; MAX_TIME_WAIT];
-    let nresv = time_wait_snapshot(&mut resv);
+    let nresv = if portless { time_wait_snapshot(&mut resv) } else { 0 };
 
     let mut tbls = SOCK_TABLES.lock();
     // Source port for a socket that never bound. Picked before this
-    // process's table is borrowed mutably, since it reads every table.
-    let ephemeral = alloc_ephemeral_port(&*tbls, &resv[..nresv]);
+    // process's table is borrowed mutably, since it reads every table:
+    // not for a socket that has its port.
+    let portless = tbls.of(pid).and_then(|t| t.socks.get(slot)).map_or(false, |e| e.bound_port == 0);
+    let ephemeral = if portless { alloc_ephemeral_port(&*tbls, &resv[..nresv]) } else { None };
     let tbl = match find_tbl(pid, &mut *tbls) {
         Some(t) => t, None => return err_reply(-9),
     };

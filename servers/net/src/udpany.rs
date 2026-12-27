@@ -350,7 +350,7 @@ pub(crate) fn release(ofd: u32, primary: Option<(Sid, SocketHandle)>) {
 /// queued goes to the one that stays, as far as it has room. Caller holds
 /// SOCK_TABLES; the map is released before any stack is locked.
 pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
-    if ofd == 0 { return None; }
+    if !is_server(ofd) { return None; }
     let hs = mirrors_remove(ofd)?.hs;
     PORTS.lock().unregister(ofd);
     let kept = hs[keep as usize];
