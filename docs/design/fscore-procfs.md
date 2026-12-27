@@ -381,7 +381,7 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `limits`, `cgroup`, `mountinfo`, `wchan`, `syscall`.
 * `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `loginuid` (`PROC_PID_SET_FILES`) and `sessionid`: a write has the rights of whoever
   opened the file, so the open leaves a `ProcSetter` with the handle (`Kind::AttrBy`, `OpenBy`). They answer below `task/<tid>` and
-  `thread-self` too.
+  `thread-self` too. They and `net` are on the tree without an option; there is no intercept left for them. Test: proctest `id_net_files`.
 * `<pid>/cmdline` is on the tree with `procfs.cmdline=1` on the kernel command line. Off by default: it was slower there when it was last
   measured. `proctest bench 20000`, row `open+read /proc/self/cmdline`, with and without the option decides the default.
 * `fdinfo` is on the tree with `procfs.fdinfo=1` (`FdinfoProv`). Off by default until its speed is measured. With it a file tells position and
