@@ -4316,7 +4316,17 @@ static void cred_dirfd_exec(void) {
         char b;
         write(pv[1], "x", 1);
         if (read(sync[0], &b, 1) != 0) { snprintf(msg, sizeof msg, "no exec"); bad = 1; }
-        else bad = cg_step(d, path, "after setuid-root exec", 0, msg, sizeof msg);
+        /* EOF does not mean that the new ids are in place: exec closes the close-on-exec descriptors before it commits them, on
+         * Linux too (begin_new_exec: do_close_on_exec, later commit_creds). So wait for the owner to change, 2 s at most. It goes
+         * from 1000 to 0 once and never back: a look that still says 1000 after one that said 0 is a stale answer, not the race. */
+        for (int i = 0; !bad && i < 2000; i++) {
+            struct stat a, b;
+            if (fstatat(d, "status", &a, 0) || stat(path, &b)) { snprintf(msg, sizeof msg, "wait for exec: %s", strerror(errno)); bad = 1; break; }
+            if (b.st_uid == 0) break;
+            if (a.st_uid == 0) { snprintf(msg, sizeof msg, "after setuid-root exec: status 0, then dir %u", b.st_uid); bad = 1; break; }
+            usleep(1000);
+        }
+        if (!bad) bad = cg_step(d, path, "after setuid-root exec", 0, msg, sizeof msg);
     }
     if (d >= 0) close(d);
     kill(c, SIGKILL); waitpid(c, NULL, 0); unlink(su);
