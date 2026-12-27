@@ -48,7 +48,7 @@
 //! path, and `remove_waiter` covers a thread force-killed while parked.
 //! Lock order is always `FUTEX_TABLE → RUN_QUEUE`.
 
-use super::{CURRENT_CTX, SCHEDULER_CTX, RUN_QUEUE, cpu_id, current_pid, arch_set_page_table};
+use super::{CURRENT_CTX, SCHEDULER_CTX, RUN_QUEUE, cpu_id, current_pid};
 use super::context;
 use super::task::TaskState;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -518,8 +518,10 @@ unsafe fn switch_away() { unsafe {
     let id  = cpu_id();
     let ctx = CURRENT_CTX[id];
     if !ctx.is_null() {
-        // Switch back to kernel page table and then to scheduler
-        arch_set_page_table(0);
+        // The page table is left alone, as on every other blocking path: the
+        // scheduler detaches from it on x86_64, and on aarch64 a stale TTBR0 is
+        // harmless until the next user dispatch loads it and flushes the TLB
+        // (see `reap_close_space`). Loading 0 here cost a second full flush.
         let kg = crate::kmodgen::switch_out();
         context::cpu_switch_to_sched(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
         crate::kmodgen::switch_in(kg);

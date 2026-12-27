@@ -97,6 +97,10 @@ pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
+/// The time at a system call's entry (`sched::sysacct`), see `timer::syscall_entry_ns`.
+#[no_mangle]
+pub extern "C" fn arch_syscall_entry_ns() -> u64 { timer::syscall_entry_ns() }
+
 /// The counter behind the clocks, read in program order (`sched::set_clock_rate`).
 #[no_mangle]
 pub extern "C" fn arch_clock_count() -> u64 { timer::clock_count() }
