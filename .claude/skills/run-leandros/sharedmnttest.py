@@ -33,8 +33,8 @@ def main():
     os.makedirs(tmp)
     fails = []
 
-    def check(name, ok, detail=""):
-        print(f"  {'ok  ' if ok else 'FAIL'} {name} {detail[-400:] if not ok else ''}", flush=True)
+    def check(name, ok, detail="", show=400):
+        print(f"  {'ok  ' if ok else 'FAIL'} {name} {detail[-show:] if not ok else ''}", flush=True)
         if not ok:
             fails.append(name)
 
@@ -99,9 +99,12 @@ def main():
             o = sh(f"{m} /mnt/a; {m} /mnt/b; exec 7<>/mnt/a/x; umount -l /mnt/a; echo L=$?; echo lazy >&7; exec 7>&-; cat /mnt/b/x; umount /mnt/b; echo E=$?")
             check(f"{n}: umount -l of the first", all(x in o for x in ("L=0", "lazy", "E=0")), o)
             # Mounts and unmounts of one volume at once: none is lost, none stays behind, and the device is free at the end.
-            o = sh(f"w() {{ i=0; k=0; while [ $i -lt 60 ]; do if {m} $1 2>/dev/null; then [ -e $1/hello.txt ] || echo LOST; until umount $1 2>/dev/null; do k=$((k+1)); [ $k -lt 5000 ] || break; done; fi; i=$((i+1)); done; }}; "
+            # A loss is told with what a second look says: the error, the directory, the mounts, and whether the file is there later.
+            lost = ("lost() { e=$(stat -c %d:%i $1/hello.txt 2>&1); echo LOST $1 round $2 stat: $e; echo dir: $(stat -c %d:%i $1 2>&1) holds: $(ls -a $1 2>&1); "
+                    "grep \" /mnt/[abc] \" /proc/mounts; sleep 1; if [ -e $1/hello.txt ]; then echo $1 there after 1 s; else echo $1 still not there; fi; }; ")
+            o = sh(lost + f"w() {{ i=0; k=0; while [ $i -lt 60 ]; do if {m} $1 2>/dev/null; then [ -e $1/hello.txt ] || lost $1 $i; until umount $1 2>/dev/null; do k=$((k+1)); [ $k -lt 5000 ] || break; done; fi; i=$((i+1)); done; }}; "
                    f"w /mnt/a & w /mnt/b & w /mnt/c & wait; echo LEFT=$(grep -c ' /mnt/[abc] ' /proc/mounts); {m} /mnt/a; echo AGAIN=$?; umount /mnt/a; echo U=$?", 400)
-            check(f"{n}: three at once, 60 times", all(x in o for x in ("LEFT=0", "AGAIN=0", "U=0")) and "LOST" not in o, o)
+            check(f"{n}: three at once, 60 times", all(x in o for x in ("LEFT=0", "AGAIN=0", "U=0")) and "LOST" not in o, o, 4000)
             o = sh(f"dd if={dev[n]} of=/tmp/s bs=512 count=1 2>/dev/null; dd if=/tmp/s of={dev[n]} bs=512 count=1 conv=notrunc; echo DD=$?")
             check(f"{n}: the device is free again", "DD=0" in o, o)
 
