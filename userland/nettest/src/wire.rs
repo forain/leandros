@@ -38,7 +38,7 @@ impl Wire {
     }
 
     /// Another link in this namespace, with `host` of 192.0.2.0/24.
-    fn link(name: &str, host: [u8; 4]) -> Result<Wire, String> {
+    pub fn link(name: &str, host: [u8; 4]) -> Result<Wire, String> {
         let t = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         check!(t >= 0, "/dev/net/tun: {}", last());
         let w = Wire(Sock::from_raw(t), host);

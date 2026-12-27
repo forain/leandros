@@ -138,3 +138,46 @@ pub fn tun_close_and_move() {
     if euid() != 0 { return skip("tun_close_and_move", "needs root"); }
     verdict("tun_close_and_move", apart("tun_close_and_move", close_and_move));
 }
+
+/// A client whose datagrams leave through a link that closes under them. Its next ones, on lo, arrive, and so do the answers.
+fn close_under_sender() -> Result<(), String> {
+    check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+    let server = Sock::udp().map_err(strerror)?;
+    ifreq(server.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes())?; // SIOCSIFFLAGS
+    check!(server.bind(&sin4("127.0.0.1", 0)) == 0, "bind: {}", last());
+    let there = sin4("127.0.0.1", server.local_port());
+    for i in 0..60 {
+        let link = Wire::link("ntgone", [192, 0, 2, 1]).map_err(|e| format!("round {i}: {e}"))?;
+        let c = Sock::udp().map_err(strerror)?;
+        check!(c.sendto(b"out", &sin4("192.0.2.2", 9)) == 3, "round {i}: send through the link: {}", last());
+        // What these answer depends on who comes first.
+        meet(i % 41 - 20, || drop(link), || for _ in 0..30 {
+            let mut b = [0u8; 8];
+            let a = sin4("192.0.2.2", 9);
+            unsafe { libc::sendto(c.fd(), b"out".as_ptr().cast(), 3, libc::MSG_DONTWAIT, (&a as *const libc::sockaddr_in).cast(), 16) };
+            c.recv(&mut b, libc::MSG_DONTWAIT);
+        });
+        let mut left = 100;
+        while unsafe { libc::if_nametoindex(c"ntgone".as_ptr()) } != 0 && left > 0 { left -= 1; sleep_ms(20); }
+        check!(left > 0, "round {i}: the closed link is still there");
+        let ask = (i as u32).to_ne_bytes();
+        check!(c.sendto(&ask, &there) == 4, "round {i}: send on lo: {}", last());
+        let mut b = [0u8; 8];
+        check!(server.poll(libc::POLLIN, 3000).0 == 1, "round {i}: nothing arrived on lo");
+        let mut from = sin4("0.0.0.0", 0);
+        let mut n = 16;
+        let got = unsafe { libc::recvfrom(server.fd(), b.as_mut_ptr().cast(), 8, 0, (&mut from as *mut libc::sockaddr_in).cast(), &mut n) };
+        check!(got == 4 && b[..4] == ask, "round {i}: {got} bytes arrived: {b:?}");
+        check!(server.sendto(&ask, &from) == 4, "round {i}: the answer: {}", last());
+        check!(c.poll(libc::POLLIN, 3000).0 == 1, "round {i}: no answer");
+        let got = c.recv(&mut b, 0);
+        check!(got == 4 && b[..4] == ask, "round {i}: the answer has {got} bytes: {b:?}");
+    }
+    Ok(())
+}
+
+/// The link a UDP socket sends through closes during its sends and receives; the socket goes on elsewhere.
+pub fn udp_link_gone() {
+    if euid() != 0 { return skip("udp_link_gone", "needs root"); }
+    verdict("udp_link_gone", apart("udp_link_gone", close_under_sender));
+}

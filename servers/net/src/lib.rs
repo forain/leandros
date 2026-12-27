@@ -2360,26 +2360,27 @@ impl Drop for StackGuard {
 /// a dead link, never reach `SocketSet::get`, which panics on a stale handle.
 /// Called before every fd operation: a stale connected/ICMP entry (and every
 /// holder sharing its description) is demoted to the unconnected state the
-/// handlers already answer with an error. Common case: one table read.
-fn heal_stale(pid: u32, fd: usize) {
-    let Some(e) = sock_entry(pid, fd) else { return };
+/// handlers already answer with an error. Common case: one table read and one
+/// round of the stack lock. True when the entry was stale (see `heal_after`).
+fn heal_stale(pid: u32, fd: usize) -> bool {
+    let Some(e) = sock_entry(pid, fd) else { return false };
     let (sid, h) = match e.state {
         SockState::InetConnected { socket_handle, sid, .. } => (sid, socket_handle),
         SockState::IcmpBound { socket_handle, sid } => (sid, socket_handle),
-        _ => return,
+        _ => return false,
     };
-    if stack_for(sid).as_ref().map_or(false, |s| s.socket_set.contains(h)) { return; }
-    let Some(slot) = fd_to_slot(fd) else { return };
+    if stack_for(sid).as_ref().map_or(false, |s| s.socket_set.contains(h)) { return false; }
+    let Some(slot) = fd_to_slot(fd) else { return false };
     let mut tbls = SOCK_TABLES.lock();
     {
-        let Some(tbl) = find_tbl(pid, &mut *tbls) else { return };
-        let Some(e) = tbl.socks.get_mut(slot).filter(|e| e.in_use) else { return };
+        let Some(tbl) = find_tbl(pid, &mut *tbls) else { return false };
+        let Some(e) = tbl.socks.get_mut(slot).filter(|e| e.in_use) else { return false };
         let same = match e.state {
             SockState::InetConnected { socket_handle, sid: s2, .. } => s2 == sid && socket_handle == h,
             SockState::IcmpBound { socket_handle, sid: s2 } => s2 == sid && socket_handle == h,
             _ => false,
         };
-        if !same { return; }
+        if !same { return true; } // another thread was here first
         e.state = match e.state {
             SockState::InetConnected { .. } => SockState::InetBound {
                 domain: e.domain, sock_type: e.sock_type,
@@ -2390,6 +2391,27 @@ fn heal_stale(pid: u32, fd: usize) {
         e.connecting = false;
     }
     share_state(&mut *tbls, pid, slot);
+    true
+}
+
+/// The stack behind a guard, if it still has socket `h`: the check of `heal_stale` under the lock the
+/// caller needs anyway. ENETDOWN is the answer for None.
+fn live(stack: &mut Option<NetStack>, h: SocketHandle) -> Option<&mut NetStack> {
+    stack.as_mut().filter(|s| s.socket_set.contains(h))
+}
+
+/// Whether stack `sid` still has socket `h` (one round of its lock).
+fn is_live(sid: Sid, h: SocketHandle) -> bool { live(&mut stack_for(sid), h).is_some() }
+
+/// A plain send or receive without `heal_stale` up front, which costs a round of the stack lock per
+/// call, the one all loopback connections share. `op` looks for its socket itself (`live`) and fails when
+/// it is gone; only then is the entry healed and the call made again, on what it is now. A failed `op`
+/// has moved no data, so nothing is done twice.
+fn heal_after(pid: u32, fd: usize, op: impl Fn() -> Message) -> Message {
+    let reply = op();
+    let v = net_val(&reply);
+    if v >= 0 || v == -11 || !heal_stale(pid, fd) { return reply; }
+    op()
 }
 
 /// True for an address the loopback stack owns (127.0.0.0/8).
@@ -5642,7 +5664,9 @@ fn handle_once(msg: &Message, caller_pid: u32) -> Message {
         // pass on an idle system.
         _ => false,
     };
-    if matches!(msg.tag, NET_BIND | NET_LISTEN | NET_ACCEPT | NET_CONNECT | NET_SEND | NET_RECV
+    // A plain send or receive heals afterwards, if it failed (`heal_after`).
+    let peeks = msg.tag == NET_RECV && arg(msg,3) as usize & (MSG_PEEK | MSG_ERRQUEUE) != 0;
+    if peeks || matches!(msg.tag, NET_BIND | NET_LISTEN | NET_ACCEPT | NET_CONNECT
         | NET_SENDMSG | NET_RECVMSG | NET_SHUTDOWN | NET_GETSOCKNAME | NET_GETPEERNAME
         | NET_SETSOCKOPT | NET_GETSOCKOPT | NET_CLOSE | NET_POLL | NET_DUP | NET_QUEUE_LEN) {
         heal_stale(caller_pid, arg(msg,0) as usize);
@@ -5667,13 +5691,15 @@ fn handle_once(msg: &Message, caller_pid: u32) -> Message {
                         => unixdg::handle_send(caller_pid, msg).unwrap_or_else(|| err_reply(-9)),
         NET_SENDMSG if arg(msg,6) != 0 && arg(msg,1) != 0 && unixdg::dg_entry(caller_pid, arg(msg,0) as usize).is_some()
                         => unixdg::handle_sendmsg(caller_pid, msg).unwrap_or_else(|| err_reply(-9)),
-        NET_SEND        => handle_send(caller_pid, arg(msg,0) as usize,
-                                        arg(msg,1) as usize, arg(msg,2) as usize,
-                                        arg(msg,4) as usize, arg(msg,5) as usize),
-        NET_RECV        => handle_recv(caller_pid, arg(msg,0) as usize,
-                                        arg(msg,1) as usize, arg(msg,2) as usize,
-                                        arg(msg,4) as usize, arg(msg,5) as usize,
-                                        arg(msg,3) as usize),
+        NET_SEND        => heal_after(caller_pid, arg(msg,0) as usize, ||
+                               handle_send(caller_pid, arg(msg,0) as usize,
+                                           arg(msg,1) as usize, arg(msg,2) as usize,
+                                           arg(msg,4) as usize, arg(msg,5) as usize)),
+        NET_RECV        => heal_after(caller_pid, arg(msg,0) as usize, ||
+                               handle_recv(caller_pid, arg(msg,0) as usize,
+                                           arg(msg,1) as usize, arg(msg,2) as usize,
+                                           arg(msg,4) as usize, arg(msg,5) as usize,
+                                           arg(msg,3) as usize)),
         // msghdr_ptr == 0 with arg3/arg4 = (iov_ptr, iovcnt): a writev/readv
         // on a socket, i.e. a msghdr with no name and no control.
         NET_SENDMSG     => handle_sendmsg(caller_pid, arg(msg,0) as usize,
@@ -6540,7 +6566,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     };
     let port = {
         let mut old = stack_for(from);
-        let Some(s) = old.as_mut() else { return false };
+        let Some(s) = live(&mut old, handle) else { return false };
         let ep = s.socket_set.get_mut::<udp::Socket>(handle).endpoint();
         if ep.addr.is_some() { return false; }
         ep.port
@@ -6851,7 +6877,7 @@ fn udp_rebind_port(pid: u32, slot: usize) -> Result<(), i32> {
     let port = ephemeral.ok_or(-98i32)?; // EADDRINUSE: range exhausted
     {
         let mut stack = stack_for(sid);
-        let s = stack.as_mut().ok_or(-100i32)?;
+        let s = live(&mut stack, socket_handle).ok_or(-100i32)?;
         let u = s.socket_set.get_mut::<udp::Socket>(socket_handle);
         let addr = u.endpoint().addr;
         u.bind(smoltcp::wire::IpListenEndpoint { addr, port }).map_err(|_| -22i32)?;
@@ -7692,7 +7718,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 }
             }
             let mut stack = stack_for(sid);
-            if let Some(ref mut s) = *stack {
+            if let Some(s) = live(&mut stack, socket_handle) {
                 if sock_type == SOCK_STREAM as u8 {
                     let socket = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
                     if !socket.can_send() {
@@ -7898,6 +7924,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             }
         }
         SockState::IcmpBound { socket_handle, sid } => {
+            if !is_live(sid, socket_handle) { return err_reply(-100); }
             let (dest_ip, _) = match icmp_target(ofd, sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             let mut data = match kdata {
                 Some(d) => d,
@@ -7972,8 +7999,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             }
 
             let mut stack = stack_for(sid);
-            if stack.is_none() { return err_reply(-100); }
-            let s = stack.as_mut().unwrap();
+            let Some(s) = live(&mut stack, socket_handle) else { return err_reply(-100) };
             let socket = s.socket_set.get_mut::<icmp::Socket>(socket_handle);
             let ttl = sock_opts(ofd).ttl;
             socket.set_hop_limit(if ttl != 0 { Some(ttl) } else { None });
@@ -8333,6 +8359,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                         if !dcopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                         Ok((n, full, m.from, m.sid))
                     }
+                    // A wildcard server with nothing to read may have lost the socket the table names.
+                    Err(-11) if !is_live(sid, socket_handle) => Err(-100),
                     Err(e) => Err(e),
                 },
             };
@@ -8387,7 +8415,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         }
         SockState::InetConnected { socket_handle, sid, .. } => {
             let mut stack = stack_for(sid);
-            if let Some(ref mut s) = *stack {
+            if let Some(s) = live(&mut stack, socket_handle) {
                 if sock_type == SOCK_STREAM as u8 {
                     let socket = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
                     if !socket.can_recv() {
@@ -8437,6 +8465,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             }
         }
         SockState::IcmpBound { socket_handle, sid } => {
+            if !is_live(sid, socket_handle) { return err_reply(-100); }
             let r = icmp_any_recv(ofd, (sid, socket_handle), len, peek, sock_type == SOCK_RAW as u8,
                                   sock_domain == AF_INET6, &sock_opts(ofd).icmp6f);
             match r {
@@ -8639,7 +8668,7 @@ static RXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize) -> Message {
     let rsv = loop {
         let mut stack = stack_for(sid);
-        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let Some(s) = live(&mut stack, h) else { return err_reply(-100) };
         let socket = s.socket_set.get_mut::<tcp::Socket>(h);
         if !socket.can_send() {
             if socket.may_send() || matches!(socket.state(), tcp::State::SynSent | tcp::State::SynReceived) {
@@ -8667,7 +8696,7 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         if left != 0 { faulted = true; break; }
     }
     let mut stack = stack_for(sid);
-    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let Some(s) = live(&mut stack, h) else { return err_reply(-100) };
     let socket = s.socket_set.get_mut::<tcp::Socket>(h);
     if socket.send_commit(rsv.gen, done).is_err() {
         let reset = socket.buf_gen() != rsv.gen;
@@ -8693,7 +8722,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize,
     if len == 0 { return val_reply(0); }
     let (rsv, pressure) = loop {
         let mut stack = stack_for(sid);
-        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let Some(s) = live(&mut stack, h) else { return err_reply(-100) };
         let socket = s.socket_set.get_mut::<tcp::Socket>(h);
         if !socket.can_recv() {
             if tcp_rx_eof(socket) {
@@ -8731,7 +8760,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize,
         }
     }
     let mut stack = stack_for(sid);
-    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let Some(s) = live(&mut stack, h) else { return err_reply(-100) };
     let socket = s.socket_set.get_mut::<tcp::Socket>(h);
     // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
     let _ = socket.recv_commit(rsv.gen, done, peek);
@@ -9268,9 +9297,10 @@ const UDP_DIRECT_MAX: usize = 2048;
 /// destination (up to `UDP_DIRECT_MAX` bytes) is faulted in first, then the
 /// datagram is copied from smoltcp's packet buffer to it under the stack lock
 /// with the fault-tolerant copy (as AF_UNIX does). `None`: not this path's case
-/// (wildcard server, UDP_GRO, a datagram longer than what was prefaulted, no
-/// stack) and nothing was consumed, the caller runs the general path.
-/// `Some(Err)`: the receive's answer (EAGAIN, a pending ICMP error, EFAULT).
+/// (UDP_GRO, a datagram longer than what was prefaulted) and nothing was
+/// consumed, the caller runs the general path.
+/// `Some(Err)`: the receive's answer (EAGAIN, a pending ICMP error, EFAULT,
+/// ENETDOWN when `sock` is gone).
 fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usize)
     -> Option<Result<(usize, usize, IpEndpoint, Sid), i32>>
 {
@@ -9282,10 +9312,12 @@ fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usi
     // first (see `udp_any_recv`); a plain socket from its own, and reports its pending error.
     let one = [sock];
     let cands: &[(Sid, SocketHandle)] = match &wild { Some(socks) => socks, None => &one };
+    // The socket the table names was seen: if it is gone, the entry has to be healed.
+    let mut primary = false;
     for &(sid, h) in cands {
         let mut stack = stack_for(sid);
-        let Some(s) = stack.as_mut() else { continue };
-        if !s.socket_set.contains(h) { if wild.is_some() { continue; } return None; }
+        let Some(s) = live(&mut stack, h) else { continue };
+        primary |= (sid, h) == sock;
         let u = s.socket_set.get_mut::<udp::Socket>(h);
         if wild.is_none() {
             let e = u.take_error();
@@ -9308,7 +9340,7 @@ fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usi
         if let Some(socks) = &wild { udpany::rx_took(ofd, socks, sid); }
         return Some(Ok((n, full, from, sid)));
     }
-    if wild.is_some() { Some(Err(-11)) } else { None }
+    Some(Err(if primary { -11 } else { -100 }))
 }
 
 /// Dequeue one datagram from an AF_INET UDP (or ping) socket: its first `cap`
@@ -9380,7 +9412,7 @@ const UDP_GRO_MAX: usize = 64;
 fn udp_next_locked(s: &mut NetStack, sid: Sid, h: SocketHandle, cap: usize, peek: bool, gro: bool, err: bool)
     -> Result<(alloc::vec::Vec<u8>, usize, RxMeta), i32>
 {
-    let u = s.socket_set.get_mut::<udp::Socket>(h);
+    let Some(u) = s.socket_set.try_get_mut::<udp::Socket>(h) else { return Err(-100) };
     if err {
         let e = u.take_error();
         if e != 0 { return Err(-(e as i32)); }
