@@ -953,7 +953,17 @@ impl Task {
         stack_size: usize,
         page_table: usize,
     ) -> alloc::boxed::Box<Self> {
-        // Create task struct directly using Box::new for clean, single allocation
+        alloc::boxed::Box::new(Self::kernel_task(pid, entry, stack_base, stack_size, page_table))
+    }
+
+    /// [`Task::new_kernel`] that says None when there is no memory: a `Task` is above the sizes the heap serves from its caches.
+    pub fn try_new_kernel(pid: Pid, entry: usize, stack_base: usize, stack_size: usize, page_table: usize) -> Option<alloc::boxed::Box<Self>> {
+        let b = alloc::boxed::Box::<Self>::try_new_uninit().ok()?;
+        Some(alloc::boxed::Box::write(b, Self::kernel_task(pid, entry, stack_base, stack_size, page_table)))
+    }
+
+    #[inline(always)]
+    fn kernel_task(pid: Pid, entry: usize, stack_base: usize, stack_size: usize, page_table: usize) -> Self {
         let temp_task = Task {
             pid,
             state: TaskState::Ready,
@@ -1096,8 +1106,7 @@ impl Task {
             magic: crate::slot::TASK_MAGIC,
         };
 
-        // Move to heap using Box::new (clean, single allocation)
-        alloc::boxed::Box::new(temp_task)
+        temp_task
     }
 
 

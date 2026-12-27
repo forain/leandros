@@ -19,6 +19,7 @@
 //! Analogues: Linux kernel/sched/core.c (`schedule`, `switch_to`).
 
 #![no_std]
+#![feature(allocator_api)] // `Box::try_new`
 
 extern crate alloc;
 
@@ -10143,21 +10144,32 @@ pub fn spawn_with_arg(func: extern "C" fn(usize) -> !, arg: usize) -> Option<Pid
 /// run (a closure that returns at once must not race the name). The task is a
 /// kernel thread: session 0, process group 0, no exit record on return.
 pub fn spawn_with_arg_named(func: extern "C" fn(usize) -> !, arg: usize, name: &[u8]) -> Option<Pid> {
+    kthread_start(kthread_task(func, arg, name)?)
+}
+
+/// The task of [`spawn_with_arg_named`], not running yet: for a caller that has to note its pid first. Call without a lock.
+pub(crate) fn kthread_task(func: extern "C" fn(usize) -> !, arg: usize, name: &[u8]) -> Option<alloc::boxed::Box<Task>> {
     let pid = alloc_kthread_pid();
     let stack_base = alloc_kstack()?;
-    let mut task = Task::new_kernel(pid, 0, stack_base, KERNEL_STACK_SIZE, 0);
+    let Some(mut task) = Task::try_new_kernel(pid, 0, stack_base, KERNEL_STACK_SIZE, 0) else { free_kstack(stack_base); return None };
     task.ctx = CpuContext::new_task_with_arg(func as usize, arg,
         stack_base + KERNEL_STACK_SIZE);
     task.kthread = true;
     task.sid = 0;
     task.pgid = 0;
     if !name.is_empty() { set_exe_path(pid, name); }
+    Some(task)
+}
+
+/// Lets a task of [`kthread_task`] run. None: no slot for it; it is freed.
+pub(crate) fn kthread_start(task: alloc::boxed::Box<Task>) -> Option<Pid> {
+    let (pid, stack_base) = (task.pid, task.kernel_stack);
     let ok = lock_rq_room(1).enqueue(task);
     if ok {
         wake_up_an_idle_cpu();
         Some(pid)
     } else {
-        if !name.is_empty() { clear_exe_path(pid); }
+        clear_exe_path(pid);
         free_kstack(stack_base);
         None
     }
