@@ -223,6 +223,15 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("; ")
 }
 
+/// The end of apk's output, after the errors it named earlier: the end alone may only say "1 error".
+fn failure_lines(out: &str) -> String {
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let end = lines.len().saturating_sub(3);
+    let mut msg: Vec<&str> = lines[..end].iter().copied().filter(|l| l.starts_with("ERROR") || l.contains("error:")).take(3).collect();
+    msg.extend(&lines[end..]);
+    msg.join("; ")
+}
+
 fn filter_ok(filter: u64, installed: bool) -> bool {
     if filter & FILTER_INSTALLED != 0 && !installed {
         return false;
@@ -506,7 +515,7 @@ async fn helper(ctx: &Ctx, verb: &str, names: &[String], default_status: u32) ->
         ctx.set_pct(100);
         return Ok(());
     }
-    let msg = tail_lines(&out, 3);
+    let msg = failure_lines(&out);
     let low = out.to_lowercase();
     let pk = match code {
         crate::pkop::EXIT_BUSY => ERR_BUSY,

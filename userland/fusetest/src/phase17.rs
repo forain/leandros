@@ -8,6 +8,8 @@ use super::phase8::wait_ms;
 const M10: &[u8] = b"/tmp/fusemnt10\0";
 const GO: &[u8] = b"/tmp/fuse10.go\0";
 const NEW: &[u8] = b"/tmp/fuse10.new\0";
+/// The daemon makes it when a RENAME comes.
+const HELD: &[u8] = b"/tmp/fuse10.held\0";
 const SRC: &[u8] = b"/tmp/fuse10.src\0";
 const ELSE: &[u8] = b"/tmp/fuse10.else\0";
 #[cfg(target_arch = "x86_64")] const SYS_UNSHARE10: usize = 272;
@@ -21,6 +23,21 @@ unsafe fn go() {
     let f = open(GO.as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
     there(b"/tmp/fusemnt10/poke\0");
+}
+
+unsafe fn make(p: &[u8]) {
+    let f = open(p.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    if f >= 0 { close(f); }
+}
+
+/// The daemon has the RENAME of the child `mv` (on a slow disk that alone can take a second), and `ms` later the child still waits.
+unsafe fn held_up(mv: i32, ms: u32) -> bool {
+    let mut n = 0;
+    while !there(HELD) && n < 1000 { usleep(10_000); n += 1; }
+    let came = there(HELD);
+    unlink(HELD.as_ptr());
+    if !came { say(b"  the daemon got no RENAME\n"); }
+    came && wait_ms(mv, ms) == -1
 }
 
 unsafe fn there(p: &[u8]) -> bool { stat_mode_size(p).is_some() }
@@ -44,6 +61,7 @@ unsafe fn daemon10(fd: i32) -> ! {
         if op == 12 || op == 45 {
             // rename_in: the new directory (and flags), then the names
             let s = &rq[if op == 12 { 48 } else { 56 }..];
+            make(HELD);
             held = Some((uniq, if s.len() >= 4 && s[0] == name { s[2] } else { 0 }));
         }
         if let (Some((u, to)), true) = (held, there(GO)) {
@@ -89,7 +107,7 @@ unsafe fn inside(m: i32) -> i32 {
     verdict(b"rename10_stage", stage);
 
     let mv = child(|| if rename(b"/tmp/fusemnt10/d\0".as_ptr(), b"/tmp/fusemnt10/e\0".as_ptr()) == 0 { 0 } else { 1 });
-    verdict(b"rename10_is_held_up", wait_ms(mv, 500) == -1);
+    verdict(b"rename10_is_held_up", held_up(mv, 500));
     // Nothing of this has to do with the names.
     let p = child(|| if bind(SRC, ELSE) && there(b"/tmp/fuse10.else/t\0") && umount2(ELSE.as_ptr(), 0) == 0 { 0 } else { 1 });
     let r = wait_ms(p, 3000);
@@ -114,7 +132,7 @@ unsafe fn inside(m: i32) -> i32 {
     unlink(GO.as_ptr());
     let bare = umount2(b"/tmp/fusemnt10/d/m\0".as_ptr(), 0) == 0 && !there(b"/tmp/fusemnt10/d/m/t\0");
     let mv = child(|| if rename(b"/tmp/fusemnt10/d\0".as_ptr(), b"/tmp/fusemnt10/e\0".as_ptr()) == 0 { 0 } else { 1 });
-    let held = wait_ms(mv, 500) == -1;
+    let held = held_up(mv, 500);
     let p = child(|| if bind(SRC, b"/tmp/fusemnt10/d/m\0") { 0 } else { 1 });
     let r = wait_ms(p, 3000);
     verdict(b"rename10_mount_meanwhile", bare && held && r == 0);
@@ -131,7 +149,7 @@ unsafe fn inside(m: i32) -> i32 {
         let r = rename(b"/tmp/fusemnt10/e\0".as_ptr(), b"/tmp/fusemnt10/d\0".as_ptr());
         if r == 0 && core::ptr::read_volatile(&raw const RANG) { 0 } else { 1 }
     });
-    let held = wait_ms(mv, 1000) == -1;
+    let held = held_up(mv, 1000);
     syscall2(SYS_KILL, mv as usize, 14);
     verdict(b"rename10_signal_waits", set && held && wait_ms(mv, 11_500) == -1);
     go();
@@ -142,7 +160,7 @@ unsafe fn inside(m: i32) -> i32 {
     unlink(GO.as_ptr());
     let bare = umount2(b"/tmp/fusemnt10/d/m\0".as_ptr(), 0) == 0;
     let mv = child(|| if rename(b"/tmp/fusemnt10/d\0".as_ptr(), b"/tmp/fusemnt10/e\0".as_ptr()) == 0 { 0 } else { 1 });
-    let held = wait_ms(mv, 500) == -1;
+    let held = held_up(mv, 500);
     let f = open(NEW.as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
     let p = child(|| if bind(SRC, b"/tmp/fusemnt10/d/m\0") { 0 } else { 1 });
@@ -197,6 +215,7 @@ pub unsafe fn phase17() {
     mount_in_namespace();
     unlink(GO.as_ptr());
     unlink(NEW.as_ptr());
+    unlink(HELD.as_ptr());
     for d in [M10, SRC, ELSE] { mkdir(d.as_ptr(), 0o755); }
     let f = open(b"/tmp/fuse10.src/t\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
@@ -216,4 +235,5 @@ pub unsafe fn phase17() {
     kill_child(dp);
     unlink(GO.as_ptr());
     unlink(NEW.as_ptr());
+    unlink(HELD.as_ptr());
 }
