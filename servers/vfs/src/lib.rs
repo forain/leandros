@@ -7873,8 +7873,10 @@ fn backing_link(backing: &[u8]) -> Result<Vec<u8>, i32> {
     // namespace walk left unresolved, so every such path was ELOOP in a
     // mount namespace (flatpak's Mesa: drmGetDeviceFromDevId found no device).
     // The links of /dev (/dev/fd, /dev/disk/by-label) and of what is mounted below it are followed here too: nobody else does.
-    // Only /dev/stdin, stdout and stderr are opened by their names (`std_alias`).
-    if alias::under(backing, b"/proc") || matches!(backing, b"/dev/stdin" | b"/dev/stdout" | b"/dev/stderr") { return Err(-22); }
+    // Only /dev/stdin, stdout and stderr are opened by their names (`std_alias`). (With `vfs.mnttree=1` those of the memfs /dev are
+    // followed as well: that file system may not follow them for a path resolved in a tree.)
+    if alias::under(backing, b"/proc") { return Err(-22); }
+    if matches!(backing, b"/dev/stdin" | b"/dev/stdout" | b"/dev/stderr") && !(sched::ns::first_mntns() != 0 && devtmpfs::on()) { return Err(-22); }
     let mut p = backing.to_vec();
     p.push(0);
     // (Most targets are short, and PATH_MAX holds every one.)
