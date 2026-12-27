@@ -23,7 +23,7 @@ CRATES = {d: [] for d in (
     "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host", "lib/cputopo",
     "lib/ebpf-cgdev", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
     "lib/instsetup", "lib/kmod-abi", "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/mntopts", "lib/modconf", "lib/netctl-abi", "lib/nfs4",
-    "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore", "servers/memfs",
+    "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/fscore", "servers/memfs",
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
@@ -31,7 +31,7 @@ CRATES["servers/fuse"] = ["--no-default-features", "--features", "hosttest"]
 CRATES["servers/nfs"] = ["--no-default-features", "--features", "hosttest"]   # without the kernel's own crates
 CRATES["lib/nfs4"] = ["--features", "mock"]   # the client's tests need the server in there
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
-SLOW = {"lib/ext4-core": [], "lib/xfs-core": [], "lib/xfs-log": []}
+SLOW = {"lib/ext4-core": [], "lib/xfs-core": [], "lib/xfs-log": [], "servers/f2fs": []}
 # Not run here, and why.
 NOT_HERE = {
     "sched": "does not link on the host; sched/wedge-tests and sched/exepath-tests run the tests of wedge.rs and exepath.rs",

@@ -1140,6 +1140,7 @@ SUITES = {
                 "host:hostcratetest.py lib/ext4-core",
                 "host:hostcratetest.py lib/xfs-core",
                 "host:hostcratetest.py lib/xfs-log",
+                "host:hostcratetest.py servers/f2fs",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
                 "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
@@ -1424,7 +1425,7 @@ SUITES = {
     "hdmiaud": ["host:hdmiaudtest.py"],
     # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
     "hostunit": ["host:hostunittest.py"],
-    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
+    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log", "host:hostcratetest.py servers/f2fs"],  # host tests of the crates of the system
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
