@@ -41,6 +41,7 @@ impl<E: Copy> Registry<E> {
     pub fn each(&mut self, mut f: impl FnMut(&mut E)) { self.v.iter_mut().for_each(|x| f(&mut x.1)); }
     pub fn unregister(&mut self, key: u32) { self.v.retain(|x| x.0 != key); }
     pub fn contains(&self, key: u32) -> bool { self.v.iter().any(|x| x.0 == key) }
+    pub fn find(&self, key: u32) -> Option<E> { self.v.iter().find(|x| x.0 == key).map(|x| x.1) }
     pub fn snapshot(&self) -> Vec<(u32, E)> { self.v.clone() }
     pub fn len(&self) -> usize { self.v.len() }
 }

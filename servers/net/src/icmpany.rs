@@ -31,12 +31,21 @@ static NSES: Mutex<crate::latestack::Registry<u16>> = Mutex::new(crate::latestac
 /// mirror there at once, not at the first send. Returns how many. Caller holds no net lock.
 pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = NSES.lock().snapshot();
-    crate::latestack::adopt(&snap, |ns| iface::ns_sids(*ns).contains(&sid),
+    let n = crate::latestack::adopt(&snap, |ns| iface::ns_sids(*ns).contains(&sid),
         |ofd, _| match socket_on(ofd, sid) {
             Some(h) => { bind_unbound(ofd, sid, h); true }
             None => false,
         },
-        |ofd| NSES.lock().contains(ofd), |_| {})
+        |ofd| NSES.lock().contains(ofd), |_| {});
+    // Whoever waits at one of them waits on the keys of the sockets it had.
+    if n != 0 { sock_state_moved(&[KEY_ALL]); }
+    n
+}
+
+/// The primary of `ofd` went with its stack: the socket that takes its place, one that is still there
+/// (and on the interface it is bound to). None: no such socket. Caller holds SOCK_TABLES.
+pub(crate) fn heir(ofd: u32) -> Option<(Sid, SocketHandle)> {
+    of(ofd)?.iter().enumerate().find_map(|(sid, h)| h.map(|h| (sid as Sid, h)))
 }
 
 /// Stack `sid` was removed: its sockets went with it.
@@ -86,13 +95,16 @@ pub(crate) fn create_pending(ns: u16, ofd: u32) {
 pub(crate) fn socket_on(ofd: u32, sid: Sid) -> Option<SocketHandle> {
     let hs = of(ofd)?;
     if let Some(h) = hs[sid as usize] { return Some(h); }
+    // One of an earlier stack `sid` gives its place up (two steps: the map is a leaf lock).
+    let old = MIRRORS.lock().get(&ofd).and_then(|hs| hs[sid as usize]);
+    let old = old.filter(|&h| !is_live(sid, h));
     let h = {
         let mut stack = stack_for(sid);
         let s = stack.as_mut()?;
         s.try_add_raw(new_socket(ofd)?)?
     };
     let kept = match MIRRORS.lock().get_mut(&ofd) {
-        Some(hs) if hs[sid as usize].is_none() => { hs[sid as usize] = Some(h); true }
+        Some(hs) if hs[sid as usize].is_none() || hs[sid as usize] == old => { hs[sid as usize] = Some(h); true }
         _ => false,
     };
     if !kept {
@@ -121,7 +133,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 
 pub(crate) use crate::udpany::order;
 
-/// A socket still `IcmpUnbound` (made before any stack existed) takes the mirror `h` on `sid` as its primary.
+/// A socket still `IcmpUnbound` (made before any stack existed, or its last one went) takes the mirror `h` on `sid` as its primary.
 fn bind_unbound(ofd: u32, sid: Sid, h: SocketHandle) {
     let mut moved = None;
     {

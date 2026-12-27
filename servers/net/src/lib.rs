@@ -2142,6 +2142,8 @@ fn inet_put_finish(p: InetPut, park: bool) {
         if let (SockState::InetConnected { sid, .. }, true) = (state, ty == SOCK_DGRAM as u8) {
             udpany::release(p.ofd, Some(sid));
         }
+        // One without a socket is still registered.
+        if let (SockState::InetBound { .. }, true) = (state, ty == SOCK_DGRAM as u8) { udpany::release(p.ofd, None); }
         // A raw ICMPv6 socket's mirrors go with it (`icmpany`).
         match state {
             SockState::IcmpBound { sid, .. } => icmpany::release(p.ofd, Some(sid)),
@@ -2361,8 +2363,8 @@ impl Drop for StackGuard {
 /// Called before most fd operations, after a plain send or receive that failed
 /// (`heal_after`): a stale connected/ICMP entry (and every holder sharing its
 /// description) is demoted to the unconnected state the handlers already answer
-/// with an error. A UDP socket with one on other stacks too (`udpany`) goes on
-/// with one of those. Common case: one table read and one round of the stack lock.
+/// with an error. One with sockets on other stacks too goes on with one of
+/// those (`after_loss`). Common case: one table read and one round of the stack lock.
 fn heal_stale(pid: u32, fd: usize) {
     let Some(e) = sock_entry(pid, fd) else { return };
     let (sid, h) = match e.state {
@@ -2382,16 +2384,7 @@ fn heal_stale(pid: u32, fd: usize) {
             _ => false,
         };
         if !same { return; } // another thread was here first
-        e.state = match e.state {
-            SockState::InetConnected { remote_endpoint, .. } => match udpany::heir(e.ofd) {
-                Some((sid, socket_handle)) => SockState::InetConnected { socket_handle, remote_endpoint, sid },
-                None => SockState::InetBound {
-                    domain: e.domain, sock_type: e.sock_type,
-                    local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), e.bound_port),
-                },
-            },
-            _ => SockState::IcmpUnbound,
-        };
+        e.state = after_loss(&e.state, e.ofd, e.domain, e.sock_type, e.bound_port);
         e.connecting = false;
         e.ofd
     };
@@ -2399,6 +2392,28 @@ fn heal_stale(pid: u32, fd: usize) {
     drop(tbls);
     // Its pollers may be parked on the dead socket's key, which nothing wakes now.
     sock_state_moved(&[inet_key(sid, h), sock_state_key(ofd)]);
+}
+
+/// The state of a socket in state `st` whose smoltcp socket went with its stack. A wildcard UDP server
+/// (`udpany`) or raw ICMP socket (`icmpany`) goes on with its socket on another stack; any other socket is
+/// unconnected. Caller holds SOCK_TABLES.
+fn after_loss(st: &SockState, ofd: u32, domain: u8, sock_type: u8, port: u16) -> SockState {
+    match *st {
+        SockState::InetConnected { remote_endpoint, .. } => match udpany::heir(ofd) {
+            Some((sid, socket_handle)) => SockState::InetConnected { socket_handle, remote_endpoint, sid },
+            None => {
+                // A server on `::` stays one for both families, or for IPv6 (`udp_family`: AF_INET is always held to IPv4).
+                let v6 = udpany::family(ofd).is_some_and(|f| f != Some(smoltcp::wire::IpVersion::Ipv4));
+                let any = if v6 { IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0; 16])) } else { IpAddress::v4(0, 0, 0, 0) };
+                SockState::InetBound { domain, sock_type, local_endpoint: IpEndpoint::new(any, port) }
+            }
+        },
+        SockState::IcmpBound { .. } => match icmpany::heir(ofd) {
+            Some((sid, socket_handle)) => SockState::IcmpBound { socket_handle, sid },
+            None => SockState::IcmpUnbound,
+        },
+        other => other,
+    }
 }
 
 /// The stack behind a guard, if it still has socket `h`: the check of `heal_stale` under the lock the
@@ -4839,37 +4854,33 @@ fn track_admin(nif: drivers::netdev::Netif, t: &mut NicTrack) -> bool {
     down
 }
 
-/// Demote every socket that holds a smoltcp handle of stack `sid` to its unconnected state: handles are
-/// indices, and a stale close must never reach a later stack built under the same sid. Such a socket then
-/// fails like one on a dead link (ENOTCONN / EPIPE; Linux would say ECONNRESET / ENETDOWN).
+/// Take every socket off stack `sid`, which goes: handles are indices, and a stale close must never reach a
+/// later stack built under the same sid. A socket with one on other stacks too goes on with one of those; any
+/// other gets its unconnected state and fails like one on a dead link (ENOTCONN / EPIPE; Linux would say
+/// ECONNRESET / ENETDOWN) (`after_loss`). Caller holds no net lock.
 fn strip_sid_handles(sid: Sid) {
-    fn demote(sid: Sid, st: &mut SockState, domain: u8, sock_type: u8, port: u16) {
-        *st = match *st {
-            SockState::InetConnected { sid: s2, .. } if s2 == sid => SockState::InetBound {
-                domain, sock_type, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), port),
-            },
-            SockState::IcmpBound { sid: s2, .. } if s2 == sid => SockState::IcmpUnbound,
-            other => other,
-        };
-    }
+    let on = |st: &SockState| matches!(*st, SockState::InetConnected { sid: s, .. } | SockState::IcmpBound { sid: s, .. } if s == sid);
     let mut tbls = SOCK_TABLES.lock();
-    for t in tbls.iter_mut() {
-        if !t.in_use { continue; }
-        for e in t.socks.iter_mut().filter(|e| e.in_use) {
-            let (d, ty, p) = (e.domain, e.sock_type, e.bound_port);
-            let before = e.state;
-            demote(sid, &mut e.state, d, ty, p);
-            if !matches!(e.state, SockState::InetConnected { .. } | SockState::IcmpBound { .. })
-                && matches!(before, SockState::InetConnected { .. } | SockState::IcmpBound { .. }) { e.connecting = false; }
+    // First, so that no heir is on `sid`. Under the lock: `udpany::create` runs under it.
+    udpany::forget_sid(sid);
+    icmpany::forget_sid(sid);
+    let mut moved = false;
+    for t in tbls.iter_mut().filter(|t| t.in_use) {
+        for e in t.socks.iter_mut().filter(|e| e.in_use && on(&e.state)) {
+            // Every holder of a description gets the same answer: nothing changes in between.
+            e.state = after_loss(&e.state, e.ofd, e.domain, e.sock_type, e.bound_port);
+            e.connecting = false;
+            moved = true;
         }
     }
-    let ofds: alloc::vec::Vec<u32> = tbls.inet.keys().copied().collect();
-    for o in ofds {
-        if let Some(sh) = tbls.inet.get_mut(&o) {
-            let (d, ty, p) = (0u8, 0u8, sh.bound_port);
-            demote(sid, &mut sh.state, d, ty, p);
-        }
+    for (&ofd, sh) in tbls.inet.iter_mut().filter(|(_, sh)| on(&sh.state)) {
+        sh.state = after_loss(&sh.state, ofd, 0, 0, sh.bound_port);
+        sh.connecting = false;
+        moved = true;
     }
+    drop(tbls);
+    // Its readers and pollers wait on the keys of sockets that go now.
+    if moved { sock_state_moved(&[KEY_ALL]); }
 }
 
 /// A netif left the registry (its module unloaded): take its whole presence in the server away so a
@@ -4891,8 +4902,6 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
     igmp3::forget(sid);
     mld2::forget(sid);
     mcast::forget_sid(sid, false);
-    udpany::forget_sid(sid);
-    icmpany::forget_sid(sid);
     netwatch::forget_sid(sid);
     strip_sid_handles(sid);
     bump_stack_gen();
@@ -6147,7 +6156,17 @@ fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr
         // tun/tap: its UDP bind stays a pure table entry, no host-stack
         // socket (unreachable). With a tun/tap it receives from the
         // first datagram on, as on Linux (not only from the first read).
-        if me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns()) {
+        let up = || me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns());
+        // A server there waits for its first interface (`udpany::adopt`). One that comes up right now either
+        // finds it registered or is seen by the next check.
+        if server && !up() {
+            let mut tbls = SOCK_TABLES.lock();
+            if let Some(e) = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot))
+                .filter(|e| e.in_use && e.ofd == me.ofd && matches!(e.state, SockState::InetBound { .. })) {
+                udpany::create_pending(e.netns(), e.ofd, e.bound_port, udp_family(e, Some(ip)));
+            }
+        }
+        if up() {
             if let Err(e) = udp_materialize(pid, slot, None, 0, server) { bind_undo(pid, slot, me.ofd); return err_reply(e); }
         }
     }
@@ -6693,6 +6712,14 @@ fn udp_stack(ns: u16, local: Option<IpAddress>, dest: Option<IpAddress>, scope: 
     }
 }
 
+/// The family a UDP socket bound to `addr` is held to: AF_INET (or a mapped 0.0.0.0) never hears a v6
+/// datagram; AF_INET6 `::` is dual (None) unless V6ONLY.
+fn udp_family(e: &SockEntry, addr: Option<IpAddress>) -> Option<smoltcp::wire::IpVersion> {
+    if e.domain == AF_INET as u8 || matches!(addr, Some(IpAddress::Ipv4(_))) { Some(smoltcp::wire::IpVersion::Ipv4) }
+    else if e.domain == AF_INET6 as u8 && sock_opts(e.ofd).v6only { Some(smoltcp::wire::IpVersion::Ipv6) }
+    else { None }
+}
+
 /// `server`: a wildcard bind to a chosen port, which gets a socket on every
 /// stack (`udpany`) and so needs no route to exist yet: its primary is the
 /// default route's stack, else loopback.
@@ -6713,13 +6740,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
         SockState::InetConnected { .. } => return Ok(()),
         _ => return Err(-22),
     };
-    // A wildcard socket is held to its family: AF_INET (or a mapped 0.0.0.0)
-    // never hears a v6 datagram; AF_INET6 `::` is dual unless V6ONLY.
-    let v4only = tbl.socks[slot].domain == AF_INET as u8
-        || matches!(local_addr, Some(IpAddress::Ipv4(_)));
-    let v6only = tbl.socks[slot].domain == AF_INET6 as u8 && sock_opts(tbl.socks[slot].ofd).v6only;
-    let fam = if v4only { Some(smoltcp::wire::IpVersion::Ipv4) }
-        else if v6only { Some(smoltcp::wire::IpVersion::Ipv6) } else { None };
+    let fam = udp_family(&tbl.socks[slot], local_addr);
     // No object yet, so this is just its SOCKSTATE key (no `udpany::of` lock).
     let old_keys = [sock_state_key(tbl.socks[slot].ofd)];
     let port = if tbl.socks[slot].bound_port != 0 {
@@ -6729,7 +6750,10 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     };
     let (ns, ofd) = (tbl.socks[slot].netns(), tbl.socks[slot].ofd);
     let bound = bounddev::sid(ns, ofd)?;
-    let server = server && bound.is_none();
+    // A server that lost its last socket (or had none yet) is one again, whoever sends first.
+    let pending = udpany::is_server(ofd);
+    let bind = server && bound.is_none();
+    let server = (server || pending) && bound.is_none();
     let sid = match bound {
         Some(s) => match dest {
             Some(d) if ip6::needs_scope(d) => bounddev::scope(ns, ofd, scope),
@@ -6740,7 +6764,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     };
     let sid = match sid {
         Ok(s) => s,
-        Err(_) if server && tbl.socks[slot].netns() == 0 => LO,
+        Err(_) if bind && tbl.socks[slot].netns() == 0 => LO,
         Err(e) => return Err(e),
     };
     // Multicast and limited broadcast leave through IP_MULTICAST_IF's
@@ -6768,6 +6792,8 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     };
     tbl.socks[slot].bound_port = port;
     tbl.socks[slot].state = SockState::InetConnected { socket_handle: handle, remote_endpoint: None, sid };
+    // Not earlier: a send that failed above leaves it registered.
+    if pending { udpany::release(ofd, None); }
     if server { udpany::create(tbl.socks[slot].netns(), tbl.socks[slot].ofd, sid, handle, port, fam); }
     share_state(&mut *tbls, pid, slot);
     drop(tbls);
@@ -6786,6 +6812,7 @@ fn bind_undo(pid: u32, slot: usize, ofd: u32) {
     if !e.in_use || e.ofd != ofd || !matches!(e.state, SockState::InetBound { .. }) { return; }
     e.state = SockState::Unbound { domain: e.domain, sock_type: e.sock_type };
     e.bound_port = 0;
+    udpany::release(ofd, None); // it may wait for its first interface
     share_state(&mut *tbls, pid, slot);
     // The interface (`dev`) stays: the program gave the socket that one before.
     SOCK_OPTS.update(ofd, |o| SockOpts { bind_lock: 0, ..o });
@@ -7212,6 +7239,8 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
                 }
             }
         }
+        // A server without a socket has a peer from now on: no later interface takes it over.
+        if let SockState::InetBound { .. } = tbl.socks[slot].state { udpany::release(tbl.socks[slot].ofd, None); }
     }
     let local_port = if tbl.socks[slot].bound_port != 0 {
         tbl.socks[slot].bound_port
@@ -9376,7 +9405,12 @@ fn udp_recv_k0(pid: u32, fd: usize, cap: usize, peek: bool, gro: bool)
     let (handle, sid) = match state {
         SockState::InetConnected { socket_handle, sid, .. } => {
             let ofd = fd_ofd(pid, fd).unwrap_or(0);
-            if udpany::is_server(ofd) { return udp_any_recv(ofd, cap, peek, gro); }
+            if udpany::is_server(ofd) {
+                // Nothing there and the primary gone: ENETDOWN, so that the entry is healed (`heal_after`). A
+                // reader would not sleep on it as it is (`udp_recv_maybe_ready`).
+                return udp_any_recv(ofd, cap, peek, gro)
+                    .map_err(|e| if e == -11 && !is_live(sid, socket_handle) { -100 } else { e });
+            }
             (socket_handle, sid)
         }
         SockState::IcmpBound { socket_handle, sid } => {

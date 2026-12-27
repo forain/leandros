@@ -116,14 +116,14 @@ static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, Mirrors>> =
 /// Last: the cgroup its sockets count for. The first of them holds the number.
 static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16, u16)>> = Mutex::new(crate::latestack::Registry::new());
 
-/// Stack `sid` was just built (wifi0, once its MAC is known): give every
-/// wildcard server a mirror there. Returns how many it carries. Caller
-/// holds no net lock.
 /// Stack `sid` was removed: its mirror sockets went with it.
 pub(crate) fn forget_sid(sid: Sid) {
     for m in MIRRORS.lock().values_mut() { m.set(sid, None); }
 }
 
+/// Stack `sid` was just built (wifi0, once its MAC is known; a tun link), or a namespace's `lo` came up:
+/// give every wildcard server without a socket there one. A server that had none left (or none yet) goes
+/// on with it. Returns how many servers got one. Caller holds no net lock.
 pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = PORTS.lock().snapshot();
     // The commit below checks, under MIRRORS, that the server still is one;
@@ -131,21 +131,40 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     let mut missed = (0usize, 0u16);
     let n = crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
         |ofd, pf| match put_on(sid, ofd, *pf) {
-            Ok(kept) => kept,
+            Ok(Some(h)) => { bind_pending(ofd, sid, h); true }
+            Ok(None) => false,
             Err(()) => { missed = (missed.0 + 1, pf.0); false }
         },
         |_| true, |_| {});
     if missed.0 != 0 { iface::missed_sockets(sid, b"udp server", missed); }
+    // Whoever waits at one of them waits on the keys of the sockets it had: it looks at the new one too.
+    if n != 0 { sock_state_moved(&[KEY_ALL]); }
     n
 }
 
-/// Give server `ofd` a socket on stack `sid`. `Ok(false)`: it has one, is no server any more, or there is no such stack. Err: no memory.
-fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::IpVersion>, u16, u16)) -> Result<bool, ()> {
+/// Server `ofd` has no primary (`InetBound`): its new socket `h` on `sid` becomes it.
+fn bind_pending(ofd: u32, sid: Sid, h: SocketHandle) {
+    let mut tbls = SOCK_TABLES.lock();
+    // Closed, connected or bound to an interface meanwhile: `h` is no longer the server's.
+    if of(ofd).and_then(|hs| hs[sid as usize]) != Some(h) { return; }
+    let take = |st: &mut SockState| if matches!(st, SockState::InetBound { .. }) {
+        *st = SockState::InetConnected { socket_handle: h, remote_endpoint: None, sid };
+    };
+    for t in tbls.iter_mut().filter(|t| t.in_use) {
+        for e in t.socks.iter_mut().filter(|e| e.in_use && e.ofd == ofd) { take(&mut e.state); }
+    }
+    if let Some(sh) = tbls.inet.get_mut(&ofd) { take(&mut sh.state); }
+}
+
+/// Give server `ofd` a socket on stack `sid`. `Ok(None)`: it has one, is no server any more, or there is no such stack. Err: no memory.
+fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::IpVersion>, u16, u16)) -> Result<Option<SocketHandle>, ()> {
+    // `of` also drops the socket of an earlier stack `sid`, which would keep the new one out.
+    if of(ofd).is_none_or(|hs| hs[sid as usize].is_some()) { return Ok(None); }
     let h = {
         let mut stack = stack_for(sid);
-        let Some(s) = stack.as_mut() else { return Ok(false) };
+        let Some(s) = stack.as_mut() else { return Ok(None) };
         let mut socket = new_mirror_socket(cg).ok_or(())?;
-        if socket.bind(port).is_err() { return Ok(false); }
+        if socket.bind(port).is_err() { return Ok(None); }
         if fam.is_some() { socket.set_family(fam); }
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
@@ -163,13 +182,13 @@ fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::Ip
         let mut stack = stack_for(sid);
         if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
     }
-    Ok(kept)
+    Ok(kept.then_some(h))
 }
 
 /// Before server `ofd` is left with its socket on `sid` alone (`bounddev`): it has one there. False: no memory.
 pub(crate) fn ensure(ofd: u32, sid: Sid) -> bool {
     if of(ofd).is_some_and(|hs| hs[sid as usize].is_some()) { return true; }
-    let e = PORTS.lock().snapshot().into_iter().find(|x| x.0 == ofd).map(|x| x.1);
+    let e = PORTS.lock().find(ofd);
     let Some(e) = e else { return false };
     if put_on(sid, ofd, e).is_ok() { return of(ofd).is_some_and(|hs| hs[sid as usize].is_some()); }
     // At the limit of the caller's own cgroup: `handle` makes room and calls again.
@@ -185,13 +204,16 @@ pub(crate) fn ensure(ofd: u32, sid: Sid) -> bool {
 pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> { with(ofd, |m| m.hs) }
 
 /// The primary of `ofd` went with its stack: the socket that takes its place, one that is still there.
-/// None when it has none; it is no wildcard server any more then, so that the socket it gets next is not
-/// taken for one of a list that lacks it. Caller holds SOCK_TABLES.
+/// None when it has none, or is no server. A server without sockets stays one: its next interface takes it
+/// over (`adopt`), and so does its next send (`udp_materialize`). Caller holds SOCK_TABLES.
 pub(crate) fn heir(ofd: u32) -> Option<(Sid, SocketHandle)> {
-    let hs = of(ofd)?;
-    let next = hs.iter().enumerate().find_map(|(sid, h)| h.map(|h| (sid as Sid, h)).filter(|x| is_live(x.0, x.1)));
-    if next.is_none() { release(ofd, None); }
-    next
+    of(ofd)?.iter().enumerate().find_map(|(sid, h)| h.map(|h| (sid as Sid, h)).filter(|x| is_live(x.0, x.1)))
+}
+
+/// The family server `ofd` is held to (`Some(None)`: both). None: not a wildcard server.
+pub(crate) fn family(ofd: u32) -> Option<Option<smoltcp::wire::IpVersion>> {
+    if !is_server(ofd) { return None; }
+    PORTS.lock().find(ofd).map(|e| e.1)
 }
 
 /// Whether description `ofd` is a wildcard server.
@@ -298,8 +320,16 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     PORTS.lock().register(ofd, (port, fam, ns, cg));
 }
 
-/// The socket is gone (its last holder let go): remove the mirrors (the
-/// primary is released by the caller). No lock held.
+/// A wildcard bind in a namespace without an interface that is up: no sockets yet, but registered, so the
+/// first one there (`adopt`) becomes its primary. Caller holds SOCK_TABLES.
+pub(crate) fn create_pending(ns: u16, ofd: u32, port: u16, fam: Option<smoltcp::wire::IpVersion>) {
+    if ofd == 0 { return; }
+    { let mut m = MIRRORS.lock(); m.insert(ofd, Mirrors::new(LO)); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }
+    PORTS.lock().register(ofd, (port, fam, ns, mm::memcg::current()));
+}
+
+/// The socket is gone (its last holder let go), or gets a new set: remove the mirrors (the
+/// primary is released by the caller). No stack locked.
 pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
     if ofd == 0 { return; }
     PORTS.lock().unregister(ofd);

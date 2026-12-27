@@ -161,7 +161,15 @@ fn settle(pid: u32, fd: usize, slot: usize, ns: u16, to: Sid) -> Result<(), i32>
     if let Some(r) = relisten(pid, slot, ns, Some(to)) { return r; }
     let e = entry(pid, slot)?;
     match e.state {
-        SockState::InetBound { local_endpoint, .. } => if holds(to, local_endpoint.addr) { Ok(()) } else { Err(-99) },
+        SockState::InetBound { local_endpoint, .. } => {
+            if !holds(to, local_endpoint.addr) { return Err(-99); }
+            // A wildcard UDP server without a socket: no other interface takes it over now.
+            let tbls = SOCK_TABLES.lock();
+            let row = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
+            if !matches!(row.state, SockState::InetBound { .. }) { return Err(-11); } // one took it over just now
+            udpany::release(e.ofd, None);
+            Ok(())
+        }
         SockState::InetConnected { sid, .. } if e.sock_type == SOCK_STREAM as u8 => if sid == to || (to == LO && iface::is_lo0(sid)) { Ok(()) } else { Err(-106) },
         SockState::InetConnected { socket_handle, sid, .. } => {
             if udpany::is_server(e.ofd) { return collapse(pid, slot, &e, to); }

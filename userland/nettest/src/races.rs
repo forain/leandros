@@ -187,19 +187,44 @@ fn lost_first_link() -> Result<(Sock, Sock, libc::sockaddr_in), String> {
     let server = Sock::udp().map_err(strerror)?;
     check!(server.bind(&sin4("127.0.0.1", 0)) == 0, "bind: {}", last());
     let link = Wire::link("ntspread", [192, 0, 2, 1])?;
-    let c = Sock::udp().map_err(strerror)?;
-    // A lost answer is a failure, not a test that hangs.
-    let wait = libc::timeval { tv_sec: 5, tv_usec: 0 };
-    let r = unsafe { libc::setsockopt(c.fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&wait as *const libc::timeval).cast(), std::mem::size_of_val(&wait) as _) };
-    check!(r == 0, "SO_RCVTIMEO: {}", last());
+    let c = patient(Sock::udp().map_err(strerror)?)?;
     check!(c.sendto(b"out", &sin4("192.0.2.2", 9)) == 3, "send through the link: {}", last());
     check!(c.sendto(b"lo", &sin4("127.0.0.1", server.local_port())) == 2, "send on lo: {}", last());
     let from = asked(&server, b"lo")?;
-    drop(link);
-    let mut left = 100;
-    while unsafe { libc::if_nametoindex(c"ntspread".as_ptr()) } != 0 && left > 0 { left -= 1; sleep_ms(20); }
-    check!(left > 0, "the closed link is still there");
+    unplug(link, c"ntspread")?;
     Ok((server, c, from))
+}
+
+/// Close `link` and wait until it is gone.
+fn unplug(link: Wire, name: &std::ffi::CStr) -> Result<(), String> {
+    drop(link);
+    for _ in 0..100 {
+        if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 { return Ok(()); }
+        sleep_ms(20);
+    }
+    Err(format!("the closed link {name:?} is still there"))
+}
+
+/// What `s` receives while `f` runs, 300 ms after the receive began to wait: (result, errno, what `f` gave).
+fn late<R: Send>(s: &Sock, b: &mut [u8], f: impl FnOnce() -> R + Send) -> (isize, i32, R) {
+    std::thread::scope(|sc| {
+        let t = sc.spawn(|| { sleep_ms(300); f() });
+        let got = s.recv(b, 0);
+        let e = errno();
+        (got, e, t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    })
+}
+
+/// No receive of `s` waits longer than 5 s: a lost packet is a failure, not a test that hangs.
+fn patient(s: Sock) -> Result<Sock, String> {
+    let wait = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    let r = unsafe { libc::setsockopt(s.fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&wait as *const libc::timeval).cast(), std::mem::size_of_val(&wait) as _) };
+    check!(r == 0, "SO_RCVTIMEO: {}", last());
+    Ok(s)
+}
+
+fn lo_up() -> Result<(), String> {
+    ifreq(Sock::udp().map_err(strerror)?.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes()) // SIOCSIFFLAGS
 }
 
 /// `what` arrives at `server`; its sender.
@@ -222,7 +247,7 @@ fn empty(c: &Sock, when: &str) -> Result<(), String> {
 
 fn first_link_gone() -> Result<(), String> {
     check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
-    ifreq(Sock::udp().map_err(strerror)?.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes())?; // SIOCSIFFLAGS
+    lo_up()?;
     // `send`: the first call after the loss is a send, else a receive that waits.
     for send in [true, false] {
         let (server, c, from) = lost_first_link()?;
@@ -230,14 +255,8 @@ fn first_link_gone() -> Result<(), String> {
             check!(c.sendto(b"more", &sin4("127.0.0.1", server.local_port())) == 4, "send after the loss: {}", last());
             asked(&server, b"more")?;
         }
-        let (sent, (got, b, e)) = std::thread::scope(|s| {
-            // Late: the receiver looked before and waits.
-            let t = s.spawn(|| { sleep_ms(300); server.sendto(b"late", &from) });
-            let mut b = [0u8; 8];
-            let got = c.recv(&mut b, 0);
-            let e = errno();
-            (t.join().unwrap_or(-1), (got, b, e))
-        });
+        let mut b = [0u8; 8];
+        let (got, e, sent) = late(&c, &mut b, || server.sendto(b"late", &from));
         check!(sent == 4, "send first: {send}: the server's send gave {sent}");
         check!(got == 4 && b[..4] == *b"late", "send first: {send}: the late answer: {got}, {b:?}, {}", strerror(e));
     }
@@ -257,4 +276,114 @@ fn first_link_gone() -> Result<(), String> {
 pub fn udp_spread_link_gone() {
     if euid() != 0 { return skip("udp_spread_link_gone", "needs root"); }
     verdict("udp_spread_link_gone", apart("udp_spread_link_gone", first_link_gone));
+}
+
+/// `s` waits, and a link `name` comes up on which the peer sends it `what`; it arrives.
+fn heard_on_new(s: &Sock, polled: bool, name: &str, what: &[u8]) -> Result<Wire, String> {
+    let (port, mut b) = (s.local_port(), [0u8; 8]);
+    let plug = || { let w = Wire::link(name, [192, 0, 2, 1])?; w.datagram(4000, [192, 0, 2, 1], port, what)?; Ok::<_, String>(w) };
+    let (got, e, link) = if polled {
+        let (r, link) = std::thread::scope(|sc| {
+            let t = sc.spawn(|| { sleep_ms(300); plug() });
+            (s.poll(libc::POLLIN, 5000), t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
+        check!(r == (1, libc::POLLIN), "{what:?} on the new link: poll gave {r:?}");
+        (s.recv(&mut b, libc::MSG_DONTWAIT), errno(), link)
+    } else { late(s, &mut b, plug) };
+    let link = link?;
+    check!(got == what.len() as isize && b[..what.len()] == *what, "{what:?} on the new link: {got}, {b:?}, {}", strerror(e));
+    Ok(link)
+}
+
+fn later_links() -> Result<(), String> {
+    for (family, polled) in [(libc::AF_INET, false), (libc::AF_INET, true), (libc::AF_INET6, false)] {
+        let at = |e: String| format!("family {family}, poll {polled}: {e}");
+        check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+        // No interface is up yet.
+        let s = patient(Sock::new(family, libc::SOCK_DGRAM, 0).map_err(strerror)?)?;
+        let mut any: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        any.sin6_family = family as _;
+        let n = if family == libc::AF_INET { 16 } else { 28 };
+        check!(unsafe { libc::bind(s.fd(), (&any as *const libc::sockaddr_in6).cast(), n) } == 0, "bind, family {family}: {}", last());
+        empty(&s, "before any link").map_err(at)?;
+        let link = heard_on_new(&s, polled, "ntlater", b"first").map_err(at)?;
+        // The only one goes; one of the same name, then one more beside it.
+        unplug(link, c"ntlater")?;
+        empty(&s, "after the loss").map_err(at)?;
+        let link = heard_on_new(&s, polled, "ntlater", b"second").map_err(at)?;
+        if family == libc::AF_INET {
+            check!(s.sendto(b"answer", &sin4("192.0.2.2", 4000)) == 6, "the answer: {}", last());
+            let p = link.packets(17, 400);
+            check!(p.len() == 1 && p[0][20..22] == s.local_port().to_be_bytes(), "{} answers on the link", p.len());
+        }
+        // Lost while it waits, then loopback.
+        let c = Sock::udp().map_err(strerror)?;
+        let mut b = [0u8; 8];
+        let (got, e, r) = late(&s, &mut b, || {
+            unplug(link, c"ntlater")?;
+            sleep_ms(100);
+            lo_up()?;
+            check!(c.sendto(b"lo", &sin4("127.0.0.1", s.local_port())) == 2, "send on lo: {}", last());
+            Ok(())
+        });
+        r.map_err(at)?;
+        check!(got == 2 && b[..2] == *b"lo", "family {family}, poll {polled}, on lo: {got}, {b:?}, {}", strerror(e));
+        empty(&s, "at the end").map_err(at)?;
+    }
+    Ok(())
+}
+
+/// A wildcard UDP server hears on links that come after its bind, also when it had none or lost all of them.
+pub fn udp_later_link() {
+    if euid() != 0 { return skip("udp_later_link", "needs root"); }
+    verdict("udp_later_link", apart("udp_later_link", later_links));
+}
+
+/// A raw ICMP socket of each family made on a link that goes hears the echo on `lo`, `waits` for it or not.
+fn raw_goes_on() -> Result<(), String> {
+    for (family, waits) in [(libc::AF_INET, true), (libc::AF_INET, false), (libc::AF_INET6, true), (libc::AF_INET6, false)] {
+        check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+        let v4 = family == libc::AF_INET;
+        let raw = || Sock::new(family, libc::SOCK_RAW, if v4 { libc::IPPROTO_ICMP } else { libc::IPPROTO_ICMPV6 }).map_err(strerror);
+        let link = Wire::link("ntraw", [192, 0, 2, 1])?;
+        let s = patient(raw()?)?;
+        lo_up()?;
+        let ping = || {
+            let mut to: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            to.sin6_family = libc::AF_INET6 as _;
+            to.sin6_addr.s6_addr[15] = 1;
+            let mut p = [if v4 { 8u8 } else { 128 }, 0, 0, 0, 0x4e, 0x54, 0, 1]; // identifier "NT"
+            // The kernel fills the checksum in for IPv6 only.
+            if v4 { p[2..4].copy_from_slice(&(!(0x0800u16 + 0x4e54 + 1)).to_be_bytes()); }
+            let c = raw()?;
+            let n = if v4 { c.sendto(&p, &sin4("127.0.0.1", 0)) }
+                else { unsafe { libc::sendto(c.fd(), p.as_ptr().cast(), 8, 0, (&to as *const libc::sockaddr_in6).cast(), 28) } };
+            check!(n == 8, "ping: {n}, {}", last());
+            Ok(c)
+        };
+        // Router solicitations and the like of the link are not meant.
+        let ours = |b: &[u8], got: isize| { let o = if v4 { 20 } else { 0 }; got >= o as isize + 8 && b[o + 4..o + 6] == *b"NT" };
+        let mut b = [0u8; 256];
+        let (mut got, sender) = if waits {
+            let (n, e, r) = late(&s, &mut b, || { unplug(link, c"ntraw")?; ping() });
+            check!(n > 0, "family {family}: the reader that waited: {n}, {}", strerror(e));
+            (n, r)
+        } else {
+            unplug(link, c"ntraw")?;
+            (-1, ping())
+        };
+        let sender = sender.map_err(|e: String| format!("family {family}: {e}"))?;
+        while !ours(&b, got) {
+            got = s.recv(&mut b, 0);
+            check!(got > 0, "family {family}, waits {waits}: no echo on lo: {got}, {}", last());
+        }
+        drop(sender);
+    }
+    Ok(())
+}
+
+/// A raw ICMP or ICMPv6 socket loses the link it was made on; it goes on hearing on the others.
+pub fn icmp_raw_link_gone() {
+    if euid() != 0 { return skip("icmp_raw_link_gone", "needs root"); }
+    verdict("icmp_raw_link_gone", apart("icmp_raw_link_gone", raw_goes_on));
 }
