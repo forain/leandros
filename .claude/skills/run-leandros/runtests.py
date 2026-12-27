@@ -1280,7 +1280,7 @@ SUITES = {
     "libfuse": ["host:libfusetest.py"],
     "sshfs": ["host:libfusetest.py sshfs"],
     "memfd": ["/bin/memfdtest"],
-    "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest"],  # memfd.memfs=1 (set below): memfds and their seals on memfs instead of the VMO pool
+    "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest", "/bin/abitest uring"],  # memfd.memfs=1 io_uring=1 (set below): memfds, their seals and ring buffers in them on memfs instead of the VMO pool
     "memfdbench": ["/bin/memfdbench"],
     "tablebench": ["/bin/fdmaxtest tablebench"],  # timing, no gate: fork, unshare and exec with 20 and 10000 descriptors (null, sockets)
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
@@ -3346,7 +3346,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1"), ("userret", "sched.rt=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("memfdmemfs", "io_uring=1"), ("f2fslxcp", "f2fs.lxcp=1"), ("userret", "sched.rt=1")) if n in suites)) or None
     # These fail without /proc/sys/vm/kfail, also in a run with a `--cmdline` of its own.
     if "procseq" in suites or "mntgrow" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))

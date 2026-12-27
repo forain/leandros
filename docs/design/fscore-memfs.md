@@ -259,6 +259,11 @@ Not measured yet, so both knobs below stay off by default.
   and dirties them as one run too, and with `mm.farun=1` writes their page-table entries as one run, writable ones included. New
   zeros of a file in memory are no longer cleaned out of the data cache (aarch64); an executable mapping cleans its pages itself.
   The first mapping of a file asks for its name with a small buffer first.
+* **The first half as well** (2026-12-27, not measured yet): a shared mapping of a memfd notes when it is made how many pages a
+  fault wants (`FaState::wide`; the mount is not looked up again for each fault). A fault of it takes the faulting page and its neighbours as one run,
+  for reads and writes, whether they were cached or have just been filled: one cache lookup, one `pages_wnear`, one dirty mark. If
+  the faulting page itself is refused (seal, read-only mount, truncated, no space), nothing is mapped and the single-page path gives the reason.
+  Read faults of cached pages map 32 pages too, not `mm.fawin`; MADV_RANDOM still maps one. The mapping's `/memfd:` name is taken from the instance directly.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs

@@ -128,6 +128,9 @@ pub struct FaState {
     pub win: u8,
     /// 0 normal, `FA_RANDOM`, `FA_SEQ` (madvise).
     pub adv: u8,
+    /// Shared mapping of a memory file that wants this many pages a fault ([`file_fault_window`], asked once when the mapping is
+    /// made); its faults take the faulting page and the neighbours as one run. 0: no wish.
+    pub wide: u8,
 }
 pub const FA_RANDOM: u8 = 1;
 pub const FA_SEQ: u8 = 2;
@@ -623,6 +626,12 @@ pub fn file_mkwrite_sleep(file_cap: usize, pgoff: u64) -> bool {
 }
 /// `Gone`: the frame is not the cached one any more (dropped, truncated): a store into it would be lost, the access is retried.
 enum MkGate { Ok, Bus, Sleep(MkwriteFault), Gone }
+/// Failure injection: time passes between the permission to write a page and the page being marked dirty.
+fn mkw_stall() {
+    if !crate::failinj::fail(crate::failinj::MKW_STALL) { return; }
+    let end = crate::paging::tlbstat::now_ns() + 200_000_000;
+    while crate::paging::tlbstat::now_ns() < end { core::hint::spin_loop(); }
+}
 /// The `page_mkwrite` decision of a write fault on page `pg` (frame `phys`, cache key `key`) of a shared mapping of `file_cap`;
 /// on `Ok` the page has been marked dirty. `grant` is the completed sleeping call this fault is the second half of: it counts
 /// only for exactly this page, and only if the page did not go clean (written back, dropped) since the call started.
@@ -633,10 +642,7 @@ fn mkwrite_gate(file_cap: usize, key: u64, pg: u64, phys: usize, grant: Option<&
         let g: FileMkwriteGateFn = unsafe { core::mem::transmute(g) };
         g(file_cap, pg)
     };
-    if r == 0 && crate::failinj::fail(crate::failinj::MKW_STALL) {
-        let end = crate::paging::tlbstat::now_ns() + 200_000_000;
-        while crate::paging::tlbstat::now_ns() < end { core::hint::spin_loop(); }
-    }
+    if r == 0 { mkw_stall(); }
     match r {
         0 => if pc::mark_dirty(key, pg, phys) || key == 0 { MkGate::Ok } else { MkGate::Gone },
         2 => {
@@ -688,7 +694,8 @@ pub fn file_fill(p: &FileFault) -> Option<isize> {
     Some(f(p.cap, p.pos, p.len)).filter(|&n| n >= 0)
 }
 /// How many pages a fault of a shared mapping of `file_cap` may bring in at once, when the file system wants more than
-/// `mm.fawin` (0: no wish). Anonymous memory files: nobody sees which of their pages exist but through mincore.
+/// `mm.fawin` (0: no wish). Anonymous memory files: nobody sees which of their pages exist but through mincore. The answer must
+/// be the same for the whole life of a file, and only a file system whose [`FileWfaultAroundFn`] says yes may have a wish.
 pub type FileFaultWindowFn = fn(file_cap: usize) -> usize;
 static FILE_FAULT_WINDOW_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub fn set_file_fault_window_hook(f: FileFaultWindowFn) { FILE_FAULT_WINDOW_HOOK.store(f as usize, Ordering::Release); }
@@ -2052,8 +2059,10 @@ impl AddressSpace {
         file_off: u64,
     ) -> bool {
         let span = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
-        self.map_lazy_file_with(virt, size, flags, file_cap, file_off, span,
-                                MAP_SHARED | MAP_EOF_SIGBUS)
+        if !self.map_lazy_file_with(virt, size, flags, file_cap, file_off, span,
+                                    MAP_SHARED | MAP_EOF_SIGBUS) { return false; }
+        if let Some(r) = self.starting_at(virt) { r.fa.wide = file_fault_window(file_cap) as u8; }
+        true
     }
 
     fn map_lazy_file_with(
@@ -2375,12 +2384,28 @@ impl AddressSpace {
                 let exec = region.flags.contains(PageFlags::EXECUTE);
                 let pg0 = region.cache_pgoff(page_idx).unwrap();
                 let t_fault = crate::lockprof::t0();
-                if let Some(phys) = crate::pagecache::lookup(key, pg0, exec) {
-                    // A shared mapping's write fault installs the page
-                    // writable at once (and dirty); everything else starts
-                    // read-only (clean).
-                    let shared_w = is_write && region.map_flags & MAP_SHARED != 0
-                        && region.flags.contains(PageFlags::WRITABLE);
+                // A shared mapping's write fault installs the page
+                // writable at once (and dirty); everything else starts
+                // read-only (clean).
+                let shared_w = is_write && region.map_flags & MAP_SHARED != 0
+                    && region.flags.contains(PageFlags::WRITABLE);
+                // A memory file: the faulting page and its neighbours as one run. What that cannot do is left to the paths below.
+                let mut absent = false;
+                if region.fa.wide != 0 && grant.is_none() && is_write == shared_w && !FAALIGN.load(Ordering::Relaxed) {
+                    let (win, grown) = if shared_w { ((region.fa.wide as usize).max(FAULT_AROUND_PAGES), false) } else { region.read_window(page_idx) };
+                    let (got, k) = region.install_wide(page_table_root, page_idx, key, win, shared_w);
+                    if k != 0 {
+                        if !shared_w {
+                            region.fa.next = (page_idx + k) as u32;
+                            region.fa.win = win as u8;
+                            if grown { FA_GROWN.fetch_add(1, Ordering::Relaxed); }
+                        }
+                        crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
+                        return FaultPlan::Done(Fault::Handled);
+                    }
+                    absent = got == 0;
+                }
+                if let Some(phys) = if absent { None } else { crate::pagecache::lookup(key, pg0, exec) } {
                     if shared_w {
                         match mkwrite_gate(region.file_cap, key, pg0, phys, grant) {
                             MkGate::Ok => {}
@@ -2408,14 +2433,7 @@ impl AddressSpace {
                         // Read-only neighbours: batched cache lookups. `faalign=1` maps the
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.
-                        let base = FAWIN.load(Ordering::Relaxed);
-                        let (win, grown) = if region.fa.adv == FA_RANDOM { (1, false) }
-                            else if region.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
-                            else if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
-                            else if region.fa.win != 0 && region.fa.next as usize == page_idx {
-                                let w = (region.fa.win as usize * 2).min(FA_MAX).max(base);
-                                (w, w > base)
-                            } else { (base, false) };
+                        let (win, grown) = region.read_window(page_idx);
                         // Default window (<=16) stays a small stack array; the big
                         // one is only zero-filled when a larger window is asked for.
                         let mut small = [0usize; 16];
@@ -2454,7 +2472,7 @@ impl AddressSpace {
                     } else {
                         // Neighbours of a write fault on a memory-backed file: found, allowed and dirtied as one run.
                         let mut run = [0usize; FA_MAX - 1];
-                        let most = file_fault_window(region.file_cap).max(FAULT_AROUND_PAGES) - 1;
+                        let most = (region.fa.wide as usize).max(FAULT_AROUND_PAGES) - 1;
                         let mut m = 0usize;
                         while m < most && page_idx + m + 1 < region_pages
                             && region.lazy_pages.get(page_idx + m + 1).copied().unwrap_or(0) == 0
@@ -2472,7 +2490,7 @@ impl AddressSpace {
             }
             let mut n = 1usize;
             let mut most = FAWIN.load(Ordering::Relaxed);
-            if key != 0 && region.map_flags & MAP_SHARED != 0 { most = most.max(file_fault_window(region.file_cap)); }
+            if key != 0 { most = most.max(region.fa.wide as usize); }
             while n < most
                 && page_idx + n < region_pages
                 && region.lazy_pages.get(page_idx + n).copied().unwrap_or(0) == 0
@@ -2670,7 +2688,8 @@ impl AddressSpace {
 
         let shared = region.map_flags & MAP_SHARED != 0;
         let exec = region.flags.contains(PageFlags::EXECUTE);
-        let wa = shared && p.write && p.key != 0 && region.flags.contains(PageFlags::WRITABLE) && file_wfault_around(region.file_cap);
+        let wa = shared && p.write && p.key != 0 && region.flags.contains(PageFlags::WRITABLE)
+            && (region.fa.wide != 0 || file_wfault_around(region.file_cap));
         let mut run = [0usize; FA_MAX];
         let mut next = 0usize;
         while next < pages {
@@ -2681,12 +2700,22 @@ impl AddressSpace {
             if region.lazy_pages[idx] != 0 { continue; }
             // The neighbours that are in the cache: found, allowed, dirtied and mapped as one run. What stops the run (a page
             // not cached, one not file data from end to end) is looked at alone below.
-            if i > 0 && p.key != 0 {
+            // On a memory file so is the faulting page itself.
+            if p.key != 0 && (i > 0 || region.fa.wide != 0) {
                 let whole = if p.eof_sigbus { (valid + PAGE_SIZE - 1) / PAGE_SIZE } else { valid / PAGE_SIZE };
                 let end = pages.min(whole).min(region_pages - page_idx).min(i + run.len());
                 if let Some(pg) = region.cache_pgoff(idx) {
                     let mut m = 0usize;
                     while i + m < end && region.lazy_pages[idx + m] == 0 && region.cache_pgoff(idx + m) == Some(pg + m as u64) { m += 1; }
+                    if i == 0 {
+                        let (got, k) = region.install_wide(page_table_root, idx, p.key, m, wa);
+                        if k != 0 {
+                            if k < got { return Fault::Handled; }
+                            next = got;
+                            continue;
+                        }
+                        m = 0;
+                    }
                     let got = crate::pagecache::lookup_run(p.key, pg, exec, &mut run[..m]);
                     if got != 0 {
                         // Of a write fault on a memory-backed file: the neighbours that are writable at once.
@@ -3160,7 +3189,7 @@ impl AddressSpace {
         let Some(tail_slot) = self.alloc_vma_slot(boundary) else { return Err(()) };
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
-        let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
+        let head_fa = self.regions[idx].as_ref().map_or(FaState::default(), |r| r.fa);
         let (r_end, tail_pages, right_count, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
              tail_shm, tail_shm_pgoff, (tail_vmo, tail_via)) = {
@@ -3244,7 +3273,7 @@ impl AddressSpace {
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
             via: tail_via,
-            fa: FaState { adv: head_adv, ..Default::default() },
+            fa: FaState { adv: head_fa.adv, wide: head_fa.wide, ..Default::default() },
         };
 
         self.put_vma(tail_slot, new_region);
@@ -3775,7 +3804,7 @@ impl AddressSpace {
         let named = |r: &VmaRegion| (stack != 0 && r.start < stack && stack <= r.end) || (heap != 0 && r.start <= heap && heap < r.end);
         let (Some(Some(p)), Some(Some(n))) = (self.regions.get(a), self.regions.get(b)) else { return false };
         p.end == n.start && plain(p) && plain(n) && !named(p) && !named(n)
-            && p.flags.bits() == n.flags.bits() && p.prot == n.prot && p.map_flags == n.map_flags && p.fa.adv == n.fa.adv
+            && p.flags.bits() == n.flags.bits() && p.prot == n.prot && p.map_flags == n.map_flags && p.fa.adv == n.fa.adv && p.fa.wide == n.fa.wide
     }
 
     /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
@@ -5019,7 +5048,7 @@ impl AddressSpace {
             let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
             if r.start >= addr && r.end <= end {
                 covered += r.end - r.start;
-                if is_file(r) { r.fa = FaState { next: 0, win: 0, adv }; }
+                if is_file(r) { r.fa = FaState { adv, wide: r.fa.wide, ..Default::default() }; }
             }
         }
         if covered != end - addr { -12 } else { 0 }
@@ -5575,6 +5604,44 @@ impl VmaRegion {
         self.lazy_count += k;
         crate::lockprof::done(crate::lockprof::S_INSTALL, t_ins, k);
         k
+    }
+
+    /// Pages a read fault on page `idx` maps from the cache, and whether that is a grown window.
+    fn read_window(&self, idx: usize) -> (usize, bool) {
+        let base = FAWIN.load(Ordering::Relaxed).max(self.fa.wide as usize);
+        if self.fa.adv == FA_RANDOM { (1, false) }
+        else if self.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
+        else if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
+        else if self.fa.win != 0 && self.fa.next as usize == idx {
+            let w = (self.fa.win as usize * 2).min(FA_MAX).max(base);
+            (w, w > base)
+        } else { (base, false) }
+    }
+
+    /// Map the absent page `idx` and the absent pages behind it, at most `most` together, that the cache has under `key`: found,
+    /// allowed, dirtied (`write`: the store of a shared mapping) and mapped as one run. Returns how many the cache had and how
+    /// many were mapped. None is mapped if `idx` itself may not be written, or is not the cached page any more: the caller asks
+    /// for that page alone and gets the reason.
+    fn install_wide(&mut self, root: usize, idx: usize, key: u64, most: usize, write: bool) -> (usize, usize) {
+        let Some(pg) = self.cache_pgoff(idx) else { return (0, 0) };
+        let end = self.pages().min(idx + most.min(FA_MAX));
+        let mut m = 0usize;
+        while idx + m < end && self.lazy_pages.get(idx + m).copied().unwrap_or(0) == 0
+            && self.cache_pgoff(idx + m) == Some(pg + m as u64)
+        { m += 1; }
+        let mut run = [0usize; FA_MAX];
+        let got = crate::pagecache::lookup_run(key, pg, self.flags.contains(PageFlags::EXECUTE), &mut run[..m]);
+        let mut w = 0u64;
+        if write && got != 0 {
+            let may = file_wnear(self.file_cap, pg, got);
+            if may & 1 != 0 {
+                mkw_stall();
+                w = crate::pagecache::mark_dirty_run(key, pg, &run[..got], may);
+            }
+        }
+        let k = if write && w & 1 == 0 { 0 } else { self.install_cached_run(root, idx, &run[..got], w) };
+        for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
+        (got, k)
     }
 
     /// PTE flags for resident page `idx`: `flags` without WRITABLE while it

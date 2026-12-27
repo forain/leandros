@@ -772,6 +772,14 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
 fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if file_name_known(cap) { return; }
+    // A memfd is known by the name it was made with: what VFS_FD_PATH answers for it, without the call.
+    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = file.kind() {
+        if let Some(name) = fscore::fast::memfd_name(port, file_id as u64) {
+            let mut b = [0u8; fscore::fast::MEMFD_NAME_MAX + 17];
+            let n = fscore::fast::memfd_path(&name, &mut b);
+            return file_name_note(cap, &b[..n]);
+        }
+    }
     let ask = |b: &mut [u8]| vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, b.as_mut_ptr() as u64, b.len() as u64]), pid, file));
     // Most names are short: no two zeroed pages for them. One that fills the buffer may be cut.
     let mut sb = [0u8; 256];
