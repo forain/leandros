@@ -468,13 +468,12 @@ else
     if [[ ! -d "$LIMINE_DIR" ]]; then
         info "Downloading Limine $LIMINE_VERSION..."
         mkdir -p "$LIMINE_CACHE_DIR"
-        MAJOR_VERSION="$(echo "$LIMINE_VERSION" | cut -d'.' -f1)"
         (
             cd "$LIMINE_CACHE_DIR"
             curl -fsSL -o "limine-$LIMINE_VERSION-binary.tar.gz" \
-                "https://github.com/limine-bootloader/limine/archive/refs/heads/v${MAJOR_VERSION}.x-binary.tar.gz"
+                "https://github.com/limine-bootloader/limine/archive/refs/tags/v${LIMINE_VERSION}-binary.tar.gz"
             tar -xzf "limine-$LIMINE_VERSION-binary.tar.gz"
-            mv "Limine-${MAJOR_VERSION}.x-binary" "limine-$LIMINE_VERSION-binary"
+            mv "Limine-${LIMINE_VERSION}-binary" "limine-$LIMINE_VERSION-binary"
             rm "limine-$LIMINE_VERSION-binary.tar.gz"
         )
     fi
