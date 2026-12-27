@@ -87,6 +87,7 @@ Options:
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
+                             portalloop host:portallooptest.py alone (live COSMIC session: the portal is started again and again, dump on a hang; by hand)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
                              keptlog  host:stoplocktest.py --only keptlog alone (klog.keep=1: panic and shutdown text in the next boot after a reset)
                              resetlog host:stoplocktest.py --only resetlog alone (ramlog=: the last lines of a shutdown in the next boot)
@@ -1517,6 +1518,7 @@ SUITES = {
     "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/oomtest tmpfault", "/bin/pcachetest truncrace", "/bin/memfstest", "/bin/fdmaxtest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
+    "portalloop": ["host:portallooptest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
     # lane virglsuites: virgl COSMIC-session suites, each in its own boot (need a host GPU QEMU:
@@ -1862,6 +1864,7 @@ HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, abou
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900
 HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
+HOST_TIMEOUTS["portallooptest.py"] = 2700  # LIMIT in the test
 
 
 # A failure of these is never load: they count lost and repeated bytes of races, so one bad attempt is a bug and a pass
@@ -1945,7 +1948,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
 EXCLUSIVE_GUEST = {"/bin/smpwaketest"}   # its limits are on a wakeup while every CPU of the guest is busy (FleetCI: tasks.exclusive_commands)
-HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
+HOST_NEEDS_GL = {"blanktest.py", "portallooptest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
@@ -3129,6 +3132,8 @@ BY_HAND = {
     "umountbusyrep": "thirty times umountbusy, which is in regress: look with it for a rare failure",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "bootsleeprep": "72 boots; for timed wake-ups that come late during the boot, read with --keep-output",
+    "portalloop": "starts the desktop portal again and again for 15 minutes, for a hang seen once on a Pi 5; run it after a change to futexes, "
+                  "unix sockets, busd or the portal",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
     "epolloncerep": "twenty times two cases of /bin/epolltest, which is in regress; for an event that two threads report now and then",
