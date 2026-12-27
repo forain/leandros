@@ -194,12 +194,12 @@ def main():
                        "umount /mnt/dup; echo BACK2=$? $(cat /mnt/dup/who); "
                        f"mount -t f2fs /dev/{db} /mnt/dup/in; echo BELOW=$? $(cat /mnt/dup/in/who) $(ls /mnt/sda/in | wc -l) $(grep -c ' /mnt/dup/in ' /proc/mounts); "
                        "umount /mnt/dup 2>/dev/null; echo BUSY=$?; umount /mnt/dup/in; echo BELOW2=$? $(ls /mnt/dup/in | wc -l); "
-                       "mount -t tmpfs tmpfs /mnt/dup 2>/dev/null; echo TMP=$? $(cat /mnt/dup/who); "
+                       "mount -t tmpfs tmpfs /mnt/dup 2>/dev/null; e=$?; echo TMP=$e $(cat /mnt/dup/who); [ $e = 0 ] && umount /mnt/dup; "
                        "mount -t tmpfs tmpfs /mnt/sda; echo TMPA=$? $(ls /mnt/sda | wc -l) $(cat /mnt/dup/who); umount /mnt/sda; "
                        "ln -s ../sda/who /mnt/dup/up; echo UP=$(cat /mnt/dup/up); "
                        "cd /mnt/dup/in; echo CWD=$(pwd) $(cat ../who); cd /; "
                        f"mount -t f2fs /dev/{da} /mnt/sda 2>/dev/null; echo SAME=$?; "
-                       "ls -a / | grep -c leandros-sb; ls /.leandros-sb/vol 2>/dev/null; echo HIDDEN=$?; "
+                       "grep -cw vfs.mnttree=1 /proc/cmdline | sed s/^/TREE=/; ls -a / | grep -c leandros-sb; ls /.leandros-sb/vol 2>/dev/null; echo HIDDEN=$?; "
                        "rm -f /mnt/sda/new /mnt/sda/up /mnt/sda/who; rmdir /mnt/sda/in; umount /mnt/sda; umount /mnt/dup; "
                        f"echo LAST=$? $(grep -c -e /dev/{da} -e /dev/{db} /proc/mounts); echo DONE4", "120", timeout=200)
         g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()
@@ -209,7 +209,9 @@ def main():
                                 ("CWD", "/mnt/dup/in A", "cwd_in_second_mount"), ("LAST", "0 0", "both_umounted")):
             check(f"double_mount_{name}", g4(tag) == want, g4(tag))
         check("double_mount_busy_with_mount_below", g4("BUSY") not in ("", "0"), g4("BUSY"))
-        check("double_mount_tmpfs_over_second_ebusy", re.match(r"[1-9]\d* A$", g4("TMP")) is not None, g4("TMP"))
+        # In a mount tree the tmpfs covers the volume: Linux do_add_mount() refuses only the same file system on the same place.
+        if g4("TREE") == "1": check("double_mount_tmpfs_over_second", g4("TMP") == "0", g4("TMP"))
+        else: check("double_mount_tmpfs_over_second_ebusy", re.match(r"[1-9]\d* A$", g4("TMP")) is not None, g4("TMP"))
         check("double_mount_same_place_ebusy", g4("SAME") not in ("", "0"), g4("SAME"))
         check("double_mount_door_hidden", g4("HIDDEN") not in ("", "0") and "DONE4" in out4, out4.strip()[-200:])
         # A task in a mount that stands on a further mount point, descriptors of a further mount, and the flags of the mount that stays.

@@ -15502,7 +15502,7 @@ fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef
 }
 
 /// `vfs.mnttree=1`: a further mount of a volume that is mounted already shows the same one, as Linux `get_tree_bdev`; EBUSY when only
-/// one of the two is to be read-only. None: `source` is no such volume of the type `ty`.
+/// one of the two is to be read-only, or `tns` shows the volume already (`do_add_mount`). None: `source` is no such volume of the type `ty`.
 fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flags: usize, mflags: u8) -> Option<isize> {
     if !host_tree(mns) { return None; }
     let (line, boot) = (crate::boot_cmdline(), crate::boot_disk());
@@ -15513,7 +15513,8 @@ fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flag
     let root = e.prefix.as_bytes();
     // Held until the mount has a reference of its own. A volume from boot has no superblock here, and stays.
     let sb = if vfs::mnt::is_sb_path(root) { vfs::mnt::sb_get_of_path(root)? } else { 0 };
-    let r = if e.rdonly != (flags & 1 != 0) { -16 } else {
+    let here = volume_at(mns, tns).is_some_and(|(m, _)| m.prefix == e.prefix && m.device == e.device);
+    let r = if here || e.rdonly != (flags & 1 != 0) { -16 } else {
         match vfs::mnt::add_mount(mns, tns, root, sb, e.fstype, e.device.as_bytes(), mflags) { Ok(_) => 0, Err(e) => e as isize }
     };
     if sb != 0 { vfs::mnt::sb_put(sb); }
