@@ -184,6 +184,16 @@ pub(crate) fn ensure(ofd: u32, sid: Sid) -> bool {
 /// server: one stack only).
 pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> { with(ofd, |m| m.hs) }
 
+/// The primary of `ofd` went with its stack: the socket that takes its place, one that is still there.
+/// None when it has none; it is no wildcard server any more then, so that the socket it gets next is not
+/// taken for one of a list that lacks it. Caller holds SOCK_TABLES.
+pub(crate) fn heir(ofd: u32) -> Option<(Sid, SocketHandle)> {
+    let hs = of(ofd)?;
+    let next = hs.iter().enumerate().find_map(|(sid, h)| h.map(|h| (sid as Sid, h)).filter(|x| is_live(x.0, x.1)));
+    if next.is_none() { release(ofd, None); }
+    next
+}
+
 /// Whether description `ofd` is a wildcard server.
 pub(crate) fn is_server(ofd: u32) -> bool {
     ofd != 0 && MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) != 0 && MIRRORS.lock().contains_key(&ofd)

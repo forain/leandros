@@ -56,6 +56,8 @@
 //!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
 //!   listener_end_and_device a listener that leaves its link while another thread ends it is on no link afterwards
 //!   udp_link_gone           a UDP socket whose link closes during its sends goes on through another link
+//!   udp_spread_link_gone    a UDP socket that sent through two links loses the first: answers through the other arrive, and
+//!                           with none there recv is EAGAIN
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
 //!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
@@ -159,6 +161,7 @@ fn main() {
     if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("listener_end_and_device") { races::listener_end_and_device(); }
     if want("udp_link_gone") { races::udp_link_gone(); }
+    if want("udp_spread_link_gone") { races::udp_spread_link_gone(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }
     if want("tcp_lost_tail") { wire::lost_tail(); }

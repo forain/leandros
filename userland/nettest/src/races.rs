@@ -181,3 +181,80 @@ pub fn udp_link_gone() {
     if euid() != 0 { return skip("udp_link_gone", "needs root"); }
     verdict("udp_link_gone", apart("udp_link_gone", close_under_sender));
 }
+
+/// A client that sent through a tun link first and to a server on lo then; the link is gone. The server, the client, its address.
+fn lost_first_link() -> Result<(Sock, Sock, libc::sockaddr_in), String> {
+    let server = Sock::udp().map_err(strerror)?;
+    check!(server.bind(&sin4("127.0.0.1", 0)) == 0, "bind: {}", last());
+    let link = Wire::link("ntspread", [192, 0, 2, 1])?;
+    let c = Sock::udp().map_err(strerror)?;
+    // A lost answer is a failure, not a test that hangs.
+    let wait = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    let r = unsafe { libc::setsockopt(c.fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&wait as *const libc::timeval).cast(), std::mem::size_of_val(&wait) as _) };
+    check!(r == 0, "SO_RCVTIMEO: {}", last());
+    check!(c.sendto(b"out", &sin4("192.0.2.2", 9)) == 3, "send through the link: {}", last());
+    check!(c.sendto(b"lo", &sin4("127.0.0.1", server.local_port())) == 2, "send on lo: {}", last());
+    let from = asked(&server, b"lo")?;
+    drop(link);
+    let mut left = 100;
+    while unsafe { libc::if_nametoindex(c"ntspread".as_ptr()) } != 0 && left > 0 { left -= 1; sleep_ms(20); }
+    check!(left > 0, "the closed link is still there");
+    Ok((server, c, from))
+}
+
+/// `what` arrives at `server`; its sender.
+fn asked(server: &Sock, what: &[u8]) -> Result<libc::sockaddr_in, String> {
+    check!(server.poll(libc::POLLIN, 3000).0 == 1, "{what:?} did not arrive on lo");
+    let (mut b, mut from, mut n) = ([0u8; 8], sin4("0.0.0.0", 0), 16);
+    let got = unsafe { libc::recvfrom(server.fd(), b.as_mut_ptr().cast(), 8, 0, (&mut from as *mut libc::sockaddr_in).cast(), &mut n) };
+    check!(got == what.len() as isize && b[..what.len()] == *what, "{got} bytes arrived: {b:?}, not {what:?}");
+    Ok(from)
+}
+
+/// Nothing waits at `c`: EAGAIN, however often it is asked.
+fn empty(c: &Sock, when: &str) -> Result<(), String> {
+    for i in 0..3 {
+        let (got, e) = (c.recv(&mut [0u8; 8], libc::MSG_DONTWAIT), errno());
+        check!(got == -1 && e == libc::EAGAIN, "{when}, recv {i} of nothing: {got}, {}", strerror(e));
+    }
+    Ok(())
+}
+
+fn first_link_gone() -> Result<(), String> {
+    check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+    ifreq(Sock::udp().map_err(strerror)?.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes())?; // SIOCSIFFLAGS
+    // `send`: the first call after the loss is a send, else a receive that waits.
+    for send in [true, false] {
+        let (server, c, from) = lost_first_link()?;
+        if send {
+            check!(c.sendto(b"more", &sin4("127.0.0.1", server.local_port())) == 4, "send after the loss: {}", last());
+            asked(&server, b"more")?;
+        }
+        let (sent, (got, b, e)) = std::thread::scope(|s| {
+            // Late: the receiver looked before and waits.
+            let t = s.spawn(|| { sleep_ms(300); server.sendto(b"late", &from) });
+            let mut b = [0u8; 8];
+            let got = c.recv(&mut b, 0);
+            let e = errno();
+            (t.join().unwrap_or(-1), (got, b, e))
+        });
+        check!(sent == 4, "send first: {send}: the server's send gave {sent}");
+        check!(got == 4 && b[..4] == *b"late", "send first: {send}: the late answer: {got}, {b:?}, {}", strerror(e));
+    }
+    let (server, c, _) = lost_first_link()?;
+    empty(&c, "after the loss")?;
+    check!(c.sendto(b"more", &sin4("127.0.0.1", server.local_port())) == 4, "send after the loss: {}", last());
+    empty(&c, "after a send")?;
+    let from = asked(&server, b"more")?;
+    check!(server.sendto(b"yes", &from) == 3, "the answer: {}", last());
+    let mut b = [0u8; 8];
+    let got = c.recv(&mut b, 0);
+    check!(got == 3 && b[..3] == *b"yes", "the answer: {got}, {b:?}, {}", last());
+    empty(&c, "after the answer")
+}
+
+/// A UDP socket that sent through two links loses the one it used first; it goes on hearing on the other.
+pub fn udp_spread_link_gone() {
+    if euid() != 0 { return skip("udp_spread_link_gone", "needs root"); }
+    verdict("udp_spread_link_gone", apart("udp_spread_link_gone", first_link_gone));
+}

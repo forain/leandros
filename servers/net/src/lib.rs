@@ -2358,40 +2358,47 @@ impl Drop for StackGuard {
 /// A socket whose smoltcp socket is gone (its stack was freed by a link
 /// delete / namespace reap, or the slot was reused) must fail like a socket on
 /// a dead link, never reach `SocketSet::get`, which panics on a stale handle.
-/// Called before every fd operation: a stale connected/ICMP entry (and every
-/// holder sharing its description) is demoted to the unconnected state the
-/// handlers already answer with an error. Common case: one table read and one
-/// round of the stack lock. True when the entry was stale (see `heal_after`).
-fn heal_stale(pid: u32, fd: usize) -> bool {
-    let Some(e) = sock_entry(pid, fd) else { return false };
+/// Called before most fd operations, after a plain send or receive that failed
+/// (`heal_after`): a stale connected/ICMP entry (and every holder sharing its
+/// description) is demoted to the unconnected state the handlers already answer
+/// with an error. A UDP socket with one on other stacks too (`udpany`) goes on
+/// with one of those. Common case: one table read and one round of the stack lock.
+fn heal_stale(pid: u32, fd: usize) {
+    let Some(e) = sock_entry(pid, fd) else { return };
     let (sid, h) = match e.state {
         SockState::InetConnected { socket_handle, sid, .. } => (sid, socket_handle),
         SockState::IcmpBound { socket_handle, sid } => (sid, socket_handle),
-        _ => return false,
+        _ => return,
     };
-    if stack_for(sid).as_ref().map_or(false, |s| s.socket_set.contains(h)) { return false; }
-    let Some(slot) = fd_to_slot(fd) else { return false };
+    if is_live(sid, h) { return; }
+    let Some(slot) = fd_to_slot(fd) else { return };
     let mut tbls = SOCK_TABLES.lock();
-    {
-        let Some(tbl) = find_tbl(pid, &mut *tbls) else { return false };
-        let Some(e) = tbl.socks.get_mut(slot).filter(|e| e.in_use) else { return false };
+    let ofd = {
+        let Some(tbl) = find_tbl(pid, &mut *tbls) else { return };
+        let Some(e) = tbl.socks.get_mut(slot).filter(|e| e.in_use) else { return };
         let same = match e.state {
             SockState::InetConnected { socket_handle, sid: s2, .. } => s2 == sid && socket_handle == h,
             SockState::IcmpBound { socket_handle, sid: s2 } => s2 == sid && socket_handle == h,
             _ => false,
         };
-        if !same { return true; } // another thread was here first
+        if !same { return; } // another thread was here first
         e.state = match e.state {
-            SockState::InetConnected { .. } => SockState::InetBound {
-                domain: e.domain, sock_type: e.sock_type,
-                local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), e.bound_port),
+            SockState::InetConnected { remote_endpoint, .. } => match udpany::heir(e.ofd) {
+                Some((sid, socket_handle)) => SockState::InetConnected { socket_handle, remote_endpoint, sid },
+                None => SockState::InetBound {
+                    domain: e.domain, sock_type: e.sock_type,
+                    local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), e.bound_port),
+                },
             },
             _ => SockState::IcmpUnbound,
         };
         e.connecting = false;
-    }
+        e.ofd
+    };
     share_state(&mut *tbls, pid, slot);
-    true
+    drop(tbls);
+    // Its pollers may be parked on the dead socket's key, which nothing wakes now.
+    sock_state_moved(&[inet_key(sid, h), sock_state_key(ofd)]);
 }
 
 /// The stack behind a guard, if it still has socket `h`: the check of `heal_stale` under the lock the
@@ -2404,13 +2411,17 @@ fn live(stack: &mut Option<NetStack>, h: SocketHandle) -> Option<&mut NetStack> 
 fn is_live(sid: Sid, h: SocketHandle) -> bool { live(&mut stack_for(sid), h).is_some() }
 
 /// A plain send or receive without `heal_stale` up front, which costs a round of the stack lock per
-/// call, the one all loopback connections share. `op` looks for its socket itself (`live`) and fails when
-/// it is gone; only then is the entry healed and the call made again, on what it is now. A failed `op`
-/// has moved no data, so nothing is done twice.
+/// call, the one all loopback connections share. `op` looks for its socket itself (`live`) and fails with
+/// ENETDOWN when it is gone; only then is the entry healed and the call made again, on what it is now.
+/// Also when the entry is in order: another thread moved the socket (`udp_migrate`, connect()) after `op`
+/// had read the entry. An `op` that failed so has moved no data and taken no pending error, so nothing is
+/// done twice. Where ENETDOWN is the true answer, the last call gives it.
 fn heal_after(pid: u32, fd: usize, op: impl Fn() -> Message) -> Message {
-    let reply = op();
-    let v = net_val(&reply);
-    if v >= 0 || v == -11 || !heal_stale(pid, fd) { return reply; }
+    for _ in 0..3 {
+        let reply = op();
+        if net_val(&reply) != -100 { return reply; }
+        heal_stale(pid, fd);
+    }
     op()
 }
 
@@ -8760,7 +8771,8 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, iovs: &[(usize,
         }
     }
     let mut stack = stack_for(sid);
-    let Some(s) = live(&mut stack, h) else { return err_reply(-100) };
+    // The link went away mid-copy: what was copied is the program's all the same.
+    let Some(s) = live(&mut stack, h) else { return if done > 0 { val_reply(done as u64) } else { err_reply(-100) } };
     let socket = s.socket_set.get_mut::<tcp::Socket>(h);
     // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
     let _ = socket.recv_commit(rsv.gen, done, peek);
@@ -9312,7 +9324,7 @@ fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usi
     // first (see `udp_any_recv`); a plain socket from its own, and reports its pending error.
     let one = [sock];
     let cands: &[(Sid, SocketHandle)] = match &wild { Some(socks) => socks, None => &one };
-    // The socket the table names was seen: if it is gone, the entry has to be healed.
+    // The socket the table names was seen.
     let mut primary = false;
     for &(sid, h) in cands {
         let mut stack = stack_for(sid);
@@ -9340,7 +9352,8 @@ fn udp_recv_direct(ofd: u32, sock: (Sid, SocketHandle), buf_ptr: usize, len: usi
         if let Some(socks) = &wild { udpany::rx_took(ofd, socks, sid); }
         return Some(Ok((n, full, from, sid)));
     }
-    Some(Err(if primary { -11 } else { -100 }))
+    // Not seen: it is gone and the entry has to be healed, or only the list lacks it (`Socks::push`).
+    Some(Err(if primary || is_live(sock.0, sock.1) { -11 } else { -100 }))
 }
 
 /// Dequeue one datagram from an AF_INET UDP (or ping) socket: its first `cap`
