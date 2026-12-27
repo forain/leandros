@@ -97,6 +97,7 @@ Options:
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
                              lockdep  host:lockdeptest.py alone (ktest=lockdep lockdep=1: the lock order checker finds its planted faults; opt-in)
                              lateflush host:lateflushtest.py alone (ktest=lateflush: pages behind a late TLB flush are collected before memory is refused; opt-in)
+                             homewake host:homewaketest.py alone (ktest=homewake: a task woken on its own busy CPU waits a slice, not its whole lead; opt-in)
                              pctrunc  host:pctrunctest.py alone (ktest=pctrunc: page-cache truncate against fills in flight and stale sizes; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
@@ -693,6 +694,7 @@ ALONENEW = [
                 "host:mkwritetest.py",
                 "host:pctrunctest.py",
                 "host:lateflushtest.py",
+                "host:homewaketest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -1644,6 +1646,7 @@ SUITES = {
     "mkwrite": ["host:mkwritetest.py"],
     "lockdep": ["host:lockdeptest.py"],  # ktest=lockdep lockdep=1: the lock order checker finds its planted faults. Opt-in.
     "lateflush": ["host:lateflushtest.py"],  # ktest=lateflush: pages behind a late TLB flush are collected before memory is refused
+    "homewake": ["host:homewaketest.py"],  # ktest=homewake: a task woken on its own busy CPU waits a slice, not its whole lead
     "pctrunc": ["host:pctrunctest.py"],  # ktest=pctrunc: page-cache truncate against fills in flight and stale sizes
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],

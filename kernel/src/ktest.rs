@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 30] = ["bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
+const EXTRA: [&str; 31] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -96,6 +96,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kmodkapi" => t_kmodkapi(),
             "sleepstress" => t_sleepstress(),
             "bootsleep" => t_bootsleep(),
+            "homewake" => t_homewake(),
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
@@ -1758,6 +1759,109 @@ fn sleep_beside_masked(t: &mut T) {
     stop.store(1, Ordering::Release);
     th.join();
     let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
+}
+
+// ── homewake: a task woken on its own busy CPU does not wait for a long run it has behind it ────────────────────────
+// Opt-in (`ktest=homewake`). Two threads share CPU 1. One runs for 200 ms without a switch, as a long stretch inside the kernel
+// does, sleeps for a millisecond and is woken while the other one runs: its virtual time is then five slices ahead. In every
+// second round the other thread gives it back that lead as soon as it is queued, which is what a wake-up without a limit does,
+// so one boot shows both waits.
+fn t_homewake() -> T {
+    use sched::{cpuq, slot::SCHED, task::Task};
+    const CPU: usize = 1;
+    const ROUNDS: usize = 10;
+    const RUN_NS: u64 = 200_000_000;
+    const SLEEP_NS: u64 = 1_000_000;
+    const RLX: Ordering = Ordering::Relaxed;
+    /// What the two threads tell each other. `round`: 0 = none, n = the sleeper sleeps in round n.
+    #[derive(Default)]
+    struct Shared { slot: AtomicUsize, round: AtomicUsize, up: AtomicU32, stop: AtomicBool, before: [AtomicU64; ROUNDS], lead: [AtomicU64; ROUNDS], wait: [AtomicU64; ROUNDS] }
+    fn move_to(cpu: usize) -> bool {
+        let _ = sched::cred::sched_setaffinity(0, Some(1 << cpu));
+        for _ in 0..500 { if unsafe { sched::cpu_id() } as usize == cpu { return true; } kthread::msleep(2); }
+        false
+    }
+    let mut t = T::new("homewake");
+    if sched::active_cpu_count() < 2 { t.skip("one CPU"); return t; }
+    let sh = Arc::new(Shared::default());
+
+    let s = sh.clone();
+    let Some(busy) = kthread::spawn("ktest-busy", move || {
+        if move_to(CPU) { s.up.fetch_add(1, Ordering::AcqRel); }
+        // The last round seen to its wake-up, and the virtual time the sleeper went to sleep with.
+        let (mut done, mut went) = (0, 0);
+        while !s.stop.load(Ordering::Acquire) {
+            kthread::cond_resched();
+            let n = s.round.load(Ordering::Acquire);
+            if n != 0 && n != done {
+                // This thread has the CPU, so the sleeper is off it and nobody picks from this queue meanwhile.
+                let o = &SCHED[s.slot.load(RLX)];
+                let floor = cpuq::MIN_VR[CPU].load(RLX);
+                let vr = o.vr.load(RLX);
+                if o.on_rq.load(RLX) as usize == CPU + 1 {
+                    s.lead[n - 1].store(vr.saturating_sub(floor).max(1), RLX);
+                    if n % 2 == 0 && went != 0 {
+                        let old = went.max(floor);
+                        o.vr.store(old, RLX);
+                        o.vd.store(old + Task::slice_vt(o.weight.load(RLX).max(1)), RLX);
+                    }
+                    (done, went) = (n, 0);
+                } else if o.on_cpu.load(RLX) == 0 {
+                    went = vr;
+                    s.before[n - 1].store(vr.saturating_sub(floor), RLX);
+                }
+            }
+            kthread::udelay(20);
+        }
+    }) else { t.check(false, "spawn"); return t };
+
+    let s = sh.clone();
+    let sleeper = kthread::spawn("ktest-sleeper", move || {
+        if !move_to(CPU) { return; }
+        let pid = sched::current_pid();
+        let Some(me) = (0..mm::tasktab::cap()).find(|&i| SCHED[i].m_pid.load(RLX) == pid && SCHED[i].on_cpu.load(RLX) as usize == CPU + 1) else { return };
+        s.slot.store(me, RLX);
+        s.up.fetch_add(1, Ordering::AcqRel);
+        while s.up.load(Ordering::Acquire) < 2 && !s.stop.load(Ordering::Acquire) { kthread::msleep(1); }
+        for n in 1..=ROUNDS {
+            if s.stop.load(Ordering::Acquire) { break; }
+            let t0 = now();
+            // Interrupts are let in, a switch is not.
+            while now() - t0 < RUN_NS { kthread::masked_poll_point(); core::hint::spin_loop(); }
+            s.round.store(n, Ordering::Release);
+            let due = now() + SLEEP_NS;
+            kthread::sleep_until(due);
+            s.wait[n - 1].store(now().saturating_sub(due).max(1), RLX);
+            s.round.store(0, Ordering::Release);
+        }
+        s.stop.store(true, Ordering::Release);
+    });
+    let t0 = now();
+    while sleeper.is_some() && !sh.stop.load(Ordering::Acquire) && now() - t0 < 20_000_000_000 { kthread::msleep(10); }
+    let ended = sh.stop.swap(true, Ordering::AcqRel);
+    let slot = &SCHED[sh.slot.load(RLX)];
+    let slice = Task::slice_vt(slot.weight.load(RLX).max(1));
+    if let Some(h) = sleeper { h.join(); }
+    busy.join();
+    t.check(ended && sh.up.load(Ordering::Acquire) == 2, "two threads on one CPU, all rounds made");
+
+    // A round counts when the state was there: a lead of over two slices when it went to sleep, and the wake-up was seen.
+    let (mut most, mut limited, mut unlimited) = (0, Vec::new(), Vec::new());
+    for i in 0..ROUNDS {
+        let (before, lead, wait) = (sh.before[i].load(RLX), sh.lead[i].load(RLX), sh.wait[i].load(RLX) / 1000);
+        let built = before > 2 * slice && lead != 0 && wait != 0;
+        say!("homewake: round {}{}: lead {} before the wake-up, {} after it (slice {}), waited {} us{}", i + 1,
+            if i % 2 == 1 { " (lead given back)" } else { "" }, before, lead, slice, wait, if built { "" } else { ", not counted" });
+        if !built { continue; }
+        most = most.max(lead);
+        if i % 2 == 1 { unlimited.push(wait); } else { limited.push(wait); }
+    }
+    t.check(limited.len() >= 2 && unlimited.len() >= 2, &format!("the state was built in {} and {} rounds", limited.len(), unlimited.len()));
+    t.check(most <= slice, &format!("a task woken on its own CPU is one slice ahead at most ({} of {})", most, slice));
+    // The shortest waits: other tasks of the boot can only make one longer.
+    let (a, b) = (limited.iter().min().copied().unwrap_or(0), unlimited.iter().min().copied().unwrap_or(0));
+    t.check(a + 15_000 < b, &format!("it gets the CPU sooner than with the whole lead (shortest wait {} us, {} us with it)", a, b));
+    t
 }
 
 // ── bootsleep ───────────────────────────────────────────────────────────────
