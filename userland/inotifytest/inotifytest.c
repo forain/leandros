@@ -1090,6 +1090,53 @@ static void t_create_link(void)
     if (system(cmd)) {}
 }
 
+/* A name made through a linked directory is reported by the directory that gets it, and the count of the file by the file. */
+static void t_link_linked_dir(void)
+{
+    char a[128], b[128]; struct got g[8];
+    mkd("ld"); mkd("ld/d"); touch("ld/d/f");
+    path(a, "ld/cur"); int r = symlink("d", a);
+    int ifd = inotify_init1(IN_NONBLOCK), w1 = watch(ifd, "ld/d", IN_CREATE), w2 = watch(ifd, "ld/d/f", IN_ATTRIB);
+    path(a, "ld/cur/f"); path(b, "ld/cur/h"); r |= link(a, b);
+    int n = drain(ifd, g, 8), create = 0, attrib = 0;
+    for (int i = 0; i < n; i++) {
+        create += g[i].wd == w1 && g[i].mask == IN_CREATE && !strcmp(g[i].name, "h");
+        attrib += g[i].wd == w2 && g[i].mask == IN_ATTRIB && !g[i].name[0];
+    }
+    int ok = r == 0 && n == 2 && create == 1 && attrib == 1;
+    if (!ok) printf("  link_linked_dir%s: r=%d n=%d create=%d attrib=%d errno=%d\n", tg, r, n, create, attrib, errno);
+    report("t_link_linked_dir", ok);
+    path(a, "ld/cur/m"); r = mkdir(a, 0755);
+    path(a, "ld/cur/p"); r |= mkfifo(a, 0600);
+    path(a, "ld/cur/s"); r |= symlink("f", a);
+    n = drain(ifd, g, 8);
+    ok = r == 0 && n == 3 && g[0].mask == (IN_CREATE | IN_ISDIR) && !strcmp(g[0].name, "m") && g[1].mask == IN_CREATE
+        && !strcmp(g[1].name, "p") && g[2].mask == IN_CREATE && !strcmp(g[2].name, "s");
+    if (!ok) printf("  make_linked_dir%s: r=%d n=%d\n", tg, r, n);
+    report("t_make_linked_dir", ok);
+    close(ifd); path(a, "ld");
+    char cmd[160]; snprintf(cmd, sizeof cmd, "rm -rf %s", a);
+    if (system(cmd)) {}
+}
+
+/* O_TRUNC on a device or FIFO changes nothing: no MODIFY; on a regular file there is one, also when it is empty. */
+static void t_trunc_special(void)
+{
+    char f[128], e[128]; path(f, "ts_fifo"); path(e, "ts_empty"); touch("ts_empty");
+    int r = mkfifo(f, 0600), bad = 0;
+    const char *const p[3] = { "/dev/null", f, e };
+    for (int i = 0; i < 3; i++) {
+        struct got g[4]; int ifd = inotify_init1(IN_NONBLOCK), wd = inotify_add_watch(ifd, p[i], IN_OPEN | IN_MODIFY);
+        int fd = open(p[i], O_RDWR | O_TRUNC), n = drain(ifd, g, 4);
+        int ok = wd > 0 && fd >= 0 && n == (i == 2 ? 2 : 1) && g[0].mask == IN_OPEN && (i != 2 || g[1].mask == IN_MODIFY);
+        if (!ok) { bad++; printf("  trunc_special: %s wd=%d fd=%d n=%d\n", p[i], wd, fd, n); }
+        if (fd >= 0) close(fd);
+        close(ifd);
+    }
+    report("t_trunc_special", r == 0 && !bad);
+    unlink(f); unlink(e);
+}
+
 static void t_attrib_chmod(void)
 {
     touch("at");
@@ -2890,6 +2937,118 @@ static void t_fanperm_which(void)
 }
 
 /* Files without a file system of their own: a queue and a device, with the rights first. */
+/* An unmount while the open of a file there waits for its answer. The event's descriptor keeps the mount busy. When that is closed,
+ * Linux still says EBUSY, as the opener is on the mount; here the mount may go, and the open then ends with ENOENT. The same holds
+ * for a lazy one, which always goes through. No case may hang, and the name can be used for a new mount afterwards. */
+static char uq_mnt[128];
+static int uq_flags, uq_r[2], uq_e[2];
+static void uq_hook(int fd)
+{
+    for (int i = 0; i < 2; i++) {
+        if (i || uq_flags) close(fd);
+        errno = 0; uq_r[i] = umount2(uq_mnt, uq_flags); uq_e[i] = errno;
+        if (uq_flags) break;
+    }
+}
+static void t_fanperm_umount(void)
+{
+    char f[160]; uint64_t m[4]; int asked, named;
+    mkd("uq"); path(uq_mnt, "uq"); snprintf(f, sizeof f, "%s/f", uq_mnt);
+    for (int k = 0; k < 2; k++) {
+        if (mount("tmpfs", uq_mnt, "tmpfs", 0, "")) { printf("t_fanperm_umount%s: SKIP (mount: %d)\n", tg, errno); return; }
+        close(open(f, O_CREAT | O_WRONLY, 0644));
+        int ffd = fan_perm_new(FAN_CLASS_CONTENT), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f);
+        pl_flags = O_RDONLY; uq_flags = k ? MNT_DETACH : 0; uq_r[0] = uq_r[1] = 99;
+        ps_hook = uq_hook;
+        int rc = perm_serve(ffd, pl_open, f, FAN_ALLOW, "/f", &asked, &named, m);
+        ps_hook = NULL;
+        int end = umount(uq_mnt), ee = errno;
+        int gone = k ? uq_r[0] == 0 : uq_r[1] == 0;
+        int ok = mr == 0 && named == 1 && (rc == 0 || (gone && rc == 100 + ENOENT)) && (gone ? end == -1 && ee == EINVAL : end == 0)
+            && (k ? gone : uq_r[0] == -1 && uq_e[0] == EBUSY && (gone || uq_e[1] == EBUSY));
+        if (ok && (rc || (gone && !k))) printf("  fanperm_umount%s: NOTE: unlike Linux (flags=%d rc=%d unmounted=%d)\n", tg, uq_flags, rc, gone);
+        if (!ok) printf("  fanperm_umount%s: flags=%d mr=%d rc=%d asked=%d first=%d/%d second=%d/%d end=%d/%d\n", tg, uq_flags, mr, rc, asked,
+            uq_r[0], uq_e[0], uq_r[1], uq_e[1], end, ee);
+        report(k ? "t_fanperm_umount_lazy" : "t_fanperm_umount_busy", ok);
+        close(ffd);
+    }
+    rmdir(uq_mnt);
+}
+
+/* The interpreter that the ELF file `f` asks for, in `out`. */
+static int elf_interp(const char *f, char out[128])
+{
+    unsigned char b[4096]; int fd = open(f, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, b, sizeof b);
+    if (fd >= 0) close(fd);
+    if (n < 64 || memcmp(b, "\177ELF\2", 5)) return -1;
+    uint64_t at; uint16_t size, num; memcpy(&at, b + 32, 8); memcpy(&size, b + 54, 2); memcpy(&num, b + 56, 2);
+    for (unsigned i = 0; i < num; i++) {
+        uint64_t p = at + (uint64_t)i * size, off, len; uint32_t type;
+        if (p + 56 > (uint64_t)n) return -1;
+        memcpy(&type, b + p, 4); memcpy(&off, b + p + 8, 8); memcpy(&len, b + p + 32, 8);
+        if (type != 3) continue; /* PT_INTERP */
+        if (len < 2 || len > 128 || off > (uint64_t)n || len > (uint64_t)n - off || b[off + len - 1]) return -1;
+        memcpy(out, b + off, len);
+        return 0;
+    }
+    return -1;
+}
+
+/* The start of a dynamic program executes its ELF interpreter too: FAN_OPEN_EXEC on both. An open of it is no execution. */
+static void t_fan_exec_interp(void)
+{
+    static const char *const progs[] = { "/usr/bin/curl", "/usr/bin/bash", "/bin/bash", "/usr/bin/python3" };
+    char in[128]; const char *f = NULL;
+    for (unsigned i = 0; !f && i < sizeof progs / sizeof *progs; i++) if (!elf_interp(progs[i], in) && !access(in, X_OK)) f = progs[i];
+    if (!f) { printf("t_fan_exec_interp: SKIP (no dynamic program)\n"); return; }
+    struct fev g[8]; int st = -1, hit = 0, opened = 0, ffd = fan_new();
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC, AT_FDCWD, in);
+    close(open(in, O_RDONLY));
+    int n = fan_drain(ffd, g, 8); opened = n; fan_closeall(g, n);
+    pid_t c = fork();
+    if (c == 0) {
+        int z = open("/dev/null", O_WRONLY); dup2(z, 1); dup2(z, 2);
+        char *av[] = { (char *)f, "--version", NULL }; execv(f, av); _exit(127);
+    }
+    waitpid(c, &st, 0);
+    n = fan_drain(ffd, g, 8);
+    for (int i = 0; i < n; i++) hit += g[i].mask == FAN_OPEN_EXEC && g[i].pid == c;
+    int ok = mr == 0 && st == 0 && opened == 0 && n == 1 && hit == 1;
+    if (!ok) printf("  fan_exec_interp: %s %s mr=%d st=%#x opened=%d n=%d hit=%d\n", f, in, mr, st, opened, n, hit);
+    report("t_fan_exec_interp", ok);
+    fan_closeall(g, n); close(ffd);
+}
+
+/* A new message queue is there before its first open is asked about: a refusal gives no descriptor and leaves the queue. Without
+ * a free descriptor nobody is asked and there is no queue. */
+static int pl_queue_full(const char *q)
+{
+    fd_room(0);
+    return pl_flags = O_CREAT | O_RDWR, open(q, pl_flags, 0600) >= 0 ? 0 : 100 + (errno & 0x3f);
+}
+static void t_fanperm_new_queue(void)
+{
+    const char *q = "/dev/mqueue/inot-n"; uint64_t m[4]; int asked, named; struct stat st;
+    unlink(q);
+    int fd = open(q, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) { printf("t_fanperm_new_queue: SKIP (errno %d)\n", errno); return; }
+    close(fd); unlink(q);
+    int ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_EVENT_ON_CHILD, AT_FDCWD, "/dev/mqueue");
+    int full = perm_serve(ffd, pl_queue_full, q, FAN_ALLOW, "/inot-n", &asked, &named, m), a0 = asked, s0 = stat(q, &st);
+    pl_flags = O_CREAT | O_EXCL | O_RDWR;
+    int no = perm_serve(ffd, pl_open, q, FAN_DENY, "/inot-n", &asked, &named, m), a1 = asked, s1 = stat(q, &st);
+    int again = perm_serve(ffd, pl_open, q, FAN_ALLOW, "/inot-n", &asked, &named, m), a2 = asked;
+    pl_flags = O_CREAT | O_RDWR;
+    int yes = perm_serve(ffd, pl_open, q, FAN_ALLOW, "/inot-n", &asked, &named, m), a3 = asked;
+    int ok = mr == 0 && full == 100 + EMFILE && a0 == 0 && s0 != 0 && no == 100 + EPERM && a1 == 1 && s1 == 0
+        && again == 100 + EEXIST && a2 == 0 && yes == 0 && a3 == 1;
+    if (!ok) printf("  fanperm_new_queue: mr=%d full=%d/%d/%d no=%d/%d/%d again=%d/%d yes=%d/%d\n", mr, full, a0, s0, no, a1, s1, again, a2, yes, a3);
+    report("t_fanperm_new_queue", ok);
+    close(ffd); unlink(q);
+}
+
 static void t_fanperm_special(void)
 {
     uint64_t m[4]; int asked, named, rc, ok, ffd;
@@ -2992,7 +3151,7 @@ static void l2_l3_cases(void)
     t_note_rename_race(); t_note_number_race();
     /* (The links of a tmpfs are resolved elsewhere.) */
     if (strcmp(tg, "@tmpfs")) t_open_link();
-    t_create_link(); t_fanperm_link(); t_fanperm_which();
+    t_create_link(); t_link_linked_dir(); t_fanperm_link(); t_fanperm_which();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
@@ -3105,7 +3264,7 @@ int main(int argc, char **argv)
         t_limit_perkuid(); t_limit_userns(); t_userns_mntns();
         run_on("/run", "@tmpfs");
         run_on("/root", "@f2fs");
-        t_fanperm_special(); t_ns_open_fails();
+        t_fanperm_special(); t_fanperm_new_queue(); t_fanperm_umount(); t_fan_exec_interp(); t_trunc_special(); t_ns_open_fails();
     } else {
         printf("real cases: SKIP (kernel booted with vfs.inotify=0)\n");
     }
