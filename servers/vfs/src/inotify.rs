@@ -1187,18 +1187,9 @@ fn perm_wait(inst: u32, id: u32, verdict: &AtomicI32) -> i32 {
     }
 }
 
-/// The reader opened event fd `fd` for permission event `id`; an event with
-/// no fd cannot be answered, so it is allowed.
+/// The reader opened event fd `fd` (>= 0) for permission event `id`. One that gets no fd cannot be answered: [`fan_refuse`].
 pub fn fan_bind(inst: u32, id: u32, fd: i32) {
-    let mut wake_it = false;
-    {
-        let mut st = STATE.lock();
-        if let Some(e) = st.insts.get_mut(&inst).and_then(|i| i.pend.iter_mut().find(|e| e.id == id)) {
-            e.fd = fd;
-            if fd < 0 { e.verdict.store(1, Relaxed); wake_it = true; }
-        }
-    }
-    if wake_it { sched::wake_poll_key(pkey(inst)); }
+    if let Some(e) = STATE.lock().insts.get_mut(&inst).and_then(|i| i.pend.iter_mut().find(|e| e.id == id)) { e.fd = fd; }
 }
 
 /// The reader did not get permission event `id`: refused with EPERM, unless it is answered already.

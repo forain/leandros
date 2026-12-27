@@ -19790,14 +19790,15 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
             let r = reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0));
             if r >= 0 { efd = r as i32; }
             // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
-            // An event here holds a name, not the file: when only that name does not open (any more), the event comes with FAN_NOFD.
-            else if !matches!(r, -2 | -20 | -21) {
+            // An event here holds a name, not the file: when only that name does not open (any more), an event that asks nothing
+            // comes with FAN_NOFD. A question without a descriptor could not be answered.
+            else if permid != 0 || !matches!(r, -2 | -20 | -21) {
                 if permid != 0 { inotify::fan_refuse(inst, permid); }
                 if done == 0 { return err_reply(r as i32); }
                 break;
             }
         }
-        if permid != 0 { inotify::fan_bind(inst, permid, efd); }
+        if permid != 0 { if efd >= 0 { inotify::fan_bind(inst, permid, efd); } else { inotify::fan_refuse(inst, permid); } }
         let mut md = [0u8; MD];
         md[..4].copy_from_slice(&(len as u32).to_le_bytes());
         md[4] = 3; // FANOTIFY_METADATA_VERSION
