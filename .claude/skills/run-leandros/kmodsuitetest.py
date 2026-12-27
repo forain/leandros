@@ -311,7 +311,12 @@ def main():
         check("modprobe -r unloads; again is a no-op", "MPR_RC=0" in o and "MPR2_RC=0" in o and re.search(r"^0\s*$", o, re.M) is not None, o.strip()[-200:])
         o = run("rmmod virtio_net; echo RMN_RC=$?; insmod $(ls /lib/modules/*/virtio_net.kmod /run/modules/*/virtio_net.kmod 2>/dev/null | head -n 1); echo INS2_RC=$?; rmmod -v virtio_net; echo RMV_RC=$?; echo MT6_END")
         check("rmmod of an unloaded module fails; insmod/rmmod -v round trip", "RMN_RC=1" in o and "not currently loaded" in o and "INS2_RC=0" in o and "RMV_RC=0" in o, o.strip()[-250:])
-        o = run("kmodctl rmmod nvme; modprobe pci:v00008086d00005845sv00001043sd00001234bc01sc08i02; echo AL_RC=$?; grep -c '^nvme ' /proc/modules; modprobe -r pci:v00008086d00005845sv00000000sd00000000bc01sc08i02; echo ALR_RC=$?; grep -c '^nvme ' /proc/modules; echo MT7_END")
+        # A disk that has just appeared is held open for a moment by whoever looks at it (udevd), and the removal is refused (EAGAIN):
+        # rr removes when it is idle, and names the holder if it stays open for 10 s.
+        rr = ("rr() { i=0; while ! modprobe \"$@\" 2>/tmp/rr; do if ! grep -q 'in use' /tmp/rr || [ $i -ge 100 ]; then cat /tmp/rr; "
+              "for f in /proc/[0-9]*/fd/*; do case $(readlink $f) in /dev/nvme*) p=${f#/proc/}; echo HELD $f $(cat /proc/${p%%/*}/comm);; esac; done; return 1; fi; "
+              "sleep 0.1; i=$((i+1)); done; }; ")
+        o = run(rr + "kmodctl rmmod nvme; modprobe pci:v00008086d00005845sv00001043sd00001234bc01sc08i02; echo AL_RC=$?; grep -c '^nvme ' /proc/modules; rr -r pci:v00008086d00005845sv00000000sd00000000bc01sc08i02; echo ALR_RC=$?; grep -c '^nvme ' /proc/modules; echo MT7_END")
         check("modprobe resolves a PCI class modalias through modules.alias, -r removes it", "AL_RC=0" in o and "ALR_RC=0" in o and len(re.findall(r"^1\s*$", o, re.M)) == 1 and len(re.findall(r"^0\s*$", o, re.M)) == 1, o.strip()[-250:])
         o = run("modprobe r8169; echo ND_RC=$?; modprobe nosuchmod; echo NF_RC=$?; modprobe -q nosuchmod; echo NFQ_RC=$?; echo MT8_END")
         check("modprobe: no device -> ENODEV; unknown module: FATAL not found, -q silent, exit 1", "ND_RC=1" in o and "No such device" in o and "NF_RC=1" in o and "not found in directory" in o and "NFQ_RC=1" in o, o.strip()[-250:])
@@ -324,8 +329,8 @@ def main():
                 "modprobe -C /tmp/mpd --first-time virtio_net; echo FT_RC=$?; grep -c '^virtio_net ' /proc/modules; echo MT11_END")
         check("modprobe.d blacklist stops the alias, not the name; --first-time of a loaded module fails", re.search(r"^BA_RC=0\s*\n0\s*\nBN_RC=0\s*\n", o.replace("\r", ""), re.M) is not None and "Module already in kernel" in o and re.search(r"FT_RC=1\s*\n1\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
         # -r also removes a soft dependency nobody needs any more.
-        o = run("modprobe -r virtio_net; modprobe -r nvme; rm /tmp/mpd/b.conf; echo 'softdep nvme pre: virtio_net' > /tmp/mpd/s.conf; modprobe -C /tmp/mpd nvme; grep -c '^virtio_net ' /proc/modules; "
-                "modprobe -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
+        o = run(rr + "modprobe -r virtio_net; rr -r nvme; rm /tmp/mpd/b.conf; echo 'softdep nvme pre: virtio_net' > /tmp/mpd/s.conf; modprobe -C /tmp/mpd nvme; grep -c '^virtio_net ' /proc/modules; "
+                "rr -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
         check("modprobe -r removes the unused soft dependency", re.search(r"^1\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
         # Parameters reach the module (nvme with disable=1 takes no device) and sysfs shows them, from options lines and arguments.
         # A disk that has just appeared is held open for a moment by whoever looks at it, and the removal is refused (EAGAIN):
