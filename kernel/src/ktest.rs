@@ -1229,6 +1229,13 @@ struct Standstill {
     place: Option<(u8, u32, u32, u64)>,
     /// Of cpu0-3: the task there (0: none), how many wait in its queue, ns idle since boot.
     cpus: [(u32, u32, u64); 4],
+    /// Virtual runtime and weight of the owner and of the task on each of these CPUs: a CPU that ticks passes over a Ready owner
+    /// that is ahead of its own task.
+    owner_vr: (u64, u32),
+    vrs: [(u64, u32); 4],
+    /// Names of these tasks, and the ticks each CPU has taken since boot: a CPU that takes none does not switch.
+    names: [([u8; 15], usize); 4],
+    ticks: [u32; 4],
     /// `sched::kwake_stats`: wake-ups put off to the next tick, and those of them that woke a task.
     put_off: (u64, u64),
 }
@@ -1238,15 +1245,25 @@ impl Standstill {
         use sched::{cpuq, slot::SCHED};
         let r = Ordering::Relaxed;
         let (at, owner, k) = (now(), m.owner_pid(), sched::kwake_stats());
+        let own = (0..mm::tasktab::cap()).map(|i| &SCHED[i]).find(|s| owner != 0 && s.m_pid.load(r) == owner && s.state.load(r) != 0);
+        // Read once: a name must belong to the task whose numbers stand beside it.
+        let on: [usize; 4] = core::array::from_fn(|c| cpuq::CURR[c].load(r) as usize);
+        let pids = on.map(|on| if on == 0 { 0 } else { SCHED[on - 1].m_pid.load(r) });
         Standstill {
             at, lasted, owner, waiters: m.waiters().0,
-            place: (0..mm::tasktab::cap()).map(|i| &SCHED[i]).find(|s| owner != 0 && s.m_pid.load(r) == owner && s.state.load(r) != 0).map(|s| {
+            owner_vr: own.map_or((0, 0), |s| (s.vr.load(r), s.weight.load(r))),
+            vrs: on.map(|on| if on == 0 { (0, 0) } else { (SCHED[on - 1].vr.load(r), SCHED[on - 1].weight.load(r)) }),
+            ticks: core::array::from_fn(sched::local_ticks),
+            place: own.map(|s| {
                 let since = s.ready_since.load(r);
                 (s.state.load(r), s.on_cpu.load(r), s.on_rq.load(r), if since == 0 { 0 } else { at.saturating_sub(since) })
             }),
-            cpus: core::array::from_fn(|c| {
-                let on = cpuq::CURR[c].load(r) as usize;
-                (if on == 0 { 0 } else { SCHED[on - 1].m_pid.load(r) }, cpuq::NR_QUEUED[c].load(r), sched::cpu_idle_ns(c))
+            cpus: core::array::from_fn(|c| (pids[c], cpuq::NR_QUEUED[c].load(r), sched::cpu_idle_ns(c))),
+            // Last: this one takes locks.
+            names: pids.map(|pid| {
+                let mut b = [0u8; 15];
+                let n = if pid == 0 { 0 } else { sched::comm_of(pid, &mut b) };
+                (b, n)
             }),
             put_off: (k.2, k.3),
         }
@@ -1258,8 +1275,9 @@ impl Standstill {
                 ["?", "Ready", "Running", "Blocked", "Stopped", "Zombie"].get(state as usize).unwrap_or(&"?"), on as i32 - 1, queue as i32 - 1, since / 1000),
             None => String::from("no task"),
         };
-        format!("[not taken for {} us: owner {} ({}), {} waiters; cpu0-3 (task, queued, idle us) {:?}; wake-ups put off {}, paid {}]",
-            self.lasted / 1000, self.owner, place, self.waiters, self.cpus.map(|c| (c.0, c.1, c.2 / 1000)), self.put_off.0, self.put_off.1)
+        format!("[not taken for {} us: owner {} ({}), {} waiters; cpu0-3 (task, queued, idle us) {:?}, names {:?}, ticks {:?}; (vruntime, weight) of the owner {:?}, of the tasks on cpu0-3 {:?}; wake-ups put off {}, paid {}]",
+            self.lasted / 1000, self.owner, place, self.waiters, self.cpus.map(|c| (c.0, c.1, c.2 / 1000)),
+            self.names.each_ref().map(|(b, n)| core::str::from_utf8(&b[..*n]).unwrap_or("?")), self.ticks, self.owner_vr, self.vrs, self.put_off.0, self.put_off.1)
     }
 }
 
