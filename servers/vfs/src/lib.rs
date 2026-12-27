@@ -9346,8 +9346,8 @@ fn node_ino(path: &[u8], ino: u64) -> u64 {
     find_mount_port(path).and_then(fscore::serve::get).map_or(ino, |sv| sv.node_of_path(&FSCORE_HOST, path, ino))
 }
 
-/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind.
-struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool }
+/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind (`special`: a device, FIFO or socket).
+struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool, special: bool }
 
 #[cfg(target_arch = "x86_64")]
 const ST_NLINK_OFF: usize = 16;
@@ -9362,7 +9362,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
         if let Some(i) = tmp_find(&tmp, path) {
             let o = tmp_owner(&tmp, i);
             let dev = tmpfs_dev_of(path).unwrap_or(0);
-            return Some(InoIdent { id: (dev, tmp[o].ino as u64), nlink: if tmp[i].is_dir { 1 } else { tmp_nlink(&tmp, i) }, isdir: tmp[i].is_dir });
+            return Some(InoIdent { id: (dev, tmp[o].ino as u64), nlink: if tmp[i].is_dir { 1 } else { tmp_nlink(&tmp, i) }, isdir: tmp[i].is_dir, special: tmp[i].is_fifo || tmp[i].is_sock || tmp[i].devtype != 0 });
         }
     }
     if tmpfs_path(path).is_some() { return None; }
@@ -9376,7 +9376,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
     let nlink = rd64(ST_NLINK_OFF);
     #[cfg(target_arch = "aarch64")]
     let nlink = unsafe { ((st.as_ptr() as usize + ST_NLINK_OFF) as *const u32).read_unaligned() } as u64;
-    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000 })
+    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000, special: matches!(mode & 0o170000, 0o010000 | 0o020000 | 0o060000 | 0o140000) })
 }
 
 fn inotify_kind(path: &[u8]) -> Option<bool> { inotify_ident(path).map(|i| i.isdir) }
@@ -9440,6 +9440,18 @@ fn file_real_name((port, fid): (u32, u32), path: &[u8], follow: bool, pid: u32) 
     // (The walk may have met a link to another mount.)
     if r.is_none() { let _ = sched::link_redirect_take(); }
     r
+}
+
+/// The name to report for the directory entry `path` (the entry itself, not where it leads): the one without links, as in
+/// [`inotify_real_name`]. Only with a watch somewhere: it walks the path.
+fn inotify_entry_name(path: Vec<u8>, pid: u32) -> Vec<u8> {
+    if tmpfs_path(&path).is_some() { return path; }
+    let Some(sv) = find_mount_port(&path).and_then(fscore::serve::get) else { return path };
+    match sv.name_at(&FSCORE_HOST, &path, false, pid) {
+        Some((_, real)) if real != path && (inotify::on_name(&real) || !inotify::on_name(&path)) => real,
+        Some(_) => path,
+        None => { let _ = sched::link_redirect_take(); path }
+    }
 }
 
 /// Does the printed name `p` of an open file of kind `kind` say that the file is unlinked? A name can end in the same words by itself:
@@ -9665,7 +9677,8 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         let isdir = if created { Some(false) } else if pre.is_some() { pre } else { inotify_kind_if_watched(&p) };
                         let d = inotify_dflag(isdir);
                         if may_watch(&p) { inode(&p, IN_OPEN | d); }
-                        if flags & O_TRUNC != 0 && pre.is_some() && !created { inode(&p, IN_MODIFY | d); }
+                        // (O_TRUNC means nothing to a device or FIFO.)
+                        if flags & O_TRUNC != 0 && pre.is_some() && !created && !inotify_ident(&p).is_some_and(|i| i.special) { inode(&p, IN_MODIFY | d); }
                         if files_watched() {
                             if let Some(o) = made { inotify_opened(pid, v as usize, o, &p, asked.as_deref(), isdir == Some(true), before); }
                         }
@@ -9685,9 +9698,11 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let r = dispatch_inner(msg, pid, h);
             if reply_val(&r) >= 0 {
                 if let Some(p) = path {
+                    let p = inotify_entry_name(p, pid);
                     if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, mask, 0); }
                 }
                 if let Some(t) = target {
+                    let t = inotify_entry_name(t, pid);
                     if may_watch(&t) {
                         if let Some(i) = inotify_ident(&t) { promote(i.id, &t); inode_id(&t, Some(i.id), IN_ATTRIB); }
                     }
