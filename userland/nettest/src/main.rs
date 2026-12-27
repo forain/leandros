@@ -59,6 +59,8 @@
 //!   udp_spread_link_gone    a UDP socket that sent through two links loses the first: answers through the other arrive, and
 //!                           with none there recv is EAGAIN
 //!   udp_later_link          a wildcard UDP server hears on links that come after its bind, also after it lost all it had
+//!   udp_link_replaced       a wildcard UDP server that ends after its link was replaced leaves nothing on the new one
+//!   udp_unbound_device      a wildcard UDP server bound to an interface and unbound again hears on the next link
 //!   icmp_raw_link_gone      a raw ICMP or ICMPv6 socket loses the link it was made on: it still hears the echoes on lo
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
@@ -165,6 +167,8 @@ fn main() {
     if want("udp_link_gone") { races::udp_link_gone(); }
     if want("udp_spread_link_gone") { races::udp_spread_link_gone(); }
     if want("udp_later_link") { races::udp_later_link(); }
+    if want("udp_link_replaced") { races::udp_link_replaced(); }
+    if want("udp_unbound_device") { races::udp_unbound_device(); }
     if want("icmp_raw_link_gone") { races::icmp_raw_link_gone(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }

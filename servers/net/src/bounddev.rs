@@ -133,7 +133,11 @@ fn set(pid: u32, fd: usize, e: &SockEntry, dev: u32) -> Message {
     let put = |dev| { let mut o = sock_opts(e.ofd); (o.dev, o.dev_ns) = (dev, if dev == 0 { 0 } else { ns }); set_sock_opts(e.ofd, o); };
     put(dev);
     // Still there: from now on `nic_gone` finds the option.
-    let r = sid_of(ns, dev).and_then(|_| match to { Some(s) => settle(pid, fd, slot, ns, s), None => release(pid, slot, ns) });
+    let r = sid_of(ns, dev).and_then(|_| match to {
+        // EAGAIN: the socket got another state just now (an interface came, a send of another thread). Again, with that one.
+        Some(s) => loop { match settle(pid, fd, slot, ns, s) { Err(-11) => core::hint::spin_loop(), r => break r } },
+        None => release(pid, slot, ns),
+    });
     let Err(x) = r else { return ok_reply() };
     put(if sid_of(ns, was).is_ok() { was } else { was | GONE });
     // A listener that another thread made meanwhile has read the new value.
@@ -156,7 +160,7 @@ fn entry(pid: u32, slot: usize) -> Result<SockEntry, i32> {
     SOCK_TABLES.read().of(pid).and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use).ok_or(-9)
 }
 
-/// Move what the socket has to stack `to` of interface `dev`.
+/// Move what the socket has to stack `to` of interface `dev`. EAGAIN: its state changed meanwhile.
 fn settle(pid: u32, fd: usize, slot: usize, ns: u16, to: Sid) -> Result<(), i32> {
     if let Some(r) = relisten(pid, slot, ns, Some(to)) { return r; }
     let e = entry(pid, slot)?;
@@ -200,6 +204,12 @@ fn settle(pid: u32, fd: usize, slot: usize, ns: u16, to: Sid) -> Result<(), i32>
     }
 }
 
+/// The state of the UDP socket `e` with `port` on every address and no smoltcp socket.
+pub(crate) fn wildcard(e: &SockEntry, port: u16) -> SockState {
+    let ip = if e.domain as usize == AF_INET6 { IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0; 16])) } else { IpAddress::v4(0, 0, 0, 0) };
+    SockState::InetBound { domain: e.domain, sock_type: e.sock_type, local_endpoint: IpEndpoint::new(ip, port) }
+}
+
 /// A wildcard UDP server keeps its socket on `to` only; without one there it gets one first, or stays as it is.
 fn collapse(pid: u32, slot: usize, e: &SockEntry, to: Sid) -> Result<(), i32> {
     if !udpany::ensure(e.ofd, to) { return Err(-12); }
@@ -207,11 +217,9 @@ fn collapse(pid: u32, slot: usize, e: &SockEntry, to: Sid) -> Result<(), i32> {
     let row = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
     let SockState::InetConnected { socket_handle, remote_endpoint, sid } = row.state else { return Err(-11) };
     let Some(kept) = udpany::collapse(e.ofd, to) else { return Err(-11) };
-    let v6 = e.domain as usize == AF_INET6;
     row.state = match kept {
         Some(h) => SockState::InetConnected { socket_handle: h, remote_endpoint, sid: to },
-        None => SockState::InetBound { domain: e.domain, sock_type: e.sock_type, local_endpoint: IpEndpoint::new(
-            if v6 { IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0; 16])) } else { IpAddress::v4(0, 0, 0, 0) }, row.bound_port) },
+        None => wildcard(e, row.bound_port),
     };
     share_state(&mut *tbls, pid, slot);
     drop(tbls);
@@ -224,15 +232,34 @@ fn collapse(pid: u32, slot: usize, e: &SockEntry, to: Sid) -> Result<(), i32> {
 fn release(pid: u32, slot: usize, ns: u16) -> Result<(), i32> {
     if let Some(r) = relisten(pid, slot, ns, None) { return r; }
     let e = entry(pid, slot)?;
-    let v6only = e.domain as usize == AF_INET6 && sock_opts(e.ofd).v6only;
     match e.state {
         SockState::InetConnected { .. } if e.sock_type == SOCK_DGRAM as u8 && !udpany::is_server(e.ofd) => {
             let tbls = SOCK_TABLES.lock();
             let now = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
             let SockState::InetConnected { socket_handle, remote_endpoint: None, sid } = now.state else { return Ok(()) };
             let any = stack_for(sid).as_ref().and_then(|s| s.socket_set.try_get::<udp::Socket>(socket_handle)).is_some_and(|u| u.endpoint().addr.is_none());
-            let fam = if e.domain as usize == AF_INET { Some(smoltcp::wire::IpVersion::Ipv4) } else if v6only { Some(smoltcp::wire::IpVersion::Ipv6) } else { None };
-            if any && now.bound_port != 0 { udpany::create(ns, e.ofd, sid, socket_handle, now.bound_port, fam); }
+            if any && now.bound_port != 0 { udpany::create(ns, e.ofd, sid, socket_handle, now.bound_port, udp_family(&e, None)); }
+            Ok(())
+        }
+        // One without a socket: a server that waits for its first interface, as after bind().
+        SockState::InetBound { .. } if e.sock_type == SOCK_DGRAM as u8 => {
+            {
+                let mut tbls = SOCK_TABLES.lock();
+                let row = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
+                let SockState::InetBound { local_endpoint, .. } = row.state else { return Ok(()) };
+                if !local_endpoint.addr.is_unspecified() || row.bound_port == 0 || udpany::is_server(e.ofd) || sock_opts(e.ofd).dev != 0 { return Ok(()); }
+                row.state = wildcard(&e, row.bound_port);
+                udpany::create_pending(ns, e.ofd, row.bound_port, udp_family(&e, None));
+                share_state(&mut *tbls, pid, slot);
+            }
+            // The interfaces that are there already. Without memory for them it stays bound to its own (`set`).
+            if ns == 0 || vif::lo_up_sid(ns).is_some() || tunbe::has_vifs(ns) {
+                if let Err(-12) = udp_materialize(pid, slot, None, 0, true) {
+                    let tbls = SOCK_TABLES.lock();
+                    let row = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
+                    if let SockState::InetBound { .. } = row.state { udpany::release(e.ofd, None); return Err(-12); }
+                }
+            }
             Ok(())
         }
         _ => Ok(()),

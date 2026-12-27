@@ -328,17 +328,17 @@ pub(crate) fn create_pending(ns: u16, ofd: u32, port: u16, fam: Option<smoltcp::
     PORTS.lock().register(ofd, (port, fam, ns, mm::memcg::current()));
 }
 
-/// The socket is gone (its last holder let go), or gets a new set: remove the mirrors (the
-/// primary is released by the caller). No stack locked.
-pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
+/// The socket is gone (its last holder let go), or gets a new set: remove the mirrors (`primary`
+/// is released by the caller). No stack locked. The primary may have gone with its stack and a mirror
+/// be on a new one of the same number: only the very socket is left out.
+pub(crate) fn release(ofd: u32, primary: Option<(Sid, SocketHandle)>) {
     if ofd == 0 { return; }
     PORTS.lock().unregister(ofd);
     let Some(m) = mirrors_remove(ofd) else { return };
     for (sid, h) in m.hs.iter().enumerate() {
         let Some(h) = *h else { continue };
-        if Some(sid as Sid) == primary_sid { continue; }
-        let mut stack = stack_for(sid as Sid);
-        if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
+        if Some((sid as Sid, h)) == primary { continue; }
+        if let Some(s) = live(&mut stack_for(sid as Sid), h) { release_inet_socket(s, h); }
     }
 }
 

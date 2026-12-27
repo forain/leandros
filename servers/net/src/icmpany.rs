@@ -116,18 +116,15 @@ pub(crate) fn socket_on(ofd: u32, sid: Sid) -> Option<SocketHandle> {
 }
 
 /// The description's last holder let go: every socket but the primary's (released by the caller
-/// when `primary_sid` is named) goes. No lock held.
-pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
+/// when `primary` is named) goes, as in `udpany::release`. No lock held.
+pub(crate) fn release(ofd: u32, primary: Option<(Sid, SocketHandle)>) {
     if ofd == 0 { return; }
     NSES.lock().unregister(ofd);
     let Some(hs) = MIRRORS.lock().remove(&ofd) else { return };
     for (sid, h) in hs.iter().enumerate() {
         let Some(h) = *h else { continue };
-        if Some(sid as Sid) == primary_sid { continue; }
-        let mut stack = stack_for(sid as Sid);
-        if let Some(s) = stack.as_mut() {
-            if s.socket_set.contains(h) { release_inet_socket(s, h); }
-        }
+        if Some((sid as Sid, h)) == primary { continue; }
+        if let Some(s) = live(&mut stack_for(sid as Sid), h) { release_inet_socket(s, h); }
     }
 }
 

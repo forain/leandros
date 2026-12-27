@@ -2139,14 +2139,14 @@ fn inet_put_finish(p: InetPut, park: bool) {
     }
     if let Some((state, ty)) = p.release {
         // A wildcard UDP server's mirrors go with it (`udpany`).
-        if let (SockState::InetConnected { sid, .. }, true) = (state, ty == SOCK_DGRAM as u8) {
-            udpany::release(p.ofd, Some(sid));
+        if let (SockState::InetConnected { .. }, true) = (state, ty == SOCK_DGRAM as u8) {
+            udpany::release(p.ofd, inet_handle(&state));
         }
         // One without a socket is still registered.
         if let (SockState::InetBound { .. }, true) = (state, ty == SOCK_DGRAM as u8) { udpany::release(p.ofd, None); }
         // A raw ICMPv6 socket's mirrors go with it (`icmpany`).
         match state {
-            SockState::IcmpBound { sid, .. } => icmpany::release(p.ofd, Some(sid)),
+            SockState::IcmpBound { .. } => icmpany::release(p.ofd, inet_handle(&state)),
             SockState::IcmpUnbound => icmpany::release(p.ofd, None),
             _ => {}
         }
@@ -6162,7 +6162,9 @@ fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr
         if server && !up() {
             let mut tbls = SOCK_TABLES.lock();
             if let Some(e) = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot))
-                .filter(|e| e.in_use && e.ofd == me.ofd && matches!(e.state, SockState::InetBound { .. })) {
+                .filter(|e| e.in_use && e.ofd == me.ofd && matches!(e.state, SockState::InetBound { .. }))
+                // Bound to an interface meanwhile: `bounddev` sets the option first and then takes this lock.
+                .filter(|e| sock_opts(e.ofd).dev == 0) {
                 udpany::create_pending(e.netns(), e.ofd, e.bound_port, udp_family(e, Some(ip)));
             }
         }
@@ -7214,9 +7216,11 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
                 Some(None) => {
                     // The old socket is gone: until a new one is made the socket is
                     // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
-                    { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
-                      e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
-                      e.connecting = false; }
+                    { let e = &mut tbl.socks[slot]; let bp = e.bound_port;
+                      e.state = bounddev::wildcard(e, bp);
+                      e.connecting = false;
+                      // Still a server then.
+                      udpany::create_pending(e.netns(), e.ofd, bp, udp_family(e, None)); }
                 }
                 None => {
                     if was == sid {
@@ -7239,8 +7243,6 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
                 }
             }
         }
-        // A server without a socket has a peer from now on: no later interface takes it over.
-        if let SockState::InetBound { .. } = tbl.socks[slot].state { udpany::release(tbl.socks[slot].ofd, None); }
     }
     let local_port = if tbl.socks[slot].bound_port != 0 {
         tbl.socks[slot].bound_port
@@ -7294,6 +7296,10 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
         err_reply(-100)
     }
     };
+    // A server without a socket has a peer from now on: no later interface takes it over. Not earlier: a
+    // connect that failed leaves it registered.
+    let e = &tbl.socks[slot];
+    if let (SockState::InetConnected { .. }, true) = (&e.state, udpany::is_server(e.ofd)) { udpany::release(e.ofd, inet_handle(&e.state)); }
     share_state(&mut *tbls, pid, slot);
     // The SYN (or nothing, for UDP) leaves on the next daemon pass: kick
     // it now. No broadcast: the pollers of the old state are woken by
@@ -9406,10 +9412,7 @@ fn udp_recv_k0(pid: u32, fd: usize, cap: usize, peek: bool, gro: bool)
         SockState::InetConnected { socket_handle, sid, .. } => {
             let ofd = fd_ofd(pid, fd).unwrap_or(0);
             if udpany::is_server(ofd) {
-                // Nothing there and the primary gone: ENETDOWN, so that the entry is healed (`heal_after`). A
-                // reader would not sleep on it as it is (`udp_recv_maybe_ready`).
-                return udp_any_recv(ofd, cap, peek, gro)
-                    .map_err(|e| if e == -11 && !is_live(sid, socket_handle) { -100 } else { e });
+                return udp_any_recv(ofd, (sid, socket_handle), cap, peek, gro);
             }
             (socket_handle, sid)
         }
@@ -9497,22 +9500,27 @@ fn udp_next_locked(s: &mut NetStack, sid: Sid, h: SocketHandle, cap: usize, peek
 
 /// The next datagram of a wildcard UDP server (`udpany`) from whichever of
 /// its stacks has one, the stack that had the last one first (see `udp_next_locked`). One stack lock
-/// at a time; EAGAIN when none is queued.
-fn udp_any_recv(ofd: u32, cap: usize, peek: bool, gro: bool)
+/// at a time; EAGAIN when none is queued. With `sock`, the one the table names, gone: ENETDOWN, so that the
+/// entry is healed (`heal_after`); a reader would not sleep on it as it is (`udp_recv_maybe_ready`).
+fn udp_any_recv(ofd: u32, sock: (Sid, SocketHandle), cap: usize, peek: bool, gro: bool)
     -> Result<(alloc::vec::Vec<u8>, usize, RxMeta), i32>
 {
-    let Some(socks) = udpany::rx_socks(ofd) else { return Err(-11) };
-    for &(sid, h) in socks.iter() {
-        let mut stack = stack_for(sid);
-        let Some(s) = stack.as_mut() else { continue };
-        if let Ok(r) = udp_next_locked(s, sid, h, cap, peek, gro, false) {
-            drop(stack);
-            // A peek changes nothing, so the read after it finds the same datagram.
-            if !peek { udpany::rx_took(ofd, &socks, sid); }
-            return Ok(r);
+    let mut primary = false;
+    if let Some(socks) = udpany::rx_socks(ofd) {
+        for &(sid, h) in socks.iter() {
+            let mut stack = stack_for(sid);
+            let Some(s) = live(&mut stack, h) else { continue };
+            primary |= (sid, h) == sock;
+            if let Ok(r) = udp_next_locked(s, sid, h, cap, peek, gro, false) {
+                drop(stack);
+                // A peek changes nothing, so the read after it finds the same datagram.
+                if !peek { udpany::rx_took(ofd, &socks, sid); }
+                return Ok(r);
+            }
         }
     }
-    Err(-11)
+    // Not seen: gone, or only the list lacks it (as in `udp_recv_direct`).
+    Err(if primary || is_live(sock.0, sock.1) { -11 } else { -100 })
 }
 
 /// The control messages recvmsg adds for a UDP datagram, as Linux lays them
@@ -11516,10 +11524,10 @@ fn handle_queue_len(pid: u32, sockfd: usize, outq: bool) -> Message {
             if outq { 0 } else { unixdg::head_len(unixdg::sid_of(bound_idx)) }
         }
         // A wildcard UDP server: the datagram a read would return next.
-        SockState::InetConnected { .. }
+        SockState::InetConnected { socket_handle, sid, .. }
             if sock_type == SOCK_DGRAM as u8 && udpany::is_server(ofd) =>
         {
-            if outq { 0 } else { udp_any_recv(ofd, 0, true, false).map(|(_, full, _)| full).unwrap_or(0) }
+            if outq { 0 } else { udp_any_recv(ofd, (sid, socket_handle), 0, true, false).map(|(_, full, _)| full).unwrap_or(0) }
         }
         SockState::UnixConnected { conn_idx, is_a } => {
             let conns = UNIX_CONNS.lock();

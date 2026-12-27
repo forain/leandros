@@ -223,8 +223,10 @@ fn patient(s: Sock) -> Result<Sock, String> {
     Ok(s)
 }
 
-fn lo_up() -> Result<(), String> {
-    ifreq(Sock::udp().map_err(strerror)?.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes()) // SIOCSIFFLAGS
+fn lo_up() -> Result<(), String> { lo_flags(libc::IFF_UP) }
+
+fn lo_flags(f: i32) -> Result<(), String> {
+    ifreq(Sock::udp().map_err(strerror)?.fd(), 0x8914, "lo", &(f as u16).to_ne_bytes()) // SIOCSIFFLAGS
 }
 
 /// `what` arrives at `server`; its sender.
@@ -295,16 +297,23 @@ fn heard_on_new(s: &Sock, polled: bool, name: &str, what: &[u8]) -> Result<Wire,
     Ok(link)
 }
 
+/// A UDP server on every address, on `port` or one of its own.
+fn wild(family: i32, port: u16) -> Result<Sock, String> {
+    let s = patient(Sock::new(family, libc::SOCK_DGRAM, 0).map_err(strerror)?)?;
+    let mut any: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    any.sin6_family = family as _;
+    any.sin6_port = port.to_be();
+    let n = if family == libc::AF_INET { 16 } else { 28 };
+    check!(unsafe { libc::bind(s.fd(), (&any as *const libc::sockaddr_in6).cast(), n) } == 0, "bind, family {family}, port {port}: {}", last());
+    Ok(s)
+}
+
 fn later_links() -> Result<(), String> {
     for (family, polled) in [(libc::AF_INET, false), (libc::AF_INET, true), (libc::AF_INET6, false)] {
         let at = |e: String| format!("family {family}, poll {polled}: {e}");
         check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
         // No interface is up yet.
-        let s = patient(Sock::new(family, libc::SOCK_DGRAM, 0).map_err(strerror)?)?;
-        let mut any: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        any.sin6_family = family as _;
-        let n = if family == libc::AF_INET { 16 } else { 28 };
-        check!(unsafe { libc::bind(s.fd(), (&any as *const libc::sockaddr_in6).cast(), n) } == 0, "bind, family {family}: {}", last());
+        let s = wild(family, 0)?;
         empty(&s, "before any link").map_err(at)?;
         let link = heard_on_new(&s, polled, "ntlater", b"first").map_err(at)?;
         // The only one goes; one of the same name, then one more beside it.
@@ -337,6 +346,73 @@ fn later_links() -> Result<(), String> {
 pub fn udp_later_link() {
     if euid() != 0 { return skip("udp_later_link", "needs root"); }
     verdict("udp_later_link", apart("udp_later_link", later_links));
+}
+
+/// A server whose link was replaced by another ends without one more call on its socket.
+fn replaced_link() -> Result<(), String> {
+    const PORT: u16 = 4711;
+    check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+    let (mut go, mut done) = ([0; 2], [0; 2]);
+    check!(unsafe { libc::pipe(go.as_mut_ptr()) == 0 && libc::pipe(done.as_mut_ptr()) == 0 }, "pipe: {}", last());
+    let tell = |fd: i32| unsafe { libc::write(fd, c"x".as_ptr().cast(), 1) } == 1;
+    let told = |fd: i32| unsafe { libc::read(fd, [0u8; 1].as_mut_ptr().cast(), 1) } == 1;
+    // Before the links: a child with their descriptors would keep them.
+    let pid = unsafe { libc::fork() };
+    check!(pid >= 0, "fork: {}", last());
+    if pid == 0 {
+        unsafe { libc::close(go[1]); libc::close(done[0]) };
+        let s = if told(go[0]) { wild(libc::AF_INET, PORT) } else { Err("no word from the parent".into()) };
+        if let Err(e) = &s { println!("udp_link_replaced: {e}"); }
+        let ok = s.is_ok() && tell(done[1]) && told(go[0]);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        unsafe { libc::_exit(!ok as i32) };
+    }
+    unsafe { libc::close(go[0]); libc::close(done[1]) };
+    let first = Wire::link("ntold", [192, 0, 2, 1])?;
+    check!(tell(go[1]) && told(done[0]), "the first server did not start");
+    unplug(first, c"ntold")?;
+    let link = Wire::link("ntnew", [192, 0, 2, 1])?;
+    let mut st = -1;
+    check!(tell(go[1]) && unsafe { libc::waitpid(pid, &mut st, 0) } == pid && st == 0, "the first server ended with {st:#x}");
+    let s = wild(libc::AF_INET, PORT)?;
+    link.datagram(4000, [192, 0, 2, 1], PORT, b"next")?;
+    let mut b = [0u8; 8];
+    let got = s.recv(&mut b, 0);
+    check!(got == 4 && b[..4] == *b"next", "the next server on the port: {got}, {b:?}, {}", last());
+    Ok(())
+}
+
+/// A wildcard UDP server that ends after its link was replaced leaves nothing on the new one: the next server hears there.
+pub fn udp_link_replaced() {
+    if euid() != 0 { return skip("udp_link_replaced", "needs root"); }
+    verdict("udp_link_replaced", apart("udp_link_replaced", replaced_link));
+}
+
+fn unbound_device() -> Result<(), String> {
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for had in [true, false] {
+            let at = |e: String| format!("family {family}, had a link: {had}: {e}");
+            check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+            // Its link goes, or it is bound to one that is down.
+            if !had { lo_up()?; lo_flags(0)?; }
+            let s = wild(family, 0)?;
+            let link = if had { Some(Wire::link("ntdev", [192, 0, 2, 1])?) } else { None };
+            let e = to_link(&s, if had { "ntdev" } else { "lo" });
+            check!(e == 0, "family {family}, had a link: {had}: bind to it: {}", strerror(e));
+            if let Some(l) = link { unplug(l, c"ntdev")?; }
+            let e = to_link(&s, "");
+            check!(e == 0, "family {family}, had a link: {had}: unbind: {}", strerror(e));
+            // The receive that waits is the first call after it, no send.
+            heard_on_new(&s, false, "ntfree", b"free").map_err(at)?;
+        }
+    }
+    Ok(())
+}
+
+/// A wildcard UDP server bound to an interface and unbound again, without any that is up, hears on the next link.
+pub fn udp_unbound_device() {
+    if euid() != 0 { return skip("udp_unbound_device", "needs root"); }
+    verdict("udp_unbound_device", apart("udp_unbound_device", unbound_device));
 }
 
 /// A raw ICMP socket of each family made on a link that goes hears the echo on `lo`, `waits` for it or not.
