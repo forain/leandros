@@ -337,9 +337,11 @@ fn msleep(ms: u64) {
     unsafe { syscall3(nr::NANOSLEEP, ts.as_ptr() as usize, 0, 0); }
 }
 
-fn mono_ms() -> u64 {
+fn mono_ms() -> u64 { clock_ms(1) }
+
+fn clock_ms(id: usize) -> u64 {
     let mut ts = [0i64; 2];
-    unsafe { syscall3(nr::CLOCK_GETTIME, 1, ts.as_mut_ptr() as usize, 0); }
+    unsafe { syscall3(nr::CLOCK_GETTIME, id, ts.as_mut_ptr() as usize, 0); }
     ts[0] as u64 * 1000 + ts[1] as u64 / 1_000_000
 }
 
@@ -1060,10 +1062,13 @@ fn stat_u64(path: &[u8], field: usize) -> Option<u64> {
     parse_u64(f[field - 3])
 }
 
-fn burn_ms(ms: u64) {
-    let t0 = mono_ms();
+/// Use `ms` of CPU time, by this process's own CPU clock: on a busy host the
+/// guest gets only a part of the wall time, and stolen time is not counted.
+/// Gives up after 60 s of wall time (a CPU clock that stands still).
+fn burn_cpu_ms(ms: u64) {
+    let (w0, c0) = (mono_ms(), clock_ms(2 /* CLOCK_PROCESS_CPUTIME_ID */));
     let mut x = 0u64;
-    while mono_ms() - t0 < ms {
+    while clock_ms(2) - c0 < ms && mono_ms() - w0 < 60_000 {
         for k in 0..10000u64 { x = x.wrapping_mul(6364136223846793005).wrapping_add(k); }
         core::hint::black_box(x);
     }
@@ -1146,7 +1151,7 @@ unsafe fn test_accounting() {
         let a = leandros_libc::syscall::syscall6(nr::MMAP, 0, 64 * 4096, 3 /* RW */,
                                                  0x22 /* PRIVATE|ANON */, usize::MAX, 0);
         if a > 0 { for i in 0..64 { core::ptr::write_volatile((a as usize + i * 4096) as *mut u8, 1); } }
-        burn_ms(300);
+        burn_cpu_ms(300);
         l::exit(0);
     }
     let mut st = 0i32;
@@ -1175,7 +1180,7 @@ unsafe fn test_accounting() {
     let c = l::fork();
     if c == 0 {
         let g = l::fork();
-        if g == 0 { burn_ms(200); l::exit(0); }
+        if g == 0 { burn_cpu_ms(200); l::exit(0); }
         let mut s = 0i32;
         l::wait4(g, &mut s, 0, core::ptr::null_mut());
         l::exit(0);
