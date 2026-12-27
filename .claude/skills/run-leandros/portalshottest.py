@@ -5,7 +5,7 @@ Boots a GPU session (ffsession.py --nofirefox: greeter login as leandro, cosmic-
 then, as leandro on the session bus, runs `leandros-sysbus portal screenshot 90`
 (ports/sysbus/src/portal_probe.rs): it records the PermissionStore "screenshot" grant
 (without it xdg-desktop-portal asks Access.AccessDialog, which nobody answers headless:
-response 2 after 25 s), calls Screenshot non-interactively and checks response 0 and a
+no answer, no time limit), calls Screenshot non-interactively and checks response 0 and a
 PNG at the returned file uri. This script then re-checks from the guest shell that the
 file exists and is non-empty. Exit 0 iff both hold.
 

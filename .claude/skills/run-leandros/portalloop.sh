@@ -43,18 +43,21 @@ client() {
     esac
 }
 
+# alive <pid>: it runs. One that has ended and waits for its parent to collect it is not alive.
+alive() { [ -d "/proc/$1" ] && ! grep -q '^State:.*Z' "/proc/$1/status" 2>/dev/null; }
+
 # stop <program>...: end them and wait until they are gone (20 s, then with SIGKILL)
 stop() {
     for prog in "$@"; do
         for p in $(pids "$prog"); do
             kill -TERM "$p" 2>/dev/null
             n=0
-            while [ -d "/proc/$p" ] && [ $n -lt 40 ]; do
+            while alive "$p" && [ $n -lt 40 ]; do
                 n=$((n + 1))
                 [ $n = 20 ] && kill -KILL "$p" 2>/dev/null
                 sleep 1
             done
-            [ -d "/proc/$p" ] && say "PL NOTE $prog $p does not end"
+            alive "$p" && say "PL NOTE $prog $p does not end: $(grep -E '^(State|PPid)' /proc/$p/status 2>/dev/null | tr '\t\n' '  ')"
         done
     done
 }
@@ -83,11 +86,11 @@ dump() {
             for th in /proc/$p/task/[0-9]*; do
                 echo "D thread ${th##*/} $(cat $th/comm 2>/dev/null) wchan=$(cat $th/wchan 2>/dev/null) $(grep '^State' $th/status 2>/dev/null | tr '\t' ' ') syscall=$(cat $th/syscall 2>/dev/null)"
             done
-            ls -l "/proc/$p/fd" 2>/dev/null | sed -n 's/^.* \([0-9]* -> .*\)$/D fd \1/p'
+            for f in /proc/$p/fd/[0-9]*; do echo "D fd ${f##*/} -> $(readlink "$f" 2>/dev/null)"; done
         done
     done
     # unread bytes of each socket, both ends: the portal's end and the bus's end
-    /bin/proctest sockq $all 2>&1 | sed 's/^/D /'
+    /bin/proctest sockq $all 2>&1 | while IFS= read -r l; do echo "D $l"; done
     for p in $all; do
         while IFS= read -r l; do
             case $l in
@@ -119,6 +122,9 @@ recover() {
 
 : > $OUT
 : > $PLFILE
+# The desktop switches the screen off after 15 minutes without input, and a screenshot of a dark screen gets no answer.
+su leandro -c 'd=$HOME/.config/cosmic/com.system76.CosmicIdle/v1; mkdir -p $d && echo None > $d/screen_off_time' ||
+    say "PL NOTE the screen can go dark"
 start=$(now)
 rounds=0 errors=0 hang=0 slowest=0
 while [ $(($(now) - start)) -lt "$SECS" ]; do

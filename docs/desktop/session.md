@@ -181,11 +181,12 @@ PASS/FAIL lines (it never calls `PowerOff`/`Reboot`), which makes it the in-gues
 sysbus binary is missing or older than its sources, or whose `.service` `Exec=` names a
 binary that is not there.
 
-**A hang of the portal** (read from the source of 1.22.1 and busd 0.5.0). While a permission dialog is open, a worker of `xdg-desktop-portal` holds the lock of that
+**A hang of the portal** (1.22.1 with busd 0.5.0: read from the source, and made on both architectures by the suite `portalloop`). While a permission dialog is open, a worker of `xdg-desktop-portal` holds the lock of that
 request, without a time limit. For every client that leaves the bus the main thread takes the lock of each open request before
 it looks whose it is. So with a dialog nobody answers, the next client that leaves (also one that gave up waiting) stops the
 portal for all, its main thread in a futex wait. Ending the cosmic backend does not help, because busd sends the waiting caller no error
-when the callee leaves; ending `xdg-desktop-portal` does. The suite `portalloop` makes this on purpose and looks for other ways.
+when the callee leaves; ending `xdg-desktop-portal` does. `portalloop` makes this on purpose and looks for other ways.
+A screenshot of a screen that is switched off (after 15 minutes without input) gets no answer until the screen is on again.
 
 cosmic-settings' Region & language page also needs the iso-codes JSON
 (the Alpine `iso-codes` package in [ports/alpine/world](../../ports/alpine/world)): locales-rs
