@@ -8635,11 +8635,14 @@ pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> 
     // An unnamed file (O_TMPFILE): its inode number is in the name, and only open and link know it.
     if p.rsplit(|&b| b == b'/').next().map_or(false, |n| n.starts_with(b"#tmpfile:")) { return Ok(p.to_vec()); }
     let was = sched::set_strict_links(true);
+    let refused = core::cell::Cell::new(false);
     let is_it = |p: &[u8]| {
         let mut z = p.to_vec();
         z.push(0);
         let mut st = [0u8; STAT_SIZE];
-        reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0 && id.map_or(true, |i| i == read_stat_id(st.as_ptr() as usize))
+        let r = reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false));
+        refused.set(refused.get() || r == -13);
+        r >= 0 && id.map_or(true, |i| i == read_stat_id(st.as_ptr() as usize))
     };
     let r = if is_it(p) { Ok(p.to_vec()) } else if id.is_none() { Err(-2) } else {
         match walk_links_strict(b"/", p, &mnt::Outside { is_root: true, ..mnt::Outside::object(b"/") }, false, true) {
@@ -8648,6 +8651,8 @@ pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> 
         }
     };
     sched::set_strict_links(was);
+    // `vfs.mnttree=1`: the caller may not look at a FUSE mount of somebody else (Linux `fuse_permission`).
+    if r == Err(-2) && refused.get() && sched::ns::first_mntns() != 0 { return Err(-13); }
     r
 }
 
