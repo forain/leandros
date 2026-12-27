@@ -1,6 +1,6 @@
 //! The options of a socket live as long as its description.
-use crate::optrows::Rows;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use crate::optrows::{bucket, Rows};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Opt { passcred: bool, shut: u8, wait: [u64; 4] }
@@ -75,21 +75,25 @@ fn change_reaches_the_wanted_rows() {
 fn readers_see_whole_rows() {
     static ROWS: Rows<Opt> = Rows::new(NONE);
     static STOP: AtomicBool = AtomicBool::new(false);
-    let readers: Vec<_> = (0..3).map(|_| std::thread::spawn(|| {
-        let mut n = 0u64;
+    static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    // An odd and an even id, told apart by their values.
+    let ids = [1u32, (2..).step_by(2).find(|&i| bucket(i) == bucket(1)).unwrap()];
+    let readers: Vec<_> = LOOKS.iter().map(|looks| std::thread::spawn(move || {
         while !STOP.load(SeqCst) {
-            for id in [1u32, 2] {
+            for id in ids {
                 let o = ROWS.get(id);
                 assert!(o == NONE || o.passcred && o.wait == [o.wait[0]; 4] && o.wait[0] % 2 == id as u64 % 2, "{id}: {o:?}");
-                n += 1;
             }
+            looks.fetch_add(1, SeqCst);
         }
-        n
     })).collect();
-    for k in 1..200_000u64 {
-        for id in [1u32, 2] { ROWS.update(id, |_| Opt { wait: [2 * k + id as u64 % 2; 4], ..SET }); }
-        ROWS.forget(1 + (k % 2) as u32);
+    // A reader may start late: go on until each has looked while the rows change.
+    let mut k = 0u64;
+    while k < 200_000 || LOOKS.iter().zip(&readers).any(|(l, r)| l.load(SeqCst) < 100 && !r.is_finished()) {
+        k += 1;
+        for id in ids { ROWS.update(id, |_| Opt { wait: [2 * k + id as u64 % 2; 4], ..SET }); }
+        ROWS.forget(ids[(k % 2) as usize]);
     }
     STOP.store(true, SeqCst);
-    for r in readers { assert!(r.join().unwrap() > 0); }
+    for r in readers { r.join().unwrap(); }
 }
