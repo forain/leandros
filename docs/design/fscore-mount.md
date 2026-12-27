@@ -70,7 +70,8 @@ through mount(2) so they are covered.
   for each place; Linux allows it), and a volume with a mount on or below a further mount point cannot be unmounted there.
   Rename and link between two mounts of a volume are EXDEV. A lazily unmounted further mount keeps its
   door until the last file opened through it is closed, and a bind of a directory below one keeps it as well. When the first mount
-  goes, the volume takes the flags of the one that takes over. A rename counts for every way into the volume (`mnt::moves`).
+  goes, the volume takes the flags of the one that takes over, and the door of that one closes. A path that was translated before a
+  door closed still leads to the volume while it is mounted (`Snapshot::closed_door`). A rename counts for every way into the volume (`mnt::moves`).
   Bind mounts have no door: they still name a path, so what is mounted on their source shows in them.
   With `fs.sharedmnt=1` on the kernel command line the same holds for xfs, vfat, exfat and ext4/3/2 (`fstype::mount_further`,
   `leave_shared`; suite `sharedmnt`). Without it a second mount of their device is EBUSY.

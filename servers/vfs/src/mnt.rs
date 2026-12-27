@@ -34,7 +34,7 @@ pub use ns0::under;
 /// it (`resolve_ns` answers ENOENT) and it is not listed in `/`.
 pub const SB_ROOT: &[u8] = b"/.leandros-sb";
 /// Doors to volumes that are mounted more than once, `<port>-<n>` ([`crate::open_door`]).
-pub const DOORS: &str = "/.leandros-sb/vol/";
+pub use fscore::registry::DOORS;
 #[inline] pub fn is_door_path(p: &[u8]) -> bool { p.starts_with(DOORS.as_bytes()) }
 /// Is `p` a door itself, the root of the volume behind it?
 pub fn is_door(p: &[u8]) -> bool { p.strip_prefix(DOORS.as_bytes()).is_some_and(|r| !r.contains(&b'/')) }
@@ -2791,7 +2791,8 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
     // Another volume under the same name stays there, and so do its other mounts.
     for a in t.iter_mut() { if under(&a.source, old) && (!is_further(a) || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
     for g in MREFS.lock().values_mut().filter_map(|d| d.1.as_mut()) { if under(&g.1, old) { g.1 = rebase(&g.1, old, &cur); } }
-    // Nothing else goes by the door of the mount that took over: it closes.
+    // Nothing else goes by the door of the mount that took over: it closes. (Paths translated before this still do: the routing table
+    // leads them to the volume, see `Snapshot::closed_door`.)
     let door = &gone.source;
     for a in t.iter_mut() { if under(&a.source, door) { a.source = rebase(&a.source, door, &cur); } }
     for g in MREFS.lock().values_mut().filter_map(|d| d.1.as_mut()) { if under(&g.1, door) { g.1 = rebase(&g.1, door, &cur); } }

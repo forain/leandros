@@ -39,6 +39,9 @@ pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
     ((((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32, ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32)
 }
 
+/// Where the doors of volumes are ([`Registry::add_door`]): `<port>-<n>` below this.
+pub const DOORS: &str = "/.leandros-sb/vol/";
+
 pub struct Mount {
     pub id: SbId,
     /// Mount id as `/proc/self/mountinfo` prints it and `statx` reports it.
@@ -156,7 +159,29 @@ impl Snapshot {
     }
     pub fn len(&self) -> usize { self.first.len() + self.more.iter().map(|p| p.len()).sum::<usize>() }
     pub fn route(&self, path: &[u8]) -> Option<Route> {
-        self.covering(path, false).map(|m| m.route())
+        self.route_to(path, false)
+    }
+    #[inline]
+    fn route_to(&self, path: &[u8], served: bool) -> Option<Route> {
+        let m = self.covering(path, served);
+        if m.is_none_or(|m| m.prefix.len() <= 1) && path.starts_with(DOORS.as_bytes()) {
+            if let Some(r) = self.closed_door(&path[DOORS.len()..]) { return Some(r); }
+        }
+        m.map(|m| m.route())
+    }
+    /// `rest` = `<port>-<n>[/...]`, a path by a door that is not in the table. The door closes when its mount takes the place of the
+    /// volume's first one, or goes; a path that was translated just before still names it, and must not end up in the root file system.
+    /// It leads to the volume as long as that is mounted. Not number 0, of which one asks whether it is open, and not the empty
+    /// number, a name that is to lead nowhere.
+    #[cold]
+    #[inline(never)]
+    fn closed_door(&self, rest: &[u8]) -> Option<Route> {
+        let name = rest.split(|&c| c == b'/').next()?;
+        let (port, n) = core::str::from_utf8(name).ok()?.split_once('-')?;
+        if n == "0" || n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        let port: u32 = port.parse().ok().filter(|&p| p != 0)?;
+        let m = self.find(|m| m.port == port && !m.door && m.claim.is_none())?;
+        Some(Route { plen: DOORS.len() + name.len(), door: true, ..m.route() })
     }
 }
 
@@ -541,7 +566,7 @@ impl Registry {
     }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {
-        self.read(|s| s.covering(path, true).map(|m| m.route()))
+        self.read(|s| s.route_to(path, true))
     }
 }
 
@@ -671,6 +696,25 @@ mod tests {
         assert_eq!([b"/d/2/x".as_slice(), b"/b/x"].map(|p| r.route(p).map(|x| x.mnt_flags)), [Some(1); 2]);
         assert!(r.remove(b"/d/2", 2) && r.by_port(2).is_some());
         assert_eq!(port(b"/d/2/x"), Some((1, false)));
+    }
+
+    /// A path by a door that has closed still leads to the volume, wherever that is mounted now, and to nothing else.
+    #[test]
+    fn a_closed_door_leads_to_the_volume() {
+        let r = Registry::new();
+        r.add(b"/", 1, "x", Some(makedev(8, 1)), 0);
+        let a = r.add(b"/a", 2, "x", Some(makedev(8, 2)), 0);
+        let path = |name: &str| [DOORS, name].concat().into_bytes();
+        let port = |name: &str| [r.route(&path(name)), r.route_port(&path(name))].map(|x| x.map(|x| (x.port, x.door)));
+        assert!(r.add_door(&path("2-7"), 2));
+        let open = r.route(&path("2-7/f"));
+        // As when the first mount goes and the one behind the door takes its place.
+        assert!(r.rename(b"/a", 2, b"/b") && r.remove(&path("2-7"), 2));
+        assert_eq!((r.route(&path("2-7/f")), open.unwrap().mnt_id), (open, a.mnt_id));
+        assert_eq!((port("2-7"), port("2-7/d/f")), ([Some((2, true)); 2], [Some((2, true)); 2]));
+        for other in ["2-0/f", "2-/f", "2/f", "2-7x/f", "3-7/f", "0-7/f", "x-7/f", "", "/f"] { assert_eq!(port(other), [Some((1, false)); 2], "{other}"); }
+        assert!(r.remove(b"/b", 2));
+        assert_eq!(port("2-7/f"), [Some((1, false)); 2]);
     }
 
     /// A door that outlives its mount leads to the server, with the device number, which nobody else gets before the door goes.
