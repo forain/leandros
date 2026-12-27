@@ -74,6 +74,8 @@ static GROUP_RX: Mutex<String> = Mutex::new(String::new());
 static FW_RX: Mutex<String> = Mutex::new(String::new());
 /// `brcmf.roam=` of the command line, the `roam` knob until `join roam=` sets another.
 static ROAM: Mutex<cfg::Roam> = Mutex::new(cfg::Roam::Auto);
+/// `brcmf.pm=` and `brcmf.btc=` of the command line: the `pm` and `btc` knobs until `join` sets others.
+static PM: Mutex<(Option<u32>, Option<u32>)> = Mutex::new((None, None));
 /// Received frames discarded because the link was down, and at a change of network.
 static RX_LINK_DOWN: AtomicU64 = AtomicU64::new(0);
 static RX_SETTLED: AtomicU64 = AtomicU64::new(0);
@@ -141,6 +143,13 @@ pub fn init(cmdline: &str) {
         if o.apply(&[alloc::format!("roam={}", v).as_str()]).is_empty() { *ROAM.lock() = o.roam; }
         else { log(&alloc::format!("brcmf.roam={}: expected auto|off|linux", v)); }
     }
+    for key in ["pm", "btc"] {
+        let Some(v) = cmdline_val(cmdline, if key == "pm" { "brcmf.pm" } else { "brcmf.btc" }) else { continue };
+        let mut o = cfg::JoinOpts::default();
+        if !o.apply(&[alloc::format!("{}={}", key, v).as_str()]).is_empty() {
+            log(&alloc::format!("brcmf.{}={}: not a value of this knob", key, v));
+        } else if key == "pm" { PM.lock().0 = o.pm; } else { PM.lock().1 = o.btc; }
+    }
     sched::wedge::set_namer(sched::wedge::SLOT_BRCMF, |c| dp_stage_name(c as u8));
     sched::wedge::set_namer(sched::wedge::SLOT_NET, |c| match c { 1 => "netd-recv", 2 => "netd-send", _ => "idle" });
     sched::wedge::set_namer(sched::wedge::SLOT_SDIO, |c| match c { 1 => "cmd", 2 => "cmd53-data", _ => "idle" });
@@ -200,6 +209,7 @@ pub fn run_ctl<F: Fwil + 'static>(fw: F, ctl: Option<Box<dyn Ctl<F>>>) -> Option
     if !present() || RUNNING.swap(true, Ordering::AcqRel) { return None; }
     let mut dev = Brcmf::new(fw, kernel_env());
     dev.opts.roam = *ROAM.lock();
+    (dev.opts.pm, dev.opts.btc) = *PM.lock();
     let cc = *COUNTRY.lock();
     set_stage("init (cur_etheraddr, country, event_msgs, WLC_UP)");
     let ok = match dev.init(cc) {

@@ -475,6 +475,8 @@ pub struct JoinOpts {
     pub sae: u32,
     /// Power save set after each join (WLC_SET_PM: 0 off, 1 max, 2 fast as Linux); None leaves the firmware's own.
     pub pm: Option<u32>,
+    /// Bluetooth coexistence mode of the shared radio ("btc_mode"), set after each join; None leaves the firmware's own (1).
+    pub btc: Option<u32>,
     /// The firmware's own roaming, set after each join; Auto leaves the firmware's settings.
     pub roam: Roam,
 }
@@ -562,7 +564,7 @@ pub fn parse_ap_rsn(ie: &[u8]) -> Option<ApRsn> {
 impl Default for JoinOpts {
     fn default() -> Self {
         JoinOpts { method: JoinMethod::Auto, sup: SupMode::Auto, pmk: PmkForm::Auto, sec: SecPath::Auto, mfp: None, wpaie: true, wpaie_late: true,
-                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0, pm: None, roam: Roam::Auto }
+                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0, pm: None, btc: None, roam: Roam::Auto }
     }
 }
 
@@ -599,6 +601,8 @@ impl JoinOpts {
                 ("akm", "8") => { self.akm = Some(8); true }
                 ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 32768 => { self.sae = n; true } _ => false },
                 ("pm", "auto") => { self.pm = None; true }
+                ("btc", "auto") => { self.btc = None; true }
+                ("btc", n) => match n.parse::<u32>() { Ok(n) if n <= 8 => { self.btc = Some(n); true } _ => false },
                 ("pm", n) => match n.parse::<u32>() { Ok(n) if n <= 2 => { self.pm = Some(n); true } _ => false },
                 ("roam", "auto") => { self.roam = Roam::Auto; true }
                 ("roam", "off") => { self.roam = Roam::Off; true }
@@ -2038,6 +2042,9 @@ impl<F: Fwil> Brcmf<F> {
         use core::fmt::Write;
         if let Some(n) = self.opts.pm {
             if let Err(e) = self.set_u32(cmd::SET_PM, n) { self.log(&alloc::format!("pm {} refused: {:?}", n, e)); }
+        }
+        if let Some(n) = self.opts.btc {
+            if let Err(e) = self.iovar_u32("btc_mode", n) { self.log(&alloc::format!("btc_mode {} refused: {:?}", n, e)); }
         }
         self.apply_roam();
         let mut s = alloc::string::String::new();
