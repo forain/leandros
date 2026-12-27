@@ -8193,6 +8193,7 @@ fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText) -> Result<
     let perm = landlock::exec(&p);
     if perm != 0 { return Err(perm); }
     text.hold(&p)?;
+    vfs::fan_exec_opened(p.key, p.fd);
     Ok(p)
 }
 
