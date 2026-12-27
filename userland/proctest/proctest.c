@@ -861,17 +861,17 @@ static void id_net_files(void) {
     pid_t me = getpid(), c = first ? fork() : -1;
     if (c == 0) {
         close(go[1]); close(done[0]);
-        snprintf(b, sizeof b, "0 %d 1\n", uid);
+        snprintf(b, sizeof b, "5 %d 1\n", uid);
         int own;
         if (unshare(CLONE_NEWUSER)) _exit(77);
         if ((own = open("/proc/self/uid_map", O_WRONLY)) < 0 || write(own, b, strlen(b)) != (ssize_t)strlen(b)) _exit(1);
         close(own);
-        /* The first namespace has no number here. */
+        /* Only `uid` has a number here: the first namespace starts at 5 for root, at none for others. */
         for (int i = 0; i < 3; i++) {
             if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(2);
             snprintf(p, sizeof p, "/proc/%d/uid_map", (int)me);
-            if (!map_is(p, 0, 4294967295UL, 4294967295UL)) _exit(3);
-            if (!map_is("/proc/self/uid_map", 0, uid, 1)) _exit(4);
+            if (!map_is(p, 0, uid ? 4294967295UL : 5, 4294967295UL)) _exit(3);
+            if (!map_is("/proc/self/uid_map", 5, uid, 1)) _exit(4);
         }
         if (write(done[1], "x", 1) != 1) _exit(5);
         _exit(0);
@@ -882,7 +882,7 @@ static void id_net_files(void) {
         if (!map_is(p, 0, 0, 4294967295UL)) bad = 1;
         if (i < 3) {
             snprintf(p, sizeof p, "/proc/%d/uid_map", (int)c);
-            if (!map_is(p, 0, uid, 1)) bad = 2;
+            if (!map_is(p, 5, uid, 1)) bad = 2;
             if (write(go[1], "x", 1) != 1) bad = 3;
         }
     }
