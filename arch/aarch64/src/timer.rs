@@ -168,6 +168,27 @@ pub fn monotonic_ns() -> u64 {
     sched::clock::CLOCK.now(cntvct).unwrap_or(0)
 }
 
+/// [`monotonic_ns`] for the start of a system call, without the ISB of `cntvct`.
+///
+/// The ISB keeps the counter read from being done before earlier instructions.
+/// Here the exception entry does that for everything before the call: it is a
+/// context synchronization event like the ISB (Arm ARM; with FEAT_ExS only
+/// while SCTLR_EL1.EIS is 1, which `mmu::enable_identity` sets). So the value is
+/// never from before the call; it can only be from before some instructions of
+/// the entry path, which belong to the call. The clock's numbers may then be
+/// read after the counter: when the rate changes just then, the result is off
+/// by the change over those few instructions.
+/// For accounting only: two of these are not ordered with each other.
+#[inline]
+pub fn syscall_entry_ns() -> u64 {
+    fn count() -> u64 {
+        let c: u64;
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) c, options(nomem, nostack)); }
+        c
+    }
+    sched::clock::CLOCK.now(count).unwrap_or(0)
+}
+
 /// The counter behind the clocks, read in program order.
 pub fn clock_count() -> u64 { cntvct() }
 

@@ -72,11 +72,21 @@ pub static FENCE_SPIN_US: AtomicU64 = AtomicU64::new(u64::MAX);
 #[inline]
 fn now() -> u64 { unsafe { crate::arch_monotonic_ns() } }
 
+/// [`now`] at a syscall entry. On aarch64 without the ISB, see
+/// `timer::syscall_entry_ns`; what it is used for only needs a time between the
+/// entry and the exit, and every difference here saturates.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn now_entry() -> u64 { unsafe { crate::arch_syscall_entry_ns() } }
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn now_entry() -> u64 { now() }
+
 /// Syscall entry on `cpu`.
 #[inline]
 pub(crate) fn enter(cpu: usize) {
     SC_ACC[cpu].store(0, Relaxed);
-    let t = now().max(1);
+    let t = now_entry().max(1);
     SC_T0[cpu].store(t, Relaxed);
     SEG_START[cpu].store(t, Relaxed);
 }

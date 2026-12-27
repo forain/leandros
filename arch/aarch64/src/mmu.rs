@@ -94,11 +94,16 @@ pub unsafe fn enable_identity(_boot_info: &BootInfo) {
     //      no wider than memset; optimized memset/memclr (glibc, LLVM's
     //      libc, Rust's compiler-builtins on some targets) use it.
     //
+    //    EIS (bit 22), EOS (bit 11): exception entry and return are context
+    //      synchronization events, which the entry and exit paths rely on.
+    //      Without FEAT_ExS both are RES1; with it the bootloader's value
+    //      would decide.
+    //
     //    Set on the BSP here; `smp::smp_init` snapshots SCTLR_EL1 from the BSP
     //    for every AP, so all CPUs agree.
     let mut sctlr: u64;
     core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
-    sctlr |= (1 << 15) | (1 << 14) | (1 << 26);
+    sctlr |= (1 << 15) | (1 << 14) | (1 << 26) | (1 << 22) | (1 << 11);
     core::arch::asm!("msr sctlr_el1, {}", "isb", in(reg) sctlr, options(nostack));
 }
 

@@ -419,7 +419,7 @@ fn nothing_due(frame_ptr: usize) -> bool {
     if frame_ptr == 0 || cpu >= super::MAX_CPUS { return false; }
     if super::lockdep::on() || super::CPU_RLIMIT_SET.load(Relaxed) || super::cpu_timers_armed() { return false; }
     if super::rseq::resume_pending_on(cpu) || super::percpu::sync_kick_owed(cpu) || !super::sig_quiet_on(cpu) { return false; }
-    if super::current_slot_idx_irqoff().map_or(true, |i| RESTART_NR[i].load(Relaxed) != 0) { return false; }
+    if super::slot_idx_on(cpu).map_or(true, |i| RESTART_NR[i].load(Relaxed) != 0) { return false; }
     #[cfg(target_arch = "x86_64")]
     if !user_rip_ok(frame_ptr) { return false; }
     let c = &SIGFAST[cpu].0[SF_RET_FAST];

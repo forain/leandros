@@ -170,12 +170,14 @@ exc_el0_sync:
 1:
 
     // 3. Dispatch syscall or fault
-    mrs  x0, esr_el1
-    lsr  x1, x0, #26
-    cmp  x1, #0x15           // EC 0x15 = SVC AArch64
+    // x0-x5 and x8 still hold the caller's values: .Lsyscall passes them on.
+    mrs  x25, esr_el1
+    lsr  x26, x25, #26
+    cmp  x26, #0x15          // EC 0x15 = SVC AArch64
     b.eq .Lsyscall
 
     // Fault
+    mov  x0, x25             // esr
     mov  x1, x22             // elr
     mov  x2, sp              // frame
     bl   exc_el0_sync_handler
@@ -266,13 +268,16 @@ exc_el0_irq:
 
 .Lsyscall:
     // Syscall ABI: x8=nr, x0-x5=args. Return in x0.
-    // Regs x0-x5 are already saved in frame.
+    // Regs x0-x5 are saved in the frame and unchanged since.
     // We pass (nr, a0, a1, a2, a3, a4, a5, frame) to syscall_dispatch.
-    mov  x0, x8
-    ldp  x1, x2, [sp, #0]
-    ldp  x3, x4, [sp, #16]
-    ldp  x5, x6, [sp, #32]
     mov  x7, sp
+    mov  x6, x5
+    mov  x5, x4
+    mov  x4, x3
+    mov  x3, x2
+    mov  x2, x1
+    mov  x1, x0
+    mov  x0, x8
     bl   syscall_dispatch
     str  x0, [sp, #0]        // result to frame.x0
     mov  x0, sp

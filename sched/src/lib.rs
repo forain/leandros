@@ -1228,18 +1228,19 @@ pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, {mm::tasktab::idx
 /// mirror is set; `None` -> take the locked path.
 #[inline]
 pub fn current_leader_ppid_fast() -> Option<Pid> {
-    let fl = ksync::irq_save();
-    let cpu = unsafe { cpu_id() };
-    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
-    let r = if i < runqueue::MAX_TASKS { SLOT_PPID[i].load(Ordering::Relaxed) } else { 0 };
-    ksync::irq_restore(fl);
+    let (fl, cpu) = ksync::irq_save_cpu();
+    let r = slot_idx_on(cpu).map_or(0, |i| SLOT_PPID[i].load(Ordering::Relaxed));
+    ksync::irq_restore_cpu(fl, cpu);
     if r != 0 { Some(r) } else { None }
 }
 
 /// [`current_slot_idx`] for a caller that already has IRQs masked.
 #[inline]
-pub(crate) fn current_slot_idx_irqoff() -> Option<usize> {
-    let cpu = unsafe { cpu_id() };
+pub(crate) fn current_slot_idx_irqoff() -> Option<usize> { slot_idx_on(unsafe { cpu_id() }) }
+
+/// The same, for a caller that has the number of its CPU.
+#[inline]
+pub(crate) fn slot_idx_on(cpu: usize) -> Option<usize> {
     let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
     if i < runqueue::MAX_TASKS { Some(i) } else { None }
 }
@@ -1247,21 +1248,18 @@ pub(crate) fn current_slot_idx_irqoff() -> Option<usize> {
 /// The running task's run-queue slot index (stable across migration).
 #[inline]
 pub(crate) fn current_slot_idx() -> Option<usize> {
-    let fl = ksync::irq_save();
-    let cpu = unsafe { cpu_id() };
-    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
-    ksync::irq_restore(fl);
-    if i < runqueue::MAX_TASKS { Some(i) } else { None }
+    let (fl, cpu) = ksync::irq_save_cpu();
+    let i = slot_idx_on(cpu);
+    ksync::irq_restore_cpu(fl, cpu);
+    i
 }
 
 /// Run `f` on the running task's `SchedSlot` (nothing when there is none).
 #[inline]
 fn with_current_slot<R>(f: impl FnOnce(&slot::SchedSlot) -> R) -> Option<R> {
-    let fl = ksync::irq_save();
-    let cpu = unsafe { cpu_id() };
-    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
-    let r = if i < runqueue::MAX_TASKS { Some(f(slot::slot(i))) } else { None };
-    ksync::irq_restore(fl);
+    let (fl, cpu) = ksync::irq_save_cpu();
+    let r = slot_idx_on(cpu).map(|i| f(slot::slot(i)));
+    ksync::irq_restore_cpu(fl, cpu);
     r
 }
 
@@ -1349,8 +1347,9 @@ pub(crate) fn sig_quiet_on(cpu: usize) -> bool {
 extern "C" {
     fn arch_set_page_table(root: usize);
     /// Detach this CPU from any task page table (x86-64: reload the boot
-    /// kernel CR3; AArch64: clear TTBR0).  Called after every switch-back so
-    /// an exited task's freed page tables are never left live on a CPU.
+    /// kernel CR3, so that an exited task's freed page tables are never left
+    /// live on a CPU; AArch64: nothing, TTBR0 stays stale until the next user
+    /// dispatch, see `reap_close_space`).  Called after every switch-back.
     fn arch_load_kernel_page_table();
     fn arch_set_kernel_stack(rsp: u64);
     /// x86-64: the user GS.base the next return to user mode on this CPU
@@ -1368,6 +1367,10 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// `arch_monotonic_ns` for the system call entry only: without the barrier
+    /// that keeps the counter read behind earlier instructions.
+    #[cfg(target_arch = "aarch64")]
+    fn arch_syscall_entry_ns() -> u64;
     /// The free-running counter behind it, read in program order.
     fn arch_clock_count() -> u64;
     /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
