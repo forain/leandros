@@ -77,7 +77,7 @@ Publishing `Blocked` while still running is safe because IRQs are masked and `on
 
 ### Context switch and the FP/SIMD policy
 
-`cpu_switch_to(old, new)` ([sched/src/context.rs](../../sched/src/context.rs)) saves the callee-saved integer registers, the stack pointer and the thread pointer **and the full FP/SIMD state on every switch**:
+`cpu_switch_to(old, new)` ([sched/src/context.rs](../../sched/src/context.rs)) saves the callee-saved integer registers, the stack pointer and the thread pointer **and the full FP/SIMD state on every switch**. A task switch goes through the CPU's scheduler context, which uses neither FP/SIMD nor the thread pointer, so on both architectures `cpu_switch_to_sched` only saves that user state and `cpu_switch_from_sched` only loads it: one save and one load per task switch. Guard: sigtest `user_registers_survive_task_switches`.
 
 | Arch | Integer | FP/SIMD |
 |---|---|---|

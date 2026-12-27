@@ -317,6 +317,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_sigsys_siginfo_signo() { failures += 1; }
     if !test_signal_delivery_and_return() { failures += 1; }
     if !test_handler_preserves_vector_regs() { failures += 1; }
+    if !test_user_state_survives_switches() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     { if !test_avx_enabled() { failures += 1; } if !test_avx_signal_and_switch() { failures += 1; } }
     if !test_two_signals_distinct_handlers() { failures += 1; }
@@ -552,6 +553,130 @@ unsafe fn test_avx_signal_and_switch() -> bool {
     }
     if bad != 0 { puts(b"  ymm corrupted across context switches\0".as_ptr()); }
     report(name, bad == 0)
+}
+
+// ── 2d. User register state across task switches: every vector register, the
+// FP control and status registers and the TLS base. Four processes on one CPU,
+// each with values of its own live in the registers, give the CPU to each other
+// with sched_yield (a switch inside a system call) and by spinning past their
+// slice (a switch from the timer).
+
+const SWITCH_PROCS: usize = 4;
+
+/// Put `st` in the registers, then `rounds` times: sched_yield and `spin` turns of
+/// an empty loop; read the registers back into `st`. The process's own TLS base and
+/// FP control are back in place at the end. Layout: 32 vector registers of 16 bytes
+/// (x86-64 uses 16), FP control at 512, FP status at 520, TLS base at 528.
+#[cfg(target_arch = "aarch64")]
+unsafe fn hold_user_state(st: *mut u8, rounds: u64, spin: u64) {
+    core::arch::asm!(
+        "mrs {otls}, tpidr_el0", "mrs {ofpcr}, fpcr",
+        "ldp q0, q1, [{p}, #0]", "ldp q2, q3, [{p}, #32]", "ldp q4, q5, [{p}, #64]",
+        "ldp q6, q7, [{p}, #96]", "ldp q8, q9, [{p}, #128]", "ldp q10, q11, [{p}, #160]",
+        "ldp q12, q13, [{p}, #192]", "ldp q14, q15, [{p}, #224]", "ldp q16, q17, [{p}, #256]",
+        "ldp q18, q19, [{p}, #288]", "ldp q20, q21, [{p}, #320]", "ldp q22, q23, [{p}, #352]",
+        "ldp q24, q25, [{p}, #384]", "ldp q26, q27, [{p}, #416]", "ldp q28, q29, [{p}, #448]",
+        "ldp q30, q31, [{p}, #480]",
+        "ldr {t}, [{p}, #512]", "msr fpcr, {t}", "ldr {t}, [{p}, #520]", "msr fpsr, {t}",
+        "ldr {t}, [{p}, #528]", "msr tpidr_el0, {t}",
+        "2:", "mov x8, #124", "svc #0", "mov {t}, {spin}",
+        "3:", "subs {t}, {t}, #1", "b.ne 3b", "subs {n}, {n}, #1", "b.ne 2b",
+        "stp q0, q1, [{p}, #0]", "stp q2, q3, [{p}, #32]", "stp q4, q5, [{p}, #64]",
+        "stp q6, q7, [{p}, #96]", "stp q8, q9, [{p}, #128]", "stp q10, q11, [{p}, #160]",
+        "stp q12, q13, [{p}, #192]", "stp q14, q15, [{p}, #224]", "stp q16, q17, [{p}, #256]",
+        "stp q18, q19, [{p}, #288]", "stp q20, q21, [{p}, #320]", "stp q22, q23, [{p}, #352]",
+        "stp q24, q25, [{p}, #384]", "stp q26, q27, [{p}, #416]", "stp q28, q29, [{p}, #448]",
+        "stp q30, q31, [{p}, #480]",
+        "mrs {t}, fpcr", "str {t}, [{p}, #512]", "mrs {t}, fpsr", "str {t}, [{p}, #520]",
+        "mrs {t}, tpidr_el0", "str {t}, [{p}, #528]",
+        "msr tpidr_el0, {otls}", "msr fpcr, {ofpcr}",
+        p = in(reg) st, spin = in(reg) spin, n = inout(reg) rounds => _, t = out(reg) _,
+        otls = out(reg) _, ofpcr = out(reg) _, out("x0") _, out("x8") _,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+        out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
+        out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _,
+        out("v30") _, out("v31") _,
+    );
+}
+#[cfg(target_arch = "x86_64")]
+unsafe fn hold_user_state(st: *mut u8, rounds: u64, spin: u64) {
+    let mut omxcsr = 0u32;
+    core::arch::asm!(
+        "rdfsbase {otls}", "stmxcsr [{om}]",
+        "movdqu xmm0, [{p} + 0]", "movdqu xmm1, [{p} + 16]", "movdqu xmm2, [{p} + 32]",
+        "movdqu xmm3, [{p} + 48]", "movdqu xmm4, [{p} + 64]", "movdqu xmm5, [{p} + 80]",
+        "movdqu xmm6, [{p} + 96]", "movdqu xmm7, [{p} + 112]", "movdqu xmm8, [{p} + 128]",
+        "movdqu xmm9, [{p} + 144]", "movdqu xmm10, [{p} + 160]", "movdqu xmm11, [{p} + 176]",
+        "movdqu xmm12, [{p} + 192]", "movdqu xmm13, [{p} + 208]", "movdqu xmm14, [{p} + 224]",
+        "movdqu xmm15, [{p} + 240]",
+        "ldmxcsr [{p} + 512]", "mov {t}, [{p} + 528]", "wrfsbase {t}",
+        "2:", "mov eax, 24", "syscall", "mov {t}, {spin}",
+        "3:", "dec {t}", "jnz 3b", "dec {n}", "jnz 2b",
+        "movdqu [{p} + 0], xmm0", "movdqu [{p} + 16], xmm1", "movdqu [{p} + 32], xmm2",
+        "movdqu [{p} + 48], xmm3", "movdqu [{p} + 64], xmm4", "movdqu [{p} + 80], xmm5",
+        "movdqu [{p} + 96], xmm6", "movdqu [{p} + 112], xmm7", "movdqu [{p} + 128], xmm8",
+        "movdqu [{p} + 144], xmm9", "movdqu [{p} + 160], xmm10", "movdqu [{p} + 176], xmm11",
+        "movdqu [{p} + 192], xmm12", "movdqu [{p} + 208], xmm13", "movdqu [{p} + 224], xmm14",
+        "movdqu [{p} + 240], xmm15",
+        "stmxcsr [{p} + 512]", "rdfsbase {t}", "mov [{p} + 528], {t}",
+        "wrfsbase {otls}", "ldmxcsr [{om}]",
+        p = in(reg) st, om = in(reg) &mut omxcsr, spin = in(reg) spin, n = inout(reg) rounds => _,
+        t = out(reg) _, otls = out(reg) _, out("rax") _, out("rcx") _, out("r11") _,
+        out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+        out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+        out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+    );
+}
+
+unsafe fn test_user_state_survives_switches() -> bool {
+    let name = b"user_registers_survive_task_switches\0";
+    // The CPU this process is on: every child inherits the mask of one CPU.
+    #[cfg(target_arch = "x86_64")]
+    const NR: (i64, i64, i64) = (203, 204, 309); // sched_setaffinity, sched_getaffinity, getcpu
+    #[cfg(target_arch = "aarch64")]
+    const NR: (i64, i64, i64) = (122, 123, 168);
+    let mut old = [0u64; 16];
+    let mut cpu = 0u32;
+    if syscall(NR.1, 0usize, 128usize, old.as_mut_ptr()) <= 0
+        || syscall(NR.2, &mut cpu as *mut u32, 0usize, 0usize) != 0 { return report(name, false); }
+    let mut one = [0u64; 16];
+    one[cpu as usize / 64] = 1 << (cpu % 64);
+    if syscall(NR.0, 0usize, 128usize, one.as_ptr()) != 0 { return report(name, false); }
+
+    let mut pids = [0 as pid_t; SWITCH_PROCS];
+    for k in 0..SWITCH_PROCS {
+        let pid = fork();
+        if pid == 0 {
+            let mut want = [0u64; 67];
+            for i in 0..64 { want[i] = 0x0101_0101_0101_0101u64.wrapping_mul((k * 64 + i) as u64 & 0xff) ^ ((k as u64) << 60); }
+            // A rounding mode of its own, and status bits of its own.
+            #[cfg(target_arch = "aarch64")]
+            { want[64] = (k as u64) << 22; want[65] = 1 + k as u64; }
+            #[cfg(target_arch = "x86_64")]
+            { want[64] = 0x1f80 | (k as u64) << 13 | (1 + k as u64); }
+            want[66] = 0x1234_5670_0000 + ((k as u64) << 12);
+            let mut got = want;
+            hold_user_state(got.as_mut_ptr() as *mut u8, 2000, 1);
+            if got != want { _exit(1); }
+            hold_user_state(got.as_mut_ptr() as *mut u8, 8, 20_000_000);
+            _exit(if got != want { 2 } else { 0 });
+        }
+        pids[k] = pid;
+    }
+    let (mut yielded, mut preempted, mut other) = (0, 0, 0);
+    for pid in pids {
+        let mut st: c_int = -1;
+        if pid < 0 { other += 1; continue; }
+        waitpid(pid, &mut st, 0);
+        match st { 0 => {} 0x100 => yielded += 1, 0x200 => preempted += 1, _ => other += 1 }
+    }
+    if yielded != 0 { puts(b"  registers changed across sched_yield\0".as_ptr()); }
+    if preempted != 0 { puts(b"  registers changed while spinning\0".as_ptr()); }
+    if other != 0 { puts(b"  a child did not start or did not exit normally\0".as_ptr()); }
+    let restored = syscall(NR.0, 0usize, 128usize, old.as_ptr()) == 0;
+    report(name, yielded + preempted + other == 0 && restored)
 }
 
 unsafe fn test_handler_preserves_vector_regs() -> bool {

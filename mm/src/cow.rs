@@ -48,7 +48,7 @@ pub static LAST_PRIVATE_RW_PAGES: core::sync::atomic::AtomicUsize = core::sync::
 
 /// `mm.forkskip=0|1` (default 1): fork leaves out the pages of a clean private
 /// file/VMO mapping that are still the backing object's own frames; the child
-/// refaults them from the page cache / object (see `VmaRegion::fork_skippable`).
+/// refaults them from the page cache / object (see `VmaRegion::fork_skip_end`).
 static FORKSKIP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub fn set_forkskip(on: bool) { FORKSKIP.store(on, core::sync::atomic::Ordering::Relaxed); }
 
@@ -450,9 +450,14 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // child refaults them, so they are neither counted, mapped nor downgraded.
             let skip_clean = !is_shared && !region.flags.contains(PageFlags::WRITABLE)
                 && FORKSKIP.load(core::sync::atomic::Ordering::Relaxed);
-            for (i, phys) in region.lazy_pages.present_from(c.page) {
+            let skip_end = if skip_clean { region.fork_skip_end() } else { 0 };
+            let first = c.page;
+            // Two plain loops: a large file mapping passes here page by page at every fork.
+            for (base, chunk) in region.lazy_pages.chunks_from_slot(first) { for (j, &phys) in chunk.iter().enumerate() {
+                let i = base + j;
+                if phys == 0 || i < first { continue; }
                 if spent >= budget_pages { c.page = i; return Ok(false); }
-                if skip_clean && region.fork_skippable(i, phys) { continue; }
+                if i < skip_end && !region.is_written(i) && pageref::shared_unpinned(phys) { continue; }
                 // The child's table slot first (its chunk may need memory):
                 // nothing is referenced or copied yet when this fails.
                 if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
@@ -500,7 +505,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
                     }
                 } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
-            }
+            } }
         }
         c.region += 1; c.page = 0; c.started = false;
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }

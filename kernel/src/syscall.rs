@@ -10266,9 +10266,8 @@ fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, ap: u64, nonblock: bool, 
         }
         return done as isize;
     }
-    let r = block_until_ready(nonblock,
-        || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
-        || vfs_block_hint(pid, fd, file, true));
+    let r = vfs_block_until_ready(nonblock, pid, fd, file, true,
+        || vfs_reply_val(&vfs::handle_held(&msg, pid, file)));
     if (r == -14 || r == 0) && count > 1 {
         // Linux copies up to the fault: a source with an unmapped or
         // PROT_NONE tail writes the readable prefix (short count),
@@ -10519,9 +10518,8 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let r = block_until_ready(nonblock,
-                || read_reply_val(&vfs::handle_held(&msg, pid, file)),
-                || vfs_block_hint(pid, fd, file, false));
+            let r = vfs_block_until_ready(nonblock, pid, fd, file, false,
+                || read_reply_val(&vfs::handle_held(&msg, pid, file)));
             if r == READ_REFUSED { return -11; }
             if r == -9 && vfs::fd_moved(pid, fd, file) { FD_MOVED } else { r }
         }
@@ -21383,10 +21381,25 @@ fn block_until_ready_ex(nonblock: bool, first_done: bool, mut pre: Option<(u64, 
 /// tick when the kind has no trusted tagged producer.
 /// `file`: a call with a reference has a file, which has none either; the number may name anything by now.
 fn vfs_block_hint(pid: u32, fd: usize, file: &vfs::FileRef, write: bool) -> (sched::PollTag, u64) {
-    match if file.is_held() { None } else { vfs::fd_wake_tag(pid, fd, write) } {
+    vfs_block_hint_ring(pid, fd, file, write, &mut None)
+}
+fn vfs_block_hint_ring(pid: u32, fd: usize, file: &vfs::FileRef, write: bool, ring: &mut Option<vfs::RingId>) -> (sched::PollTag, u64) {
+    match if file.is_held() { None } else { vfs::fd_wake_tag(pid, fd, file, write, ring) } {
         Some(tag) => (tag, u64::MAX),
         None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
     }
+}
+
+/// `block_until_ready` for a read(2) or write(2) on a VFS fd. A pipe is asked for its state before the sleep, not for the
+/// whole operation again; a wake that comes after the question finds the thread registered.
+fn vfs_block_until_ready(nonblock: bool, pid: u32, fd: usize, file: &vfs::FileRef, write: bool, op: impl FnMut() -> isize) -> isize {
+    let ring = core::cell::Cell::new(None);
+    block_until_ready_ex(nonblock, false, None, op, || {
+        let mut r = None;
+        let h = vfs_block_hint_ring(pid, fd, file, write, &mut r);
+        ring.set(r);
+        h
+    }, Some(&|| ring.get().map_or(true, |r| vfs::pipe_ready(r, write))))
 }
 
 /// `block_until_ready` hint for a socket fd (see `net_server::fd_wake_tag`).

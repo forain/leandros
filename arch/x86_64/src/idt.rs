@@ -756,7 +756,7 @@ fn fs_load_fixup(frame: &mut sched::context::UserFrame) -> bool {
     extern "C" { static cpu_switch_to_fs_load: u8; static cpu_switch_from_sched_fs_load: u8; }
     let hit = frame.rip == core::ptr::addr_of!(cpu_switch_to_fs_load) as u64
         || frame.rip == core::ptr::addr_of!(cpu_switch_from_sched_fs_load) as u64;
-    if hit { frame.rax = 0; frame.rdx = 0; }
+    if hit { frame.rax = 0; }
     hit
 }
 

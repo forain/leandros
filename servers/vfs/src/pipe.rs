@@ -678,6 +678,7 @@ pub fn pipe_rdwr(pid: u32, fd: usize) -> bool {
 
 /// What a splice parked on this pipe end waits for: data or end of input on
 /// the read end, space or a vanished reader on the write end.
+/// `false` also means that a read(2) or write(2) would answer EAGAIN now.
 pub fn pipe_ready(ring: RingId, is_write: bool) -> bool {
     let Some(mut r) = lock(ring) else { return true };
     if is_write { r.readers == 0 || r.free() > 0 } else { !r.busy() && (r.count > 0 || r.no_writer()) }

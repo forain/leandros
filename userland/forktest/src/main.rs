@@ -1390,6 +1390,13 @@ unsafe fn fs_child_new(m: *mut u8) -> c_int {
     for i in 0..2 { if core::ptr::read_volatile(m.add(i * PAGE + 17)) != 0x5A { return 1; } }
     0
 }
+unsafe fn fs_child_partial(m: *mut u8) -> c_int {
+    for i in 0..PAGE * 2 {
+        let want = if i < PAGE + 100 { FS_ORIG } else { 0 };
+        if core::ptr::read_volatile(m.add(i)) != want { return 1; }
+    }
+    0
+}
 unsafe fn fs_act_write(_fd: c_int, m: *mut u8) {
     // parent: RO -> RW, write own data
     if mprotect(m as *mut c_void, PAGE * 2, PROT_READ | PROT_WRITE) != 0 { return; }
@@ -1455,6 +1462,21 @@ unsafe fn test_forkskip_cases() -> bool {
                 let st = fs_fork(m, fs_act_pwrite, fd, fs_child_new);
                 fs_cleanup(fd, m);
                 wifexited(st) && wexitstatus(st) == 0
+            }
+        };
+        ok &= report(name, r);
+    }
+    // e. RO, the file ends inside the second page: child sees the data, then zeros.
+    {
+        let name = b"forkskip_partial_last\0";
+        let r = match fs_setup(PROT_READ) {
+            None => false,
+            Some((fd, m)) => {
+                let cut = ftruncate(fd, (PAGE + 100) as _) == 0;
+                core::ptr::read_volatile(m.add(PAGE)); // resident in the parent
+                let st = fs_fork(m, fs_noact, fd, fs_child_partial);
+                fs_cleanup(fd, m);
+                cut && wifexited(st) && wexitstatus(st) == 0
             }
         };
         ok &= report(name, r);

@@ -244,19 +244,13 @@ extern "C" {
     pub fn cpu_switch_to(old: *mut CpuContext, new: *const CpuContext);
 }
 
-// Task -> scheduler and scheduler -> task switches (see the x86_64 macro
-// below). aarch64 saves and restores the full state either way.
-#[cfg(target_arch = "x86_64")]
+// Task -> scheduler and scheduler -> task switches (see the CPU_SWITCH macros
+// below): the first only saves the user state (FP/SIMD, TLS base), the second
+// only loads it.
 extern "C" {
     pub fn cpu_switch_to_sched(old: *mut CpuContext, new: *const CpuContext);
     pub fn cpu_switch_from_sched(old: *mut CpuContext, new: *const CpuContext);
 }
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub unsafe fn cpu_switch_to_sched(old: *mut CpuContext, new: *const CpuContext) { cpu_switch_to(old, new) }
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub unsafe fn cpu_switch_from_sched(old: *mut CpuContext, new: *const CpuContext) { cpu_switch_to(old, new) }
 
 /// The TLS base of the running task, from the register. There is no copy to trust: user mode changes it without a system
 /// call, with `msr tpidr_el0` on AArch64 and with `wrfsbase` on x86-64 (`CR4.FSGSBASE` is on). `cpu_switch_to` saves and
@@ -311,9 +305,14 @@ kthread_trampoline:
     brk  #0x1
 .size kthread_trampoline, .-kthread_trampoline
 
-.global cpu_switch_to
-.type   cpu_switch_to, @function
-cpu_switch_to:
+// One body, three entry points, as on x86_64. The scheduler context uses neither
+// FP/SIMD (the kernel is soft-float) nor tpidr_el0, so the switch into it saves
+// the task's and loads nothing, and the switch out of it loads the task's and
+// saves nothing: one save and one load per task switch instead of two of each.
+.macro CPU_SWITCH name, saveuser, restuser
+.global \name
+.type   \name, @function
+\name:
     stp  x19, x20, [x0, #0]
     stp  x21, x22, [x0, #16]
     stp  x23, x24, [x0, #32]
@@ -322,6 +321,7 @@ cpu_switch_to:
     stp  x29, x30, [x0, #80]
     mov  x9, sp
     str  x9, [x0, #96]
+.if \saveuser
     mrs  x9, tpidr_el0
     str  x9, [x0, #104]
 
@@ -348,6 +348,7 @@ cpu_switch_to:
     str  x9, [x0, #624]
     mrs  x9, fpcr
     str  x9, [x0, #632]
+.endif
 
     // PSTATE.PAN is per task: a task can block inside a user-access window
     // (uaccess::UserAccess) and must get its window back, and the next task
@@ -372,6 +373,7 @@ cpu_switch_to:
     ldp  x29, x30, [x1, #80]
     ldr  x9, [x1, #96]
     mov  sp, x9
+.if \restuser
     ldr  x9, [x1, #104]
     msr  tpidr_el0, x9
 
@@ -395,9 +397,14 @@ cpu_switch_to:
     msr  fpsr, x9
     ldr  x9, [x1, #632]
     msr  fpcr, x9
+.endif
 
     ret
-.size cpu_switch_to, .-cpu_switch_to
+.size \name, .-\name
+.endm
+CPU_SWITCH cpu_switch_to, 1, 1
+CPU_SWITCH cpu_switch_to_sched, 1, 0
+CPU_SWITCH cpu_switch_from_sched, 0, 1
 
 // Signal-frame FP/SIMD save/restore (see sched/src/signal.rs, mod aarch64).
 // x0 = 16-byte-aligned buffer: q0-q31 at +0..+512, fpsr (u32) at +512,
@@ -473,7 +480,8 @@ kthread_trampoline:
 // uses FPU state (the kernel is soft-float) nor a user FS or GS base, so the switch
 // into it saves the task's and restores nothing, and the switch out of it
 // restores the task's and saves nothing: one FXSAVE and one FXRSTOR per task
-// switch instead of two of each, and no RDMSR/WRMSR pair for the scheduler.
+// switch instead of two of each. The FS base goes by RDFSBASE/WRFSBASE
+// (`enable_sse` sets CR4.FSGSBASE on every CPU): WRMSR would serialize.
 // Interrupts are off from the first CLI to the POPFQ: between the two SWAPGS
 // `gs:` is not this CPU's block. (An NMI, #MC or #DF does not rely on it.)
 .macro CPU_SWITCH name, savefs, savefpu, restfpu, restfs
@@ -481,10 +489,7 @@ kthread_trampoline:
 .type   \name, @function
 \name:
 .if \savefs
-    mov   ecx, 0xC0000100
-    rdmsr
-    shl   rdx, 32
-    or    rax, rdx
+    rdfsbase rax
     mov   [rdi + 56], rax
 .endif
 
@@ -579,12 +584,9 @@ kthread_trampoline:
 
 .if \restfs
     mov   rax, [rsi + 56]
-    mov   rdx, rax
-    shr   rdx, 32
-    mov   ecx, 0xC0000100
 .global \name\()_fs_load
 \name\()_fs_load:
-    wrmsr
+    wrfsbase rax
 .endif
 
     ret

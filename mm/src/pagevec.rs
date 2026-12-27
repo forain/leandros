@@ -245,6 +245,11 @@ impl PageVec {
             .filter(move |&(i, p)| p != 0 && i >= start)
     }
 
+    /// The chunks that hold slot `start` and later ones, each with the number of its first slot (which may be before `start`).
+    pub fn chunks_from_slot(&self, start: usize) -> impl Iterator<Item = (usize, &[usize])> + '_ {
+        self.chunks_from(start / CHUNK).map(|(ci, c)| (ci * CHUNK, &c[..]))
+    }
+
     /// Take the frames of slots `[from, to)` out of the table, passing each to `f`, at most `max` of them; `max` also bounds the
     /// empty chunks passed over ([`EMPTY_PER_PAGE`] of them count as one frame). `Some(i)`: stopped early, go on at slot `i`.
     pub fn take_range(&mut self, from: usize, to: usize, max: usize, mut f: impl FnMut(usize, usize)) -> Option<usize> {
@@ -510,7 +515,9 @@ mod tests {
                         }
                         assert_eq!(model.range(at..to).count(), 0);
                     }
-                    _ => { let c = v.clone(); check(&c, &model, len); assert!(c.present_from(at).eq(model.range(at..).map(|(&i, &p)| (i, p)))); }
+                    _ => { let c = v.clone(); check(&c, &model, len); assert!(c.present_from(at).eq(model.range(at..).map(|(&i, &p)| (i, p))));
+                        let slots = c.chunks_from_slot(at).flat_map(|(b, s)| s.iter().enumerate().map(move |(j, &p)| (b + j, p)));
+                        assert!(slots.filter(|&(i, p)| p != 0 && i >= at).eq(model.range(at..).map(|(&i, &p)| (i, p)))); }
                 }
                 check(&v, &model, len);
             }

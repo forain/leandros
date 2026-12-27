@@ -5441,22 +5441,27 @@ impl VmaRegion {
         self.lazy && self.cow && self.vmo != 0 && self.file_cap == 0
     }
 
-    /// May `fork` leave resident page `idx` (frame `phys`) out of the child, which then refaults it?
-    /// Only for a clean private page that is still the backing object's own frame: a tmpfs/VMO page
+    /// `fork` may leave a resident page below this index out of the child, which then refaults it, if
+    /// the page is not `is_written` and `pageref::shared_unpinned` holds for its frame.
+    /// So only a clean private page that is still the backing object's own frame: a tmpfs/VMO page
     /// or a page-cache page, never a private copy (`written`), never DMA-pinned, and never a frame
-    /// the object/cache no longer co-owns (sharers <= 1: truncated away, so detached from the file).
+    /// the object/cache no longer co-owns (truncated away, so detached from the file).
     /// The caller has checked: private, not WRITABLE, knob on.
+    ///
+    /// The part that is the same for the whole mapping is decided here, once: below the result, and
+    /// only there, a page is a tmpfs/VMO page or has a [`cache_pgoff`](Self::cache_pgoff).
     ///
     /// INVARIANT: any forced-write path into a private page (`debug_store`, a future /proc/pid/mem or
     /// process_vm_writev) must set `written` for it, or fork would skip a modified private page
     /// and the child would refault the file's data instead of the parent's.
-    pub(crate) fn fork_skippable(&self, idx: usize, phys: usize) -> bool {
-        if !self.lazy || self.is_written(idx) { return false; }
-        let backed = if self.vmo != 0 { self.tracks_cow_vmo() }
-            else { self.tracks_written() && self.cache_pgoff(idx).is_some() };
-        backed && !crate::pageref::is_pinned(phys) && crate::pageref::sharers(phys) > 1
+    pub(crate) fn fork_skip_end(&self) -> usize {
+        if self.vmo != 0 { return if self.tracks_cow_vmo() { usize::MAX } else { 0 }; }
+        if !self.tracks_written() || crate::pagecache::pgoff_of(self.file_off).is_none() { return 0; }
+        let page = PAGE_SIZE as u64;
+        (if self.map_flags & MAP_EOF_SIGBUS != 0 { self.file_len.div_ceil(page) } else { self.file_len / page }) as usize
     }
 
+    #[inline]
     pub fn is_written(&self, idx: usize) -> bool {
         self.written.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 != 0)
     }

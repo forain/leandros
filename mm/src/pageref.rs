@@ -44,6 +44,7 @@ fn slot(phys: usize) -> Option<&'static AtomicU32> {
     if DIR_LEN.load(O::Acquire) == 0 { return None; }
     slot_slow(phys)
 }
+#[inline]
 fn slot_slow(phys: usize) -> Option<&'static AtomicU32> {
     let c = phys >> CH_SHIFT;
     if c >= DIR_LEN.load(O::Acquire) { return None; }
@@ -360,6 +361,16 @@ pub fn sharers(phys: usize) -> u32 {
     if !crate::buddy::track_maybe(phys) { return 1; }
     let refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     refs.get(&phys).map_or(1, |e| e.0.saturating_sub(e.1).max(1))
+}
+
+/// `!is_pinned(phys) && sharers(phys) > 1`, for a walk over many frames. The caller holds `cow::COW_LOCK`, so no
+/// pin comes in between.
+#[inline]
+pub fn shared_unpinned(phys: usize) -> bool {
+    if PIN_TOTAL.load(O::SeqCst) == 0 {
+        if let Some(s) = slot(phys) { return s.load(O::Acquire) != 0; }
+    }
+    !is_pinned(phys) && sharers(phys) > 1
 }
 
 /// Pin references held right now (every `pin` not yet `unpin`ned).
