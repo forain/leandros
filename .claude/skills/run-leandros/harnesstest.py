@@ -962,6 +962,17 @@ check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRIT
 twice = [n for n, cmds in runtests.SUITES.items() if len(h := [c for c in cmds if c.startswith("host:")]) != len(set(h))]
 check(f"no_suite_repeats_an_equal_host_command {twice or ''}".rstrip(), not twice)
 
+# Serial lines as a loaded host logs them (driver.full_log_find): a doubled byte, and another CPU's line mixed in (from a failed
+# run of reboottest). A line that was never printed is not found.
+_mixed = "[Rad-EBoOnOTl]y) powe\nr[-  o f f4:.08 46q27u] [iesPceO=1"
+_po = ("[REBOOT] power-off: ", "[POWER] phase 6 final(")
+check("serial_line_found_mixed", driver.full_log_find(_mixed, *_po) is not None)
+check("serial_line_found_doubled", driver.full_log_split("a [REBOOT] powwer-off: quiesce", _po[0]) == ("a ", "quiesce"))
+check("serial_line_found_other_step", driver.full_log_find("[POWER] phase 6 final(psci/acpi)", *_po) is not None)
+check("serial_line_not_there", driver.full_log_find("[REBOOT] restart: quiesce=1\n[REBOOT] phase 1 done; next: reset\n"
+      "[init] power-off requested by pid 1\n[REBOOT] bus mastering off\n", *_po) is None)
+check("short_serial_line_is_exact", driver.full_log_find("log in: ", "login:") is None)
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

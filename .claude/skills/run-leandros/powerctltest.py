@@ -40,7 +40,16 @@ RES = []
 
 # The device hooks run between phase 4 and phase 5. Each of the three texts is written in one piece, but not always at the
 # start of a line: another task may have printed half a line (statistics, in pieces) on that CPU just before.
-DEVICE_SHUTDOWN = re.compile(r"\[POWER\] phase 4 .*?\[POWER\] device-shutdown: quiesced \d+ hook.*?\[POWER\] phase 5 ", re.S)
+DEVICE_SHUTDOWN = ("[POWER] phase 4 ", "[POWER] device-shutdown: quiesced ", "[POWER] phase 5 ")   # in this order
+
+
+def device_shutdown(text):
+    for line in DEVICE_SHUTDOWN:
+        split = driver.full_log_split(text, line)
+        if not split:
+            return False
+        text = split[1]
+    return True
 
 
 def step(name, ok, detail=""):
@@ -261,11 +270,11 @@ def run(arch, scale):
     step("user_reboot_cmd", m and m.group(1) == uid and m.group(2) == "authorised"
          and "System is going down" in text, m.group(0) if m else text.strip()[-200:])
     t = time.time()
-    while time.time() - t < 30 * scale and not DEVICE_SHUTDOWN.search(log_since(mark)):
+    while time.time() - t < 30 * scale and not device_shutdown(log_since(mark)):
         time.sleep(1)
     text = log_since(mark)
-    step("reboot_device_shutdown", DEVICE_SHUTDOWN.search(text),
-         "device-shutdown line between phase 4 and phase 5" if "[POWER] device-shutdown:" in text else "no device-shutdown line")
+    step("reboot_device_shutdown", device_shutdown(text),
+         "device-shutdown line between phase 4 and phase 5" if driver.full_log_find(text, DEVICE_SHUTDOWN[1]) else "no device-shutdown line")
     ser.close()
     if not step("boot3", root_login()):
         return
@@ -284,7 +293,7 @@ def run(arch, scale):
         time.sleep(1)
     text = log_since(mark)
     m = re.search(r"power-?off requested by pid \d+ \(uid (\d+)\): (\w+)", text)
-    step("poweroff_device_shutdown", "[POWER] device-shutdown: quiesced" in text, "poweroff ran device shutdown")
+    step("poweroff_device_shutdown", driver.full_log_find(text, DEVICE_SHUTDOWN[1]) is not None, "poweroff ran device shutdown")
     step("user_poweroff_dbus", m and m.group(1) == uid and m.group(2) == "authorised"
          and driver._qemu_pid() is None, (m.group(0) if m else text.strip()[-200:])
          + ("" if driver._qemu_pid() is None else " QEMU still running"))

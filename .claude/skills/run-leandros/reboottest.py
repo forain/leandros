@@ -89,18 +89,22 @@ def main(argv):
         text = ""
         while time.time() - t1 < 120 * scale:
             text = log_since(mark)
-            if "Restarting system" in text and re.search(r"login:", text.split("Restarting system", 1)[1]):
+            gone = driver.full_log_split(text, "reboot: Restarting system")
+            if gone and driver.full_log_split(gone[1], "login:"):
                 break
             if driver._qemu_pid() is None:
                 break
             time.sleep(2)
-        plan = re.search(r"\[REBOOT\] restart: [^\r\n]*", text)
-        audio = re.search(r"\[REBOOT\] audio: [^\r\n]*", text)
-        p1 = re.search(r"\[REBOOT\] phase 1 done[^\r\n]*", text)
+        def said(*needles):
+            """The line where one of them is, as the log has it (driver.full_log_find)."""
+            m = driver.full_log_find(text, *needles)
+            return text[m.start():].split("\n", 1)[0].strip() if m else None
+
+        plan, audio, p1 = said("[REBOOT] restart: "), said("[REBOOT] audio: "), said("[REBOOT] phase 1 done")
         how = re.search(r"reboot: (0xCF9[^\r\n]*|ACPI RESET_REG|8042 pulse|triple fault)", text)
         alive = driver._qemu_pid() is not None and driver._qemu_pid() == pid1
         verdict("reboot", bool(plan and audio and p1 and alive),
-                "; ".join(m.group(0).strip() for m in (plan, audio, p1, how) if m) + ("" if alive else " QEMU EXITED"))
+                "; ".join(s for s in (plan, audio, p1, how and how.group(0).strip()) if s) + ("" if alive else " QEMU EXITED"))
         if not alive:
             return 1
         ok = login()
@@ -120,14 +124,10 @@ def main(argv):
         while time.time() - t2 < 90 * scale and driver._qemu_pid() is not None:
             time.sleep(1)
         text = log_since(mark)
-        # Past a spin budget a kernel line is printed without the console lock
-        # (`with_console_lock`), so another CPU's long line can be mixed into
-        # the `[REBOOT] power-off:` one. The last step's own line proves as much.
-        po = (re.search(r"\[REBOOT\] power-off: [^\r\n]*", text) or
-              re.search(r"\[POWER\] phase 6 final\([^\r\n]*", text))
+        # The exit says that the machine is off, one of these lines that it went the reboot(2) way through the kernel.
+        po = said("[REBOOT] power-off: ", "[POWER] phase 6 final(")
         verdict("poweroff", driver._qemu_pid() is None and po is not None,
-                (po.group(0).strip() if po else "no [REBOOT] power-off line") +
-                ("" if driver._qemu_pid() is None else " QEMU still running"))
+                (po or "no [REBOOT] power-off line") + ("" if driver._qemu_pid() is None else " QEMU still running"))
     finally:
         if not keep:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)

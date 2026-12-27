@@ -209,8 +209,9 @@ def run(arch, scale, drv, login):
     gone = driver._qemu_pid() is None
     text = log_since(mark)
     grace = time.time() - t_armed
-    step("poweroff", armed and gone and "battery critical (" in text and "System is going down for" in text
-         and "Syncing filesystems" in text and "Remounting / read-only" in text and "[REBOOT] power-off" in text,
+    said = [driver.full_log_find(text, *n) for n in (("battery critical (",), ("System is going down for",), ("Syncing filesystems",),
+                                                     ("Remounting / read-only",), ("[REBOOT] power-off: ", "[POWER] phase 6 final("))]
+    step("poweroff", armed and gone and all(said),
          f"armed={armed} qemu_gone={gone} after_arm={grace:.0f}s")
     ser.close()
     if not gone:
