@@ -176,6 +176,36 @@ static void falloc_seals(void)
 }
 
 // Is there a line in /proc/self/maps for the mapping at p that ends with `name`?
+// A write whose source ends early counts only the pages that landed, also in a file that was mapped before.
+static void short_write(void)
+{
+    enum { LEN = 64 << 20 };
+    char *src = mmap(0, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ok("short_write_source", src != MAP_FAILED);
+    if (src == MAP_FAILED) return;
+    memset(src, 's', 4096);
+    munmap(src + 4096, LEN - 4096);
+    for (int append = 0; append < 2; append++) {
+        int m = syscall(SYS_memfd_create, "short", 0);
+        char *p = m >= 0 && ftruncate(m, 4096) == 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0) : MAP_FAILED;
+        ok("short_write_setup", p != MAP_FAILED);
+        if (p == MAP_FAILED) { close(m); continue; }
+        p[0] = 'm';
+        if (append) ok("short_write_append_flag", fcntl(m, F_SETFL, O_APPEND) == 0);
+        else munmap(p, 4096); // the append case keeps it mapped
+        long n = write(m, src, LEN);
+        struct stat st;
+        int r = fstat(m, &st);
+        ok(append ? "short_write_append_len" : "short_write_len", n == 4096);
+        ok(append ? "short_write_append_size" : "short_write_size", r == 0 && st.st_size == (append ? 8192 : 4096));
+        ok(append ? "short_write_append_blocks" : "short_write_blocks", r == 0 && st.st_blocks <= 4 * 8);
+        if (st.st_blocks > 4 * 8 || n != 4096) printf("memfdtest: short write %ld, size %ld, blocks %ld\n", n, (long)st.st_size, (long)st.st_blocks);
+        if (append) munmap(p, 4096);
+        close(m);
+    }
+    munmap(src, 4096);
+}
+
 static int maps_names(const void *p, const char *name)
 {
     FILE *f = fopen("/proc/self/maps", "r");
@@ -501,6 +531,7 @@ int main(int argc, char **argv, char **envp)
     }
 
     falloc_seals();
+    short_write();
     names(self, envp);
 
     first_touch();
