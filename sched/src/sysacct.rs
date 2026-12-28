@@ -14,7 +14,8 @@
 //! accumulated time in its `Task` (`sc_saved_*`); the next dispatch, on any
 //! CPU, reopens it. So `sys_ns` is on-CPU time between syscall entry and exit
 //! — blocking does not count — and is charged to the task under the same
-//! RUN_QUEUE critical section that charges `cpu_ns`.
+//! RUN_QUEUE critical section that charges `cpu_ns`. All of it is time by the
+//! clock; `cpusplit::ran` takes the stolen time out at switch-back.
 //!
 //! Census: `/proc/sysstat` lines `tgid nr calls ns zero wall` (cumulative
 //! since boot; diff two reads). `zero` counts returns of 0 (an epoll_wait/poll
@@ -204,6 +205,14 @@ pub(crate) fn on_switch_back(cpu: usize, cur_nr: u32, at: u64) -> (u64, u32, u64
     let seg = at.saturating_sub(s);
     pend += seg;
     (pend, cur_nr, SC_ACC[cpu].load(Relaxed) + seg, SC_T0[cpu].load(Relaxed))
+}
+
+/// System call time at `now` of the dispatch that is on on `cpu`, by the clock (stolen time included). Any CPU may ask.
+pub(crate) fn running_ns(cpu: usize, now: u64) -> u64 {
+    // `exit` ends the segment and then adds it to `PENDING`: a look right between the two misses that call.
+    let pend = PENDING[cpu].load(Relaxed);
+    let s = SEG_START[cpu].load(Relaxed);
+    pend + if s == 0 { 0 } else { now.saturating_sub(s) }
 }
 
 /// Pseudo syscall number of the epoll park census row: `s <tgid> 65535
