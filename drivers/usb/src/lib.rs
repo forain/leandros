@@ -81,6 +81,9 @@ pub struct UsbDeviceInfo {
     /// A bulk-only mass-storage interface was configured.
     pub mass_storage: bool,
     pub interface: u8,
+    /// The bulk-only mass-storage interface in the descriptors, whoever drives it: with the storage driver as a module
+    /// `mass_storage` stays false, and `/sys` still needs the interface's directory, where the module puts its disks.
+    pub storage_iface: Option<u8>,
     /// HID roles configured (`hid::ROLE_*` bits; 0 = not a HID device).
     pub hid: u8,
     /// The device descriptor and the checked first configuration, as `/sys` and usbfs show them.

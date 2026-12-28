@@ -1561,7 +1561,8 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
     let mut info = crate::UsbDeviceInfo {
         bus, port, route, slot, address, vendor, product, speed,
         class: if dev_class != 0 { dev_class } else { ci.first_class },
-        manufacturer, product_name, mass_storage: false, interface: 0, hid: 0, descriptors: Arc::new(descriptors),
+        manufacturer, product_name, mass_storage: false, interface: 0, storage_iface: ci.bot.filter(|_| dev_class != 0x09).map(|b| b.iface), hid: 0,
+        descriptors: Arc::new(descriptors),
     };
 
     if dev_class == 0x09 {
