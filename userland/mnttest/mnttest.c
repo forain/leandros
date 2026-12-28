@@ -2376,6 +2376,21 @@ static int pv_errs(int m) {
     if (exists("/old/bin/mnttest")) return 8;
     return 0;
 }
+/* The root is a mount on "/": the new root takes its place, the old one goes to put_old. */
+static int pv_covered_root(int m) {
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    if (pv_prepare("/tmp/pv/r3") < 0) return 92;
+    if (mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) return 93;
+    if (mount("/", "/", NULL, MS_BIND | MS_REC, NULL) < 0) { printf("  bind on / errno=%d\n", errno); return 94; }
+    if (chroot("/..") < 0 || chdir("/") < 0) return 95; /* Linux: a step up from the root ends on the mount that covers it */
+    if (m) return pv_crun_seq("/tmp/pv/r3");
+    if (mount("/tmp/pv/r3", "/tmp/pv/r3", NULL, MS_BIND, NULL) < 0) return 97;
+    if (syscall(SYS_pivot_root, "/tmp/pv/r3", "/tmp/pv/r3/old") < 0) { printf("  pivot errno=%d\n", errno); return 1; }
+    if (chdir("/") < 0) return 98;
+    if (!exists("/hello") || exists("/bin/mnttest") || !exists("/old/bin/mnttest") || !exists("/old/proc/self")) { printf("  layout wrong\n"); return 2; }
+    if (umount2("/old", MNT_DETACH) < 0) { printf("  umount old errno=%d\n", errno); return 3; }
+    return exists("/hello") && !exists("/old/bin/mnttest") ? 0 : 4;
+}
 static int pv_locked_userns(int m) {
     (void)m;
     if (setgid(1000) < 0 || setuid(1000) < 0) return 90;
@@ -2388,6 +2403,8 @@ static int pv_locked_userns(int m) {
 static void pivot_suite(void) {
     report("pivot_dotdot", nn_in_child(pv_dotdot, 0));
     report("pivot_errs", nn_in_child(pv_errs, 0));
+    report("pivot_covered_root", nn_in_child(pv_covered_root, 0));
+    report("pivot_covered_dotdot", nn_in_child(pv_covered_root, 1));
     report("pivot_locked_userns", nn_in_child(pv_locked_userns, 0));
     report("pivot_ns0_intact", exists("/bin/mnttest") && exists("/tmp/pv/r1/hello"));
 }

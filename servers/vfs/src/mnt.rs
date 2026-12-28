@@ -1291,15 +1291,18 @@ fn is_shared(m: &Mnt) -> bool { m.group != 0 }
 
 /// pivot_root(2) in mount namespace `ns` (not the initial one). The mount at
 /// `new_path` becomes the root mount and the old root mount is attached at
-/// `put_old`; `MNT_LOCKED` moves from the old root to the new one. Errors
+/// `put_old`; `MNT_LOCKED` moves from the old root to the new one. When the
+/// old root was mounted on `/`, the new one takes its place there and what is
+/// below stays covered, as on Linux (`root_parent`). Errors
 /// follow Linux: EINVAL (not a mountpoint, put_old not under new_root, a
 /// shared parent, new root locked), EBUSY (new_root or put_old on the current
 /// root mount).
 pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap, i32> {
     let mut g = NS.edit();
-    let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
+    pivot(&mut g.get_mut(&ns).ok_or(-22)?.mnts, new_path, put_old)
+}
+fn pivot(t: &mut [Mnt], new_path: &[u8], put_old: &[u8]) -> Result<PivotMap, i32> {
     let (ri, _) = walk_idx(t, b"/").ok_or(-22)?;
-    if t[ri].parent != 0 { return Err(-22); }
     let (ni, noff) = walk_idx(t, new_path).ok_or(-22)?;
     if noff != new_path.len() && !(new_path == b"/" && noff == 0) { return Err(-22); }
     let (yi, yoff) = walk_idx(t, put_old).ok_or(-22)?;
@@ -1310,6 +1313,8 @@ pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap,
     }
     let xi = t.iter().position(|m| m.id == t[ni].parent).ok_or(-22)?;
     if is_shared(&t[yi]) || is_shared(&t[xi]) { return Err(-22); }
+    let under_root = t[ri].parent;
+    if under_root != 0 && t.iter().any(|m| m.id == under_root && is_shared(m)) { return Err(-22); }
     if t[ni].locked & LOCK_MNT != 0 { return Err(-22); }
     // put_old must lie inside the new root's tree.
     let mut cur = yi;
@@ -1324,12 +1329,12 @@ pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap,
     let new_root: Vec<u8> = if new_path.is_empty() { b"/".to_vec() } else { new_path.to_vec() };
     let old_at: Vec<u8> = if put_old.len() <= new_root.len() || put_old == &new_root[..] { b"/".to_vec() }
         else if new_root == b"/" { put_old.to_vec() } else { put_old[new_root.len()..].to_vec() };
-    let (nid, yid) = (t[ni].id, t[yi].id);
-    let _ = nid;
-    // Re-parent: the old root hangs off put_old, the new root becomes the root.
+    let yid = t[yi].id;
+    // Re-parent: the old root hangs off put_old, the new root becomes the root. (No longer on `/`, the old root keeps what is on it.)
     t[ri].parent = yid;
     t[ri].mp = rel.into_boxed_slice();
-    t[ni].parent = 0;
+    t[ri].over_root = false;
+    t[ni].parent = under_root;
     t[ni].mp = b"/".to_vec().into_boxed_slice();
     if t[ri].locked & LOCK_MNT != 0 { t[ri].locked &= !LOCK_MNT; t[ni].locked |= LOCK_MNT; }
     set_always_nosuid(t);

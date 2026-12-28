@@ -277,3 +277,31 @@ fn option() {
     }
     assert_eq!(super::super::first_tree_text(), "mode off\nwanted on\nerror 0\n");
 }
+
+/// pivot_root with the root mounted on another `/`: the new root takes its place there, the old one goes to `put_old` with all on it.
+#[test]
+fn pivot_on_a_covered_root() {
+    let tree = |group, over| {
+        let mut t: Vec<Mnt> = [(1, 0, "/"), (2, 1, "/home"), (3, 1, "/"), (4, 3, "/dev"), (5, 3, "/new"), (6, 5, "/data")].iter()
+            .map(|&(id, on, mp): &(u32, u32, &str)| mk(id, on, mp.as_bytes(), format!("/r{id}").as_bytes(), 0).unwrap()).collect();
+        (t[0].group, t[2].over_root, t[2].locked) = (group, over, LOCK_MNT);
+        t
+    };
+    let at = |t: &[Mnt], p: &str| walk(t, p.as_bytes()).map(|x| String::from_utf8(x.backing).unwrap()).unwrap();
+    for over in [false, true] {
+        let mut t = tree(0, over);
+        assert!(pivot(&mut t, b"/new", b"/new/old").is_ok());
+        for (p, want) in [("/", "/r5"), ("/data/x", "/r6/x"), ("/old", "/r3"), ("/old/dev/null", "/r4/null"), ("/home", "/r5/home"), ("/dev", "/r5/dev")] {
+            assert_eq!(at(&t, p), want, "{p}");
+        }
+        assert!((t[4].parent, t[4].locked, t[2].parent, t[2].locked, t[2].over_root) == (1, LOCK_MNT, 5, 0, false));
+        // The same place twice, as crun does: the old root is on top until it is unmounted.
+        let mut t = tree(0, over);
+        assert!(pivot(&mut t, b"/new", b"/new").is_ok());
+        assert_eq!(at(&t, "/x"), "/r3/x");
+        t.retain(|m| m.id != 3 && m.id != 4);
+        assert_eq!(at(&t, "/x"), "/r5/x");
+    }
+    let mut t = tree(1, false);
+    assert!(matches!(pivot(&mut t, b"/new", b"/new/old"), Err(-22)));
+}
