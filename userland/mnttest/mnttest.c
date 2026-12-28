@@ -43,12 +43,21 @@ static int slurp(const char *path, char *buf, size_t n) {
     close(fd); buf[t] = 0; return (int)t;
 }
 
-/* vfs.mnttree=1: the first mount namespace has a tree of mounts, like the others */
+/* Has the first mount namespace a tree of mounts, like the others (vfs.mnttree)? What the kernel runs with, not what it was asked for. */
 static int tree_on(void) {
-    static char b[4096];
-    if (slurp("/proc/cmdline", b, sizeof b) <= 0) return 0;
-    for (char *w = strtok(b, " \n"); w; w = strtok(NULL, " \n")) if (!strcmp(w, "vfs.mnttree=1")) return 1;
-    return 0;
+    char b[128];
+    return slurp("/proc/leandros_mnttree", b, sizeof b) > 0 && !strncmp(b, "mode on\n", 8);
+}
+/* The state is told, follows the last vfs.mnttree= of the command line, and a tree that was asked for is there. */
+static void tree_state(void) {
+    static char c[4096];
+    char b[128], mode[8] = "", wanted[8] = "", *w; int err = -1, asked = -1;
+    int ok = slurp("/proc/leandros_mnttree", b, sizeof b) > 0 && sscanf(b, "mode %7s wanted %7s error %d", mode, wanted, &err) == 3 && err == 0 && !strcmp(mode, wanted);
+    if (slurp("/proc/cmdline", c, sizeof c) > 0)
+        for (w = strtok(c, " \n"); w; w = strtok(NULL, " \n")) if (!strncmp(w, "vfs.mnttree=", 12)) asked = strcmp(w + 12, "0") && strcmp(w + 12, "off");
+    if (asked >= 0 && strcmp(wanted, asked ? "on" : "off")) ok = 0;
+    if (!ok) printf("  mnttree: mode %s, wanted %s, error %d, command line %d\n", mode, wanted, err, asked);
+    report("mnttree_state", ok);
 }
 
 static void kernel_selftest(void) {
@@ -6182,6 +6191,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "race")) return race_loop(argc > 2 ? atoi(argv[2]) : 20);
     if (argc > 1 && !strcmp(argv[1], "child-ok")) return 42;
     if (argc > 1 && !strcmp(argv[1], "euid-chk")) return geteuid() == 1000 ? 42 : geteuid() == 0 ? 44 : 45;
+    tree_state();
     newapi_enosys();
     kernel_selftest();
     sb_hidden_ns0();

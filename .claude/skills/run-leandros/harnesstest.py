@@ -871,6 +871,11 @@ check("a_suite_of_one_architecture_is_left_out_of_the_other", not [c for c in _s
 check("the_tables_name_suites_that_exist", _told <= set(runtests.SUITES) and not set(runtests.KCFG) & set(runtests.BY_HAND) and all(runtests.BY_HAND.values()))
 _dup = [c[:60] for l in (runtests.SUITES["regress"], runtests.ALONENIGHT) for c in set(l) if l.count(c) > 1]
 check("no_command_is_in_regress_or_alonenight_twice", not _dup)
+# The suite mnttree boots with the value of vfs.mnttree that is not the kernel's default.
+with open(os.path.join(HERE, "../../../servers/vfs/src/mnt.rs")) as _f:
+    _tree = re.search(r"static FIRST_TREE: .*AtomicBool::new\((true|false)\)", _f.read())
+check("mnttree_boots_with_the_value_that_is_not_the_default", bool(_tree) and runtests.MNTTREE_DEFAULT == (_tree[1] == "true")
+      and all(c.endswith(f" --cmdline vfs.mnttree={1 - runtests.MNTTREE_DEFAULT}") for c in runtests.SUITES["mnttree"]))
 # A program that only prints its usage without arguments (exit status 2) is no test.
 check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if any(re.search(r"/bin/fpostest\s*($|[;&|])", c) for c in l)])
 # A run with lockdep=1: the option goes with every suite, and what the checker prints fails the run (it is only a line on the console).

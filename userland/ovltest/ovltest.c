@@ -236,12 +236,13 @@ static void build_tree(void)
 }
 
 #define KEEP "/mnt/ovlk"
-/* Has the machine a mount tree (vfs.mnttree=1)? */
+/* Has the first mount namespace a mount tree (vfs.mnttree)? */
 static int tree_on(void)
 {
-    char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
-    return strstr(cl, "vfs.mnttree=1") != NULL;
+    char b[8]; int fd = open("/proc/leandros_mnttree", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, b, sizeof b); close(fd);
+    return n == sizeof b && memcmp(b, "mode on\n", sizeof b) == 0;
 }
 
 static void group_M(const char *tag)
