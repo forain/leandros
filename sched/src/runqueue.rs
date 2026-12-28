@@ -705,10 +705,11 @@ impl RunQueue {
             // is KEPT, the credit it went to sleep with included (cpuq
             // `rebase`, `wake_ref`); no lift to the destination floor, which
             // would erase it. Same queue: a
-            // sleeper is lifted to the queue minimum (credit erased).
+            // sleeper is lifted to the queue minimum (credit erased), and
+            // its lead has the same limit (`place_wake`).
             crate::cpuq::rebase_to(idx, src_ref, &g);
         } else {
-            crate::slot::place(idx, g.place_floor());
+            crate::cpuq::place_wake(idx, &g);
         }
         crate::prof::stamp(26);
         g.insert(idx);

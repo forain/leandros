@@ -28,8 +28,10 @@
 //!   reference (`place_floor`: the queue's real minimum when it has tasks,
 //!   `GVT - LAG_MAX` only when it is empty). A stale or lagging queue so
 //!   cannot hand out a large head start. A sleeper's credit is the one it
-//!   had when it left its queue (`wake_ref`). `GVT` (the largest queue minimum)
-//!   bounds how far behind any placement may start.
+//!   had when it left its queue (`wake_ref`); woken on its home queue it has
+//!   none, and its lead is clamped like that of a move (`place_wake`).
+//!   `GVT` (the largest queue minimum) bounds how far behind any placement
+//!   may start.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -612,6 +614,17 @@ fn rebase(idx: usize, src_ref: u64, dst_ref: u64) {
 /// Rebase for a task leaving the queue of `src_ref` for `dst`.
 #[inline]
 pub(crate) fn rebase_to(idx: usize, src_ref: u64, dst: &RqGuard) { rebase(idx, src_ref, dst.place_floor()); }
+
+/// Place a sleeper woken on its home queue `q`: no credit, and a lead of at most one slice, as after
+/// a move (`rebase`). More than that comes from a stretch without a switch (a tick ends every other run
+/// of a task that is ahead), and with it the sleeper would wait until `overdue` picks it.
+#[inline]
+pub(crate) fn place_wake(idx: usize, q: &RqGuard) {
+    let floor = q.place_floor();
+    let most = floor.saturating_add(crate::task::Task::slice_vt(slot::weight(idx)));
+    SCHED[idx].vr.fetch_min(most, Ordering::Relaxed);
+    slot::place(idx, floor);
+}
 
 /// Move queued slot `idx` from `src` to `dst`, keeping its (clamped) lag
 /// against `src` (`rebase`).
