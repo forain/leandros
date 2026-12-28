@@ -3727,16 +3727,19 @@ static int stat_times(unsigned long long v[4]) {
     char *t = strstr(b, "\nbtime ");
     return t && sscanf(t, "\nbtime %llu", &v[3]) == 1 ? 0 : -1;
 }
+/* ms of this process's CPU time: what a busy host takes from a guest is neither user nor system time. At most 10 s by the clock. */
 static void spin_ms(int ms, int sys) {
-    struct timespec a, t;
-    clock_gettime(CLOCK_MONOTONIC, &a);
+    struct timespec a, t, w0, w;
+    clock_gettime(CLOCK_MONOTONIC, &w0);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
     volatile unsigned x = 0;
     char z[4096];
     int fd = open("/dev/zero", O_RDONLY);
     do {
         for (int i = 0; i < 2000; i++) { if (sys) { if (read(fd, z, sizeof z) < 0) break; } else for (int k = 0; k < 500; k++) x += k; }
-        clock_gettime(CLOCK_MONOTONIC, &t);
-    } while ((t.tv_sec - a.tv_sec) * 1000 + (t.tv_nsec - a.tv_nsec) / 1000000 < ms);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+        clock_gettime(CLOCK_MONOTONIC, &w);
+    } while ((t.tv_sec - a.tv_sec) * 1000 + (t.tv_nsec - a.tv_nsec) / 1000000 < ms && w.tv_sec - w0.tv_sec < 10);
     if (fd >= 0) close(fd);
 }
 /* /proc/stat tells system calls from computing, and when the machine was started. */
