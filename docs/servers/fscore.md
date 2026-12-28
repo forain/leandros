@@ -71,9 +71,8 @@ A filesystem can be a loadable module (`F2FS_FS`, `XFS_FS`, `FAT_FS`, `EXT4_FS`,
 | `fscore.fs=` | all on | comma list; `none` or `-xfs` keeps xfs on its old server path (f2fs and FUSE ignore the knob and `fscore=0\|1`: their old paths were deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
-| `memfd.memfs=` | `0` | `1`: `memfd_create` on memfs |
 | `tmpfs.builtin=` | none | `all`, or a list of `tmp`, `shm`, `run`: the trees that exist from boot are memfs instances too |
-| `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
+| `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin) instead of the VMO pool. `memfd_memfs` in `/proc/kobjcount` tells which one is in use, `memfd_fallbacks` how many memfds went to the pool because memfs made no file (the first one is logged too) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |
 | `f2fs.mra=` | `8` | metadata read-ahead batch |

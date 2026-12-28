@@ -1291,6 +1291,36 @@ pub fn mark_memfd(pid: u32, fd: usize, name: fscore::fast::MemfdName, made: &[u8
     }
 }
 
+/// memfd_create on the memfs mount `port`: the new descriptor. The file is made with its name and seals, and no path is
+/// walked. None: it cannot be done this way, or not at all; nothing has been left behind.
+pub fn memfd_open(pid: u32, port: u32, mode: u32, name: fscore::fast::MemfdName, seals: u32, cloexec: bool) -> Option<usize> {
+    // Whoever watches the directory of the memfds or the whole mount, or is asked before an open, hears of it by the open of a path.
+    if inotify::may_watch(MEMFD_MOUNT.as_bytes()) || inotify::perm_watched() { return None; }
+    let pid = sched::tgid_of(pid);
+    let flags = O_TMPFILE_BITS | O_RDWR | if cloexec { O_CLOEXEC } else { 0 };
+    let id = fscore::fast::memfd_open(port, pid, flags, mode, name, seals)?;
+    let kind = VnodeKind::MountedFile { port, file_id: id as u32 };
+    // Everything has its reference before the descriptor has a number: from then on another thread can close it.
+    let desc = ofd::alloc_file(writer_port(&kind, flags));
+    tmp_fdref_inc(&kind);
+    // The note that the open of a path leaves: without it every write would ask for the path.
+    if inotify::files_watched() { inotify_note(desc, MEMFD_MOUNT.as_bytes(), true, false); }
+    let fd = {
+        let mut tbls = TblSlot::new();
+        get_or_create(open_table(pid), &mut tbls).and_then(|tbl| {
+            let fd = tbl.alloc_fd()?;
+            tbl.fds.set_counted(fd, FdEntry { kind, flags, in_use: true, ofd: desc });
+            Some(fd)
+        })
+    };
+    if fd.is_none() {
+        tmp_fdref_dec(&kind);
+        ofd::put(desc);
+        fscore::fast::close_file(port, id);
+    }
+    fd
+}
+
 // ── memfd as the running executable ─────────────────────────────────────────
 // fexecve(memfd) / execve("/proc/self/fd/N"): the nameless tmpfs inode keeps
 // living as the task's /proc/self/exe ("/memfd:<name> (deleted)"), so crun's
@@ -5984,6 +6014,12 @@ pub fn file_on_noexec_mount(file: &FileRef) -> bool {
     file.e.as_ref().map_or(false, |e| desc_mount_flags(&e.kind, e.ofd) & mnt::MNT_NOEXEC != 0)
 }
 
+/// The same for a memfd of the file system (`fscore::fast::anon_map`), whose own mount has no flags but nosuid.
+pub fn memfd_on_noexec_mount(file: &FileRef) -> bool {
+    let Some(e) = file.e.as_ref() else { return false };
+    ofd::mnt_rec(e.ofd).map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_NOEXEC != 0 && stands_on_mount(&e.kind, m).is_none())
+}
+
 /// (port, matched prefix length) of the fscore mount a backing `path` lies on (stacking file systems resolve their layers
 /// through it); None for a path served by no port.
 pub fn route_port_of(path: &[u8]) -> Option<(u32, usize)> {
@@ -6399,6 +6435,8 @@ fn report_fd_table_full(pid: u32, limit: usize) {
     dbg_str(" (EMFILE) -- this process's RLIMIT_NOFILE\n");
 }
 const O_CLOEXEC: u32   = 0x8_0000;
+/// O_TMPFILE: __O_TMPFILE | O_DIRECTORY (x86_64 layout).
+const O_TMPFILE_BITS: u32 = 0o20200000;
 /// O_NONBLOCK (== EFD_NONBLOCK/TFD_NONBLOCK/SFD_NONBLOCK). Module-level so the
 /// eventfd/timerfd/signalfd creators can record it on the fd (fd_nonblock reads
 /// FdEntry.flags); a dropped O_NONBLOCK makes the read path yield-spin.
@@ -11788,7 +11826,7 @@ fn gen_kobjcount() -> Option<VnodeKind> {
     let (epolls, fs_memfds) = KERNEL_OBJ_COUNT.get().map_or((0, 0), |f| f());
     let (inotifys, fanotifys) = inotify::live_count();
     // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
-    struct Sb { b: [u8; 512], n: usize }
+    struct Sb { b: [u8; 768], n: usize }
     impl core::fmt::Write for Sb {
         fn write_str(&mut self, t: &str) -> core::fmt::Result {
             let k = t.len().min(self.b.len() - self.n);
@@ -11797,7 +11835,7 @@ fn gen_kobjcount() -> Option<VnodeKind> {
             Ok(())
         }
     }
-    let mut sb = Sb { b: [0; 512], n: 0 };
+    let mut sb = Sb { b: [0; 768], n: 0 };
     let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\npins {}\n\
          epoll {}\nmemfd {}\ninotify {}\nfanotify {}\npty {}\nmq {}\nns {}\n",
         pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
@@ -13217,6 +13255,7 @@ fn gen_pcache() -> Option<VnodeKind> {
     put("cached_mib", st.cached * 4 / 1024);
     put("cap_pages", st.cap);
     put("dirty_pages", st.dirty);
+    put("memory_file_pages", st.mem);
     put("filling_pages", st.filling);
     put("mapped_hint_pages", st.mapped_hint);
     put("files", st.files);
@@ -13470,10 +13509,10 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         p = write_u32(buf, p, cached.min(used) as u32);
         p = write_lit(buf, p, b" kB\nDirty:          ");
         p = write_u32(buf, p, (mm::pagecache::dirty_pages() * 4) as u32);
-        // Shared anonymous memory (MAP_SHARED|MAP_ANONYMOUS, /dev/zero):
-        // frames held by live `mm::shmem` objects.
+        // Shared memory as Linux counts it: anonymous objects (MAP_SHARED|MAP_ANONYMOUS, /dev/zero, System V), the
+        // tmpfs and memfd pool, and the data of memfs files (tmpfs mounts, memfds), which is in `Cached` as well.
         p = write_lit(buf, p, b" kB\nShmem:          ");
-        p = write_u32(buf, p, (mm::shmem::pages() * 4) as u32);
+        p = write_u32(buf, p, ((mm::shmem::pages() + tmpfs_used_pages() + mm::pagecache::mem_pages()) * 4) as u32);
         // Frames held by DMA/hypervisor pins (`pin_user_page`), in pages (diagnostic: blkzctest).
         p = write_lit(buf, p, b" kB\nPinnedPages:    ");
         p = write_u32(buf, p, mm::pageref::pinned_total() as u32);
@@ -14783,7 +14822,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // rename. Before 2026-11-19 f2fs opened the directory read-write instead,
     // so ostree's linkat(/proc/self/fd/N) failed ENOENT ("Creating repo: linkat").
     // Since lane memfs2 a directory on a fscore-served mount (memfs) creates it generically (`Serve::open_tmpfile`).
-    if flags & 0o20200000 == 0o20200000 {
+    if flags & O_TMPFILE_BITS == O_TMPFILE_BITS {
         let d = strip_trailing_slash(&pbuf[..plen]);
         rm.mode = mode;
         let served = proc_self_fd_number(d).is_some() || tmpfs_path(d).is_none() && find_mount_port(d).is_some_and(|p| fscore::serve::get(p).is_some());

@@ -2980,10 +2980,17 @@ unsafe fn meminfo_kb(key: &[u8]) -> usize {
     0
 }
 
-/// free RAM + Cached + Shmem + Buffers, in pages.
+/// Pages of memfs files (tmpfs, memfd): meminfo has them in `Cached` and in `Shmem`.
+unsafe fn memory_file_pages() -> usize {
+    let mut buf = [0u8; 2048];
+    let n = slurp(b"/proc/pcache\0", &mut buf);
+    buf[..n].split(|&c| c == b'\n').find_map(|l| parse_num(l.strip_prefix(b"memory_file_pages ")?)).unwrap_or(0)
+}
+
+/// free RAM + Cached + Shmem + Buffers, in pages, each page once.
 unsafe fn ram_plus_cache_pages() -> usize {
     free_ram() / PAGE
-        + (meminfo_kb(b"Cached:") + meminfo_kb(b"Shmem:") + meminfo_kb(b"Buffers:")) / (PAGE / 1024)
+        + (meminfo_kb(b"Cached:") + meminfo_kb(b"Shmem:") + meminfo_kb(b"Buffers:")) / (PAGE / 1024) - memory_file_pages()
 }
 
 /// The child of the old exactness test: 1024 touched anonymous pages and a

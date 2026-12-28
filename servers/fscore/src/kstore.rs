@@ -5,8 +5,11 @@ use mm::pagecache as pc;
 
 use crate::filemap::{OomClock, PageStore, Run, WbPage, WbScan, PG};
 
-pub struct KStore;
-pub static KSTORE: KStore = KStore;
+/// `mem`: the store of files whose only place is the page cache.
+pub struct KStore { mem: bool }
+pub static KSTORE: KStore = KStore { mem: false };
+/// [`KSTORE`] for memfs: its pages count neither toward the cap of the page cache nor as waiting for write-back.
+pub static MEMSTORE: KStore = KStore { mem: true };
 
 fn to_wb(d: &pc::DirtyPage) -> WbPage { WbPage { key: d.key, pgoff: d.pgoff, phys: d.phys, seq: d.seq, mapped: d.mapped } }
 fn from_wb(d: &WbPage) -> pc::DirtyPage { pc::DirtyPage { key: d.key, pgoff: d.pgoff, phys: d.phys, seq: d.seq, mapped: d.mapped } }
@@ -14,7 +17,7 @@ fn from_wb(d: &WbPage) -> pc::DirtyPage { pc::DirtyPage { key: d.key, pgoff: d.p
 impl PageStore for KStore {
     fn read_cache_enabled(&self) -> bool { pc::read_cache_enabled() }
     fn file_size(&self, key: u64) -> Option<u64> { pc::file_size(key) }
-    fn set_size(&self, key: u64, size: u64) { pc::set_size(key, size) }
+    fn set_size(&self, key: u64, size: u64) { if self.mem { pc::set_size_mem(key, size) } else { pc::set_size(key, size) } }
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
         if mm::failinj::fail(mm::failinj::PGBUSY) { return Run::Busy; }
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
@@ -32,7 +35,7 @@ impl PageStore for KStore {
         let n = mm::buddy::user_budget(n);
         if n == 0 { return (0, 0); }
         // The pages are charged to the caller's cgroup, which may have room for fewer (`memcg=1`).
-        mm::memcg::alloc_run(n, |n| {
+        mm::memcg::alloc_run(if self.mem { mm::memcg::SHMEM } else { mm::memcg::FILE }, n, |n| {
         let mut order = 0usize;
         while (1usize << order) < n { order += 1; }
         loop {
@@ -56,7 +59,9 @@ impl PageStore for KStore {
     fn extend(&self, key: u64, from: u64, upto: u64) { pc::extend(key, from, upto) }
     fn note_size(&self, key: u64, size: u64) { pc::note_size(key, size) }
     fn shrink_seq(&self, key: u64) -> u32 { pc::shrink_seq(key) }
-    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::set_size_if(key, size, seq) }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool {
+        if self.mem { pc::set_size_if_mem(key, size, seq) } else { pc::set_size_if(key, size, seq) }
+    }
     fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::note_grown_if(key, size, seq) }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) {
         // SAFETY: the source lies inside `src`, the frame is pinned.

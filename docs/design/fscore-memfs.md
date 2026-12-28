@@ -153,12 +153,18 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 
 * **Anonymous-file instance** (`memfs_server::anon_prefix`): one internal memfs at `/.leandros-sb/memfd`, never listed or
   resolvable by a user path; its files are `O_TMPFILE` inodes addressed by the descriptor alone. `sys_memfd_create` opens
-  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure.
+  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure (counted as
+  `memfd_fallbacks` in `/proc/kobjcount`, the first one is logged).
+  It does so without a path walk (`vfs::memfd_open`, `FastFs::memfd_open`: name and seals are set as the inode is made);
+  only while inotify watches exist does the open go by the path. The instance is never unmounted, so `mnt_by_port` finds
+  it without a lock or a count. mmap(2) asks for inode and seals once (`FastFs::anon_map`), after `vfs::seal_seq`; the
+  check in the address-space hold stays. A mapped memfd has no entry in `FILE_NAMES`: its name is read from the inode
+  (`memfd_name_ino`) when /proc/PID/maps asks.
 * **Seals** live in `Node::seals` (only on the anonymous instance): `write_at` (WRITE/FUTURE_WRITE EPERM, GROW past EOF
   EPERM), `setattr` size (SHRINK/GROW/WRITE), `page_mkwrite` (SIGBUS under WRITE) and `mmap` (shared PROT_WRITE of a
   WRITE-sealed file EPERM via `FastFs::deny_map`). `fcntl(F_ADD_SEALS/F_GET_SEALS)` routes from the VFS to
-  `FastFs::add_seals/seals` for served files. Not done: EBUSY for F_SEAL_WRITE with a live writable mapping,
-  fallocate/punch under WRITE.
+  `FastFs::add_seals/seals` for served files. F_SEAL_WRITE with a live writable
+  mapping is EBUSY; fallocate and punching holes obey the seals too (memfdtest).
 * **Exe pin** (`memfd_exe_take`): for a served file the pin is a second open-file slot (`Serve::dup_file`); fexecve,
   `execve(/proc/self/fd/N)` and `/proc/self/exe` reopen through it. `Serve` also reopens an `O_TMPFILE` inode by its
   `<dir>/#tmpfile:<ino>` path (used by `/proc/self/fd/N`).
@@ -259,6 +265,11 @@ Not measured yet, so both knobs below stay off by default.
   and dirties them as one run too, and with `mm.farun=1` writes their page-table entries as one run, writable ones included. New
   zeros of a file in memory are no longer cleaned out of the data cache (aarch64); an executable mapping cleans its pages itself.
   The first mapping of a file asks for its name with a small buffer first.
+* **The first half as well** (2026-12-27, not measured yet): a shared mapping of a memfd notes when it is made how many pages a
+  fault wants (`FaState::wide`; the mount is not looked up again for each fault). A fault of it takes the faulting page and its neighbours as one run,
+  for reads and writes, whether they were cached or have just been filled: one cache lookup, one `pages_wnear`, one dirty mark. If
+  the faulting page itself is refused (seal, read-only mount, truncated, no space), nothing is mapped and the single-page path gives the reason.
+  Read faults of cached pages map 32 pages too, not `mm.fawin`; MADV_RANDOM still maps one. The mapping's `/memfd:` name is taken from the instance directly.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs

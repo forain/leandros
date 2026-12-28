@@ -181,22 +181,22 @@ fn alloc_charged(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>)
     Some(p)
 }
 
-/// Take a run of up to `want` page-cache pages with `get` (asked for a number of pages, it answers the address and how many it
+/// Take a run of up to `want` page-cache pages of `kind` ([`FILE`], or [`SHMEM`] for a file in memory) with `get` (asked for a number of pages, it answers the address and how many it
 /// got), charged to the running task's cgroup: as many as its limit has room for. (0, 0): none.
-pub fn alloc_run(want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usize, usize) {
+pub fn alloc_run(kind: usize, want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usize, usize) {
     if !on() || want == 0 { return get(want); }
     let Some(h) = hooks() else { return get(want) };
     let cg = (h.current)() as usize % NODES;
     if cg == 0 { return get(want); }
     let mut n = want;
     while let Err(full) = charge(cg, n, false) {
-        if n == 1 { if last_page(h, cg, full, FILE) { break; } return (0, 0); }
+        if n == 1 { if last_page(h, cg, full, kind) { break; } return (0, 0); }
         n /= 2;
     }
     let (p, got) = get(n);
     let got = got.min(n);
     if got < n { uncharge(cg, n - got); }
-    if got != 0 { set_tags(p, got, cg, FILE); }
+    if got != 0 { set_tags(p, got, cg, kind); }
     (p, got)
 }
 
@@ -215,12 +215,16 @@ pub fn make_cache_room_of(cg: u16, n: usize) {
             if DRY[a].load(Relaxed) != 0 { less(&DRY[a], n); }
             else {
                 let need = (used + n - max).min(1024);
-                if stat(a as u16)[FILE] == 0 || crate::pagecache::reclaim_cgroup(a as u16, need + 32, 1 << 14) < need { DRY[a].store(DRY_SKIP, Relaxed); }
+                if !has_cache(a as u16) || crate::pagecache::reclaim_cgroup(a as u16, need + 32, 1 << 14) < need { DRY[a].store(DRY_SKIP, Relaxed); }
             }
         }
         a = parent(a);
     }
 }
+
+/// Does `cg` have pages that may be in the page cache? Those of files in memory are there as [`SHMEM`], and what is a hole of one
+/// can be given back.
+pub fn has_cache(cg: u16) -> bool { let s = stat(cg); s[FILE] + s[SHMEM] != 0 }
 
 /// The cache of `cg` gave pages back: [`make_cache_room`] looks through it again.
 pub fn cache_gives(cg: u16) { DRY[cg as usize % NODES].store(0, Relaxed); }
