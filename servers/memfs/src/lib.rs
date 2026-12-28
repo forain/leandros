@@ -732,9 +732,12 @@ impl MemFs {
             }
         }
         if last_full_excl > first_full {
-            MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1);
-            let mut s = self.st.lock_keyed(&ST);
-            s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
+            // A memfd's pages go last: a write fault takes a dirty page for charged and does not ask, so none may stay behind that
+            // came in between.
+            let anon = self.anon.load(Ordering::Relaxed);
+            if !anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
+            self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
+            if anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
         }
         if let Some(n) = self.st.lock_keyed(&ST).nodes.get_mut(&ino.0) { let t = now(); n.attr.mtime_ns = t; n.attr.ctime_ns = t; }
         Ok(())

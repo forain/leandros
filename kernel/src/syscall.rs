@@ -497,6 +497,7 @@ struct Registered {
     nameless: bool,
     /// `MmapFileEntry::win`.
     win:      usize,
+    key:      u64,
 }
 
 /// [`mmap_file_register`]; `anon`: for mmap(2) of a memfd.
@@ -504,11 +505,11 @@ fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, ano
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
     if let Some(&i) = tbl.by_key.get(&(sb, ino, via)) {
-        let (mut nameless, mut win) = (false, 0);
+        let (mut nameless, mut win, mut key) = (false, 0, 0);
         let mut woke = false;
-        if let Some(e) = tbl.v[i].as_mut() { woke = e.refs == 0; e.refs += 1; e.anon &= anon; nameless = e.anon; win = e.win; }
+        if let Some(e) = tbl.v[i].as_mut() { woke = e.refs == 0; e.refs += 1; e.anon &= anon; nameless = e.anon; win = e.win; key = e.key; }
         tbl.idle -= woke as usize;
-        return Some(Registered { cap: MMAP_CAP_BASE + i, nameless, win });
+        return Some(Registered { cap: MMAP_CAP_BASE + i, nameless, win, key });
     }
     let i = match tbl.free.pop() {
         Some(i) => i,
@@ -526,7 +527,7 @@ fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, ano
     fscore::fast::pin(port, ino);
     drop(tbl);
     if counted { mm::pagecache::key_get(key); }
-    Some(Registered { cap: MMAP_CAP_BASE + i, nameless: anon, win })
+    Some(Registered { cap: MMAP_CAP_BASE + i, nameless: anon, win, key })
 }
 
 /// Open-file slots of REMOTE mounts whose mapping registry entry went away, to be closed from a sleepable context.
@@ -4338,7 +4339,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
                 None => (port, fscore::fast::ino_of(port, file_id as u64)),
             };
-            if let Some(Registered { cap, nameless, win }) = cap_src.and_then(|(sb, ino)| mmap_file_register_as(port, sb, ino, via, anon.is_some()))
+            if let Some(Registered { cap, nameless, win, key: fkey }) = cap_src.and_then(|(sb, ino)| mmap_file_register_as(port, sb, ino, via, anon.is_some()))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -4355,7 +4356,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 let mut given = false;
                 let mut map = |as_: &mut mm::vmm::AddressSpace, at: usize| {
                     if give {
-                        given = as_.map_shared_file_held(at, len, page_flags, cap, off as u64, win);
+                        given = as_.map_shared_file_held(at, len, page_flags, cap, off as u64, win, fkey);
                         given
                     } else if shared_cached { as_.map_shared_file(at, len, page_flags, cap, off as u64) }
                     else { as_.map_private_file(at, len, page_flags, cap, off as u64) }

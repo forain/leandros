@@ -23,7 +23,6 @@
 //! memory yet.
 
 extern crate alloc;
-use alloc::vec::Vec;
 use crate::vmm::{AddressSpace, VmaRegion, MAP_SHARED};
 use crate::paging::{map_page, tlb_flush_as, unmap_page, PageFlags};
 use crate::buddy::PAGE_SIZE;
@@ -280,7 +279,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 flags: region.flags, lazy: false, lazy_pages: crate::pagevec::PageVec::new(), lazy_count: 0,
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
-                file_len: region.file_len, cow: false, written: Vec::new(),
+                file_len: region.file_len, cow: false, written: crate::words::Words::new(),
                 shm: None, shm_pgoff: 0, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             spent += n_pages;
@@ -517,11 +516,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
     Ok(true)
 }
 
-/// `Vec::clone` for the written bitmap without the infallible allocation.
-fn try_clone_words(v: &Vec<u64>) -> Option<Vec<u64>> {
-    let mut out = Vec::new();
+/// A copy of the written bitmap, without the infallible allocation.
+fn try_clone_words(v: &crate::words::Words) -> Option<crate::words::Words> {
     if !v.is_empty() && crate::failinj::fail(crate::failinj::FORK) { return None; }
-    out.try_reserve_exact(v.len()).ok()?;
-    out.extend_from_slice(v);
-    Some(out)
+    v.try_clone()
 }
