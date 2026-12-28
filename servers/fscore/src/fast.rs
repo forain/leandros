@@ -92,6 +92,14 @@ pub trait FastFs: Sync {
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
     fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<MemfdName> { None }
+    /// The same for the inode of a mapping, whose descriptor may be closed.
+    fn memfd_name_ino(&self, _port: u32, _ino: u64) -> Option<MemfdName> { None }
+    /// Everything mmap asks about a memfd, in one lookup: its inode and its seals. Such a file is no layer of another file
+    /// system, may always be mapped and is on a mount without flags. None: any other file, which is asked one by one.
+    fn anon_map(&self, _port: u32, _file_id: u64) -> Option<(u64, u32)> { None }
+    /// A new memfd, open with `flags` for `pid`: the open-file slot. It takes no path, and nobody sees the file before its
+    /// name and seals are there. None: not the file system of the memfds, or it has no room.
+    fn memfd_open(&self, _port: u32, _pid: u32, _flags: u32, _mode: u32, _name: MemfdName, _seals: u32) -> Option<u64> { None }
     /// Name a new anonymous file and give it its first seals (memfd_create). Nothing happens to any other file.
     fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: MemfdName, _seals: u32) {}
     /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).

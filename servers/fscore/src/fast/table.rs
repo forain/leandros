@@ -124,6 +124,16 @@ pub fn no_map(port: u32, file_id: u64) -> bool {
     match sv.file(file_id) { Some((ino, false)) => sv.fs.getattr(crate::Ino(ino)).map_or(false, |a| a.size == 0), _ => false }
 }
 pub fn memfd_name(port: u32, file_id: u64) -> Option<super::MemfdName> { find(port)?.1.memfd_name(port, file_id) }
+pub fn memfd_name_ino(port: u32, ino: u64) -> Option<super::MemfdName> { find(port)?.1.memfd_name_ino(port, ino) }
+/// `(superblock, inode, seals)` of a memfd: see `FastFs::anon_map`.
+pub fn anon_map(port: u32, file_id: u64) -> Option<(SbId, u64, u32)> {
+    let (sb, f) = find(port)?;
+    let (ino, seals) = f.anon_map(port, file_id)?;
+    Some((sb, ino, seals))
+}
+pub fn memfd_open(port: u32, pid: u32, flags: u32, mode: u32, name: super::MemfdName, seals: u32) -> Option<u64> {
+    find(port)?.1.memfd_open(port, pid, flags, mode, name, seals)
+}
 pub fn set_memfd_name(port: u32, file_id: u64, name: super::MemfdName, seals: u32) { if let Some((_, f)) = find(port) { f.set_memfd_name(port, file_id, name, seals); } }
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }

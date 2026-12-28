@@ -133,10 +133,13 @@ impl FileEnt {
 
 impl FileEnt {
     /// One more dirty page (cache lock held).
-    fn note_dirty(&mut self) {
+    fn note_dirty(&mut self) { self.note_dirty_n(1); }
+    /// `n` more dirty pages (cache lock held).
+    fn note_dirty_n(&mut self, n: usize) {
+        if n == 0 { return; }
         if self.ndirty == 0 { self.dirty_epoch = WB_EPOCH.load(Ordering::SeqCst); }
-        self.ndirty += 1;
-        DIRTY.fetch_add(1, Ordering::Relaxed);
+        self.ndirty += n as u32;
+        DIRTY.fetch_add(n, Ordering::Relaxed);
     }
 }
 
@@ -627,9 +630,20 @@ pub fn drop_file(key: u64) {
         let users = c.files.get(&key).map_or(0, |fe| fe.users);
         let old = if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) };
         match old {
-            Some(mut fe) => {
-                let pages = core::mem::take(&mut fe.pages);
-                for (_, p) in pages.iter() { note_gone(p, &mut fe); }
+            Some(fe) => {
+                let pages = fe.pages;
+                // As `note_gone` for each page, with one change of every counter (`fe` is gone).
+                let (mut cached, mut dirty, mut mapped, mut filling) = (0usize, 0usize, 0usize, 0usize);
+                for (_, p) in pages.iter() {
+                    if p.state == ST_UPTODATE && p.phys != 0 {
+                        cached += 1;
+                        dirty += (p.flags & F_DIRTY != 0) as usize;
+                        mapped += (p.flags & F_MAPPED != 0) as usize;
+                    } else if p.state == ST_FILLING { filling += 1; }
+                }
+                for (c, n) in [(&CACHED, cached), (&DIRTY, dirty), (&MAPPED, mapped), (&FILLING, filling)] {
+                    if n != 0 { c.fetch_sub(n, Ordering::Relaxed); }
+                }
                 pages
             }
             None => return,
@@ -804,19 +818,15 @@ pub fn begin_fill(key: u64, pgoff: u64, want: usize) -> Option<(u32, usize)> {
     let fe = c.files.get_mut(&key)?;
     if !fe.size_known || fe.size == 0 { return None; }
     let last = (fe.size - 1) / PAGE_SIZE as u64;
-    let mut n = 0usize;
-    while n < want {
-        let pg = pgoff + n as u64;
-        if pg > last { break; }
-        let absent = match fe.pages.get(&pg) {
-            None => true,
-            Some(p) => p.state == ST_UPTODATE && p.phys == 0,
-        };
-        if !absent { break; }
-        fe.pages.insert(pg, Page { phys: 0, token, state: ST_FILLING, flags: 0, seq: 0 });
-        n += 1;
-    }
+    if want == 0 || pgoff > last { return None; }
+    let end = last.min(pgoff.saturating_add(want as u64 - 1));
+    // Up to the first page that is there (an entry that the emergency path emptied is not).
+    let stop = fe.pages.range(pgoff..=end).find(|(_, p)| !(p.state == ST_UPTODATE && p.phys == 0)).map(|(&pg, _)| pg);
+    let n = (stop.unwrap_or(end + 1) - pgoff) as usize;
     if n == 0 { return None; }
+    for pg in pgoff..pgoff + n as u64 {
+        fe.pages.insert(pg, Page { phys: 0, token, state: ST_FILLING, flags: 0, seq: 0 });
+    }
     FILLING.fetch_add(n, Ordering::Relaxed);
     Some((token, n))
 }
@@ -844,34 +854,31 @@ fn publish_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
     let mut stale = 0usize;
     // One lock hold per 64 frames, the rejected ones in a bit mask: nothing here needs memory.
     for (c64, chunk) in frames.chunks(64).enumerate() {
-        let mut freed = 0u64;
+        let mut freed = u64::MAX; // rejected until its placeholder is found
         {
             let mut c = cache_lock();
             let c = &mut *c;
             match c.files.get_mut(&key) {
-                None => freed = u64::MAX,
+                None => {}
                 Some(fe) => {
                     let held = NHOLDS.load(Ordering::Relaxed) != 0;
-                    for (j, &phys) in chunk.iter().enumerate() {
+                    let first = pgoff + c64 as u64 * 64;
+                    // `doomed`: the placeholder goes too.
+                    let (mut doomed, mut took, mut fresh) = (0u64, 0usize, 0usize);
+                    for (&pg, p) in fe.pages.range_mut(first..first + chunk.len() as u64) {
+                        if p.state != ST_FILLING || p.token != token { continue; }
+                        let j = (pg - first) as usize;
                         let i = c64 * 64 + j;
-                        let pg = pgoff + i as u64;
-                        let p = match fe.pages.get_mut(&pg) {
-                            Some(p) if p.state == ST_FILLING && p.token == token => p,
-                            _ => { freed |= 1 << j; continue; }
-                        };
-                        FILLING.fetch_sub(1, Ordering::Relaxed);
                         if p.flags & F_STALE != 0 || i * PAGE_SIZE >= valid {
                             if p.flags & F_STALE != 0 { stale += 1; }
-                            fe.pages.remove(&pg);
-                            freed |= 1 << j;
+                            doomed |= 1 << j;
                             continue;
                         }
-                        p.phys = phys;
+                        p.phys = chunk[j];
                         p.state = ST_UPTODATE;
                         p.flags = F_REF;
-                        published += 1;
-                        // Counted under the lock: whoever drops the page next must find it counted.
-                        CACHED.fetch_add(1, Ordering::Relaxed);
+                        took += 1;
+                        freed &= !(1 << j);
                         if held {
                             for h in c.holds.iter_mut().filter(|h| h.id != 0 && h.key == key && h.pg == pg) { h.seen = true; }
                         }
@@ -879,9 +886,19 @@ fn publish_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
                             p.seq = p.seq.wrapping_add(1);
                             p.flags |= F_DIRTY;
                             dirtied += 1;
-                            fe.note_dirty();
+                            fresh += 1;
                         }
                     }
+                    let gone = doomed.count_ones() as usize;
+                    while doomed != 0 {
+                        fe.pages.remove(&(first + doomed.trailing_zeros() as u64));
+                        doomed &= doomed - 1;
+                    }
+                    // Counted under the lock: whoever drops a page next must find it counted.
+                    if took + gone != 0 { FILLING.fetch_sub(took + gone, Ordering::Relaxed); }
+                    if took != 0 { CACHED.fetch_add(took, Ordering::Relaxed); }
+                    fe.note_dirty_n(fresh);
+                    published += took;
                 }
             }
         }
@@ -958,16 +975,18 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     let mut n = 0usize;
     let mut stale = false;
+    let mut mapped = 0usize;
     for (&pg, p) in fe.pages.range_mut(pgoff..) {
         if pg != pgoff + n as u64 || n == out.len() { break; }
         if p.state != ST_UPTODATE || p.phys == 0 { break; }
-        if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
+        mapped += (p.flags & F_MAPPED == 0) as usize;
         p.flags |= F_REF | F_MAPPED;
         if exec { mark_exec(p); }
         if exec { stale |= clean_first_exec(p); }
         out[n] = p.phys;
         n += 1;
     }
+    bump(&MAPPED, mapped);
     if stale { invalidate_icache(); }
     if n != 0 { crate::pageref::inc_many(&out[..n]); }
     drop(c);
@@ -1011,7 +1030,7 @@ pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
         if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
         done |= 1 << i;
     }
-    for _ in 0..fresh { fe.note_dirty(); }
+    fe.note_dirty_n(fresh);
     done
 }
 

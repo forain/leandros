@@ -807,6 +807,20 @@ impl Serve {
         }
     }
 
+    /// The open-file slot of the unnamed file `ino` in the directory `dir` that the file system has just made and opened
+    /// (`fh`) for `cx`. After an error that open is still the caller's.
+    pub fn adopt_unnamed(&self, dir: &str, ino: Ino, fh: Fh, flags: u64, cx: &Cx) -> Result<u64, Errno> {
+        const MARK: &[u8] = b"/#tmpfile:"; // `unnamed_path`
+        let (mut num, mut at, mut v) = ([0u8; 20], 20, ino.0);
+        loop { at -= 1; num[at] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        let mut path = Vec::new();
+        path.try_reserve_exact(dir.len() + MARK.len() + 20 - at).map_err(|_| ENOMEM)?;
+        for part in [dir.as_bytes(), MARK, &num[at..]] { path.extend_from_slice(part); }
+        let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
+        self.add_file(OFile { ino: ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None })
+            .map(|slot| slot as u64)
+    }
+
     /// May `c` make an unnamed file in `d` with an open of `flags`? In the order of `tmpfile_in`.
     pub(super) fn tmpfile_may(&self, d: &Node, flags: u64, c: &xattr::Cred) -> Result<(), Wr> {
         if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }

@@ -154,6 +154,11 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **Anonymous-file instance** (`memfs_server::anon_prefix`): one internal memfs at `/.leandros-sb/memfd`, never listed or
   resolvable by a user path; its files are `O_TMPFILE` inodes addressed by the descriptor alone. `sys_memfd_create` opens
   one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure.
+  It does so without a path walk (`vfs::memfd_open`, `FastFs::memfd_open`: name and seals are set as the inode is made);
+  only while inotify watches exist does the open go by the path. The instance is never unmounted, so `mnt_by_port` finds
+  it without a lock or a count. mmap(2) asks for inode and seals once (`FastFs::anon_map`), after `vfs::seal_seq`; the
+  check in the address-space hold stays. A mapped memfd has no entry in `FILE_NAMES`: its name is read from the inode
+  (`memfd_name_ino`) when /proc/PID/maps asks.
 * **Seals** live in `Node::seals` (only on the anonymous instance): `write_at` (WRITE/FUTURE_WRITE EPERM, GROW past EOF
   EPERM), `setattr` size (SHRINK/GROW/WRITE), `page_mkwrite` (SIGBUS under WRITE) and `mmap` (shared PROT_WRITE of a
   WRITE-sealed file EPERM via `FastFs::deny_map`). `fcntl(F_ADD_SEALS/F_GET_SEALS)` routes from the VFS to

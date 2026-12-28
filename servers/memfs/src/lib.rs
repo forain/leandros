@@ -403,7 +403,17 @@ impl MemFs {
     fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
+        self.make_in(&mut self.st.lock_keyed(&ST), dir, name, n, mode, cx, open)
+    }
+    /// A new memfd, open once.
+    fn make_memfd(&self, mode: u32, label: fscore::fast::MemfdName, seals: u32, cx: &Cx) -> R<Ino> {
+        self.rw()?;
         let mut s = self.st.lock_keyed(&ST);
+        let ino = self.make_in(&mut s, Ino(1), b"", NewNode::Tmpfile, mode, cx, true)?.0.ino;
+        if let Some(n) = s.nodes.get_mut(&ino.0) { n.mname = label; n.seals = seals; }
+        Ok(ino)
+    }
+    fn make_in(&self, s: &mut St, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
         if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
         s.room_inode()?;
@@ -1132,9 +1142,26 @@ static MOUNTS: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
 static DETACHED: Mutex<BTreeMap<u32, Arc<Mnt>>> = Mutex::new(BTreeMap::new());
 static DETACHED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-fn mnt_by_port(p: u32) -> Option<Arc<Mnt>> {
-    if let Some(m) = MOUNTS.lock().iter().find(|m| m.port == p) { return Some(m.clone()); }
-    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().get(&p).cloned(); }
+/// The anonymous-file instance. It is made once and never unmounted ([`unmount`] refuses), so its users need neither the
+/// lock of `MOUNTS` nor a count.
+static ANON: Once<Arc<Mnt>> = Once::new();
+
+/// The port of the instance that `anon_prefix` made.
+pub fn anon_port() -> Option<u32> { ANON.get().map(|m| m.port) }
+
+fn anon_by_port(p: u32) -> Option<&'static Arc<Mnt>> { ANON.get().filter(|m| m.port == p) }
+
+/// What [`mnt_by_port`] found.
+enum MntRef { Anon(&'static Arc<Mnt>), Counted(Arc<Mnt>) }
+impl core::ops::Deref for MntRef {
+    type Target = Mnt;
+    fn deref(&self) -> &Mnt { match self { MntRef::Anon(m) => m, MntRef::Counted(m) => m } }
+}
+
+fn mnt_by_port(p: u32) -> Option<MntRef> {
+    if let Some(m) = anon_by_port(p) { return Some(MntRef::Anon(m)); }
+    if let Some(m) = MOUNTS.lock().iter().find(|m| m.port == p) { return Some(MntRef::Counted(m.clone())); }
+    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().get(&p).cloned().map(MntRef::Counted); }
     None
 }
 
@@ -1196,24 +1223,26 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
 /// unnamed (`O_TMPFILE` on its root) and addressed by the descriptor alone.
 pub const ANON_PREFIX: &str = vfs_server::MEMFD_MOUNT;
-static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
+static ANON_UP: spin::Mutex<()> = spin::Mutex::new(());
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
 pub fn anon_prefix() -> Option<&'static str> {
     if !enabled() || !MEMFD_ON.load(Ordering::Relaxed) { return None; }
-    let mut up = ANON_UP.lock();
-    if !*up {
+    if ANON.get().is_some() { return Some(ANON_PREFIX); }
+    let _one = ANON_UP.lock();
+    if ANON.get().is_none() {
         let o = MountOpts::default();
         if mount_inner(ANON_PREFIX, &o, 0, 0, vfs_server::MountFlags { nodev: true, ..Default::default() }, None, "tmpfs") != 0 { return None; }
-        if let Some(m) = find_mnt(ANON_PREFIX) { m.fs.anon.store(true, Ordering::Relaxed); }
-        *up = true;
+        let m = find_mnt(ANON_PREFIX)?;
+        m.fs.anon.store(true, Ordering::Relaxed);
+        ANON.call_once(|| m);
     }
     Some(ANON_PREFIX)
 }
 
 /// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
 pub fn anon_live() -> usize {
-    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock_keyed(&ST).nodes.len().saturating_sub(1), None => 0 }
+    match ANON.get() { Some(m) => m.fs.st.lock_keyed(&ST).nodes.len().saturating_sub(1), None => 0 }
 }
 
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
@@ -1330,6 +1359,7 @@ pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix 
 /// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
 pub fn unmount(prefix: &str, port: u32, detach: bool) -> isize {
+    if anon_by_port(port).is_some() { return -16; } // `ANON` counts on it
     let Some(m) = MOUNTS.lock().iter().find(|m| m.port == port && m.prefix == prefix).cloned() else { return -22 };
     // One look, from which on every open looks its path up again: none gets into a file system that is taken down.
     let held = !shut(&m);
@@ -1471,8 +1501,31 @@ impl fscore::fast::FastFs for MemFast {
         let name = s.nodes.get(&ino)?.mname.clone();
         Some(name)
     }
+    fn memfd_name_ino(&self, port: u32, ino: u64) -> Option<fscore::fast::MemfdName> {
+        let s = anon_by_port(port)?.fs.st.lock_keyed(&ST);
+        let name = s.nodes.get(&ino)?.mname.clone();
+        Some(name)
+    }
+    fn anon_map(&self, port: u32, file_id: u64) -> Option<(u64, u32)> {
+        let m = anon_by_port(port)?;
+        let (ino, false) = m.serve.file(file_id)? else { return None };
+        let s = m.fs.st.lock_keyed(&ST);
+        let seals = s.nodes.get(&ino)?.seals;
+        Some((ino, seals))
+    }
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
+    }
+    fn memfd_open(&self, port: u32, pid: u32, flags: u32, mode: u32, name: fscore::fast::MemfdName, seals: u32) -> Option<u64> {
+        let m = anon_by_port(port)?;
+        let c = vfs_server::cred_of(pid);
+        let cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+        let ino = m.fs.make_memfd(mode, name, seals, &cx).ok()?;
+        // (1: what `open` of this file system gives.)
+        match m.serve.adopt_unnamed(ANON_PREFIX, ino, Fh(1), flags as u64, &cx) {
+            Ok(id) => Some(id),
+            Err(_) => { m.fs.release(ino, Fh(1)); None }
+        }
     }
     fn set_memfd_name(&self, port: u32, file_id: u64, name: fscore::fast::MemfdName, seals: u32) {
         let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
