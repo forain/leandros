@@ -668,7 +668,9 @@ pub fn populate(fm: &Fm, ino: Ino, size: u64, pos: u64, len: usize) -> Option<us
     if pos % PAGE != 0 || !st.read_cache_enabled() { return None; }
     if pos >= size { return Some(0); }
     let key = fm.key(ino)?;
-    if st.file_size(key).is_none() { st.set_size(key, size); }
+    // As in `read_ex`: `size` may be older than a truncate, which the cache must not undo.
+    let size = if st.file_size(key).is_none() { settle_size(fm, ino, key, size)? } else { size };
+    if pos >= size { return Some(0); }
     let n = (size - pos).min(len as u64) as usize;
     if n == 0 { return None; }
     fill(fm, ino, key, size, pos / PAGE, (n + PG - 1) / PG, Mode::Read, false, true).ok()?;
