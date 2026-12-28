@@ -15171,7 +15171,7 @@ fn mnt_has_writers(ns: u16, id: u32) -> bool {
 /// EBUSY, with nothing changed, when that makes a mount read-only that has a file open for writing.
 fn ns_setattr(ns: sched::ns::NsId, at: Result<&[u8], u32>, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
     const RO: u8 = vfs::mnt::MNT_RDONLY;
-    let ids = if set & RO != 0 { vfs::mnt::to_rdonly(ns, at, rec) } else { Vec::new() };
+    let ids = if set & RO == 0 { Vec::new() } else { match vfs::mnt::to_rdonly(ns, at, rec) { Ok(v) => v, Err(e) => return e as isize } };
     let ro = |on: bool| for &id in &ids { let _ = vfs::mnt::setattr_id(ns, id, if on { RO } else { 0 }, if on { 0 } else { RO }, 0, false); };
     if !ids.is_empty() && !mount_to_ro(&|| ids.iter().any(|&id| mnt_has_writers(ns, id)), &ro) { return -16; }
     let r = match at { Ok(path) => vfs::mnt::setattr(ns, path, set, clr, prop, rec), Err(id) => vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) };
@@ -15638,7 +15638,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                         }
                         leaving = Some(all);
                     }
-                    Ok(None) => leaving = Some(Vec::new()), // refused below
+                    Ok(None) => leaving = Some(vfs::mnt::prop::Asked::none()), // refused below
                     Err(e) => return e as isize,
                 }
             }
@@ -15662,7 +15662,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                 }
             }
         }
-        let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_deref()) }
+        let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_ref()) }
             else { vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) };
         return match r {
             Ok(()) => {
@@ -16325,9 +16325,10 @@ fn enter_first_tree() {
         Ok::<(), isize>(())
     })();
     match r {
-        Ok(()) => crate::serial_print_str("[VFS] vfs.mnttree=1: init runs in a mount namespace with a tree\n"),
+        Ok(()) => crate::serial_print_str("[VFS] vfs.mnttree: init runs in a mount namespace with a tree\n"),
         Err(e) => {
-            crate::serial_print_str(&alloc::format!("[VFS] vfs.mnttree=1: no mount tree for init (error {}), going on without\n", e));
+            crate::serial_print_str(&alloc::format!("[VFS] vfs.mnttree: no mount tree for init (error {}), going on without\n", e));
+            vfs::mnt::first_tree_failed(e as i32);
             vfs::mnt::reap();
         }
     }
@@ -19127,7 +19128,7 @@ fn outside_below_once(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isi
     // (A mount being made by fsmount has the filesystem's own root, and no path.)
     let (base, o) = if vfs::fsctx_target(current_pid(), at.fd).is_ok() { (host.to_vec(), vfs::mnt::Outside::object(host)) } else {
         let base = fd_object(at)?;
-        let (root, covers) = vfs::mnt::bounds(at.mnt.map(|(n, m, _)| (n, m))).ok_or(-2isize)?;
+        let (root, covers) = vfs::mnt::bounds(at.mnt.map(|(n, m, _)| (n, m))).map_err(|e| e as isize)?;
         // In namespace 0 nothing ends the way up but the root, or that of the tmpfs or volume the hidden path is in.
         let root = root.or_else(|| {
             let of_ns0 = sched::current_mntns() == 0 && at.mnt.map_or(true, |m| m.0 == u16::MAX && vfs::alias::is_live(m.1));

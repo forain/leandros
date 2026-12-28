@@ -199,7 +199,7 @@ def main():
                        "ln -s ../sda/who /mnt/dup/up; echo UP=$(cat /mnt/dup/up); "
                        "cd /mnt/dup/in; echo CWD=$(pwd) $(cat ../who); cd /; "
                        f"mount -t f2fs /dev/{da} /mnt/sda 2>/dev/null; echo SAME=$?; "
-                       "echo TREE=$(grep -cw vfs.mnttree=1 /proc/cmdline); ls -a / | grep -c leandros-sb; ls /.leandros-sb/vol 2>/dev/null; echo HIDDEN=$?; "
+                       "echo TREE=$(grep -c '^mode on' /proc/leandros_mnttree); ls -a / | grep -c leandros-sb; ls /.leandros-sb/vol 2>/dev/null; echo HIDDEN=$?; "
                        "rm -f /mnt/sda/new /mnt/sda/up /mnt/sda/who; rmdir /mnt/sda/in; umount /mnt/sda; umount /mnt/dup; "
                        f"echo LAST=$? $(grep -c -e /dev/{da} -e /dev/{db} /proc/mounts); echo DONE4", "120", timeout=200)
         g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()

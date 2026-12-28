@@ -2387,13 +2387,13 @@ fn umount_below(t: &mut T) {
     let _ = fs::remove_dir(format!("{a}/sub"));
 }
 
-/// `vfs.mnttree=1`: the first mount namespace has a tree of mounts, like the others.
-fn tree_on() -> bool { fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.mnttree=1") }
+/// Has the first mount namespace a tree of mounts, like the others (`vfs.mnttree`)? What the kernel runs with, not what it was asked for.
+fn tree_on() -> bool { fs::read_to_string("/proc/leandros_mnttree").is_ok_and(|s| s.starts_with("mode on\n")) }
 
 /// A newer mount covers the older ones below it, and umount takes one copy of a mount that is there twice, or all of a shared one
-/// (`vfs.mnttree=1`).
+/// (with a mount tree).
 fn covered(t: &mut T) {
-    if !tree_on() { println!("mo_cover: SKIP (vfs.mnttree=1 is off)"); return; }
+    if !tree_on() { println!("mo_cover: SKIP (init has no mount tree)"); return; }
     let (a, b, c) = (d("a"), d("b"), d("c"));
     let tmpfs = |at: &str| mnt(&["-t", "tmpfs", "none", at]).0 == 0;
     let bind = |from: &str, at: &str| mnt(&["--bind", from, at]).0 == 0;

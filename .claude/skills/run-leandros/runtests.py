@@ -885,6 +885,9 @@ OVLMODE = ("find() { /bin/busybox.static find \"$@\"; }; diff() { /bin/busybox.s
 
 ALONENIGHT = NIGHT_SLOW + REGRESS2 + NIGHT_FIRST + [OVLMODE]
 
+# What the kernel does without vfs.mnttree= (FIRST_TREE in servers/vfs/src/mnt.rs; harnesstest.py compares the two).
+MNTTREE_DEFAULT = 0
+
 SUITES = {
     "regress2": REGRESS2,
     # Need a host GPU: gpuq with --virgl or --venus, venustest with --venus. The programs v3dmmutest and hevcstatelesstest
@@ -1303,8 +1306,9 @@ SUITES = {
     "mnt": ["/bin/mnttest", "/bin/mnttest reapkill", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Faults with a card are SKIP (known fault).
     "mountopt": ["/bin/mountopt"],
-    # The same and the mount namespaces with a mount tree for init (off by default): covered mounts, propagation.
-    "mnttree": ["host:suitetest.py mountopt --cmdline vfs.mnttree=1", "host:suitetest.py mnt --cmdline vfs.mnttree=1"],
+    # The same and the mount namespaces with the other value of vfs.mnttree than the kernel's default (a mount tree for init: covered
+    # mounts, propagation), so that both stay tested.
+    "mnttree": [f"host:suitetest.py {s} --cmdline vfs.mnttree={1 - MNTTREE_DEFAULT}" for s in ("mountopt", "mnt")],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
@@ -3140,7 +3144,7 @@ BY_HAND = {
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
-    "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
+    "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",

@@ -136,6 +136,9 @@ impl Table {
 }
 /// Counts the changes to the trees of the mount namespaces.
 pub fn trees_gen() -> u64 { NS.gen() }
+mod index;
+mod pages;
+use pages::Pages;
 pub mod moves;
 pub mod prop;
 
@@ -377,49 +380,42 @@ pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
 
 /// What a mount that is gone leaves for the descriptors opened through it: its flags, its backing root, and the backing paths that its
 /// locked child mounts covered. As on Linux those stay attached to it, while the other children went with it.
-struct Gone { id: u32, flags: u8, root: Box<[u8]>, covers: Arc<[Box<[u8]>]> }
-static GONE: Mutex<GoneTab> = Mutex::new(GoneTab(Vec::new()));
-/// In blocks of one page: an unmount must not need a large one, which fragmented memory does not have.
-struct GoneTab(Vec<Vec<Gone>>);
-impl GoneTab {
-    const PIECE: usize = fscore::room::BLOCK / core::mem::size_of::<Gone>();
-    fn len(&self) -> usize { self.0.iter().map(|p| p.len()).sum() }
-    fn iter(&self) -> impl Iterator<Item = &Gone> { self.0.iter().flatten() }
-    /// Room for `n` more. False: no memory.
-    fn reserve(&mut self, n: usize) -> bool {
-        let mut free: usize = self.0.iter().map(|p| p.capacity() - p.len()).sum();
-        while free < n {
-            let mut p = Vec::new();
-            if p.try_reserve_exact(Self::PIECE).is_err() || self.0.try_reserve(1).is_err() { return false; }
-            free += p.capacity();
-            self.0.push(p);
-        }
-        true
-    }
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Gone> { self.0.iter_mut().flatten() }
-    /// After `reserve`.
-    fn push(&mut self, x: Gone) { if let Some(p) = self.0.iter_mut().find(|p| p.len() < p.capacity()) { p.push(x); } }
-    /// Moves what `open` does not know into `old`, as far as that has room.
-    fn sweep(&mut self, old: &mut Vec<Gone>, open: impl Fn(u32) -> bool) {
-        for p in &mut self.0 {
-            let mut i = 0;
-            while i < p.len() && old.len() < old.capacity() {
-                if open(p[i].id) { i += 1; } else { old.push(p.swap_remove(i)); }
-            }
-        }
-        self.0.retain(|p| !p.is_empty());
-    }
-}
+struct Gone { id: u32, flags: u8, root: Box<[u8]>, covers: Covers }
+/// Backing paths where other mounts begin. (A `Vec` in it: an `Arc` of a slice cannot say that there is no memory.)
+pub type Covers = Arc<Vec<Box<[u8]>>>;
+static GONE: Mutex<Pages<Gone>> = Mutex::new(Pages::new());
 /// Length of `GONE` at which the entries that no open file refers to are dropped.
 static GONE_SWEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GONE_MIN);
 const GONE_MIN: usize = 512;
 
 /// The backing paths in mount `m` of `t` that a child mount covers.
-fn covers_in(t: &[Mnt], m: &Mnt, locked: bool) -> Arc<[Box<[u8]>]> {
-    t.iter().filter(|c| c.parent == m.id && (!locked || c.locked & LOCK_MNT != 0))
-        .map(|c| if moves::is_out(&c.mp) { c.mp[1..].into() } else { join(&m.root, &c.mp).into_boxed_slice() }).collect()
+fn covers_in(t: &[Mnt], m: &Mnt, locked: bool) -> Result<Covers, i32> {
+    covers_of(m, t.iter().filter(|c| c.parent == m.id && (!locked || c.locked & LOCK_MNT != 0)))
 }
-fn gone_of(t: &[Mnt], m: &Mnt) -> Gone { Gone { id: m.id, flags: m.flags, root: m.root.clone(), covers: covers_in(t, m, true) } }
+/// Those that the mounts `on` of `m` cover.
+fn covers_of<'a>(m: &Mnt, on: impl Iterator<Item = &'a Mnt>) -> Result<Covers, i32> {
+    let mut v = Vec::new();
+    for c in on { push(&mut v, if moves::is_out(&c.mp) { boxed(&c.mp[1..])? } else { try_join(&m.root, &c.mp)? })?; }
+    fscore::room::arc(v)
+}
+/// `on`: the locked mounts on `m`.
+fn gone_of<'a>(m: &Mnt, on: impl Iterator<Item = &'a Mnt>) -> Result<Gone, i32> {
+    Ok(Gone { id: m.id, flags: m.flags, root: boxed(&m.root)?, covers: covers_of(m, on)? })
+}
+/// What the mounts of `t` leave that go (`goes`: by their place in it).
+fn gone_in(t: &[Mnt], goes: impl Fn(usize) -> bool) -> Result<Pages<Gone>, i32> {
+    // (id of a mount, place of a locked one on it)
+    let mut on: Vec<(u32, u32)> = Vec::new();
+    for (i, c) in t.iter().enumerate().filter(|(_, c)| c.locked & LOCK_MNT != 0) { push(&mut on, (c.parent, i as u32))?; }
+    on.sort_unstable();
+    let mut out = Pages::new();
+    if !out.reserve((0..t.len()).filter(|&i| goes(i)).count()) { return Err(-12); }
+    for (_, m) in t.iter().enumerate().filter(|x| goes(x.0)) {
+        let on = on[on.partition_point(|o| o.0 < m.id)..].iter().take_while(|o| o.0 == m.id);
+        out.append([gone_of(m, on.map(|o| &t[o.1 as usize]))?]);
+    }
+    Ok(out)
+}
 
 /// Make room for `n` more in `GONE`; the entries that no open file refers to go when there are many. False: no memory.
 fn gone_room(n: usize) -> bool {
@@ -431,7 +427,7 @@ fn gone_room(n: usize) -> bool {
         if used.is_none() { GONE_SWEEP.store(len + n + GONE_MIN, Ordering::Relaxed); }
         if let Some(used) = used {
             let mut g = GONE.lock();
-            used.with(|open| g.sweep(&mut old, |id| open(id)));
+            used.with(|open| g.sweep(&mut old, |e| open(e.id)));
             GONE_SWEEP.store((2 * (g.len() + n)).max(GONE_MIN), Ordering::Relaxed);
         }
     }
@@ -451,24 +447,26 @@ pub fn gone_used() -> Option<usize> {
 
 /// With the lock of the tree held, before the mounts go: whoever looks for one finds it here or there ([`flags_left`]).
 /// Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
-fn note_gone(new: Vec<Gone>) -> bool {
+fn note_gone(new: Pages<Gone>) -> bool {
     let mut g = GONE.lock();
     let r = g.reserve(new.len());
-    if r { new.into_iter().for_each(|x| g.push(x)); }
+    if r { g.append(new); }
     r
 }
 
 /// For a walk below a descriptor of the mount (`ns`, `id`) that does not go through a mount tree: the backing root of the
-/// mount, and the backing paths where another mount begins. The root is None for a mount of namespace 0. None: nothing is
+/// mount, and the backing paths where another mount begins. The root is None for a mount of namespace 0. ENOENT: nothing is
 /// known of the mount any more.
-pub fn bounds(rec: Option<(u16, u32)>) -> Option<(Option<Vec<u8>>, Arc<[Box<[u8]>]>)> {
-    let (ns, id) = match rec { Some(r) if r.0 != u16::MAX => r, r => return Some((None, ns0::covers(r.map(|r| r.1)))) };
+pub fn bounds(rec: Option<(u16, u32)>) -> Result<(Option<Vec<u8>>, Covers), i32> {
+    let (ns, id) = match rec { Some(r) if r.0 != u16::MAX => r, r => return Ok((None, ns0::covers(r.map(|r| r.1)))) };
     if let Some(n) = NS.lock().get(&ns) {
         if let Some(m) = n.mnts.iter().find(|m| m.id == id) {
-            return Some((Some(m.root.to_vec()), covers_in(&n.mnts, m, sched::ns::is_dying(ns))));
+            return Ok((Some(copied(&m.root)?), covers_in(&n.mnts, m, sched::ns::is_dying(ns))?));
         }
     }
-    GONE.lock().iter().find(|e| e.id == id).map(|e| (Some(e.root.to_vec()), e.covers.clone()))
+    let g = GONE.lock();
+    let e = g.iter().find(|e| e.id == id).ok_or(-2)?;
+    Ok((Some(copied(&e.root)?), e.covers.clone()))
 }
 
 /// The path of the file `backing` in the tree of `ns`, through its mount `id`. None also when the namespace is gone, whose
@@ -638,10 +636,19 @@ pub fn copy(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resul
     while !copy_once(src, dst, dst_owner, owner_changed, false)? {}
     Ok(())
 }
-/// `vfs.mnttree=1`: PID 1 gets a mount namespace with a tree of its own, and with it everything it starts.
+/// `vfs.mnttree=` (0 or off: no, the default): PID 1 gets a mount namespace with a tree of its own, and with it everything it starts.
 static FIRST_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub(crate) fn want_first_tree() { FIRST_TREE.store(true, Ordering::Relaxed); }
+pub(crate) fn want_first_tree(on: bool) { FIRST_TREE.store(on, Ordering::Relaxed); }
 pub fn first_tree_wanted() -> bool { FIRST_TREE.load(Ordering::Relaxed) }
+/// The error number (positive) that making it ended with.
+static FIRST_TREE_ERR: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+pub fn first_tree_failed(e: i32) { FIRST_TREE_ERR.store(e.saturating_abs(), Ordering::Relaxed); }
+/// `/proc/leandros_mnttree`: whether PID 1 has a tree (`mode`), what the command line asks for, and why there is none all the same (0:
+/// no error, init has not changed the root yet or never does).
+pub(crate) fn first_tree_text() -> alloc::string::String {
+    let word = |on| if on { "on" } else { "off" };
+    alloc::format!("mode {}\nwanted {}\nerror {}\n", word(prop::on()), word(first_tree_wanted()), FIRST_TREE_ERR.load(Ordering::Relaxed))
+}
 /// The tree of that namespace, `dst`: what namespace 0 shows now.
 pub fn copy_first(dst: NsId) -> Result<(), i32> {
     while !copy_once(0, dst, 0, false, true)? {}
@@ -717,15 +724,22 @@ fn walk_idx(t: &[Mnt], path: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Indices of every mount below mount id `id` (transitively).
-fn descendants(t: &[Mnt], id: u32) -> Vec<usize> {
+fn descendants(t: &[Mnt], id: u32) -> Result<Vec<usize>, i32> {
+    // (id of a mount, place of one on it)
+    let mut on: Vec<(u32, u32)> = Vec::new();
+    on.try_reserve_exact(t.len()).map_err(|_| -12)?;
+    on.extend(t.iter().enumerate().map(|(i, m)| (m.parent, i as u32)));
+    on.sort_unstable();
     let mut out: Vec<usize> = Vec::new();
-    let mut frontier: Vec<u32> = alloc::vec![id];
+    let mut frontier: Vec<u32> = Vec::new();
+    push(&mut frontier, id)?;
     while let Some(p) = frontier.pop() {
-        for (i, m) in t.iter().enumerate() {
-            if m.parent == p && !out.contains(&i) { out.push(i); frontier.push(m.id); }
+        for o in on[on.partition_point(|o| o.0 < p)..].iter().take_while(|o| o.0 == p) {
+            push(&mut out, o.1 as usize)?;
+            push(&mut frontier, t[o.1 as usize].id)?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Where a new mount for `dst` attaches: (parent id, mountpoint relative to it).
@@ -737,11 +751,11 @@ fn attach_point(t: &[Mnt], dst: &[u8]) -> Result<(u32, Box<[u8]>), i32> {
 
 /// `vfs.mnttree=1`: what stays visible when a file system is mounted on `/`, with all below it.
 const CARRIED: [&[u8]; 5] = [b"/dev", b"/proc", b"/sys", b"/run", b"/tmp"];
-/// The mounts of [`CARRIED`] on the mount `from` are on `to` from now on: their indices.
-fn carry(t: &mut [Mnt], from: u32, to: u32) -> Vec<usize> {
-    let v: Vec<usize> = (0..t.len()).filter(|&i| t[i].parent == from && carried(&t[i])).collect();
-    for &i in &v { t[i].parent = to; }
-    v
+/// The mounts of [`CARRIED`] on the mount `from` are on `to` from now on: how many.
+fn carry(t: &mut [Mnt], from: u32, to: u32) -> usize {
+    let mut n = 0;
+    for m in t.iter_mut().filter(|m| m.parent == from && carried(m)) { m.parent = to; n += 1; }
+    n
 }
 fn carried(m: &Mnt) -> bool { CARRIED.iter().any(|c| under(&m.mp, c)) }
 /// `/` of the first tree takes only the file system of a disk or a server.
@@ -1013,7 +1027,7 @@ pub fn move_mnt(ns: NsId, src: &[u8], dst: &[u8]) -> Result<(), i32> {
     if t[si].parent == 0 || t[si].locked & LOCK_MNT != 0 { return Err(-22); }
     let sid = t[si].id;
     let (di, _) = walk_idx(t, dst).ok_or(-2)?;
-    if di == si || descendants(t, sid).contains(&di) { return Err(-40); }
+    if di == si || descendants(t, sid)?.contains(&di) { return Err(-40); }
     let (pid, mp) = attach_point(t, dst)?;
     t[si].parent = pid;
     t[si].mp = mp;
@@ -1031,7 +1045,7 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
         let (i, off) = walk_idx(t, path).ok_or(-2)?;
         if off != path.len() && !(path == b"/" && off == 0) { return Err(-22); }
         let mut idx: Vec<usize> = alloc::vec![i];
-        if rec { idx.extend(descendants(t, t[i].id)); }
+        if rec { idx = descendants(t, t[i].id)?; push(&mut idx, i)?; }
         if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !may_clear(t, k, clr)) | set)) { return Err(-1); }
         for &k in idx.iter() { t[k].flags = (t[k].flags & !may_clear(t, k, clr)) | set; }
     }
@@ -1043,17 +1057,17 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
 }
 
 /// The mounts that [`setattr`] of `at` with MNT_RDONLY in `set` would make read-only and that are not yet: their ids.
-pub fn to_rdonly(ns: NsId, at: Result<&[u8], u32>, rec: bool) -> Vec<u32> {
+pub fn to_rdonly(ns: NsId, at: Result<&[u8], u32>, rec: bool) -> Result<Vec<u32>, i32> {
     let g = NS.lock();
-    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return Vec::new() };
+    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return Ok(Vec::new()) };
     let i = match at {
         Ok(path) => walk_idx(t, path).filter(|&(_, off)| off == path.len() || (path == b"/" && off == 0)).map(|(i, _)| i),
         Err(id) => t.iter().position(|m| m.id == id),
     };
-    let Some(i) = i else { return Vec::new() };
-    let mut idx: Vec<usize> = alloc::vec![i];
-    if rec { idx.extend(descendants(t, t[i].id)); }
-    idx.iter().filter(|&&k| t[k].flags & MNT_RDONLY == 0).map(|&k| t[k].id).collect()
+    let Some(i) = i else { return Ok(Vec::new()) };
+    let mut ids = Vec::new();
+    for k in core::iter::once(i).chain(if rec { descendants(t, t[i].id)? } else { Vec::new() }) { if t[k].flags & MNT_RDONLY == 0 { push(&mut ids, t[k].id)?; } }
+    Ok(ids)
 }
 
 /// Id of the mount whose mount point is exactly `path` in namespace `ns` (the top of that stack).
@@ -1073,7 +1087,7 @@ pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         let i = t.iter().position(|m| m.id == id).ok_or(-22)?;
         let mut idx: Vec<usize> = alloc::vec![i];
-        if rec { idx.extend(descendants(t, id)); }
+        if rec { idx = descendants(t, id)?; push(&mut idx, i)?; }
         if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !may_clear(t, k, clr)) | set)) { return Err(-1); }
         for &k in idx.iter() { t[k].flags = (t[k].flags & !may_clear(t, k, clr)) | set; }
         ns_mountpoint(t, i)
@@ -1210,13 +1224,18 @@ pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
     Some((sb, local))
 }
 
-/// Remove mount `id` and all below it from `t`.
-fn take_tree(t: &mut Vec<Mnt>, id: u32, sbs: &mut Vec<SbId>, left: &mut Vec<Gone>) {
-    let mut gone: Vec<u32> = descendants(t, id).iter().map(|&k| t[k].id).collect();
-    gone.push(id);
-    sbs.extend(t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb));
-    left.extend(t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)));
-    t.retain(|x| !gone.contains(&x.id));
+/// Remove mount `id` and all below it from `t`: their superblocks. `note` gets what they leave; when it has no room, or without
+/// memory, nothing is changed.
+fn take_tree(t: &mut Vec<Mnt>, id: u32, note: impl FnOnce(Pages<Gone>) -> bool) -> Result<Vec<SbId>, i32> {
+    let mut go = descendants(t, id)?;
+    if let Some(i) = t.iter().position(|m| m.id == id) { push(&mut go, i)?; }
+    go.sort_unstable();
+    let mut sbs = Vec::new();
+    for &i in &go { push(&mut sbs, t[i].sb)?; }
+    if !note(gone_in(t, |i| go.binary_search(&i).is_ok())?) { return Err(-12); }
+    let mut i = 0;
+    t.retain(|_| { i += 1; go.binary_search(&(i - 1)).is_err() });
+    Ok(sbs)
 }
 
 pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<(), i32> {
@@ -1233,14 +1252,9 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<
         if m.parent == 0 { return Err(-22); }
         if m.locked & LOCK_MNT != 0 { return Err(-22); }
         if id.is_some_and(|id| id != m.id) && off == target.len() { return Err(UMOUNT_OTHER); }
-        let kids = descendants(t, m.id);
-        if !kids.is_empty() && !detach { return Err(-16); }
-        let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
-        gone.push(m.id);
-        let sbs: Vec<SbId> = t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb).collect();
-        if !note_gone(t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect()) { return Err(-12); }
-        t.retain(|x| !gone.contains(&x.id));
-        sbs
+        let id = m.id;
+        if !detach && t.iter().any(|c| c.parent == id) { return Err(-16); }
+        take_tree(t, id, note_gone)?
     };
     for sb in dead_sbs { sb_put(sb); }
     orphan_mark_dirty();
@@ -1277,15 +1291,18 @@ fn is_shared(m: &Mnt) -> bool { m.group != 0 }
 
 /// pivot_root(2) in mount namespace `ns` (not the initial one). The mount at
 /// `new_path` becomes the root mount and the old root mount is attached at
-/// `put_old`; `MNT_LOCKED` moves from the old root to the new one. Errors
+/// `put_old`; `MNT_LOCKED` moves from the old root to the new one. When the
+/// old root was mounted on `/`, the new one takes its place there and what is
+/// below stays covered, as on Linux (`root_parent`). Errors
 /// follow Linux: EINVAL (not a mountpoint, put_old not under new_root, a
 /// shared parent, new root locked), EBUSY (new_root or put_old on the current
 /// root mount).
 pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap, i32> {
     let mut g = NS.edit();
-    let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
+    pivot(&mut g.get_mut(&ns).ok_or(-22)?.mnts, new_path, put_old)
+}
+fn pivot(t: &mut [Mnt], new_path: &[u8], put_old: &[u8]) -> Result<PivotMap, i32> {
     let (ri, _) = walk_idx(t, b"/").ok_or(-22)?;
-    if t[ri].parent != 0 { return Err(-22); }
     let (ni, noff) = walk_idx(t, new_path).ok_or(-22)?;
     if noff != new_path.len() && !(new_path == b"/" && noff == 0) { return Err(-22); }
     let (yi, yoff) = walk_idx(t, put_old).ok_or(-22)?;
@@ -1296,6 +1313,8 @@ pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap,
     }
     let xi = t.iter().position(|m| m.id == t[ni].parent).ok_or(-22)?;
     if is_shared(&t[yi]) || is_shared(&t[xi]) { return Err(-22); }
+    let under_root = t[ri].parent;
+    if under_root != 0 && t.iter().any(|m| m.id == under_root && is_shared(m)) { return Err(-22); }
     if t[ni].locked & LOCK_MNT != 0 { return Err(-22); }
     // put_old must lie inside the new root's tree.
     let mut cur = yi;
@@ -1310,12 +1329,12 @@ pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap,
     let new_root: Vec<u8> = if new_path.is_empty() { b"/".to_vec() } else { new_path.to_vec() };
     let old_at: Vec<u8> = if put_old.len() <= new_root.len() || put_old == &new_root[..] { b"/".to_vec() }
         else if new_root == b"/" { put_old.to_vec() } else { put_old[new_root.len()..].to_vec() };
-    let (nid, yid) = (t[ni].id, t[yi].id);
-    let _ = nid;
-    // Re-parent: the old root hangs off put_old, the new root becomes the root.
+    let yid = t[yi].id;
+    // Re-parent: the old root hangs off put_old, the new root becomes the root. (No longer on `/`, the old root keeps what is on it.)
     t[ri].parent = yid;
     t[ri].mp = rel.into_boxed_slice();
-    t[ni].parent = 0;
+    t[ri].over_root = false;
+    t[ni].parent = under_root;
     t[ni].mp = b"/".to_vec().into_boxed_slice();
     if t[ri].locked & LOCK_MNT != 0 { t[ri].locked &= !LOCK_MNT; t[ni].locked |= LOCK_MNT; }
     set_always_nosuid(t);
@@ -1335,7 +1354,7 @@ pub fn release(ns: NsId) {
     gone_room(n);
     let t = {
         let mut g = NS.edit();
-        if let Some(t) = g.get(&ns) { note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect()); }
+        if let Some(gone) = g.get(&ns).and_then(|t| gone_in(&t.mnts, |_| true).ok()) { note_gone(gone); }
         let t = g.remove(&ns);
         if let Some(t) = t.as_ref().filter(|_| prop::on()) { prop::ended(&mut g, &t.mnts); }
         t
@@ -1762,10 +1781,10 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
 /// Linux for a mount that is gone). `nosymfollow`: that mount's flag, a link that would be followed is ELOOP. `mnt`: that mount,
 /// when it is known; `..` into a directory another mount is on leads into that one.
 #[derive(Clone)]
-pub struct Outside { pub floor: Vec<u8>, pub is_root: bool, pub covers: Arc<[Box<[u8]>]>, pub nosymfollow: bool, pub mnt: Option<(u16, u32)> }
+pub struct Outside { pub floor: Vec<u8>, pub is_root: bool, pub covers: Covers, pub nosymfollow: bool, pub mnt: Option<(u16, u32)> }
 impl Outside {
     /// One object, already resolved.
-    pub fn object(p: &[u8]) -> Outside { Outside { floor: p.to_vec(), is_root: false, covers: Arc::from([]), nosymfollow: false, mnt: None } }
+    pub fn object(p: &[u8]) -> Outside { Outside { floor: p.to_vec(), is_root: false, covers: Arc::new(Vec::new()), nosymfollow: false, mnt: None } }
 }
 
 /// Does backing path `p` lead through one of the links in `/proc/<pid>` that name a file directly (`fd/N`, `exe`, `cwd`,
@@ -1942,7 +1961,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         let mut t = alloc::vec![mk(1, 0, b"/", b"/", 0), mk(2, 1, b"/proc", b"/proc", 0), mk(3, 1, b"/run", b"/run", 0), mk(4, 3, b"/user", b"/u", 0),
             mk(5, 1, b"/srv", b"/s", 0), mk(6, 1, b"/process", b"/p", 0), mk(7, 1, b"/", b"/disk", 0)];
         let is = |t: &[Mnt], p: &[u8], want: &[u8]| walk(t, p).is_some_and(|x| x.backing == want);
-        let n = carry(&mut t, 1, 7).len();
+        let n = carry(&mut t, 1, 7);
         out.push(("carry_to_new_root", n == 2 && is(&t, b"/proc/1", b"/proc/1") && is(&t, b"/run/user/x", b"/u/x")
             && is(&t, b"/srv/a", b"/disk/srv/a") && is(&t, b"/process", b"/disk/process") && is(&t, b"/", b"/disk")));
         carry(&mut t, 7, 1);
@@ -2045,13 +2064,13 @@ pub struct Alias {
 }
 
 /// The backing paths below the namespace-0 mount `id` (None, or one that is gone: the whole tree) where a further mount begins.
-pub fn covers(id: Option<u32>) -> super::Arc<[super::Box<[u8]>]> {
+pub fn covers(id: Option<u32>) -> super::Covers {
     let own = SELF_BINDS.lock().clone();
     let t = ALIASES.lock();
     let (mp, src): (&[u8], &[u8]) = t.iter().find(|a| Some(a.gen) == id).map(|a| (&a.mountpoint[..], &a.source[..]))
         .or_else(|| own.iter().find(|m| Some(m.2) == id).map(|m| (&m.0[..], &m.0[..]))).unwrap_or((b"/", b"/"));
-    t.iter().map(|a| &a.mountpoint[..]).chain(own.iter().map(|m| &m.0[..])).filter(|p| *p != mp && under(p, mp))
-        .map(|p| rebase(p, mp, src).into_boxed_slice()).collect()
+    super::Arc::new(t.iter().map(|a| &a.mountpoint[..]).chain(own.iter().map(|m| &m.0[..])).filter(|p| *p != mp && under(p, mp))
+        .map(|p| rebase(p, mp, src).into_boxed_slice()).collect())
 }
 
 /// (mount point, source) of the alias mounts.

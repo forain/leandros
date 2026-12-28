@@ -203,6 +203,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `sdhci.discard=` | `0` | `1` lets `fstrim` and the mount option `discard` of the root file system erase free blocks on the Pi's SD card, when the card announces it | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
+| `vfs.mnttree=` | `0` | `1` gives init a mount namespace with a tree of its own, and with it everything it starts; the state is in `/proc/leandros_mnttree` | [namespaces](namespaces.md#mount-namespaces) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
 | `sched.tickcyc=` | `0` | `1` (aarch64): the record of a late timer tick (`# late_tick` in `/proc/rqhold`) also says for how long the CPU executed meanwhile (`ran_ms`, from its cycle counter); near 0 the host did not run it, about the gap it ran with interrupts masked; `host 0` or `1` is the verdict. `runtests.py` and `kmodkapitest.py` set it for the tests whose failures need it | |
 | `sched.killunwind=` | `1` | a thread killed inside a system call leaves it by itself and gives back what the call held, instead of being freed where it sleeps; `0`: the old way | [processes](processes.md#threads-killed-inside-a-system-call) |
