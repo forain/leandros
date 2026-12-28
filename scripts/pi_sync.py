@@ -18,8 +18,14 @@ Driven by `scripts/remote.py pi-sync [--dry-run] [--list]`.
      keep   created when missing, never overwritten: /etc/leandros/**, /home/**,
             /root/**, /var/**
      merge  /etc/passwd and /etc/group: lines the target lacks are appended and
-            group members the build has are added; nothing is removed.
-   Existing directories keep their mode/owner; missing ones are created.
+            group members the build has are added; nothing is removed. An added
+            account whose id is taken on the target gets a free one.
+   Owners go by name: the build's ids are translated to the ids the target's own
+   passwd/group give the same names (an id without a name stays a number).
+   Existing directories keep their mode/owner; missing ones are created. Only an
+   owner that an older sync copied as a bare number (it is the build's id, has no
+   name on the target, and the name has another id there) is put right, also on
+   "keep" files.
    Files on the target that the build does not have are left alone.
 4. Upload: changed contents are concatenated into <=64 MiB bundles, each sent
    with remote.py's resumable sha256-verified uploader to /tmp/pisync, then an
@@ -279,9 +285,112 @@ def merge_db(remote_text, build_text, is_group):
     return "\n".join(out) + "\n", notes
 
 
+def db_ids(text):
+    """[(name, id, primary gid or None)] of a passwd or group text; lines without a numeric id are left out."""
+    res = []
+    for line in text.splitlines():
+        f = line.split(":")
+        if line.startswith("#") or len(f) < 4 or not f[0] or not f[2].isdigit():
+            continue
+        res.append((f[0], int(f[2]), int(f[3]) if len(f) >= 7 and f[3].isdigit() else None))
+    return res
+
+
+class IdMap:
+    """Translates the build's numeric owners to the target's, by account name.
+
+    An account the target lacks keeps the build's id if that is free there, else it gets a free one
+    (from 999 down for a system account, from 1000 up for a person's)."""
+
+    def __init__(self, build_passwd, build_group, remote_passwd, remote_group, used=()):
+        bu, bg, ru, rg = (db_ids(x) for x in (build_passwd, build_group, remote_passwd, remote_group))
+        self.named_uids = {i for _, i, _ in ru}
+        self.named_gids = {i for _, i, _ in rg} | {g for _, _, g in ru if g is not None}
+        # An id picked here is free as a user, as a group, in the build and in the files' bare numbers.
+        taken = self.named_uids | self.named_gids | {i for _, i, _ in bu + bg} | set(used)
+        picked = {}
+
+        def pick(name, old):
+            if name not in picked:
+                ids = range(1000, 60000) if 1000 <= old < 60000 else range(999, 99, -1)
+                new = next((i for i in ids if i not in taken), None)
+                if new is None:
+                    sys.exit(f"no free id on the target for {name}")
+                taken.add(new)
+                picked[name] = new
+            return picked[name]
+
+        def table(build, remote, named):
+            have, busy, ids, by_id = {}, set(named), {}, {}
+            for name, i, _ in remote:
+                have.setdefault(name, i)
+            for name, i, _ in build:
+                if name in ids:
+                    continue
+                if name in have:
+                    ids[name] = have[name]
+                else:
+                    ids[name] = pick(name, i) if i in busy else i
+                    busy.add(ids[name])
+                by_id.setdefault(i, ids[name])
+            return ids, by_id
+
+        self.users, self.uids = table(bu, ru, self.named_uids)
+        self.groups, self.gids = table(bg, rg, self.named_gids)
+        self.notes = []
+        for build, remote, what in ((bu, ru, "user"), (bg, rg, "group")):
+            for name in sorted({n for n, _, _ in build} & {n for n, _, _ in remote}):
+                i = next(x for n, x, _ in remote if n == name)
+                other = sorted({n for n, x, _ in remote if x == i and n != name})
+                if other:
+                    self.notes.append(f"WARNING: {what} {name} shares id {i} with {', '.join(other)} on the target; not changed")
+
+    def owner(self, uid, gid):
+        return self.uids.get(uid, uid), self.gids.get(gid, gid)
+
+    def rewrite(self, text, is_group):
+        """The build's passwd or group text with the target's ids."""
+        out = []
+        for line in text.splitlines():
+            f = line.split(":")
+            if db_ids(line):
+                f[2] = str((self.groups if is_group else self.users)[f[0]])
+                if not is_group and f[3].isdigit():
+                    f[3] = str(self.gids.get(int(f[3]), int(f[3])))
+            out.append(":".join(f))
+        return "\n".join(out) + "\n"
+
+    def bare_copy(self, st, build, mapped):
+        """True if the owner `st` is the build's bare number where the name has another id on the target."""
+        return st == build != mapped and (build[0] == mapped[0] or build[0] not in self.named_uids) \
+            and (build[1] == mapped[1] or build[1] not in self.named_gids)
+
+
+def translate_owners(t, R, man):
+    """(manifest with the target's ids and the build's as "build_owner", IdMap, {path: build text}, {path: target text})"""
+    src = {p: e["src"] for e in man["files"] for p in e["paths"] if p in MERGE}
+    build = {p: open(src[p], "rb").read().decode(errors="replace") if p in src else "" for p in MERGE}
+    remote = {p: "" for p in MERGE}
+    if src:       # contents are never printed
+        p = R.rrun(t, "cat /etc/passwd; echo PISYNC-SPLIT; cat /etc/group", what="passwd/group")
+        remote["/etc/passwd"], _, remote["/etc/group"] = p.stdout.decode(errors="replace").partition("PISYNC-SPLIT\n")
+        for path in sorted(MERGE):
+            if not db_ids(remote[path]):
+                sys.exit(f"cannot read {path} on the target: the owners of the files are not known, nothing changed")
+    items = man["files"] + man["dirs"]
+    ids = IdMap(build["/etc/passwd"], build["/etc/group"], remote["/etc/passwd"], remote["/etc/group"],
+                {i for e in items for i in (e["uid"], e["gid"])})
+
+    def conv(e):
+        uid, gid = ids.owner(e["uid"], e["gid"])
+        return dict(e, uid=uid, gid=gid, build_owner=(e["uid"], e["gid"]))
+    return dict(man, files=[conv(e) for e in man["files"]], dirs=[conv(d) for d in man["dirs"]]), ids, build, remote
+
+
 # ── 3. plan ─────────────────────────────────────────────────────────────────
 
 def plan(t, R, man, blobdir):
+    man, ids, build_db, remote_db = translate_owners(t, R, man)
     entries = []      # (path, entry)
     last = {}
     for e in man["files"]:
@@ -308,10 +417,18 @@ def plan(t, R, man, blobdir):
     shas, targets = remote_hashes(t, R, to_hash, links)
 
     acts = {"mkdir": [], "new": [], "changed": [], "meta": [], "link": [], "symlink": [], "merge": []}
-    notes = []
+    notes = list(ids.notes)
+
+    def repair(p, e):
+        """The owner only, with the mode the target has."""
+        r = st[p]
+        if (r[0] & S_IFMT) == (e["mode"] & S_IFMT) != S_IFLNK and ids.bare_copy(r[1:3], e["build_owner"], (e["uid"], e["gid"])):
+            acts["meta"].append((p, dict(e, mode=r[0])))
     for d in dirs:
         if d["path"] not in st:
             acts["mkdir"].append(d)
+        else:
+            repair(d["path"], d)
     for e in man["files"]:
         primary = None    # first name of this inode that already has (or will get) the content
         need = []
@@ -323,6 +440,7 @@ def plan(t, R, man, blobdir):
                 continue
             r = st.get(p)
             if c == "keep" and r is not None:
+                repair(p, e)
                 continue
             if c == "merge":
                 acts["merge"].append((p, e))
@@ -346,15 +464,11 @@ def plan(t, R, man, blobdir):
 
     # passwd/group: merge against the target's copy (contents are never printed)
     if acts["merge"]:
-        p = R.rrun(t, "cat /etc/passwd; echo PISYNC-SPLIT; cat /etc/group", what="passwd/group")
-        rp, _, rg = p.stdout.decode(errors="replace").partition("PISYNC-SPLIT\n")
         merged = []
         for path, e in acts["merge"]:
-            build = open(e["src"], "rb").read().decode(errors="replace")
-            remote = rp if path == "/etc/passwd" else rg
-            if not remote.strip():
-                continue            # unreadable target copy: leave it alone
-            text, n = merge_db(remote, build, path == "/etc/group")
+            is_group = path == "/etc/group"
+            build, remote = ids.rewrite(build_db[path], is_group), remote_db[path]
+            text, n = merge_db(remote, build, is_group)
             if n:
                 data = text.encode()
                 sha = hashlib.sha256(data).hexdigest()
@@ -610,6 +724,13 @@ def main(t, R, a):
         held = {k: [x for x in v if waits(x[0])] for k, v in acts.items() if k != "mkdir"}
         held["mkdir"] = []
         rest = {k: ([x for x in v if not waits(x[0])] if k != "mkdir" else v) for k, v in acts.items()}
+        if rest.get("merge"):     # the accounts first: no file may get an owner that has no name yet
+            fails = apply(t, R, {k: (v if k == "merge" else []) for k, v in rest.items()})
+            if fails:
+                print("\n".join("  " + f for f in fails) + "\npi-sync: FAILED to update passwd/group; no other file was changed")
+                return 1
+            rest["merge"] = []
+            R.rrun(t, f"mkdir -p {RTMP}", what="mkdir")
         fails = apply(t, R, rest)
         if any(held.values()):
             n = sum(len(v) for v in held.values())

@@ -4,6 +4,7 @@
 //!   usbfstest unplug <node>              pending interrupt URB, POLLHUP/ENODEV after device_del, reap after disconnect
 //!   usbfstest hold <node>                claim, leave an interrupt IN URB pending, sleep (rmmod EBUSY / idle CPU / unload after close)
 //!   usbfstest altset <node>              alternate settings that give one endpoint other packet sizes and types
+//!   usbfstest reset <node> [<pattern>]   USBDEVFS_RESET: claim, node and device number stay, transfers work after it, a pending URB ends
 //!   usbfstest list                       print every node with vid:pid
 //!
 //! Output lines (PASS/FAIL <case>, *_READY, *_DONE fails=N) and exit codes are what
@@ -138,6 +139,7 @@ const U_REAPURBNDELAY: usize = ioc(IOC_WRITE, 13, size_of::<*mut c_void>());
 const U_CLAIM: usize = ioc(IOC_READ, 15, size_of::<u32>());
 const U_RELEASE: usize = ioc(IOC_READ, 16, size_of::<u32>());
 const U_CONNECTINFO: usize = ioc(IOC_WRITE, 17, size_of::<ConnInfo>());
+const U_RESET: usize = ioc(IOC_NONE, 20, 0);
 const U_CLEAR_HALT: usize = ioc(IOC_READ, 21, size_of::<u32>());
 const U_CAPS: usize = ioc(IOC_READ, 26, size_of::<u32>());
 const U_GETSPEED: usize = ioc(IOC_NONE, 31, 0);
@@ -153,6 +155,7 @@ const _: () = assert!(U_REAPURBNDELAY == 0x4008_550D);
 const _: () = assert!(U_CLAIM == 0x8004_550F);
 const _: () = assert!(U_RELEASE == 0x8004_5510);
 const _: () = assert!(U_CONNECTINFO == 0x4008_5511);
+const _: () = assert!(U_RESET == 0x5514);
 const _: () = assert!(U_CLEAR_HALT == 0x8004_5515);
 const _: () = assert!(U_CAPS == 0x8004_551A);
 const _: () = assert!(U_GETSPEED == 0x551F);
@@ -705,6 +708,105 @@ unsafe fn t_hold(path: *const u8) -> i32 {
     0
 }
 
+/// Sector 0 through URBs; the first commands after a reset may end with a unit attention.
+unsafe fn read_sector0(fd: c_int, f: &Ifc, pat: &[u8]) -> bool {
+    let rd: [u8; 10] = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    for _ in 0..3 {
+        let mut sec = [0u8; 512];
+        let mut st = 9u8;
+        if bot(fd, f, &rd, sec.as_mut_ptr(), 512, true, &mut st) != 0 { return false; }
+        if st == 0 { return starts_with_pat(&sec, pat); }
+    }
+    false
+}
+
+/// An interrupt IN URB stays pending on the idle device, and a discard ends it: the endpoint works.
+unsafe fn intr_pends(fd: c_int, f: &Ifc) -> bool {
+    let mut rep = [0u8; 8];
+    let mut u: Urb = core::mem::zeroed();
+    drain(fd, f, &mut u, rep.as_mut_ptr());
+    if submit(fd, &mut u, 1, f.ep_intr_in, rep.as_mut_ptr(), 8) != 0 { return false; }
+    let early = !reap(fd, 300).is_null();
+    ioctl(fd, U_DISCARDURB, &mut u as *mut Urb);
+    let r = if early { null_mut() } else { reap(fd, 3000) };
+    r == &mut u as *mut Urb && u.status == -ENOENT
+}
+
+/// `pat`: the node is a disk that starts with it. Otherwise it is an idle HID device.
+unsafe fn t_reset(path: *const u8, pat: Option<&[u8]>) -> i32 {
+    let Some(d) = opendev(path, cstr(path)) else { return 1 };
+    let fd = d.fd;
+    let mut f = Ifc::default();
+    let rc = find_if(&d, if pat.is_some() { 8 } else { 3 }, &mut f);
+    check!(rc == 0 && (f.ep_intr_in > 0 || f.ep_in > 0 && f.ep_out > 0), "descriptors: interface {}", f.num);
+    let mut before = ConnInfo { devnum: 0, slow: 0 };
+    check!(ioctl(fd, U_CONNECTINFO, &mut before as *mut ConnInfo) == 0, "CONNECTINFO devnum {}", before.devnum);
+    let speed = ioctl(fd, U_GETSPEED);
+    check!(ioctl(fd, U_RESET) == 0, "RESET without a claim (errno {})", errno());
+    let mut ifn = f.num as u32;
+    check!(ioctl(fd, U_CLAIM, &mut ifn as *mut u32) == 0, "CLAIMINTERFACE");
+    let works = || match pat { Some(p) => read_sector0(fd, &f, p), None => intr_pends(fd, &f) };
+    check!(works(), "transfers work after the first reset");
+
+    let mut rep = [0u8; 8];
+    let mut u: Urb = core::mem::zeroed();
+    if pat.is_none() {
+        check!(submit(fd, &mut u, 1, f.ep_intr_in, rep.as_mut_ptr(), 8) == 0, "SUBMITURB pending interrupt IN");
+        usleep(200000);
+    }
+    set_errno(0);
+    let r = ioctl(fd, U_RESET);
+    check!(r == 0, "RESET with a claim (errno {})", errno());
+    if pat.is_none() {
+        let r = reap(fd, 3000);
+        check!(r == &mut u as *mut Urb && u.status == -ENOENT, "the reset ends the pending URB with -ENOENT (status {})", if r.is_null() { 99 } else { u.status });
+    }
+    let mut dd = [0u8; 18];
+    let mut c = Ctrl { rt: 0x80, rq: 6, v: 0x0100, i: 0, l: 18, timeout: 1000, data: dd.as_mut_ptr() as *mut c_void };
+    let r = ioctl(fd, U_CONTROL, &mut c as *mut Ctrl);
+    check!(r == 18 && dd[..] == d.desc[..18], "the device sends the same device descriptor ({})", r);
+    let mut cv = [0u8; 1];
+    let mut c = Ctrl { rt: 0x80, rq: 8, v: 0, i: 0, l: 1, timeout: 1000, data: cv.as_mut_ptr() as *mut c_void };
+    let r = ioctl(fd, U_CONTROL, &mut c as *mut Ctrl);
+    check!(r == 1 && cv[0] != 0 && cv[0] == d.desc[18 + 5], "it is configured ({})", cv[0]);
+    let fd2 = open(path, O_RDWR);
+    set_errno(0);
+    let r = ioctl(fd2, U_CLAIM, &mut ifn as *mut u32);
+    check!(fd2 >= 0 && r < 0 && errno() == EBUSY, "the interface is still claimed: EBUSY for another open (errno {})", errno());
+    close(fd2);
+    check!(works(), "transfers work after the reset, without a new claim");
+
+    // Two at once: one waits for the other.
+    let pid = fork();
+    if pid == 0 {
+        let fd = open(path, O_RDWR);
+        let bad = (0..3).filter(|_| ioctl(fd, U_RESET) != 0).count();
+        _exit(if fd < 0 { 9 } else { bad as c_int });
+    }
+    let bad = (0..3).filter(|_| ioctl(fd, U_RESET) != 0).count();
+    let mut st: c_int = -1;
+    waitpid(pid, &mut st, 0);
+    check!(pid > 0 && bad == 0 && st == 0, "resets from two processes at once ({} failed here, status {:#x} there)", bad, st);
+    check!(works(), "transfers work after them");
+
+    // Longer than some rounds of the hot-plug scan: it must not take the resets for an unplug.
+    sleep(4);
+    let mut p = PollFd { fd, events: POLLOUT, revents: 0 };
+    poll(&mut p, 1, 0);
+    check!(p.revents & (POLLHUP | POLLERR) == 0, "the device did not leave (revents {:#x})", p.revents);
+    let mut after = ConnInfo { devnum: 0, slow: 0 };
+    let r = ioctl(fd, U_CONNECTINFO, &mut after as *mut ConnInfo);
+    check!(r == 0 && after.devnum == before.devnum && ioctl(fd, U_GETSPEED) == speed, "device number and speed stay ({} -> {})", before.devnum, after.devnum);
+    if let Some(n) = opendev(path, cstr(path)) {
+        check!(n.n == d.n && n.desc[..] == d.desc[..], "the node is there and gives the same descriptors");
+        close(n.fd);
+    } else { check!(false, "the node is gone"); }
+    check!(works(), "transfers still work");
+    close(fd);
+    say!("RESET_DONE fails={}", FAILS);
+    (FAILS != 0) as i32
+}
+
 // ---- alternate settings (device: .claude/skills/run-leandros/usbaltdev.py) ----------------------------------------
 const ESHUTDOWN: i32 = 108;
 const EIO: i32 = 5;
@@ -792,6 +894,15 @@ unsafe fn t_altset(path: *const u8) -> i32 {
     let c = Came { r, want: 64, b: &buf, alt: 1, mps: 16, first: 4 };
     check!(c.ok(), "after the refusal setting 1 goes on where it was ({})", c);
 
+    set_errno(0);
+    let r = ioctl(fd, U_RESET);
+    check!(r == 0, "RESET in setting 1 (errno {})", errno());
+    let s = alt_state(fd);
+    check!(matches!(s, Some((1, 1, _, 40))), "the device is in setting 1 again ({:?})", s);
+    let r = sync_bulk(fd, ALT_IN, &mut buf[..128], 5000);
+    let c = Came { r, want: 128, b: &buf, alt: 1, mps: 16, first: 0 };
+    check!(c.ok(), "after the reset setting 1 starts afresh ({})", c);
+
     // Nothing more comes in setting 1: this one waits until the setting changes. Requests on endpoint 0 run beside it.
     let mut u: Urb = core::mem::zeroed();
     let mut c: [Urb; 8] = core::mem::zeroed();
@@ -867,6 +978,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if argc >= 3 && is(1, b"kbd") {
         return t_kbd(arg(2));
     }
+    if argc >= 3 && is(1, b"reset") {
+        return t_reset(arg(2), if argc >= 4 { Some(cbytes(arg(3))) } else { None });
+    }
     if argc >= 3 && is(1, b"hold") {
         return t_hold(arg(2));
     }
@@ -876,7 +990,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if argc >= 3 && is(1, b"unplug") {
         return t_unplug(arg(2));
     }
-    let m = b"usage: usbfstest list | storage <node> <pattern> | kbd <node> | unplug <node> | altset <node>\n";
+    let m = b"usage: usbfstest list | storage <node> <pattern> | kbd <node> | unplug <node> | altset <node> | reset <node> [<pattern>]\n";
     write(2, m.as_ptr(), m.len());
     2
 }

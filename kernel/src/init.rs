@@ -457,6 +457,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
         class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface), ports: 0,
+        descriptors: d.descriptors,
     })).collect());
     sysfs_server::usb::set_remover(usb_remove);
     drivers::usb_hcd::init();

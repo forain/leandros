@@ -3,7 +3,7 @@
 //!
 //! The kernel registers the device list ([`set_source`]) and emits `sysfs_ev::USB` when it changes, so the
 //! provider directory is rebuilt on the next request. `usb<bus>` is the root hub of a controller. The entries are links into
-//! `/sys/devices` (`devtree.rs`); only the root hubs have a `descriptors` file yet.
+//! `/sys/devices` (`devtree.rs`). libusb leaves out a device without a `descriptors` file.
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -31,12 +31,14 @@ pub struct Dev {
     pub storage: Option<u8>,
     /// Ports of a root hub; 0 for the others.
     pub ports: u8,
+    /// Device descriptor and first configuration; empty for a root hub ([`hub_descriptors`]).
+    pub descriptors: Arc<Vec<u8>>,
 }
 impl Dev {
     /// The root hub of controller `bus`: device 1 of the bus. A controller is one bus here, with its USB 2 and USB 3 ports.
     pub fn root(bus: u8, ports: u8, usb3: bool) -> Dev {
         Dev { bus, port: 0, route: 0, address: 1, vendor: 0x1d6b, product: if usb3 { 3 } else { 2 }, speed_mbps: if usb3 { "5000" } else { "480" },
-              class: 9, manufacturer: "Leandros xhci-hcd".into(), product_name: "xHCI Host Controller".into(), storage: None, ports }
+              class: 9, manufacturer: "Leandros xhci-hcd".into(), product_name: "xHCI Host Controller".into(), storage: None, ports, descriptors: Arc::new(Vec::new()) }
     }
     pub fn is_root(&self) -> bool { self.port == 0 }
 }
@@ -119,6 +121,15 @@ pub fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
         v.push(("version", if d.product == 3 { " 3.00\n" } else { " 2.00\n" }.into()));
         v.push(("bNumConfigurations", "1\n".into()));
         v.push(("bConfigurationValue", "1\n".into()));
+    } else if let Some(x) = d.descriptors.get(..24) {
+        v.push(("version", format!("{:2x}.{:02x}\n", x[3], x[2])));
+        v.push(("bcdDevice", format!("{:02x}{:02x}\n", x[13], x[12])));
+        v.push(("bDeviceSubClass", format!("{:02x}\n", x[5])));
+        v.push(("bDeviceProtocol", format!("{:02x}\n", x[6])));
+        v.push(("bMaxPacketSize0", format!("{}\n", x[7])));
+        v.push(("bNumConfigurations", format!("{}\n", x[17])));
+        v.push(("bNumInterfaces", format!("{:2}\n", x[22])));
+        v.push(("bConfigurationValue", format!("{}\n", x[23])));
     }
     if !d.manufacturer.is_empty() { v.push(("manufacturer", format!("{}\n", d.manufacturer))); }
     if !d.product_name.is_empty() { v.push(("product", format!("{}\n", d.product_name))); }

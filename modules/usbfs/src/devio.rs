@@ -24,7 +24,6 @@ const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
 const ENOTTY: i64 = -25;
 const ENODATA: i64 = -61;
-const EOPNOTSUPP: i64 = -95;
 const MAX_XFER: usize = 1 << 20;
 /// Per-description cap on URB memory (Linux usbfs_memory_mb = 16): data plus a fixed overhead per URB.
 const MEM_CAP: usize = 16 << 20;
@@ -183,6 +182,17 @@ fn eps_of(cfg: &[u8], iface: u8, alt: u8) -> Vec<(u8, u8)> {
         i += len;
     }
     out
+}
+
+/// The address of every endpoint descriptor, in all interfaces and alternate settings.
+fn each_ep(cfg: &[u8], mut f: impl FnMut(u8)) {
+    let mut i = 0usize;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        if cfg[i + 1] == 0x05 && len >= 7 { f(cfg[i + 2]); }
+        i += len;
+    }
 }
 
 fn has_iface(cfg: &[u8], iface: u8) -> bool {
@@ -407,7 +417,7 @@ extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i
             Ok(b) => match g32(&b, 4) { U_DISCONNECT => ENODATA, U_CONNECT => ENODATA, _ => ENOTTY },
             Err(e) => e,
         },
-        U_RESET => EOPNOTSUPP,
+        U_RESET => reset(d),
         U_DROP_PRIVILEGES => 0,
         U_RESETEP | U_CLEAR_HALT => match user_u32(arg) {
             Ok(e) => {
@@ -501,6 +511,37 @@ fn change_alt(d: &Dev, o: &Open, iface: u8, alt: u8) -> i64 {
         }
     };
     for &e in &eps[..n] { ep_unlock(d, e); }
+    r
+}
+
+/// USBDEVFS_RESET. Every URB of every description ends, with the status Linux gives it: ENOENT when it is on an endpoint of
+/// an interface (`usb_kill_urb`), ESHUTDOWN on endpoint 0. Claims and alternate settings stay, node and device number too.
+fn reset(d: &Dev) -> i64 {
+    if let Err(e) = ep_lock_user(d, SETTINGS) { return e; }
+    let mut eps: Vec<u8> = Vec::new();
+    each_ep(&d.cfg, |e| if e & 0x0f != 0 && !eps.contains(&e) { eps.push(e); });
+    eps.sort_unstable();
+    for p in d.opens.lock().iter() {
+        for u in p.st.lock().pending.iter() {
+            let s = if u.kind == URB_CONTROL { -108 } else { -2 };
+            let _ = u.stop.compare_exchange(0, s, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    d.ep_reset.store(eps.iter().fold(0u32, |m, &e| m | ep_bit(e)), Ordering::Release);
+    let n = eps.iter().take_while(|&&e| ep_lock(d, e)).count();
+    d.ep_reset.store(0, Ordering::Release);
+    // Endpoint 0 last, as in `change_alt`. It is held until the endpoints are back: nobody meets a half configured device.
+    let r = if n < eps.len() || !ep_lock(d, 0) { ENODEV } else {
+        let r = usb::reset(d.handle).and_then(|()| {
+            let claims: Vec<(u8, u8)> = d.opens.lock().iter().flat_map(|o| o.st.lock().claimed.clone()).collect();
+            // The device is back in setting 0: this also sends SET_INTERFACE for another one.
+            claims.iter().try_for_each(|&(i, a)| usb::ep_config(d.handle, i, a, false))
+        });
+        ep_unlock(d, 0);
+        match r { Ok(()) => 0, Err(e) => e as i64 }
+    };
+    for &e in &eps[..n] { ep_unlock(d, e); }
+    ep_unlock(d, SETTINGS);
     r
 }
 
@@ -745,7 +786,11 @@ fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {
         let (rt, rq, v, ix, l) = (buf[0], buf[1], g16(&buf, 2), g16(&buf, 4), g16(&buf, 6));
         let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: l };
         if !ep_lock(d, 0) { Err(-19) } else {
-            let r = usb::ctrl(d.handle, &setup, &mut buf[8..], 5000);
+            // A reset may have ended it while it waited.
+            let r = match u.stop.load(Ordering::Acquire) {
+                0 => usb::ctrl(d.handle, &setup, &mut buf[8..], 5000),
+                s => Err(s),
+            };
             ep_unlock(d, 0);
             r
         }

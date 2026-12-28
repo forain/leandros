@@ -248,6 +248,7 @@ const _: sys::UsbDevInfoFn = kapi_usb_dev_info;
 const _: sys::UsbEpConfigFn = kapi_usb_ep_config;
 const _: sys::UsbXferFn = kapi_usb_xfer;
 const _: sys::UsbEpClearHaltFn = kapi_usb_ep_clear_halt;
+const _: sys::UsbResetFn = kapi_usb_reset;
 const _: sys::HciRegisterFn = kapi_hci_register;
 const _: sys::HciRxFn = kapi_hci_rx;
 const _: sys::HciTxPopFn = kapi_hci_tx_pop;
@@ -639,6 +640,7 @@ ksymtab! {
     sym!("kapi_usb_ep_config", kapi_usb_ep_config),
     sym!("kapi_usb_xfer", kapi_usb_xfer),
     sym!("kapi_usb_ep_clear_halt", kapi_usb_ep_clear_halt),
+    sym!("kapi_usb_reset", kapi_usb_reset),
     sym!("kapi_hci_register", kapi_hci_register),
     sym!("kapi_hci_rx", kapi_hci_rx),
     sym!("kapi_hci_tx_pop", kapi_hci_tx_pop),

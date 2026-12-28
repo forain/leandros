@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""usbfs (CONFIG_USB_DEVIO=m): /dev/bus/usb/BBB/DDD driven by `usbfstest` the way libusb does.
+"""usbfs (CONFIG_USB_DEVIO): /dev/bus/usb/BBB/DDD driven by `usbfstest` the way libusb does.
 
-Private build: CONFIG_MODULES=y USB_DEVIO=m USB_STORAGE=m USB_HID=m (--kconfig usbfsmod). The specific
+Private build: CONFIG_MODULES=y USB_DEVIO=m USB_STORAGE=m USB_HID=m (--kconfig usbfsmod), or the same with
+USB_DEVIO=y (--kconfig usbfsy), where only the unloading and reloading of `module` is left out. The specific
 usb_storage / usb_hid modules are blacklisted, so the `usb * * 00 00 00` alias autoloads usbfs at
 enumerate and the catch-all claims the QEMU usb-storage stick and usb-kbd.
 
@@ -11,6 +12,8 @@ enumerate and the catch-all claims the QEMU usb-storage stick and usb-kbd.
            size or type, a refused setting, URBs under way, release and close. A QEMU without usb-redir
            cannot run it: a skip when it is asked for alone, a failure together with other parts (it would read as passed)
   kbd      interrupt IN URB completes on a QMP key press
+  reset    USBDEVFS_RESET of the stick (USB3 port), the keyboard (USB2 port) and a tablet behind a hub: claims, node and
+           device number stay, a pending URB ends, transfers work, the hot-plug scan sees no unplug (`altset` resets too)
   unplug   QMP device_del: POLLHUP|POLLERR, ENODEV, pending URB reaped with -ENODEV, node gone
   module   URBs held pending: idle host CPU stays low; rmmod EBUSY while the node is open (URBs running),
            ok after close (cancelled workers drained); reload claims again
@@ -25,7 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 PAT = "USBFSPATTERN-0123"
-PARTS = ["storage", "altset", "kbd", "module", "unplug"]
+PARTS = ["storage", "altset", "kbd", "reset", "module", "unplug"]
 
 
 def drv(*args, timeout=200, env=None):
@@ -115,7 +118,8 @@ def run(arch, which, run_id):
     stick = os.path.join(REPO, f"usbfs-stick-{run_id}.img"); make_stick(stick)
     extra = ("-device qemu-xhci,id=xhs,p2=5 "  # port 5 has no SuperSpeed half, see usbaltdev.qemu_args
              f"-drive if=none,id=stk,format=raw,file={stick} -device usb-storage,bus=xhs.0,drive=stk,id=stick0 "
-             "")
+             # A tablet behind a hub, 056a:0000
+             "-device usb-hub,bus=xhs.0,port=4,id=rhub -device usb-wacom-tablet,bus=xhs.0,port=4.1,id=hubtab ")
     alt = "altset" in which
     sockdir = tempfile.TemporaryDirectory(prefix="usbalt-") if alt else None
     if alt:
@@ -127,7 +131,11 @@ def run(arch, which, run_id):
     if env is None: return False
     ok = True
     try:
-        print(sh("grep -a usbfs /proc/modules; ls -l /dev/bus/usb/*/ 2>&1 | head", 30))
+        out = sh("if grep -a -q '^usbfs ' /proc/modules; then echo USBFS''MODS_1; elif [ -r /proc/modules ]; then echo USBFS''MODS_0; fi; ls -l /dev/bus/usb/*/ 2>&1 | head", 30); print(out)
+        m = re.search(r"USBFSMODS_([01])\b", out)
+        if not m: print("FAIL: /proc/modules cannot be read"); return False
+        builtin = m.group(1) == "0"
+        print("usbfs is " + ("built into this kernel" if builtin else "a module"))
         n, raw = nodes()
         print("nodes:", n)
         st = next((p for p, v in n.items() if v.startswith("46f4:0001") or v.startswith("0000:") or "storage" in v), None)
@@ -140,6 +148,15 @@ def run(arch, which, run_id):
             return False
         out = sh(f"ls -l {st}; stat -c %a:%u:%g {st}", 20); print(out.strip())
         if "600:0:0" not in out: ok = False; print("FAIL: node mode is not 0600 root:root")
+        # libusb leaves out a device whose /sys directory has no `descriptors`; the usbfs node gives the same bytes.
+        # Compared in the guest: kernel log lines may fall between the lines of a dump. The answer is not in the echoed command.
+        out = sh(f"n=$(head -c 4096 {st} | sha256sum); for d in /sys/bus/usb/devices/*-*; do case $d in *:*) continue;; esac; "
+                 "[ \"$(cat $d/idVendor)\" = 46f4 ] || continue; "
+                 "[ $(cat $d/descriptors | wc -c) -ge 27 ] && [ \"$(sha256sum < $d/descriptors)\" = \"$n\" ] && "
+                 "[ \"$(cat $d/bConfigurationValue)\" != 0 ] && echo SYSDESC_$((40+2)); done", 30)
+        if "SYSDESC_42" not in out:
+            ok = False; print("FAIL: /sys/bus/usb/devices/*/descriptors is not what the usbfs node gives\n" + out[-1500:])
+        else: print("  PASS sysfs descriptors match the usbfs node")
         if "storage" in which:
             ok &= verdict("storage", sh(f"usbfstest storage {st} {PAT}", 120), [r"STORAGE_DONE fails=0"])
         if alt:
@@ -156,6 +173,13 @@ def run(arch, which, run_id):
             t0 = time.time()
             while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
             ok &= verdict("kbd", sh("cat /tmp/kbd.out", 20), [r"KBD_DONE fails=0"])
+        if "reset" in which:
+            tab = next((p for p, v in n.items() if v == "056a:0000"), None)
+            for what, node, arg in (("stick", st, " " + PAT), ("keyboard", kb, ""), ("tablet behind a hub", tab, "")):
+                if node is None: ok = False; print(f"FAIL: no usbfs node for the {what}"); continue
+                ok &= verdict(f"reset {what}", sh(f"usbfstest reset {node}{arg}", 120), [r"RESET_DONE fails=0"])
+            n4, _ = nodes()
+            if n4 != n: ok = False; print("FAIL: the resets changed the nodes", n4)
         if "module" in which:
             mod = True
             def qcpu():
@@ -173,18 +197,22 @@ def run(arch, which, run_id):
             print(f"host CPU of the QEMU process: idle {base} cores, with a pending IN URB {busy} cores")
             if base is not None and busy is not None and busy > base + 0.15:
                 mod = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
-            o = sh("kmodctl rmmod usbfs; echo RM1=$?", 30)
-            print(o.strip()[-120:])
-            if "RM1=0" in o: mod = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
+            if not builtin:
+                o = sh("kmodctl rmmod usbfs; echo RM1=$?", 30)
+                print(o.strip()[-120:])
+                if "RM1=0" in o: mod = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
             sh("kill $(cat /tmp/hold.pid); sleep 2; true", 30)
-            o = sh("kmodctl rmmod usbfs; echo RM2=$?", 30)
-            print(o.strip()[-120:])
-            if "RM2=0" not in o: mod = False; print("FAIL: rmmod usbfs must succeed after the node closed")
-            o = sh("dmesg | grep -a -i 'workers still live\\|panic\\|oops\\|zombie' | tail -5; echo END", 30)
-            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): mod = False; print("FAIL: dmesg after unload:\n" + o)
-            sh("kmodctl load usbfs", 30); time.sleep(3)
-            n3, _ = nodes()
-            if kb not in n3 or st not in n3: mod = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
+            if builtin:
+                print("SKIP module: no unloading and reloading, usbfs is built in")
+            else:
+                o = sh("kmodctl rmmod usbfs; echo RM2=$?", 30)
+                print(o.strip()[-120:])
+                if "RM2=0" not in o: mod = False; print("FAIL: rmmod usbfs must succeed after the node closed")
+                o = sh("dmesg | grep -a -i 'workers still live\\|panic\\|oops\\|zombie' | tail -5; echo END", 30)
+                if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): mod = False; print("FAIL: dmesg after unload:\n" + o)
+                sh("kmodctl load usbfs", 30); time.sleep(3)
+                n3, _ = nodes()
+                if kb not in n3 or st not in n3: mod = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
             print("module: " + ("PASS" if mod else "FAIL")); ok &= mod
         if "unplug" in which:
             sh(f"sh -c 'usbfstest unplug {kb} > /tmp/unplug.out 2>&1 &' ; true", 20)
@@ -204,12 +232,14 @@ def run(arch, which, run_id):
 
 
 def config_lacks(arch):
-    """The settings of configs/usbfsmod.config that the kernel under test was built without; none when its .config is not here."""
+    """What the kernel under test lacks of each configs/usbfs*.config, [] when it has all of one. Also [] when its .config is not here."""
     try:
         have = set(open(os.path.join(REPO, f"target/kconfig-{arch}/.config")).read().split("\n"))
     except OSError:
         return []
-    return [l for l in open(os.path.join(REPO, "configs", "usbfsmod.config")).read().split("\n") if l.startswith("CONFIG_") and l not in have]
+    lacks = [[l for l in open(os.path.join(REPO, "configs", f"{c}.config")).read().split("\n") if l.startswith("CONFIG_") and l not in have]
+             for c in ("usbfsmod", "usbfsy")]
+    return min(lacks, key=len)
 
 
 def main():
@@ -221,7 +251,7 @@ def main():
     if not set(which) <= set(PARTS): p.error("the parts are " + ", ".join(PARTS))
     lacks = config_lacks(arch)
     if lacks:
-        print(f"FAIL: this kernel was built without {' '.join(lacks)}: the test needs a build with --kconfig usbfsmod\nFAIL usbfs")
+        print(f"FAIL: this kernel was built without {' '.join(lacks)}: the test needs a build with --kconfig usbfsmod or usbfsy\nFAIL usbfs")
         return 1
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-usbfs" if caller else "x"

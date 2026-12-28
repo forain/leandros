@@ -20,6 +20,8 @@
 extern crate alloc;
 
 pub mod platform;
+mod devreset;
+pub use devreset::{reset_function, ResetErr};
 pub mod dma;
 pub mod transport;
 pub mod selftest;
@@ -81,6 +83,8 @@ pub struct UsbDeviceInfo {
     pub interface: u8,
     /// HID roles configured (`hid::ROLE_*` bits; 0 = not a HID device).
     pub hid: u8,
+    /// The device descriptor and the checked first configuration, as `/sys` and usbfs show them.
+    pub descriptors: Arc<Vec<u8>>,
 }
 
 type Controller = Arc<Mutex<xhci::Xhci>>;
@@ -293,6 +297,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
     };
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
     HOT_FAILED.lock().retain(|&(b, p, r)| !(b == bus && p == port && under(r, route)));
+    devreset::forget(bus, port, route);
     if !gone.is_empty() { devices_changed(); }
     // All of them stop answering first, then they leave one by one: devices before the hub they are on, as Linux reports it.
     for i in &gone { xhci::mark_slot_gone(hc, i.slot); }
@@ -319,6 +324,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
 /// `changed` = its connect-change latch was set (and has been cleared).
 fn scan_one(bus: u8, hc: &Controller, port: u8, route: u32, ccs: bool, changed: bool,
             ev: &mut Vec<HotEvent>, enumerate: impl FnOnce() -> Result<xhci::Enumerated, &'static str>) -> bool {
+    let changed = devreset::take_failed(bus, port, route) || changed;
     let known = DEVICES.lock().iter().any(|d| d.bus == bus && d.port == port && d.route == route);
     if known {
         if ccs && !changed { return false; }
@@ -353,6 +359,8 @@ fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
         done.push(h.serial);
         for p in 1..=h.nports {
             if !HUBS.lock().iter().any(|(b, x)| *b == bus && x.serial == h.serial) { break; }
+            // A device on this root port is being reset: the reset talks to the hub too. Next time.
+            let Some(_port) = devreset::ScanPort::enter(bus, h.root_port) else { break };
             let Some((st, ch)) = xhci::hub_port_status(hc, &h, p) else { break };
             let changed = ch & xhci::HUB_PC_CONNECTION != 0;
             if changed { xhci::hub_clear_port_feature(hc, &h, p, xhci::HUB_FEAT_C_CONNECTION); }
@@ -391,6 +399,7 @@ pub fn remove_pending(bus: u8, port: u8, route: u32, address: u8) -> bool {
 fn scan_removals(ctrls: &[Controller], ev: &mut Vec<HotEvent>) {
     let todo = *REMOVALS.lock();
     for r in todo.into_iter().flatten().filter(|r| !r.detached) {
+        let Some(_port) = devreset::ScanPort::enter(r.bus, r.port) else { continue };
         let there = DEVICES.lock().iter().any(|d| (d.bus, d.port, d.route, d.address) == (r.bus, r.port, r.route, r.address));
         if let (true, Some(hc)) = (there, ctrls.get((r.bus as usize).wrapping_sub(1))) {
             usb_log!("[USB] bus {} {}: removed on request\n", r.bus, loc_name(r.port, r.route));
@@ -439,6 +448,8 @@ pub fn hotplug_scan() -> Vec<HotEvent> {
             }
         }
         for port in 1..=xhci::root_ports(hc) {
+            // What a reset in progress does to the port is no unplug. A real one shows in the next scan.
+            let Some(_port) = devreset::ScanPort::enter(bus, port) else { continue };
             let changed = xhci::root_port_take_csc(hc, port);
             let ccs = xhci::root_port_connected(hc, port);
             scan_one(bus, hc, port, 0, ccs, changed, &mut ev, || xhci::enumerate_hotplug(hc, port));

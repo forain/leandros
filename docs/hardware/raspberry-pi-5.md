@@ -875,7 +875,7 @@ python3 scripts/remote.py pi-sync          # update the root fs in place from th
   (`--reuse-cmdline`); `--append` adds arguments for that boot only.
 - **`pi-sync`** (`piuserland`) builds the root manifest with `LEANDROS_ROOT_MANIFEST` (paths, modes,
   sha256, symlinks), diffs it against the live root (`stat` then `sha256sum`), and uploads changed files
-  as verified bundles with per-file atomic rename. Bundles of 2 MiB (`LEANDROS_PISYNC_BUNDLE`) took 96 s for
+  as verified bundles with per-file atomic rename. Owners go by account name, not by number. Bundles of 2 MiB (`LEANDROS_PISYNC_BUNDLE`) took 96 s for
   46 changes versus about 25 minutes with one 64 MiB bundle. It requires `rg`, `grep` and `dmesg` in the build
   (`LEANDROS_PISYNC_ALLOW_MISSING=1` overrides). `--dry-run`, `--list` and `--plan-out` preview a sync.
 - **Kexec on the Pi** needed several board-specific fixes: the firmware DTB's reserved `atf@0` range (BL31) is

@@ -78,6 +78,10 @@ pub extern "C" fn kapi_kthread_spawn(name: *const u8, name_len: usize, f: extern
     let nm = core::str::from_utf8(unsafe { bytes(name, name_len.min(24)) }).unwrap_or("kmod");
     let a = arg as usize;
     let owner = crate::kmod::gate::owner(owner);
+    // Owner 0 = code built into the kernel (CONFIG_x=y): no gate, the body is called directly.
+    if owner.0 == 0 {
+        return sched::kthread::spawn(nm, move || { f(a as *mut u8); }).map_or(-12, |t| t.pid() as i64);
+    }
     let gate = match crate::kmod::gate::get(owner) { Some(g) => g, None => return -19 };
     match sched::kthread::spawn(nm, move || { gate.call(crate::kmod::gate::Class::Lower, || f(a as *mut u8)); }) {
         Some(t) => {
