@@ -1951,7 +1951,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
 # Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
 # (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs; the video
-# suite: on a Mac without ffmpeg.) On any other
+# suite: on an aarch64 host, Linux or macOS, without ffmpeg.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
@@ -2277,8 +2277,8 @@ def host_run(c, timeout, arch=None, scale=1.0):
                 out += f"\nFAIL {script}: skipped, but the QEMU of an x86_64 host has to have {HOST_NEEDS_QEMU[c]}\n"
             else:
                 st = "skip"
-        # The video suite needs ffmpeg on the host, which the Mac may lack.
-        if c == "host:virglsessiontest.py video" and sys.platform == "darwin" and r.returncode == 0 and re.search(r"^virglsessiontest: SKIP \(", out, re.M):
+        # The video suite needs ffmpeg on the host, which an aarch64 machine (macOS says arm64) may lack.
+        if c == "host:virglsessiontest.py video" and platform.machine() in ("aarch64", "arm64") and r.returncode == 0 and re.search(r"^virglsessiontest: SKIP \(", out, re.M):
             st = "skip"
         # A full image build needs checkouts and files that only a build machine has.
         if c == "host:fastbuildtest.py --full" and r.returncode == 0 and re.search(r"^fastbuildtest: SKIP \(", out, re.M):
