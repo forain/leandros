@@ -298,7 +298,13 @@ def main():
             p = subprocess.run([tool, "-n", imgs[n]], capture_output=True, text=True, errors="replace")
             check(f"{n}: {os.path.basename(tool)} -n", p.returncode == 0, p.stdout[-400:])
         else:
-            check(f"{n}: marked dirty after the cut", bool(dirty))
+            # The driver marks a volume clean again once everything is on the disk and nothing happened for a while. On a slow host that
+            # comes before the cut: then the volume must be as clean as it says, before any repair.
+            if dirty:
+                check(f"{n}: marked dirty after the cut", True)
+            else:
+                p = subprocess.run([tool, "-n", imgs[n]], capture_output=True, text=True, errors="replace")
+                check(f"{n}: marked clean after the cut, and it is", p.returncode == 0, p.stdout[-400:])
             subprocess.run([tool, "-y" if ty == "exfat" else "-a", imgs[n]], capture_output=True)
             p = subprocess.run([tool, "-n", imgs[n]], capture_output=True, text=True, errors="replace")
             check(f"{n}: repaired in one run", p.returncode == 0, p.stdout[-400:])
