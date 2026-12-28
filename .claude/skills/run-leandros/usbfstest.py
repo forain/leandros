@@ -131,7 +131,7 @@ def run(arch, which, run_id):
     if env is None: return False
     ok = True
     try:
-        out = sh("grep -a -c '^usbfs ' /proc/modules | sed 's/^/USBFSMODS_/'; ls -l /dev/bus/usb/*/ 2>&1 | head", 30); print(out)
+        out = sh("if grep -a -q '^usbfs ' /proc/modules; then echo USBFS''MODS_1; elif [ -r /proc/modules ]; then echo USBFS''MODS_0; fi; ls -l /dev/bus/usb/*/ 2>&1 | head", 30); print(out)
         m = re.search(r"USBFSMODS_([01])\b", out)
         if not m: print("FAIL: /proc/modules cannot be read"); return False
         builtin = m.group(1) == "0"
