@@ -141,13 +141,14 @@ def run(arch, which, run_id):
         out = sh(f"ls -l {st}; stat -c %a:%u:%g {st}", 20); print(out.strip())
         if "600:0:0" not in out: ok = False; print("FAIL: node mode is not 0600 root:root")
         # libusb leaves out a device whose /sys directory has no `descriptors`; the usbfs node gives the same bytes.
-        out = sh(f"head -c 4096 {st} | od -An -v -tx1; for d in /sys/bus/usb/devices/*-*; do case $d in *:*) continue;; esac; "
-                 "echo \"SYS $(cat $d/idVendor) $(cat $d/bConfigurationValue)\"; od -An -v -tx1 $d/descriptors; done; echo SYS_END", 30)
-        node, *devs = [p.split() for p in out.split("SYS")]
-        stick_dirs = [d for d in devs if d[:1] == ["46f4"]]
-        if len(node) < 27 or [d[2:] for d in stick_dirs] != [node] or stick_dirs[0][1] == "0":
+        # Compared in the guest: kernel log lines may fall between the lines of a dump. The answer is not in the echoed command.
+        out = sh(f"n=$(head -c 4096 {st} | sha256sum); for d in /sys/bus/usb/devices/*-*; do case $d in *:*) continue;; esac; "
+                 "[ \"$(cat $d/idVendor)\" = 46f4 ] || continue; "
+                 "[ $(cat $d/descriptors | wc -c) -ge 27 ] && [ \"$(sha256sum < $d/descriptors)\" = \"$n\" ] && "
+                 "[ \"$(cat $d/bConfigurationValue)\" != 0 ] && echo SYSDESC_$((40+2)); done", 30)
+        if "SYSDESC_42" not in out:
             ok = False; print("FAIL: /sys/bus/usb/devices/*/descriptors is not what the usbfs node gives\n" + out[-1500:])
-        else: print(f"  PASS sysfs descriptors match the usbfs node ({len(node)} bytes)")
+        else: print("  PASS sysfs descriptors match the usbfs node")
         if "storage" in which:
             ok &= verdict("storage", sh(f"usbfstest storage {st} {PAT}", 120), [r"STORAGE_DONE fails=0"])
         if alt:
