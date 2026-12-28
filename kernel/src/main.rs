@@ -1227,6 +1227,14 @@ pub fn console_after_stop() {
     drivers::framebuffer::console_after_stop();
 }
 
+/// Wait until no CPU is inside a console write, at most `ms`.
+pub fn console_wait_idle(ms: u64) {
+    let t0 = sched::monotonic_ns();
+    while CONSOLE_OUT_LOCK.is_locked() && sched::monotonic_ns().saturating_sub(t0) < ms * 1_000_000 {
+        core::hint::spin_loop();
+    }
+}
+
 /// `stop.test_hold=console` (`stoptest`): take the console's locks for good.
 pub fn console_test_hold() {
     core::mem::forget(CONSOLE_OUT_LOCK.lock());
@@ -1291,7 +1299,10 @@ pub extern "C" fn klog_flush_now() { klog::flush_now(); }
 /// Pi 5 the console is a 115200-baud UART the user types into; a few hundred
 /// bytes of stats every 5 s there cost ~25 ms of TX each and bury the shell,
 /// so they go to the kernel log only. Elsewhere: the console, line-atomic.
+/// Not on the console once the machine goes down: nothing queues lines any
+/// more then, and a long one would be mixed with the `[POWER]` lines.
 pub fn stat_line(b: &[u8]) {
+    if sched::system_down() { klog::push_bytes(b); return; }
     #[cfg(feature = "rpi5")]
     klog::push_bytes(b);
     #[cfg(not(feature = "rpi5"))]

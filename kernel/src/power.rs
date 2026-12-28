@@ -629,7 +629,8 @@ fn machine_prepare() {
     sched::mark_system_down();
     // One call writes a part of a full outbox. What is left after these goes out
     // without the console lock, next to whatever another CPU prints.
-    for _ in 0..8 { crate::console_drain_outbox(); }
+    // A drain does nothing while another CPU writes: wait for that one first.
+    for _ in 0..8 { crate::console_wait_idle(25); crate::console_drain_outbox(); }
     crate::console_staging_disable_and_drain();
     crate::klog::flush_final();
     let t = drivers::blkdev::flush_all_disks_tally();

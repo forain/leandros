@@ -8284,6 +8284,7 @@ pub fn local_ticks(cpu: usize) -> u32 {
 /// the stall watchdog must stop reporting it as wedged.
 static SYSTEM_DOWN: AtomicBool = AtomicBool::new(false);
 pub fn mark_system_down() { SYSTEM_DOWN.store(true, Ordering::Release); }
+pub fn system_down() -> bool { SYSTEM_DOWN.load(Ordering::Acquire) }
 
 // ── NMI stall probe (x86_64) ─────────────────────────────────────────────────
 //
