@@ -172,6 +172,8 @@ decision (an adaptive window that grows only on sequential faults, design D4 opt
 
 ## P2 farun (`mm.farun=0|1`, default 0): built, not measured
 
+A shared mapping of a memfd on memfs (`memfd.memfs=1`) is mapped as runs whatever this option says, since 2026-12-28.
+
 Since 2026-12-25 it also covers the pages a fault has just read, and the writable neighbours of a store to a tmpfs file or a
 memfd (`written` bits of `install_cached_run`). `mm.faadapt` still acts on cached pages only: a page that is not in the cache is
 read with a window of `mm.fawin`, and readahead decides how much more goes into the cache.
