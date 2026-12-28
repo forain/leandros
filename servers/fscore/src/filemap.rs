@@ -88,6 +88,8 @@ pub trait PageStore: Sync {
     /// Up to `n` contiguous frames: (base, pages); (0, 0) when none.
     fn alloc_run(&self, n: usize) -> (usize, usize);
     fn free_run(&self, base: usize, n: usize);
+    /// Whether frames of zeros are better taken and zeroed one at a time than as one run.
+    fn zero_singly(&self) -> bool { true }
     /// Zeroed frames for `out`, each on its own, zeroed as it is taken: how many (they are the first of `out`).
     fn alloc_zeroed(&self, out: &mut [usize]) -> usize {
         for i in 0..out.len() {
@@ -440,7 +442,7 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
             };
         }
     };
-    if !write && fm.aops.only_zeros() { return fill_zeros(st, key, token, size, pg, n); }
+    if !write && st.zero_singly() && fm.aops.only_zeros() { return fill_zeros(st, key, token, size, pg, n); }
     let (base, got_pages) = st.alloc_run(n);
     if got_pages == 0 { st.abort_fill(key, token, pg, n); st.critical(false); return Err(FillErr::NoRoom); }
     if got_pages < n { st.abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
@@ -473,7 +475,8 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
 }
 
 /// The rest of [`fill`] for a file that has nothing to read ([`AddressSpaceOps::only_zeros`]): frames taken and zeroed one at a time.
-/// Zeroing one long run is slower on a Cortex-A76, and so is the first use of its pages after it.
+/// Zeroing one long run is slower on a Cortex-A76, and so is the first use of its pages after it; on x86_64 the run is faster
+/// ([`PageStore::zero_singly`]).
 fn fill_zeros(st: &dyn PageStore, key: u64, token: u32, size: u64, pg: u64, n: usize) -> Result<usize, FillErr> {
     let mut frames = [0usize; ZERO_RUN];
     let valid = size.saturating_sub(pg * PAGE).min((n * PG) as u64) as usize;

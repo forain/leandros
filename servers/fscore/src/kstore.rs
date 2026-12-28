@@ -50,6 +50,7 @@ impl PageStore for KStore {
         }
         })
     }
+    fn zero_singly(&self) -> bool { cfg!(target_arch = "aarch64") }
     fn alloc_zeroed(&self, out: &mut [usize]) -> usize {
         // As `alloc_run`; only the first page is worth taking pages from the cache for, the others are read ahead.
         let n = mm::buddy::user_budget(out.len());
