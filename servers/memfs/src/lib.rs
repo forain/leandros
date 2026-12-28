@@ -1064,8 +1064,7 @@ impl FileOps for MemFs {
         if mode & !(FALLOC_KEEP_SIZE | FALLOC_PUNCH_HOLE) != 0 { return Err(EOPNOTSUPP); }
         if len == 0 { return Err(EINVAL); }
         let end = off.checked_add(len).filter(|&e| e <= i64::MAX as u64).ok_or(EFBIG)?;
-        let (size, reg) = self.size_and_reg(ino)?;
-        if !reg { return Err(ENODEV); }
+        if !self.size_and_reg(ino)?.1 { return Err(ENODEV); }
         if mode & FALLOC_PUNCH_HOLE != 0 {
             if mode & FALLOC_KEEP_SIZE == 0 { return Err(EOPNOTSUPP); }
             return self.punch(ino, off, len);
@@ -1073,16 +1072,19 @@ impl FileOps for MemFs {
         if ino.0 >= KEY_LIMIT { return Err(EIO); }
         let io = self.io_of(ino)?;
         let _io = io.write();
-        {
+        let grown = {
             let mut s = self.st.lock_keyed(&ST);
             if s.nodes.get(&ino.0).is_some_and(|n| fscore::fast::seals_deny_fallocate(n.seals, false, end, n.attr.size)) { return Err(EPERM); }
             s.charge_all(ino.0, off / PG, (end - 1) / PG)?;
             let n = s.nodes.get_mut(&ino.0).unwrap();
             let t = now();
-            if mode & FALLOC_KEEP_SIZE == 0 && end > size { n.attr.size = end; }
+            // The size of now, under both locks: one from before them may be older than a write or a truncate.
+            let grown = mode & FALLOC_KEEP_SIZE == 0 && end > n.attr.size;
+            if grown { n.attr.size = end; }
             n.attr.mtime_ns = t; n.attr.ctime_ns = t;
-        }
-        if mode & FALLOC_KEEP_SIZE == 0 && end > size { if let Some(k) = self.key(ino.0) { KSTORE.note_size(k, end); } }
+            grown
+        };
+        if grown { if let Some(k) = self.key(ino.0) { KSTORE.note_size(k, end); } }
         Ok(())
     }
     fn seek_data_hole(&self, ino: Ino, _fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
