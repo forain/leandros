@@ -30,6 +30,7 @@ pub const TRB_EVALUATE_CTX: u32 = 13;
 pub const TRB_RESET_EP: u32 = 14;
 pub const TRB_STOP_EP: u32 = 15;
 pub const TRB_SET_TR_DEQ: u32 = 16;
+pub const TRB_RESET_DEVICE: u32 = 17;
 pub const TRB_NOOP_CMD: u32 = 23;
 pub const TRB_EV_TRANSFER: u32 = 32;
 pub const TRB_EV_CMD_COMPLETION: u32 = 33;

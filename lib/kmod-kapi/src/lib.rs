@@ -1218,6 +1218,8 @@ pub mod usb {
     pub fn ep_clear_halt(handle: u64, ep: u8) -> Result<(), i32> {
         rc(unsafe { sys::kapi_usb_ep_clear_halt(handle, ep) }).map(|_| ())
     }
+    /// Reset the device in place. Afterwards it has no endpoint but 0: `ep_config` brings them back.
+    pub fn reset(handle: u64) -> Result<(), i32> { rc(unsafe { sys::kapi_usb_reset(handle) }).map(|_| ()) }
 
     /// `bt_poll` flags.
     pub const BT_BULK: u32 = 1;

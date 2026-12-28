@@ -1442,8 +1442,8 @@ SUITES = {
     "fusemod": ["host:fusemodtest.py"],
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
-    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, fleet run --kcfg usbfsmod): storage/kbd via URBs, unplug, module reload.
-    "usbfs": ["host:usbfstest.py --only storage,kbd,module,unplug", "host:usbfstest.py --only altset"],  # altset by itself: a skip of its own where QEMU has no usb-redir
+    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, fleet run --kcfg usbfsmod; =y: usbfsy): storage/kbd via URBs, reset, unplug, module reload.
+    "usbfs": ["host:usbfstest.py --only storage,kbd,reset,module,unplug", "host:usbfstest.py --only altset"],  # altset by itself: a skip of its own where QEMU has no usb-redir
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],

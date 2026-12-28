@@ -39,6 +39,7 @@ pub mod ep;
 pub mod isoch;
 pub mod btusb;
 pub mod pm;
+pub mod reset;
 
 pub use intr::{HidPipe, IntrPipe, Poll as IntrPoll, Reports as IntrReports, REPORT_MAX};
 
@@ -1925,6 +1926,24 @@ pub fn enumerate_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<Enum
     sleep_ms(100);
     let (st, _) = hub_port_status(hc, hub, port).ok_or("hub GET_STATUS failed")?;
     if st & HUB_PS_CONNECTION == 0 { return Err("device left during debounce"); }
+    let speed = reset_hub_port(hc, hub, port)?;
+    let tt = if ss { 0 } else if hub.speed == SPEED_HS {
+        if speed != SPEED_HS { hub.slot as u32 | (port as u32) << 8 } else { 0 }
+    } else { hub.tt };
+    let slot_type = hc.lock().port_slot_type[hub.root_port as usize - 1];
+    let (slot, serial) = enable_slot(hc, slot_type)?;
+    match enumerate_slot(hc, hub.root_port, slot, serial, speed, hub.child_route(port), tt) {
+        Ok(e) => Ok(e),
+        Err(e) => {
+            abandon_slot(hc, slot, serial);
+            Err(e)
+        }
+    }
+}
+
+/// Reset hub downstream `port` and wait until it is enabled: the speed ID of the device on it.
+fn reset_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<u8, &'static str> {
+    let ss = hub.speed >= SPEED_SS;
     control_on(hc, hub.slot, hub.serial, 0x23, HUB_REQ_SET_FEATURE, HUB_FEAT_PORT_RESET, port as u16,
             CtrlData::None, ENUM_CTRL_TIMEOUT_MS).map_err(|_| "hub port reset failed")?;
     let d = Deadline::after_ms(500);
@@ -1943,22 +1962,10 @@ pub fn enumerate_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<Enum
     if st & HUB_PS_CONNECTION == 0 { return Err("device disconnected during reset"); }
     if st & HUB_PS_ENABLE == 0 { return Err("hub port not enabled after reset"); }
     sleep_ms(10); // reset recovery (USB 2.0 §7.1.7.5)
-    let speed = match hubproto::child_speed(ss, st) {
+    Ok(match hubproto::child_speed(ss, st) {
         ChildSpeed::Low => SPEED_LS, ChildSpeed::Full => SPEED_FS,
         ChildSpeed::High => SPEED_HS, ChildSpeed::Super => SPEED_SS,
-    };
-    let tt = if ss { 0 } else if hub.speed == SPEED_HS {
-        if speed != SPEED_HS { hub.slot as u32 | (port as u32) << 8 } else { 0 }
-    } else { hub.tt };
-    let slot_type = hc.lock().port_slot_type[hub.root_port as usize - 1];
-    let (slot, serial) = enable_slot(hc, slot_type)?;
-    match enumerate_slot(hc, hub.root_port, slot, serial, speed, hub.child_route(port), tt) {
-        Ok(e) => Ok(e),
-        Err(e) => {
-            abandon_slot(hc, slot, serial);
-            Err(e)
-        }
-    }
+    })
 }
 
 // ── BulkTransport ───────────────────────────────────────────────────────────

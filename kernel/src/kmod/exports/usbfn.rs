@@ -537,3 +537,18 @@ pub extern "C" fn kapi_usb_ep_clear_halt(handle: u64, ep: u8) -> i32 {
     let Some(f) = func(handle) else { return -19 };
     match usb::xhci::ep::clear_halt(&f, ep) { Ok(()) => 0, Err(e) => usb_errno(e) }
 }
+
+/// Reset the device of `handle` in place (`usb::reset_function`): the handle stays valid, the device is configured again,
+/// and of its endpoints only 0 is left until `kapi_usb_ep_config`. The caller has ended its transfers. 0 or -errno:
+/// -16 another driver uses the device or its port is busy, nothing was done; -19 the device left or changed, its
+/// detach follows. Task context.
+#[no_mangle]
+pub extern "C" fn kapi_usb_reset(handle: u64) -> i32 {
+    let (f, shared) = {
+        let v = FUNCS.lock();
+        let Some(e) = v.iter().find(|e| e.0 == handle) else { return -19 };
+        (e.2.clone(), v.iter().any(|o| o.1 != e.1 && Arc::ptr_eq(&o.2.hc, &e.2.hc) && o.2.slot == e.2.slot))
+    };
+    if shared { return -16; }
+    match usb::reset_function(&f) { Ok(()) => 0, Err(usb::ResetErr::Busy) => -16, Err(usb::ResetErr::Gone) => -19 }
+}

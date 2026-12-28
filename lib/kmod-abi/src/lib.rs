@@ -581,6 +581,7 @@ pub mod sys {
     pub type UsbEpConfigFn = unsafe extern "C" fn(u64, u8, u8, bool) -> i32;
     pub type UsbXferFn = unsafe extern "C" fn(u64, u8, *mut u8, usize, u32) -> isize;
     pub type UsbEpClearHaltFn = unsafe extern "C" fn(u64, u8) -> i32;
+    pub type UsbResetFn = unsafe extern "C" fn(u64) -> i32;
     pub type HciRegisterFn = unsafe extern "C" fn(super::KmodId) -> i64;
     pub type HciRxFn = unsafe extern "C" fn(u64, *const u8, usize) -> i32;
     pub type HciTxPopFn = unsafe extern "C" fn(u64, *mut u8, usize) -> isize;
@@ -909,6 +910,7 @@ pub mod sys {
         pub fn kapi_usb_ep_config(handle: u64, iface: u8, alt: u8, set_alt: bool) -> i32;
         pub fn kapi_usb_xfer(handle: u64, ep: u8, buf: *mut u8, len: usize, timeout_ms: u32) -> isize;
         pub fn kapi_usb_ep_clear_halt(handle: u64, ep: u8) -> i32;
+        pub fn kapi_usb_reset(handle: u64) -> i32;
         pub fn kapi_hci_register(owner: super::KmodId) -> i64;
         pub fn kapi_hci_rx(h: u64, pkt: *const u8, len: usize) -> i32;
         pub fn kapi_hci_tx_pop(h: u64, buf: *mut u8, cap: usize) -> isize;
