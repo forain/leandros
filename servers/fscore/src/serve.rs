@@ -1726,11 +1726,20 @@ impl Serve {
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
            
-            if cur.v.attr.attributes & ATTR_GATE_ALL != 0 { return None; }
-            if !self.mayl(lc, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
+            let gated = cur.v.attr.attributes & (ATTR_GATE_ALL | ATTR_GATED) != 0;
+            // The gate of a remote file system is a request to the server: it is asked in the general walk, and once.
+            if gated && (self.noperm || crate::fast::remote(self.port.load(Relaxed))) { return None; }
+            if cur.v.attr.attributes & ATTR_GATE_ALL == 0 && !self.mayl(lc, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
             if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
-            // A gated directory is searched through the general walk (it asks the filesystem's gate).
-            if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
+            // The gate's answer is for this caller and this moment: nothing found behind it is kept.
+            if cur.v.attr.attributes & ATTR_GATED != 0 {
+                clean = false;
+                match self.fs.gate(Ino(cur.ino), Access::Search, lc.cx()) {
+                    Ok(_) => {}
+                    Err(e) if e == ESTALE => return None,
+                    Err(e) => return Some(Err(Wr::E(e))),
+                }
+            }
            
             let was_clean = clean;
             // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what

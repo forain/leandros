@@ -145,6 +145,31 @@ fn gated_dir_checked_on_cached_lookup() {
     assert!(walk(1).is_ok());
 }
 
+/// The gate is asked once for each walk through its directory, its error is the walk's, and a changed answer counts at once.
+#[test]
+fn a_gate_is_asked_once_per_walk() {
+    use fscore::synth::{Gate, Spec, Synth};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+    let (asked, answer) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicI32::new(0)));
+    let (a2, n2) = (asked.clone(), answer.clone());
+    let g: Gate = Arc::new(move |_a, _cx| { a2.fetch_add(1, SeqCst); if n2.load(SeqCst) == 0 { Ok(0) } else { Err(ENOENT) } });
+    let fs = Synth::new("proc");
+    let d = fs.add(fscore::synth::ROOT, b"fd", Spec::dir(0o555).gated(g)).unwrap();
+    let e = fs.add(d, b"sub", Spec::dir(0o555)).unwrap();
+    fs.add(e, b"0", Spec::text("x")).unwrap();
+    let sv = Serve::new(fs, "/");
+    let h = FakeHost::new("");
+    let walk = || sv.walk(&h, b"/fd/sub/0", b"/fd/sub/0", true, &xattr::Cred::ROOT, &Cx::root()).map(|n| n.ino);
+    for i in 1..5 {
+        assert!(walk().is_ok());
+        assert_eq!(asked.load(SeqCst), i);
+    }
+    answer.store(1, SeqCst);
+    assert!(matches!(walk(), Err(Wr::E(e)) if e == ENOENT));
+    answer.store(0, SeqCst);
+    assert!(walk().is_ok());
+}
+
 /// The links of `/proc/<pid>/fd`: the gate of the folder lets in whom the mode keeps out and keeps out whom the mode lets in; the
 /// links have a mode and a size of their own, and a text that may be refused.
 #[test]

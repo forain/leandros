@@ -12314,7 +12314,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
     let (pid, mode, ino);
     let mut size = 0;
     if let Some((p, k)) = proc_ns_link(ns) {
-        if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Ns(k), path.ptr(), statbuf_ptr) { return Some(r as isize); }
+        if let Some(r) = vfs_server::proc_link_stat(p, vfs_server::ProcLink::Ns(k), path.bytes(), path.ptr(), statbuf_ptr) { return Some(r as isize); }
         (pid, mode, ino) = (p, 0o120777, 0x7200_0000_0000u64 | ((p as u64) << 8) | k as u64);
         if sched::exists_probe(pid) != 0 { return Some(-2); }
     } else {
@@ -12324,7 +12324,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
         if err != 0 { return Some(err); }
         let b = walked.unwrap_or_else(|| ns.to_vec());
         if let Some((p, fd, _)) = proc_any_fd(&b) {
-            if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Fd(fd), path.ptr(), statbuf_ptr) { return Some(r as isize); }
+            if let Some(r) = vfs_server::proc_link_stat(p, vfs_server::ProcLink::Fd(fd), path.bytes(), path.ptr(), statbuf_ptr) { return Some(r as isize); }
             if sched::exists_probe(p) != 0 { return Some(-2); }
             if !vfs_server::proc_fd_list_allowed(current_pid(), p) { return Some(-13); }
             let Some(m) = vfs_server::proc_fd_link_mode(p, fd) else { return Some(-2) };
@@ -12333,7 +12333,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
         } else {
             let (k, p) = [&b"exe"[..], b"cwd", b"root"].iter().enumerate().find_map(|(k, what)| Some((k, proc_magic(&b, what)?.0)))?;
             let what = [vfs_server::ProcLink::Exe, vfs_server::ProcLink::Cwd, vfs_server::ProcLink::Root][k];
-            if let Some(r) = vfs_server::proc_link_stat(what, path.ptr(), statbuf_ptr) { return Some(r as isize); }
+            if let Some(r) = vfs_server::proc_link_stat(p, what, path.bytes(), path.ptr(), statbuf_ptr) { return Some(r as isize); }
             (pid, mode, ino) = (p, 0o120777, 0x7000_0000_0000u64 | ((p as u64) << 8) | k as u64);
             if sched::exists_probe(pid) != 0 { return Some(-2); }
         }
@@ -18500,7 +18500,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
 
     // The magic links of a process directory: by the synth tree with their option, else here.
     if let Some((pid, what)) = proc_link_of(path) {
-        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
+        if let Some(r) = vfs_server::proc_link_read(pid, what, path, kpath.ptr(), buf_ptr, size) { return r as isize; }
         // Who may not search the folder fd (0500) learns nothing of what is in it.
         if matches!(what, vfs_server::ProcLink::Fd(_)) {
             if sched::exists_probe(pid) != 0 { return -2; }

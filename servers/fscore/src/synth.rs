@@ -217,6 +217,9 @@ pub trait DirProvider: Send + Sync {
     /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
     /// None (default): never cached. The key must be read before the listing pass it guards.
     fn listing_key(&self) -> Option<u64> { None }
+    /// Does [`DirProvider::dir_ents`] fill a batch while there are entries? Then a batch that is not full is the last one, and the
+    /// provider is not asked for an empty one.
+    fn full_batches(&self) -> bool { false }
     /// Batched listing: up to `max` entries from `cursor` with their token and wanted inode number, so a registry computes
     /// per-member facts once per batch (one task-table snapshot) instead of once per entry. `known(name)` is the token of the
     /// live interned child `name` (None: not interned or retired): a provider may answer `spec: None` for a child whose token
@@ -780,23 +783,26 @@ impl Synth {
                 if s.ino.load(o) == ino && s.v.load(o) == k && s.ino.load(o) == ino { return Ok(true); } }
         }
         let mut nb = [0u8; 32];
-        let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
+        let (parent, name, p, otok, plain, is_dir, gated, ouid, ogid) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
             if !n.dynamic { return Ok(false); }
-            let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
+            let plain = !n.dead && n.name.len() <= nb.len();
+            let gated = n.spec.gate.is_some();
             let is_dir = matches!(n.spec.kind, Kind::Dir(_));
             // A file is as fresh as its directory: the directory's stamp (valid at the current key) says the task is alive and its
             // owner is what the directory shows, so a file owned by the same ids needs no task lookup of its own.
-            let pfresh = match key { Some(k) if plain && !is_dir => st.nodes.get(&n.parent).map_or(false, |pn| !pn.dead && pn.spec.uid == n.spec.uid && pn.spec.gid == n.spec.gid
+            let pfresh = match key { Some(k) if plain && !is_dir && !gated => st.nodes.get(&n.parent).map_or(false, |pn| !pn.dead && pn.spec.uid == n.spec.uid && pn.spec.gid == n.spec.gid
                 && pn.stamp.map_or(false, |s| s.v.load(core::sync::atomic::Ordering::Acquire) == k)), _ => false };
             if pfresh { return Ok(false); }
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
-            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, is_dir, n.spec.uid, n.spec.gid)
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, is_dir, gated, n.spec.uid, n.spec.gid)
         };
                 let p = p.ok_or(ESTALE)?;
         let name = if plain != 0 {
             if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) {
+                // `true` lets the open skip the gate: never for a gated directory.
+                if gated { return Ok(false); }
                 // The key was read before the check: whatever changed after that moves the key and the stamp stops matching.
                 if let Some(k) = key { self.publish_stamp(ino, k, otok, ouid, ogid); }
                 return Ok(true);
@@ -805,7 +811,7 @@ impl Synth {
                 match p.fresh(&nb[..plain], otok, ouid, ogid) {
                     Some(true) => return Ok(false),
                     Some(false) => {}
-                    None => if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); },
+                    None => if !gated && p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); },
                 }
             }
             nb[..plain].to_vec()
@@ -1052,8 +1058,25 @@ impl InodeOps for Synth {
             Self::provider(&st, dir.0)
         };
         let p = prov.ok_or(ENOENT)?;
+        let key = p.key(name);
+        let key = key.as_deref().unwrap_or(name);
+        // A child that is what the provider would build again is not built again.
+        let have = |st: &St| -> Option<(u64, u64, u32, u32)> {
+            let d = st.nodes.get(&dir.0).filter(|d| !d.dead)?;
+            let i = *d.kids.as_ref()?.dyn_ids.get(key)?;
+            let n = st.nodes.get(&i).filter(|n| !n.dead)?;
+            Some((i, n.tok, n.spec.uid, n.spec.gid))
+        };
+        let seen = have(&self.st.lock());
+        if let Some((i, tok, uid, gid)) = seen {
+            if p.fresh(key, tok, uid, gid) == Some(true) {
+                // Asked without the lock: the answer is for the node as it was.
+                let st = self.st.lock();
+                if have(&st) == seen { return self.entry_of(&st, i); }
+            }
+        }
         match p.lookup(name) {
-            Some(spec) => { let key = p.key(name); let key = key.as_deref().unwrap_or(name); let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock();
+            Some(spec) => { let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock();
                 // The provider was asked without the lock: the directory may have been retired since, and then it has no names.
                 if st.nodes.get(&dir.0).map_or(true, |d| d.dead) { return Err(ENOENT); }
                 let i = Self::intern(&mut st, dir.0, key, spec, tok, want)?; self.entry_of(&st, i) }
@@ -1140,21 +1163,25 @@ impl InodeOps for Synth {
         }
         let mut acc: Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)> = Vec::new();
         let mut record = lkey.is_some() && cur == 0;
+        const BATCH: usize = 64;
         let mut batch: Vec<DirEnt> = Vec::new();
         loop {
             batch.clear();
             {
                 // The provider allocates, so the lock is taken for each name only.
                 let known = |name: &[u8]| -> Option<u64> {
+                    // A listing with attributes shows those of now.
+                    if plus && p.full_batches() { return None; }
                     let key = p.key(name);
                     let st = self.st.lock();
                     let ino = *st.nodes.get(&dir.0)?.kids.as_ref()?.dyn_ids.get(key.as_deref().unwrap_or(name))?;
                     let n = st.nodes.get(&ino)?;
                     if n.dead { None } else { Some(n.tok) }
                 };
-                p.dir_ents(cur, 64, &known, &mut batch);
+                p.dir_ents(cur, BATCH, &known, &mut batch);
             }
             if batch.is_empty() { break; }
+            let last = batch.len() < BATCH && p.full_batches();
             for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
                 let key = p.key(&name);
@@ -1163,7 +1190,19 @@ impl InodeOps for Synth {
                 if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
                 let ino = match spec {
                     Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want)?,
-                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() {
+                        Some(i) => i,
+                        // Dropped since the provider asked for it: looked up again, for the name may be there still.
+                        None => {
+                            drop(st);
+                            record = false;
+                            let Some(spec) = p.lookup_key(key) else { continue };
+                            let (tok, want) = (p.token(key), p.ino_of(key));
+                            st = self.st.lock();
+                            if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
+                            Self::intern(&mut st, dir.0, key, spec, tok, want)?
+                        }
+                    },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
                 let e = if plus { Some(self.entry_of(&st, ino)?) } else { None };
@@ -1172,6 +1211,7 @@ impl InodeOps for Synth {
                 if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
                 if record { acc.push((name, ino, kind, cur)); }
             }
+            if last { break; }
         }
         if record && !acc.is_empty() {
             // Only a shortcut for the next reader: without memory for it, there is none. Made without the lock.

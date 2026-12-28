@@ -4556,17 +4556,61 @@ fn proc_link_port(what: ProcLink) -> Option<u32> {
     if !proc_links_synth(what.bit()) { return None; }
     Some(PROC_PORT.load(atomic::Ordering::Acquire)).filter(|&p| p != u32::MAX)
 }
-/// lstat of the link `what` at the path `path_ptr`, by the synth tree. None: the link is not on it.
-pub fn proc_link_stat(what: ProcLink, path_ptr: usize, stat_ptr: usize) -> Option<i64> {
+/// The digits of `n`, written into `b`.
+fn dec_text(mut n: usize, b: &mut [u8; 20]) -> &[u8] {
+    let mut i = b.len();
+    loop { i -= 1; b[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { return &b[i..]; } }
+}
+/// `path` when it is `/proc/<pid>/<link>` or `/proc/self/<link>`, written without any detour, for the link `what` of the live process
+/// `pid`: the name the tree keeps the process under (`num` is room for it), and the path below its directory. Such a link has one way to
+/// it, with nothing on it to ask but the gate of `fd`, so the walk through the tree would only find `pid` and `what` again. None: the tree
+/// must look.
+fn proc_link_plain<'a>(pid: u32, what: ProcLink, path: &'a [u8], num: &'a mut [u8; 20]) -> Option<(alloc::borrow::Cow<'a, [u8]>, &'a [u8])> {
+    let rest = path.strip_prefix(b"/proc/")?;
+    let i = rest.iter().position(|&b| b == b'/')?;
+    let (who, tail) = (&rest[..i], &rest[i..]);
+    let mut b = [0u8; 20];
+    let same = match what {
+        ProcLink::Fd(fd) => tail.strip_prefix(b"/fd/") == Some(dec_text(fd, &mut b)),
+        ProcLink::Ns(k) => tail.strip_prefix(b"/ns/") == sched::ns::NS_NAMES.get(k).copied(),
+        ProcLink::Exe => tail == b"/exe",
+        ProcLink::Cwd => tail == b"/cwd",
+        ProcLink::Root => tail == b"/root",
+    };
+    if !same { return None; }
+    let name = if who == b"self" {
+        match sched::pidns::to_v_live(sched::pidns::cur(), pid) { 0 => return None, v => dec_text(v as usize, num) }
+    } else { who };
+    let vname = proc_caller_vname(name).map_or(alloc::borrow::Cow::Borrowed(name), alloc::borrow::Cow::Owned);
+    // The directory is that of a process: a thread number finds none there.
+    (proc_family_tid(&vname, None) == Some(pid)).then_some((vname, tail))
+}
+/// lstat of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), as the synth tree has it. None: the link is not on it.
+pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, stat_ptr: usize) -> Option<i64> {
     let port = proc_link_port(what)?;
+    if let Some((vname, tail)) = proc_link_plain(pid, what, path, &mut [0; 20]) {
+        let mut mode = 0o120777;
+        if let ProcLink::Fd(fd) = what {
+            if !proc_fd_list_allowed(sched::current_pid(), pid) { return Some(-13); }
+            let Some(m) = proc_fd_link_mode(pid, fd) else { return Some(-2) };
+            mode = 0o120000 | m;
+        }
+        let (uid, gid) = proc_tid_owner(pid);
+        let a = fscore::Attr { mode, nlink: 1, uid, gid, size: what.size() as u64, blksize: 4096, ..Default::default() };
+        fscore::serve::Host::write_stat(&FSCORE_HOST, stat_ptr as u64, proc_pid_ino(&vname, tail), &a);
+        fill_stat_dev(stat_ptr, DevSrc::Port(port), &[], None);
+        return Some(0);
+    }
     let mut src = DevSrc::Keep;
     let r = reply_val(&stat_mount_call(port, path_ptr, stat_ptr, false, &mut src)) as i64;
     if r == 0 { fill_stat_dev(stat_ptr, src, &[], None); }
     Some(r)
 }
-/// readlink of the link `what` at the path `path_ptr`, by the synth tree. None: the link is not on it.
-pub fn proc_link_read(what: ProcLink, path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
+/// readlink of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), by the synth tree. None: the caller answers with the
+/// check of `fd` and [`set_proc_link_text`]'s function, which is what the tree does too; the link is not on it, or the way there is plain.
+pub fn proc_link_read(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
     let port = proc_link_port(what)?;
+    if proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
     let mut m = Message::empty();
     m.tag = VFS_READLINK;
     for (i, v) in [path_ptr, buf_ptr, len].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&(v as u64).to_le_bytes()); }

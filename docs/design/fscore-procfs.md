@@ -401,6 +401,11 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * Following such a link stays with the kernel and the VFS, with every option: it leads to an open file or to a mount and an inode (a deleted
   file, a pipe, a file of another mount namespace), which its text does not name, and the tree hands out only texts. The mount claims the
   folders, not the links; `lstat_magic_link` and `readlinkat_once` ask the tree (`proc_link_stat`, `proc_link_read`).
+* What keeps that cheap: `/proc/<pid>/<link>` and `/proc/self/<link>` have one way to them, which the kernel has gone already when it knows
+  process and link, so `proc_link_plain` answers them without the tree: the same rights functions (`proc_fd_list_allowed`, the text's own
+  check), mode, owner and inode number as the tree would give. Every other form (`task/<tid>`, `thread-self`, a detour) is walked. The fast
+  walk asks the gate of a local gated directory itself. A listing builds no node for a name that has one, and those of `ns` are kept
+  while no task comes or goes; `lookup` keeps a child that is `fresh`. The link of a descriptor is always looked at anew.
 * Still on the intercepts: the links `fd`, `ns`, `exe`, `cwd`, `root` and `fdinfo` without
   their options, the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
   `task_links`).

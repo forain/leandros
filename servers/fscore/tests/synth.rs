@@ -529,3 +529,90 @@ fn second_provider_is_refused() {
     assert!(s.lookup(Ino(d), b"usb1", &Cx::root()).is_ok());
     assert!(s.lookup(Ino(d), b"nic.0", &Cx::root()).is_err());
 }
+
+/// Numbered gated directories whose token and owner the test sets; counts how often one is built.
+struct Nums { n: AtomicU64, tok: AtomicU64, uid: AtomicU64, built: AtomicU64, asked: AtomicU64, gone: AtomicU64 }
+struct NumDir(Arc<Nums>);
+impl NumDir {
+    fn num(name: &[u8]) -> Option<u64> { std::str::from_utf8(name).ok()?.parse().ok() }
+}
+impl DirProvider for NumDir {
+    fn per_caller(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if Self::num(name)? >= self.0.n.load(Ordering::SeqCst) { return None; }
+        self.0.built.fetch_add(1, Ordering::SeqCst);
+        let gate: Gate = Arc::new(|_a, cx| if cx.pid == 7 { Ok(1) } else { Err(EACCES) });
+        let uid = self.0.uid.load(Ordering::SeqCst) as u32;
+        Some(Spec::dir(0o555).owned(uid, uid).gated(gate))
+    }
+    fn token(&self, _key: &[u8]) -> u64 { self.0.tok.load(Ordering::SeqCst) }
+    fn fresh(&self, name: &[u8], tok: u64, uid: u32, _gid: u32) -> Option<bool> {
+        Some(Self::num(name)? < self.0.n.load(Ordering::SeqCst) && tok == self.0.tok.load(Ordering::SeqCst) && uid as u64 == self.0.uid.load(Ordering::SeqCst))
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { let n = idx.to_string().into_bytes(); let s = self.lookup(&n)?; Some((n, s)) }
+    fn full_batches(&self) -> bool { true }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        self.0.asked.fetch_add(1, Ordering::SeqCst);
+        let tok = self.0.tok.load(Ordering::SeqCst);
+        for i in (cursor..self.0.n.load(Ordering::SeqCst)).take(max) {
+            let name = i.to_string().into_bytes();
+            let spec = if known(&name) == Some(tok) || self.0.gone.load(Ordering::SeqCst) == i { None } else { self.lookup(&name) };
+            out.push(DirEnt { next: i + 1, name: name.into(), spec, tok, ino: 0 });
+        }
+    }
+}
+fn nums(n: u64) -> (Arc<Synth>, u64, Arc<Nums>) {
+    let a = |v| AtomicU64::new(v);
+    let c = Arc::new(Nums { n: a(n), tok: a(1), uid: a(5), built: a(0), asked: a(0), gone: a(u64::MAX) });
+    let s = Synth::new("proc");
+    let d = s.add_path("d", Spec::dir_with(Arc::new(NumDir(c.clone())))).unwrap();
+    (s, d, c)
+}
+
+/// A child that is as it was is not built again; one whose token or owner changed is, one that ended is not found, and the gate of a
+/// kept child is asked at every open.
+#[test]
+fn a_fresh_gated_child_is_kept_and_its_gate_still_asked() {
+    let (s, d, c) = nums(3);
+    let mut cx = Cx::root();
+    cx.pid = 7;
+    let built = || c.built.load(Ordering::SeqCst);
+    let first = s.lookup(Ino(d), b"1", &cx).unwrap();
+    assert_eq!((built(), first.attr.uid), (1, 5));
+    for _ in 0..3 { assert_eq!(s.lookup(Ino(d), b"1", &cx).unwrap().ino, first.ino); }
+    assert_eq!(built(), 1);
+    let mut other = Cx::root();
+    other.pid = 9;
+    for _ in 0..2 {
+        assert_eq!(s.gate(first.ino, Access::Search, &cx).err(), None);
+        assert_eq!(s.gate(first.ino, Access::Search, &other).err(), Some(EACCES));
+        assert_eq!(s.open(first.ino, 0, &other).err(), Some(EACCES));
+        let (h, _) = s.open(first.ino, 0, &cx).unwrap();
+        s.release(first.ino, h);
+    }
+    c.uid.store(6, Ordering::SeqCst);
+    assert_eq!(s.lookup(Ino(d), b"1", &cx).unwrap().attr.uid, 6);
+    c.tok.store(2, Ordering::SeqCst);
+    let b = built();
+    s.lookup(Ino(d), b"1", &cx).unwrap();
+    assert!(built() > b);
+    c.n.store(1, Ordering::SeqCst);
+    assert_eq!(s.lookup(Ino(d), b"1", &cx).err(), Some(ENOENT));
+}
+
+/// Every name once and in order at the edges of a batch, without building known children again; a name whose node is missing is
+/// looked up, and no empty batch is asked for after a short one.
+#[test]
+fn a_listing_in_full_batches_is_complete() {
+    for n in [0u64, 1, 63, 64, 65, 128, 150] {
+        let (s, d, c) = nums(n);
+        let names = |s: &Synth| list(s, d).into_iter().map(|e| e.0).filter(|e| e != b"." && e != b"..").collect::<Vec<_>>();
+        let want: Vec<Vec<u8>> = (0..n).map(|i| i.to_string().into_bytes()).collect();
+        c.gone.store(n / 2, Ordering::SeqCst);
+        assert_eq!(names(&s), want, "{n}");
+        assert_eq!(c.asked.load(Ordering::SeqCst), n / 64 + 1, "{n}");
+        let b = c.built.load(Ordering::SeqCst);
+        assert_eq!(names(&s), want, "{n}");
+        assert_eq!(c.built.load(Ordering::SeqCst), b, "{n}");
+    }
+}
