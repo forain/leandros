@@ -248,6 +248,60 @@ static int namechild(const char *name)
     return strcmp(got, want) != 0;
 }
 
+/* The number in the line `key N` of a /proc file, -1 without one. */
+static long proc_num(const char *file, const char *key)
+{
+    char line[256];
+    long v = -1;
+    size_t k = strlen(key);
+    FILE *f = fopen(file, "re");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, key, k) && line[k] == ' ') { v = atol(line + k + 1); break; }
+    if (f) fclose(f);
+    return v;
+}
+
+/* The last `key=value` of the kernel command line as a switch, or `dflt`. */
+static int knob(const char *key, int dflt)
+{
+    static char buf[4096];
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    size_t k = strlen(key);
+    for (char *w = strtok(buf, " \n"); w; w = strtok(NULL, " \n"))
+        if (!strncmp(w, key, k) && w[k] == '=') dflt = strcmp(w + k + 1, "0") && strcmp(w + k + 1, "off");
+    return dflt;
+}
+
+/* Which implementation makes memfds (`memfd.memfs=`): what /proc says is what the command line asked for, a memfd is really
+ * made there, and none went to the other one for want of it. */
+static void route(void)
+{
+    const size_t len = 4 << 20;
+    long on = proc_num("/proc/kobjcount", "memfd_memfs");
+    errno = 0;
+    ok("route_in_proc", on == 0 || on == 1);
+    if (on < 0) return;
+    printf("memfds are made %s\n", on ? "on memfs" : "in the pool");
+    ok("route_is_the_one_asked_for", on == (knob("tmpfs.memfs", 1) && knob("memfd.memfs", on)));
+    int fd = syscall(SYS_memfd_create, "route", 0);
+    char *b = malloc(len);
+    if (b) memset(b, 1, len);
+    long was = proc_num("/proc/pcache", "memory_file_pages");
+    ok("route_setup", fd >= 0 && b && was >= 0 && write(fd, b, len) == (ssize_t)len);
+    long grown = proc_num("/proc/pcache", "memory_file_pages") - was;
+    if ((grown > (long)(len / 4096 / 2)) != on) printf("route: %ld more pages of memfs files\n", grown);
+    errno = 0;
+    ok("route_is_the_one_used", (grown > (long)(len / 4096 / 2)) == on);
+    long fell = proc_num("/proc/kobjcount", "memfd_fallbacks");
+    if (fell) printf("route: %ld memfds fell back to the pool\n", fell);
+    ok("route_no_fallback", fell == 0);
+    free(b);
+    close(fd);
+}
+
 int main(int argc, char **argv, char **envp)
 {
     if (argc > 2 && !strcmp(argv[1], "namechild")) return namechild(argv[2]);
@@ -450,6 +504,7 @@ int main(int argc, char **argv, char **envp)
     names(self, envp);
 
     first_touch();
+    route();
 
     printf(fails ? "memfdtest: %d FAILED\n" : "memfdtest: ALL PASS\n", fails);
     return fails != 0;

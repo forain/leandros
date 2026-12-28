@@ -493,7 +493,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::seccomp_fd::init();
     vfs_server::set_kernel_obj_count(|| (crate::syscall::epoll_live(), memfs_server::anon_live())); // /proc/kobjcount
     vfs_server::set_proc_link_text(|t, what| crate::syscall::proc_link_text(t, what).map_err(|e| e as i32)); // /proc/<pid>/fd/N
-    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
+    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: where memfds are made; USB and GPU objects
+        let _ = write!(w, "memfd_memfs {}\nmemfd_fallbacks {}\n", memfs_server::memfd_wanted() as u32, memfs_server::memfd_fallbacks());
         let _ = write!(w, "usb_dev {}\n", usb::device_count());
         crate::kmod::exports::usb_counts(w);
         let (ctxs, objs, handles) = drivers::drm_device_interface::obj_counts();

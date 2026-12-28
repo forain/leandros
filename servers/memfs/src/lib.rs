@@ -40,8 +40,8 @@ const FALLOC_KEEP_SIZE: u32 = 1;
 const FALLOC_PUNCH_HOLE: u32 = 2;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
-/// `memfd.memfs=1`: memfd_create on the anonymous-file instance. Default OFF: measured slower than the VMO pool
-/// (docs/design/fscore-memfs.md, lane memfs2c) until the page-cache fault path catches up.
+/// `memfd.memfs=1`: memfd_create on the anonymous-file instance instead of the pool of the VFS. The suite `memfdmemfs` boots with
+/// the value that is not this one (`MEMFD_MEMFS_DEFAULT` in runtests.py; harnesstest.py compares the two).
 static MEMFD_ON: AtomicBool = AtomicBool::new(false);
 /// `tmpfs.builtin=`: which of the tmpfs trees that exist from boot are memfs instances ([`BUILTIN_TMP`] and so on). Default
 /// none: they stay on the VFS pool until this has been through the full test run.
@@ -1273,7 +1273,7 @@ static ANON_UP: spin::Mutex<()> = spin::Mutex::new(());
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
 pub fn anon_prefix() -> Option<&'static str> {
-    if !enabled() || !MEMFD_ON.load(Ordering::Relaxed) { return None; }
+    if !memfd_wanted() { return None; }
     if ANON.get().is_some() { return Some(ANON_PREFIX); }
     let _one = ANON_UP.lock();
     if ANON.get().is_none() {
@@ -1285,6 +1285,15 @@ pub fn anon_prefix() -> Option<&'static str> {
     }
     Some(ANON_PREFIX)
 }
+
+/// Is memfd_create to use the anonymous-file instance?
+pub fn memfd_wanted() -> bool { enabled() && MEMFD_ON.load(Ordering::Relaxed) }
+
+/// Memfds that went to the pool although [`memfd_wanted`].
+static FALLBACKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn memfd_fallbacks() -> usize { FALLBACKS.load(Ordering::Relaxed) }
+/// Count one more of them; true for the first.
+pub fn memfd_fell_back() -> bool { FALLBACKS.fetch_add(1, Ordering::Relaxed) == 0 }
 
 /// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
 pub fn anon_live() -> usize {

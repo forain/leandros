@@ -25195,7 +25195,8 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         Err(e) => return e,
     };
     // memfs anonymous-file instance (tmpfs.memfs on): an unnamed O_TMPFILE inode addressed by the descriptor
-    // alone; seals, truncate and mmap are the filesystem's own. Any failure falls back to the TmpFile pool.
+    // alone; seals, truncate and mmap are the filesystem's own. Any failure falls back to the TmpFile pool, which is counted below.
+    let mut why = 0;
     if let Some(root) = memfs_server::anon_prefix() {
         let made = memfs_server::anon_port().and_then(|p| vfs::memfd_open(pid, p, mode as u32, Some(name.clone()), seals, flags & 1 != 0));
         if let Some(fd) = made { return fd as isize; }
@@ -25209,6 +25210,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
+        why = fd;
     }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {
@@ -25245,6 +25247,14 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
             vfs::mark_memfd(pid, fd as usize, Some(name), &path[b"/tmp/".len()..plen], seals);
+            // The count is in /proc/kobjcount; a line for each would fill the log.
+            if memfs_server::memfd_wanted() && memfs_server::memfd_fell_back() {
+                // Without the heap: it may be memory that is short.
+                let mut line = *b"[MEMFD] memfs made no file (errno 000), so this memfd is in the pool; more are only counted in /proc/kobjcount\n";
+                let (at, e) = (34, why.unsigned_abs());
+                for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
+                crate::stat_line(&line);
+            }
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also

@@ -153,7 +153,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 
 * **Anonymous-file instance** (`memfs_server::anon_prefix`): one internal memfs at `/.leandros-sb/memfd`, never listed or
   resolvable by a user path; its files are `O_TMPFILE` inodes addressed by the descriptor alone. `sys_memfd_create` opens
-  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure.
+  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure (counted as
+  `memfd_fallbacks` in `/proc/kobjcount`, the first one is logged).
   It does so without a path walk (`vfs::memfd_open`, `FastFs::memfd_open`: name and seals are set as the inode is made);
   only while inotify watches exist does the open go by the path. The instance is never unmounted, so `mnt_by_port` finds
   it without a lock or a count. mmap(2) asks for inode and seals once (`FastFs::anon_map`), after `vfs::seal_seq`; the
@@ -162,8 +163,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **Seals** live in `Node::seals` (only on the anonymous instance): `write_at` (WRITE/FUTURE_WRITE EPERM, GROW past EOF
   EPERM), `setattr` size (SHRINK/GROW/WRITE), `page_mkwrite` (SIGBUS under WRITE) and `mmap` (shared PROT_WRITE of a
   WRITE-sealed file EPERM via `FastFs::deny_map`). `fcntl(F_ADD_SEALS/F_GET_SEALS)` routes from the VFS to
-  `FastFs::add_seals/seals` for served files. Not done: EBUSY for F_SEAL_WRITE with a live writable mapping,
-  fallocate/punch under WRITE.
+  `FastFs::add_seals/seals` for served files. F_SEAL_WRITE with a live writable
+  mapping is EBUSY; fallocate and punching holes obey the seals too (memfdtest).
 * **Exe pin** (`memfd_exe_take`): for a served file the pin is a second open-file slot (`Serve::dup_file`); fexecve,
   `execve(/proc/self/fd/N)` and `/proc/self/exe` reopen through it. `Serve` also reopens an `O_TMPFILE` inode by its
   `<dir>/#tmpfile:<ino>` path (used by `/proc/self/fd/N`).

@@ -876,6 +876,12 @@ with open(os.path.join(HERE, "../../../servers/vfs/src/mnt.rs")) as _f:
     _tree = re.search(r"static FIRST_TREE: .*AtomicBool::new\((true|false)\)", _f.read())
 check("mnttree_boots_with_the_value_that_is_not_the_default", bool(_tree) and runtests.MNTTREE_DEFAULT == (_tree[1] == "true")
       and all(c.endswith(f" --cmdline vfs.mnttree={1 - runtests.MNTTREE_DEFAULT}") for c in runtests.SUITES["mnttree"]))
+# So does the suite memfdmemfs with memfd.memfs=.
+with open(os.path.join(HERE, "../../../servers/memfs/src/lib.rs")) as _f:
+    _memfd = re.search(r"static MEMFD_ON: .*AtomicBool::new\((true|false)\)", _f.read())
+with open(os.path.join(HERE, "runtests.py")) as _f:
+    _boots = '("memfdmemfs", f"memfd.memfs={1 - MEMFD_MEMFS_DEFAULT}")' in _f.read()
+check("memfdmemfs_boots_with_the_value_that_is_not_the_default", bool(_memfd) and runtests.MEMFD_MEMFS_DEFAULT == (_memfd[1] == "true") and _boots)
 # A program that only prints its usage without arguments (exit status 2) is no test.
 check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if any(re.search(r"/bin/fpostest\s*($|[;&|])", c) for c in l)])
 # A run with lockdep=1: the option goes with every suite, and what the checker prints fails the run (it is only a line on the console).
