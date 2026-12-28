@@ -433,6 +433,8 @@ struct MmapFileEntry {
     counted: bool,
     /// Mapped as a memfd only: its name is asked for when somebody reads it, `FILE_NAMES` has none.
     anon: bool,
+    /// A memfd that was open when this was made and has not been closed since (`mmap_files_closed`).
+    open: bool,
 }
 
 struct MmapFiles {
@@ -465,7 +467,7 @@ impl MmapFiles {
     /// buffer passed around) is not registered each time. `mmap_files_closed` clears it. False: it has to go now.
     fn keep(&mut self, i: usize) -> bool {
         let Some(Some(e)) = self.v.get(i) else { return false };
-        if !e.anon || e.counted || e.hold != 0 || self.idle >= MAX_IDLE_MMAP_FILES || !fscore::fast::keep_pin(e.port, e.ino) { return false; }
+        if !e.anon || e.counted || e.hold != 0 || !e.open || self.idle >= MAX_IDLE_MMAP_FILES { return false; }
         self.idle += 1;
         true
     }
@@ -475,9 +477,12 @@ impl MmapFiles {
     }
     /// The live entries of an inode, one for each mount it is mapped by way of.
     fn of_inode(&self, sb: u32, ino: u64) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.range(Self::keys_of(sb, ino)).map(|(_, &i)| i)
+    }
+    fn keys_of(sb: u32, ino: u64) -> core::ops::RangeInclusive<(u32, u64, MapVia)> {
         const LO: MapVia = MapVia { mnt: (0, 0), port: 0 };
         const HI: MapVia = MapVia { mnt: (u16::MAX, u32::MAX), port: u32::MAX };
-        self.by_key.range((sb, ino, LO)..=(sb, ino, HI)).map(|(_, &i)| i)
+        (sb, ino, LO)..=(sb, ino, HI)
     }
 }
 
@@ -522,9 +527,12 @@ fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, ano
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
     let win = fscore::fast::fault_window(port);
     let counted = win == 0; // only the memfds' mount asks for a window
-    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false, win, counted, anon });
+    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false, win, counted, anon, open: false });
     tbl.by_key.insert((sb, ino, via), i);
     fscore::fast::pin(port, ino);
+    // With the pin: a last close from here on tells `mmap_files_closed`, which waits for this lock.
+    let open = anon && fscore::fast::keep_pin(port, ino);
+    if let Some(e) = tbl.v[i].as_mut() { e.open = open; }
     drop(tbl);
     if counted { mm::pagecache::key_get(key); }
     Some(Registered { cap: MMAP_CAP_BASE + i, nameless: anon, win, key })
@@ -781,7 +789,12 @@ pub(crate) fn mmap_files_closed(port: u32, ino: u64) {
     loop {
         {
             let mut tbl = MMAP_FILES.lock();
-            let Some(i) = tbl.of_inode(sb.0, ino).find(|&i| tbl[i].as_ref().map_or(false, |e| e.refs == 0)) else { return };
+            let tbl = &mut *tbl;
+            let mut idle = None;
+            for (_, &i) in tbl.by_key.range(MmapFiles::keys_of(sb.0, ino)) {
+                if let Some(Some(e)) = tbl.v.get_mut(i) { e.open = false; if e.refs == 0 { idle = Some(i); } }
+            }
+            let Some(i) = idle else { return };
             tbl.idle -= 1;
             tbl.remove(i);
         }
@@ -4350,9 +4363,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     }
                 }
                 tr.kind = 5;
-                let tm = monotonic_ns();
                 // A memfd's mapping takes over the creation reference: nothing below needs it.
                 let give = nameless && shared_cached;
+                // Two clock reads are a good part of mapping one, and it never waits for a disk.
+                let tm = if give { 0 } else { monotonic_ns() };
                 let mut given = false;
                 let mut map = |as_: &mut mm::vmm::AddressSpace, at: usize| {
                     if give {
@@ -4374,7 +4388,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     let ok = map(as_, at);
                     Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
                 });
-                tr.map_ns = monotonic_ns().wrapping_sub(tm);
+                if !give { tr.map_ns = monotonic_ns().wrapping_sub(tm); }
                 if !nameless && matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd, file); }
                 if !given { mmap_file_ref(cap, false); } // drop the creation reference
                 return match mapped {
