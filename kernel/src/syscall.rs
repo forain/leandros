@@ -6064,15 +6064,14 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
     // kept the frame the page cache had just dropped (a private copy that
     // no longer was the file). Growing leaves nothing to drop: pages past
     // the old end were never resident.
-    let mapped = file.mounted().map_or([None; 2], |(port, id)| mmap_caps_get(port, id as u64));
     let msg = make_vfs_msg(vfs::VFS_FTRUNCATE, &[fd as u64, length as u64]);
     let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
-    for cap in mapped.into_iter().flatten() {
-        if r == 0 {
-            let from = (length as u64).saturating_add(4095) & !4095;
-            mmap_zap(cap, from);
+    // Looked up after the change: whoever maps the file from here on finds its new end.
+    if let (0, Some((port, id))) = (r, file.mounted()) {
+        for cap in mmap_caps_get(port, id as u64).into_iter().flatten() {
+            mmap_zap(cap, (length as u64).saturating_add(4095) & !4095);
+            mmap_file_ref(cap, false);
         }
-        mmap_file_ref(cap, false);
     }
     r
 }
@@ -6101,12 +6100,13 @@ fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: u
     // cached page, and a private page that was written stays.
     const KEEP_SIZE: usize = 1;
     const MOVES: usize = 0x08 | 0x20; // COLLAPSE_RANGE, INSERT_RANGE: everything behind the offset
+    let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+    // Looked up after the change, as in `ftruncate_on`.
     let punched = match file.mounted() {
         Some((port, id)) if mode & !KEEP_SIZE != 0 => mmap_caps_get(port, id as u64),
         _ => [None; 2],
     };
-    let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
-    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
     for cap in punched.into_iter().flatten() {
         let from = (offset as u64).saturating_add(4095) & !4095;
         let to = if mode & MOVES != 0 { u64::MAX } else { (offset as u64).saturating_add(len as u64) & !4095 };
