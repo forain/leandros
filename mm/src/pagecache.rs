@@ -119,6 +119,8 @@ struct FileEnt {
     /// due).
     atime_ok: u64,
     ndirty: u32,
+    /// The cache is the file's only place (memfs, [`set_size_mem`]): a dirty page is its data and never leaves before it.
+    mem: bool,
     /// [`WB_EPOCH`] when `ndirty` last went from 0 to 1: a write-back pass that began later (a higher
     /// epoch) has to look at the file, an earlier one does not.
     dirty_epoch: u64,
@@ -127,7 +129,7 @@ struct FileEnt {
 impl FileEnt {
     const fn new() -> Self {
         FileEnt { pages: BTreeMap::new(), size: 0, size_known: false, orphan: false, users: 0,
-                  ra_next: u64::MAX, ra_win: 0, rd_next: u64::MAX, rd_win: 0, atime_ok: 0, ndirty: 0, dirty_epoch: 0 }
+                  ra_next: u64::MAX, ra_win: 0, rd_next: u64::MAX, rd_win: 0, atime_ok: 0, ndirty: 0, mem: false, dirty_epoch: 0 }
     }
 }
 
@@ -140,7 +142,19 @@ impl FileEnt {
         if self.ndirty == 0 { self.dirty_epoch = WB_EPOCH.load(Ordering::SeqCst); }
         self.ndirty += n as u32;
         DIRTY.fetch_add(n, Ordering::Relaxed);
+        if self.mem { MEM_DIRTY.fetch_add(n, Ordering::Relaxed); }
     }
+    /// One dirty page less: written back, or gone (cache lock held).
+    fn note_undirty(&mut self) {
+        self.ndirty = self.ndirty.saturating_sub(1);
+        DIRTY.fetch_sub(1, Ordering::Relaxed);
+        if self.mem { MEM_DIRTY.fetch_sub(1, Ordering::Relaxed); }
+    }
+    /// What a lookup for a mapping notes at the page. Not in a file in memory: its pages are nearly all dirty, and
+    /// [`reclaimable_pages`] would take each off twice for as long as the file lives.
+    fn mapped_hint(&self) -> u8 { if self.mem { 0 } else { F_MAPPED } }
+    /// Nothing here for reclaim: every page is dirty. Tells without a look at the pages.
+    fn all_dirty(&self) -> bool { self.ndirty != 0 && self.ndirty as usize == self.pages.len() }
 }
 
 struct Cache {
@@ -234,6 +248,9 @@ fn cache_lock() -> spin::MutexGuard<'static, Cache> {
 
 static CACHED: AtomicUsize = AtomicUsize::new(0);
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
+/// Those of [`DIRTY`] that are the data of a file in memory: used memory, but neither reclaim nor write-back can do anything
+/// about them, so the cap and the write-back limits leave them out.
+static MEM_DIRTY: AtomicUsize = AtomicUsize::new(0);
 static FILLING: AtomicUsize = AtomicUsize::new(0);
 static MAPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -305,6 +322,7 @@ fn hard_floor() -> usize { crate::buddy::total_pages() / 12 }
 pub struct Stats {
     pub cached: usize,
     pub dirty: usize,
+    pub mem: usize,
     pub filling: usize,
     pub mapped_hint: usize,
     pub files: usize,
@@ -328,6 +346,7 @@ pub fn stats() -> Stats {
     Stats {
         cached: CACHED.load(Ordering::Relaxed),
         dirty: DIRTY.load(Ordering::Relaxed),
+        mem: mem_pages(),
         filling: FILLING.load(Ordering::Relaxed),
         mapped_hint: MAPPED.load(Ordering::Relaxed),
         files: CACHE.try_lock().map_or(0, |c| c.files.len()),
@@ -366,7 +385,14 @@ pub fn buffer_account(delta: isize) {
 /// Pages that write-back made clean and that no mapping held then: reclaim can take them.
 static MADE_USABLE: AtomicUsize = AtomicUsize::new(0);
 pub fn made_usable() -> usize { MADE_USABLE.load(Ordering::Relaxed) }
-pub fn dirty_pages() -> usize { DIRTY.load(Ordering::Relaxed) }
+/// Changed pages that wait for their write-back. The data of files in memory is not among them ([`mem_pages`]).
+pub fn dirty_pages() -> usize { DIRTY.load(Ordering::Relaxed).saturating_sub(MEM_DIRTY.load(Ordering::Relaxed)) }
+/// Pages that hold the data of files in memory (memfs: tmpfs, memfd).
+pub fn mem_pages() -> usize { MEM_DIRTY.load(Ordering::Relaxed) }
+/// Pages with nothing to write back, mapped or not: more than these reclaim can never free.
+pub fn clean_pages() -> usize { CACHED.load(Ordering::Relaxed).saturating_sub(DIRTY.load(Ordering::Relaxed)) }
+/// Pages that count toward the cap, those being read included.
+fn capped_pages() -> usize { (CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed)).saturating_sub(mem_pages()) }
 
 /// Pages the cache could give back now, as far as it knows without a scan:
 /// clean published pages not believed mapped (for MemAvailable).
@@ -393,10 +419,7 @@ pub fn pgoff_of(off: u64) -> Option<u64> {
 fn note_gone(p: &Page, fe: &mut FileEnt) {
     if p.state == ST_UPTODATE && p.phys != 0 {
         CACHED.fetch_sub(1, Ordering::Relaxed);
-        if p.flags & F_DIRTY != 0 {
-            DIRTY.fetch_sub(1, Ordering::Relaxed);
-            fe.ndirty = fe.ndirty.saturating_sub(1);
-        }
+        if p.flags & F_DIRTY != 0 { fe.note_undirty(); }
         if p.flags & F_MAPPED != 0 { MAPPED.fetch_sub(1, Ordering::Relaxed); }
     } else if p.state == ST_FILLING {
         FILLING.fetch_sub(1, Ordering::Relaxed);
@@ -505,10 +528,15 @@ pub fn file_size(key: u64) -> Option<u64> {
 /// The filesystem's word on the file's size (under its lock, from a request
 /// that completes). Creates the entry: from now on every size change of the
 /// file must reach `note_size`/`truncate`.
-pub fn set_size(key: u64, size: u64) {
+pub fn set_size(key: u64, size: u64) { set_size_as(key, size, false) }
+/// [`set_size`] of a file whose only place is this cache.
+pub fn set_size_mem(key: u64, size: u64) { set_size_as(key, size, true) }
+fn set_size_as(key: u64, size: u64, mem: bool) {
     if key == 0 { return; }
     let mut c = cache_lock();
     let fe = c.files.entry(key).or_insert_with(FileEnt::new);
+    // No page comes before the size is known, so none was counted the other way.
+    if mem && fe.pages.is_empty() { fe.mem = true; }
     fe.size = size;
     fe.size_known = true;
 }
@@ -530,11 +558,15 @@ pub fn shrink_seq(key: u64) -> u32 { shrink_slot(key).load(Ordering::SeqCst) }
 
 /// The file is (at least) `size` bytes long, read from the filesystem after `seq` was sampled: track the file with it,
 /// or raise the known size to it. False: the file shrank meanwhile, nothing was changed; read the size again.
-pub fn set_size_if(key: u64, size: u64, seq: u32) -> bool {
+pub fn set_size_if(key: u64, size: u64, seq: u32) -> bool { set_size_if_as(key, size, seq, false) }
+/// [`set_size_if`] of a file whose only place is this cache.
+pub fn set_size_if_mem(key: u64, size: u64, seq: u32) -> bool { set_size_if_as(key, size, seq, true) }
+fn set_size_if_as(key: u64, size: u64, seq: u32, mem: bool) -> bool {
     if key == 0 { return false; }
     let mut c = cache_lock();
     if shrink_slot(key).load(Ordering::SeqCst) != seq { return false; }
     let fe = c.files.entry(key).or_insert_with(FileEnt::new);
+    if mem && fe.pages.is_empty() { fe.mem = true; }
     if !fe.size_known || fe.size < size { fe.size = size; }
     fe.size_known = true;
     true
@@ -636,6 +668,7 @@ fn drop_file_as(key: u64, paced: bool) {
         if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) }
     };
     let Some(fe) = old else { return };
+    let mem = fe.mem as usize;
     // As `note_gone` for each page, with one change of every counter per batch. Until then the counters are too high, never
     // too low.
     let mut it = fe.pages.iter();
@@ -650,7 +683,7 @@ fn drop_file_as(key: u64, paced: bool) {
                 crate::pageref::unref_or_free(p.phys, 0);
             } else if p.state == ST_FILLING { filling += 1; }
         }
-        for (c, n) in [(&CACHED, cached), (&DIRTY, dirty), (&MAPPED, mapped), (&FILLING, filling)] {
+        for (c, n) in [(&CACHED, cached), (&MEM_DIRTY, dirty * mem), (&DIRTY, dirty), (&MAPPED, mapped), (&FILLING, filling)] {
             if n != 0 { c.fetch_sub(n, Ordering::Relaxed); }
         }
         if seen < crate::vmm::TEARDOWN_BATCH { return; }
@@ -940,10 +973,12 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if key == 0 { return None; }
     let t = crate::lockprof::t0();
     let mut c = cache_lock();
-    let p = c.files.get_mut(&key)?.pages.get_mut(&pgoff)?;
+    let fe = c.files.get_mut(&key)?;
+    let hint = fe.mapped_hint();
+    let p = fe.pages.get_mut(&pgoff)?;
     if p.state != ST_UPTODATE || p.phys == 0 { return None; }
-    if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
-    p.flags |= F_REF | F_MAPPED;
+    if hint & !p.flags != 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
+    p.flags |= F_REF | hint;
     if exec { mark_exec(p); }
     if exec && clean_first_exec(p) { invalidate_icache(); }
     let phys = p.phys;
@@ -980,11 +1015,12 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     let mut n = 0usize;
     let mut stale = false;
     let mut mapped = 0usize;
+    let hint = fe.mapped_hint();
     for (&pg, p) in fe.pages.range_mut(pgoff..) {
         if pg != pgoff + n as u64 || n == out.len() { break; }
         if p.state != ST_UPTODATE || p.phys == 0 { break; }
-        mapped += (p.flags & F_MAPPED == 0) as usize;
-        p.flags |= F_REF | F_MAPPED;
+        mapped += (hint & !p.flags != 0) as usize;
+        p.flags |= F_REF | hint;
         if exec { mark_exec(p); }
         if exec { stale |= clean_first_exec(p); }
         out[n] = p.phys;
@@ -1266,9 +1302,8 @@ pub fn writeback_done(d: &DirtyPage, ok: bool) {
                 if ok && p.phys == d.phys && p.flags & F_DIRTY != 0 && p.seq == d.seq {
                     p.flags &= !F_DIRTY;
                     p.seq = p.seq.wrapping_add(1); // a `page_mkwrite` in flight sees that the page went clean
-                    fe.ndirty = fe.ndirty.saturating_sub(1);
-                    DIRTY.fetch_sub(1, Ordering::Relaxed);
                     usable = crate::pageref::get(p.phys) <= 2;
+                    fe.note_undirty();
                 }
             }
         }
@@ -1525,7 +1560,7 @@ pub fn make_room(n: usize, over_cap_ok: bool) -> bool {
     let mut scanned = false;
     let mut freed = 0usize;
     let cap = cap_pages();
-    let cached = CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed);
+    let cached = capped_pages();
     if cached + n > cap {
         scanned = true; freed += reclaim_pages(cached + n - cap + 64);
     }
@@ -1540,7 +1575,7 @@ pub fn make_room(n: usize, over_cap_ok: bool) -> bool {
     if over_cap_ok { return true; }
     let free = crate::buddy::free_pages();
     if free < hard_floor() + n { return false; }
-    CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed) + n <= cap
+    capped_pages() + n <= cap
 }
 
 /// Background/opportunistic: free memory under the low watermark or the
@@ -1548,7 +1583,7 @@ pub fn make_room(n: usize, over_cap_ok: bool) -> bool {
 /// when neither holds (two atomic loads).
 pub fn maybe_reclaim() {
     let (low, high) = watermarks();
-    let cached = CACHED.load(Ordering::Relaxed);
+    let cached = CACHED.load(Ordering::Relaxed).saturating_sub(mem_pages());
     if cached == 0 { return; }
     let free = crate::buddy::free_pages();
     let cap = cap_pages();
@@ -1609,6 +1644,10 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
                 let fe = c.files.get_mut(&k).unwrap();
                 let orphan = fe.orphan;
                 let mut stopped = None;
+                // All dirty: nothing to take. So is a file in memory but for few pages: holes that were read. Not worth a look
+                // at all its data each time.
+                let clean = fe.pages.len().saturating_sub(fe.ndirty as usize);
+                if fe.all_dirty() || (fe.mem && fe.ndirty != 0 && clean * 64 <= fe.pages.len()) { scanned += 1; hp = u64::MAX; }
                 for (&pg, p) in fe.pages.range_mut(hp..) {
                     if scanned >= BATCH || victims.len() >= need { stopped = Some(pg); break; }
                     scanned += 1;
@@ -1709,6 +1748,8 @@ pub fn emergency_reclaim(want: usize) -> usize {
             for (&key, fe) in c.files.iter_mut().skip(if first_half { skip } else { 0 })
                 .take(if first_half { n_files } else { skip })
             {
+                if scanned >= 1 << 18 { break; }
+                if fe.all_dirty() { scanned += 1; continue; }
                 for (&pg, p) in fe.pages.iter_mut() {
                     if freed >= want || scanned >= 1 << 18 { break; }
                     scanned += 1;

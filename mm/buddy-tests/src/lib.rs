@@ -43,7 +43,7 @@ pub mod pagecache {
     }
     pub fn reclaimable_pages() -> usize { if STALE.load(Relaxed) { 0 } else { cached_pages() } }
     pub fn cached_pages() -> usize { PAGES.lock().unwrap().len() }
-    pub fn dirty_pages() -> usize { 0 }
+    pub fn clean_pages() -> usize { cached_pages() }
 }
 
 // Nothing is parked, pinned or failed on purpose here.

@@ -294,7 +294,7 @@ fn reclaim_until(need: usize, enough: impl Fn() -> bool, go_on: &mut dyn FnMut()
     let (mut left, mut second) = (sweep(), false);
     while !enough() {
         let free = free_pages();
-        if free + pc::cached_pages().saturating_sub(pc::dirty_pages()) < need { return false; }
+        if free + pc::clean_pages() < need { return false; }
         let freed = pc::reclaim_scan(need.saturating_sub(free).clamp(1, 4096), STEP);
         if !go_on() { return false; }
         if freed != 0 {

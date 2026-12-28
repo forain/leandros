@@ -13255,6 +13255,7 @@ fn gen_pcache() -> Option<VnodeKind> {
     put("cached_mib", st.cached * 4 / 1024);
     put("cap_pages", st.cap);
     put("dirty_pages", st.dirty);
+    put("memory_file_pages", st.mem);
     put("filling_pages", st.filling);
     put("mapped_hint_pages", st.mapped_hint);
     put("files", st.files);

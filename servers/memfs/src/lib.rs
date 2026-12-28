@@ -18,7 +18,7 @@ use ipc::{port, Message};
 use spin::{Mutex, Once, RwLock};
 
 use fscore::filemap::{self, Fm, Mappings, PageStore};
-use fscore::kstore::KSTORE;
+use fscore::kstore::MEMSTORE;
 use fscore::*;
 
 /// Kind for the lock checker: one per mount otherwise.
@@ -499,7 +499,7 @@ impl MemFs {
         Some(s)
     }
     fn fm(&self) -> Option<Fm<'_>> {
-        Some(Fm { store: &KSTORE, aops: self, maps: &self.maps, sb: self.sbid()?, policy: WritePolicy::Memory })
+        Some(Fm { store: &MEMSTORE, aops: self, maps: &self.maps, sb: self.sbid()?, policy: WritePolicy::Memory })
     }
     fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of(self.sbid()?, ino) }
     /// Free the pages of inodes that are gone. The CPU is given up now and then where the caller holds no lock; nobody else
@@ -601,7 +601,7 @@ impl MemFs {
             let (n, want) = match self.write_once(ino, at, unsafe { src.add(done) }, len - done, cx, append) {
                 Ok((n, o, want)) => { at = o + n as u64; done += n; (n, want) }
                 Err(e) if e == ENOMEM && done == 0 && w.again() => continue,
-                Err(e) if e == EAGAIN && !KSTORE.fatal() => { KSTORE.wait(); continue; }
+                Err(e) if e == EAGAIN && !MEMSTORE.fatal() => { MEMSTORE.wait(); continue; }
                 Err(e) if e == EFAULT => (0, 1),
                 Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
             };
@@ -609,13 +609,13 @@ impl MemFs {
             let mut b = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
             let p = b.as_mut_ptr() as *mut u8;
             let k = (len - done).min(4096);
-            let k = k - KSTORE.copy_from(p, unsafe { src.add(done) }, k);
+            let k = k - MEMSTORE.copy_from(p, unsafe { src.add(done) }, k);
             if k == 0 { return if done > 0 { ret(done, at) } else { Err(EFAULT) }; }
             loop {
                 match self.write_once(ino, at, p, k, cx, append) {
                     Ok((n, o, _)) => { at = o + n as u64; done += n; if n < k || done == len { return ret(done, at); } break; }
                     Err(e) if e == ENOMEM && done == 0 && w.again() => {}
-                    Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                    Err(e) if e == EAGAIN && !MEMSTORE.fatal() => MEMSTORE.wait(),
                     Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
                 }
             }
@@ -689,7 +689,7 @@ impl MemFs {
         let mut w = fscore::kstore::OomWait::new();
         loop {
             match self.punch_once(ino, off, len) {
-                Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                Err(e) if e == EAGAIN && !MEMSTORE.fatal() => MEMSTORE.wait(),
                 Err(e) if e == ENOMEM && w.again() => {}
                 r => return r,
             }
@@ -731,7 +731,7 @@ impl MemFs {
             }
         }
         if last_full_excl > first_full {
-            KSTORE.invalidate_range(key, first_full, last_full_excl - 1);
+            MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1);
             let mut s = self.st.lock_keyed(&ST);
             s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
         }
@@ -844,7 +844,7 @@ impl InodeOps for MemFs {
         };
         if let Some(fm) = self.fm() {
             if let Some(sz) = shrink { filemap::truncate(&fm, ino, sz); }
-            else if grown { if let Some(k) = fm.key(ino) { KSTORE.note_size(k, sa.size); } }
+            else if grown { if let Some(k) = fm.key(ino) { MEMSTORE.note_size(k, sa.size); } }
         }
         Ok(a)
     }
@@ -1116,7 +1116,7 @@ impl FileOps for MemFs {
             n.attr.mtime_ns = t; n.attr.ctime_ns = t;
             grown
         };
-        if grown { if let Some(k) = self.key(ino.0) { KSTORE.note_size(k, end); } }
+        if grown { if let Some(k) = self.key(ino.0) { MEMSTORE.note_size(k, end); } }
         Ok(())
     }
     fn seek_data_hole(&self, ino: Ino, _fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
