@@ -102,7 +102,9 @@ impl NfsFs {
         loop {
             let seen = self.gate_ev.seq();
             if self.gates.lock().insert(key) { return Ok(Gate { fs: self, key }); }
-            if self.is_down() { return Err(EIO); }
+            // The end of the mount itself writes the last pages, while the flush thread may be at the same file: what waits for a WRITE
+            // goes on waiting, as long as a request may take by then. An error here would give the pages up.
+            if self.is_down() && (key & WRITE_GATE == 0 || self.c.is_over()) { return Err(EIO); }
             if self.env.killed() || self.c.must_leave(start, true) { return Err(Errno(4)); }
             self.env.wait(&self.gate_ev, seen, self.env.now_ns() + 1_000_000_000);
         }

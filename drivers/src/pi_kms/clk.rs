@@ -18,6 +18,10 @@ pub struct Plan { pub hsm_hz: u64, pub bvb_hz: u64 }
 
 pub fn plan(tmds_hz: u64) -> Plan { Plan { hsm_hz: timing::hsm_rate_hz(tmds_hz), bvb_hz: timing::bvb_rate_hz(tmds_hz) } }
 
+/// The rates that serve a port at `tmds_hz` and the other one at `other_hz` (0 = it is off): both share HSM and BVB, and
+/// Linux gives such a clock the highest of the minimum rates its users ask for.
+pub fn plan_both(tmds_hz: u64, other_hz: u64) -> Plan { plan(tmds_hz.max(other_hz)) }
+
 /// Value words of `SET_CLOCK_RATE`: {id, rate, skip_turbo}. The rate is a 32-bit Hz value.
 pub fn set_rate_vals(id: u32, hz: u64) -> [u32; 3] { [id, hz.min(u32::MAX as u64) as u32, 0] }
 /// Value words of `SET_CLOCK_STATE`: {id, state}; bit 0 on, bit 1 = clock may be missing.

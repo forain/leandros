@@ -13,6 +13,7 @@ EOPNOTSUPP on a second virtio disk with `discard=off`; `fpostest -t` trims the r
 discards a part of a loop device. On virtio the same runs on a mounted f2fs volume that is not the root, whose disk must
 refuse BLKDISCARD until it is unmounted.
 """
+import driver
 import imgclone
 import os, re, subprocess, sys, time
 
@@ -85,7 +86,7 @@ def main():
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "blkreuse" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
-        ok = "[KTEST] blkfua PASS" in log and "[KTEST] blkreuse PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
+        ok = driver.full_log_find(log, "[KTEST] blkfua PASS") is not None and driver.full_log_find(log, "[KTEST] blkreuse PASS") is not None and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
         of_size = lambda p: f"$(grep -lx {size[p] >> 9} /sys/block/vd*/size | cut -d/ -f4)"
         runs = [f"/bin/vfstest discard {node} {can}" for node, can in

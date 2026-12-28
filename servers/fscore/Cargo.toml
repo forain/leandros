@@ -63,3 +63,6 @@ required-features = ["kernel"]
 [[test]]
 name = "small_blocks"
 required-features = ["kernel"]
+[[test]]
+name = "forgotten_ino"
+required-features = ["kernel"]

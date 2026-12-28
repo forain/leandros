@@ -13718,14 +13718,19 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
         return Err(-22); // EINVAL
     };
 
+    // The device, the whole disk of a partition or the partitions of a disk, and what a loop device shares its file with.
+    let relatives = || drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])
+        .into_iter().chain(crate::loopdisk::relatives(dev_idx));
+    // An unmount under way is waited for, not EBUSY: no list has that mount any more, so the caller could not tell what to wait for.
+    let mut pause = || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true };
+    if !core::iter::once(dev_idx).chain(relatives()).all(|d| fscore::detach::wait_dev(d, &mut pause)) { return Err(-4); } // EINTR, never seen
     let Some(claim) = drivers::blkdev::claim_mount(dev_idx) else { return Err(-16) }; // EBUSY
     let Some(turn) = DiskTurn::take(disk_key(dev_idx)) else { return Err(-4) }; // EINTR, never seen: the caller is being killed
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
     // EBUSY: the whole disk of this partition is mounted, or a partition of this disk. (The caller looks for the device itself.)
-    if drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])
-        .into_iter().chain(crate::loopdisk::relatives(dev_idx)).any(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d)) { return Err(-16); }
+    if relatives().any(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d)) { return Err(-16); }
     let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, turn, claim); // EBUSY: open with O_EXCL
 
     if !probe(dev_idx) { return Err(-22); } // EINVAL

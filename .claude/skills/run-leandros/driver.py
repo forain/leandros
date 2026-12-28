@@ -125,12 +125,30 @@ SERIAL_LOG   = f"/tmp/leandros{_TAG}-serial.log"
 SERIAL_FULL_LOG = f"/tmp/leandros{_TAG}-serial-full.log"
 
 
-def full_log_split(text, needle):
-    """(before, after) the first `needle` in text of SERIAL_FULL_LOG, or None. Each character may be there more than once: when the
-    client's socket is full, QEMU (chardev/char.c, qemu_chr_write_buffer) writes the byte to the logfile although the socket
-    refused it, and the 16550 sends it again. One write of more than about 278 bytes is enough. The guest sent it once."""
-    m = re.search("".join(re.escape(c) + "+" for c in needle), text)
+def full_log_find(text, *needles):
+    """The match of the earliest of `needles` in text of SERIAL_FULL_LOG, or None. Several needles are lines that the same
+    step prints, any of which proves it. A line is not always there as the guest code wrote it:
+    - each character may be there more than once: when the client's socket is full, QEMU (chardev/char.c,
+      qemu_chr_write_buffer) writes the byte to the logfile although the socket refused it, and the 16550 sends it again
+      (one write of more than about 278 bytes is enough);
+    - another CPU's output may be mixed into it byte by byte: past a spin budget the kernel prints without the console
+      lock (`with_console_lock`), which happens when the host does not run the CPU that holds it.
+    So a needle of 16 characters or more may have up to 3 foreign bytes between two of its own. Shorter ones may not:
+    they could be put together from text that does not say them."""
+    found = []
+    for n in needles:
+        gap = r"[\s\S]{0,3}?" if len(n) >= 16 else ""
+        m = re.search(gap.join(re.escape(c) + "+" for c in n), text)
+        if m:
+            found.append(m)
+    return min(found, key=lambda m: m.start(), default=None)
+
+
+def full_log_split(text, *needles):
+    """(before, after) what full_log_find found, or None."""
+    m = full_log_find(text, *needles)
     return (text[:m.start()], text[m.end():]) if m else None
+
 
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"

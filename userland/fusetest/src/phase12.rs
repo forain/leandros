@@ -377,7 +377,7 @@ pub unsafe fn phase12() {
         kill_child(look);
         say(b"  opened="); num(opened); say(b" others looked up="); num(sh(21) as i64); say(b" forgotten while open: all="); num(sh(10) as i64);
         say(b" a part="); num(sh(20) as i64); say(b" too many="); num(sh(19) as i64); say(b"\n");
-        verdict(b"fuse12_no_forget_of_an_open_file", runs && opened > 0 && sh(21) > 0 && sh(10) == 0 && sh(19) == 0);
+        verdict(b"fuse12_no_forget_of_an_open_file", runs && opened == 4000 && sh(21) > 0 && sh(10) == 0 && sh(19) == 0);
     }
 
     // 1 % of a quarter of the memory, at least 4 MiB, plus what is on its way

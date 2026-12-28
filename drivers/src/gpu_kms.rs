@@ -620,6 +620,21 @@ pub fn modes_a() -> ([KmsTiming; 32], usize) {
     (out, n)
 }
 
+/// Whether pipe A's connector has a sink (kernel-built-in backends only). Without it connector 1 is
+/// always reported connected.
+pub type ConnAFn = fn() -> bool;
+static CONN_A: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_conn_a(f: ConnAFn) { CONN_A.store(f as *const () as *mut (), Ordering::Release); }
+
+pub fn conn_a_connected() -> bool {
+    if modeset_a().is_none() { return true; }
+    let p = CONN_A.load(Ordering::Acquire);
+    if p.is_null() { return true; }
+    let f: ConnAFn = unsafe { core::mem::transmute::<*mut (), ConnAFn>(p) };
+    f()
+}
+
 // ── Overlay planes (pikms-core) ─────────────────────────────────────────────
 
 /// Maximum overlay planes per CRTC the core exposes.

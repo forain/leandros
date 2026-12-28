@@ -142,3 +142,7 @@ pub enum Restore { Nothing, Blank, Skip }
 pub fn restore_plan(up: bool, locks_free: bool) -> Restore {
     if !up { Restore::Nothing } else if locks_free { Restore::Blank } else { Restore::Skip }
 }
+
+/// Whether HDMI-A-1 is reported connected. An empty port 0 is reported so only while HDMI-A-2 has a
+/// usable sink: a machine without any monitor keeps one display, and an unread port counts as connected.
+pub fn conn_a(known: bool, connected: bool, b_usable: bool) -> bool { !known || connected || !b_usable }

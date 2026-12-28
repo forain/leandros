@@ -6,6 +6,7 @@ kernel self-test merges and batches writes through `drivers::blkdev::Batch` (scr
 writes, overlap order, refusals, flush/FUA barrier pattern, 16 MiB batch vs serial) and verifies
 every block. Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 blkbatchtest.py
 """
+import driver
 import imgclone
 import os, subprocess, sys, time
 
@@ -55,7 +56,7 @@ def main():
             if "[KTEST] summary:" in log: break
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkbatch" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
-        ok = "[KTEST] blkbatch PASS" in log and "[KTEST] summary:" in log
+        ok = driver.full_log_find(log, "[KTEST] blkbatch PASS") is not None and "[KTEST] summary:" in log
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

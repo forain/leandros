@@ -11,6 +11,7 @@ import os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import driver
 import imgclone
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -76,7 +77,7 @@ def main():
             log = serial_log(env) or log
             if EXPECT and re.search(EXPECT, log):
                 break
-            if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
+            if driver.full_log_find(log, f"[KTEST] {KT} PASS", f"[KTEST] {KT} FAIL") or "[WDOG]" in log:
                 break
             time.sleep(5)
         else:
@@ -94,7 +95,7 @@ def main():
             print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
             return 1 if fails else 0
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]
-        check(f"{KT} PASS line", f"[KTEST] {KT} PASS" in log, "; ".join(fails_in_log[:3]) or log[-200:])
+        check(f"{KT} PASS line", driver.full_log_find(log, f"[KTEST] {KT} PASS") is not None, "; ".join(fails_in_log[:3]) or log[-200:])
         check("no failed check", not fails_in_log, "; ".join(fails_in_log[:3]))
         check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
     finally:

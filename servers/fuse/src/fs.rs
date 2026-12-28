@@ -332,12 +332,17 @@ impl FuseFs {
             c.extend(s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)));
             c.sort_unstable();
             c.truncate(s.nodes.len() - limit / 2);
-            c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
+            let v: Vec<(u64, u64)> = c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect();
+            self.forgotten(&v);
+            v
         };
         if v.is_empty() { return; }
-        self.sv.bump_ns_gen();
         if !stacked { self.forget(v); }
     }
+
+    /// `v` was just taken out of the table, which is still locked: who misses a node there finds the epoch moved and looks the name
+    /// up again, and names cached until now no longer lead to it.
+    fn forgotten(&self, v: &[(u64, u64)]) { if !v.is_empty() { self.sv.bump_ns_gen(); } }
 
     fn check_kind(&self, ino: Ino, a: &Attr) -> R<()> {
         let mut s = self.st.lock();
@@ -529,7 +534,9 @@ impl SuperOps for FuseFs {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
             let ids: Vec<u64> = s.nodes.iter().filter(|(id, n)| **id != 1 && n.busy == 0 && !open.contains(id)).map(|(id, _)| *id).collect();
-            ids.into_iter().filter_map(|id| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
+            let v: Vec<(u64, u64)> = ids.into_iter().filter_map(|id| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect();
+            self.forgotten(&v);
+            v
         };
         self.forget(v);
     }

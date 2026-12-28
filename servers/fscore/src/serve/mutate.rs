@@ -345,14 +345,13 @@ impl Serve {
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
-        let mut left = self.stale_tries().max(1);
+        let again = self.again(1);
         loop {
             let m = self.mutate_once(host, msg, c, cx)?;
             // A file was gone between the walk and the change: the path is walked again, as on Linux.
             let by_path = || matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
                 | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_TRUNCATE);
-            if left == 0 || !is_stale(&m) || !by_path() { return Some(m); }
-            left -= 1;
+            if !is_stale(&m) || !by_path() || !self.retry(&again) { return Some(m); }
         }
     }
     fn mutate_once(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
@@ -772,11 +771,11 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let mut left = self.stale_tries();
+        let again = self.again(0);
         loop {
             let r = self.tmpfile_in(|| self.walk_for(host, self.rl(full), full, true, c, cx, None, None, true), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
             match r {
-                Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                Err(Wr::E(e)) if e == ESTALE && self.retry(&again) => {}
                 Ok(v) => return reply(v),
                 Err(w) => return self.wr(host, w),
             }
@@ -826,6 +825,8 @@ impl Serve {
         let mut target: Option<Vec<u8>> = None;
         // The directory or the link was gone at the next step, and nothing is made yet.
         let lost = core::cell::Cell::new(false);
+        let made = core::cell::Cell::new(false);
+        let again = self.again(0);
         let mut once = || -> Result<Option<i64>, Wr> {
             let _ch = self.changing().ok_or(Wr::E(EROFS))?;
             let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
@@ -855,6 +856,7 @@ impl Serve {
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             drop(pin);
             self.name_made(host, p.ino, &name, g0, (sq, iq, ep), res.as_ref().ok().and_then(|r| r.2.dir), res.as_ref().ok().map(|r| &r.0));
+            made.set(res.is_ok());
             let (e, h) = match res.map(|(e, h, _)| (e, h)) {
                 Err(er) if er == EEXIST => {
                     self.inval_entry(p.ino, &name);
@@ -877,11 +879,11 @@ impl Serve {
                 Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
             }
         };
-        let mut left = self.stale_tries();
         let r = loop {
             let r = once();
-            if left == 0 || !lost.take() { break r; }
-            left -= 1;
+            // (A remote file system's node may be forgotten at any step up to the request that makes the file.)
+            let lost = lost.take() || self.stale_tries() == 0 && !made.get() && matches!(&r, Err(Wr::E(e)) if *e == ESTALE);
+            if !lost || !self.retry(&again) { break r; }
         };
         match r {
             Ok(Some(v)) => {

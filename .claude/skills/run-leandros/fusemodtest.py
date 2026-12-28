@@ -169,11 +169,10 @@ def main():
                 "while [ $i -lt 100 ]; do i=$((i+1)); fup; cat /mnt/f/hello >/dev/null; ls /mnt/f >/dev/null; fdown; done; m1=$(memfree); echo MNT_DELTA_KB=$((m0-m1)); echo MN_END", 500)
         dm = re.search(r"MNT_DELTA_KB=(-?\d+)", o)
         check("100x mount/read/umount with the module loaded: memory back (< 2 MiB)", dm is not None and int(dm.group(1)) < 2048, dm.group(0) if dm else o.strip()[-100:])
-        o = run(f"{MEMFN}; kmodctl rmmod fuse; for i in 1 2 3; do kmodctl load fuse; kmodctl rmmod fuse; done >/dev/null 2>&1; m0=$(memfree); i=0; "
-                "while [ $i -lt 50 ]; do i=$((i+1)); kmodctl load fuse >/dev/null 2>&1; kmodctl rmmod fuse >/dev/null 2>&1; done; m1=$(memfree); "
-                "echo LOAD_DELTA_KB=$((m0-m1)); grep -c '^fuse ' /proc/modules; echo LD_END", 400)
-        dm = re.search(r"LOAD_DELTA_KB=(-?\d+)", o)
-        check("50x load/rmmod: memory back (< 2 MiB), module gone", dm is not None and int(dm.group(1)) < 2048 and re.search(r"LOAD_DELTA_KB=-?\d+\s*\n0", o) is not None, dm.group(0) if dm else o.strip()[-100:])
+        o = run(modrace.reload("fuse") + "; grep -c '^fuse ' /proc/modules; echo LD_END", 600)
+        good, why = modrace.judge_reload(o)
+        check("200x load/rmmod: memory back (< 1 MiB, and < 512 KB from cycle 50 to 200)", good, why)
+        check("module gone after the reloads", re.search(r"LR_END\s*\n0\s", o) is not None, o.strip()[-100:])
         for rnd in (1, 2):
             script = (MEMFN + "; " + UP + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; "
                       "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod fuse >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "

@@ -27,6 +27,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use ipc::Message;
 use spin::Mutex;
@@ -331,6 +332,8 @@ fn fnv(parent: u64, name: &[u8]) -> usize {
 pub struct IView { pub attr: Attr, pub gen: u32, pub acl: Option<Arc<Vec<u8>>> }
 #[derive(Clone)]
 pub struct Node { pub ino: u64, pub v: IView }
+/// The tries of one call by path that met ESTALE ([`Serve::retry`]); `at`: the epoch before this try, for a remote file system.
+struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
 /// One remembered walk (see `Serve::walk_memo_ns`): the key is the path, the caller (pid and every credential field the permission
 /// checks read) and the walk flags; the value is the result with its canonical path.
@@ -1702,8 +1705,8 @@ impl Serve {
                             }
                         }
                     }
-                    // The directory is gone: the general walk's callers look again.
-                    if e == ESTALE && self.stale_tries() > 0 { return None; }
+                    // The directory is gone (or a remote file system has forgotten its number): the general walk's callers look again.
+                    if e == ESTALE { return None; }
                     return Some(Err(Wr::E(e)));
                 }
             };
@@ -1778,10 +1781,10 @@ impl Serve {
         let watched = host.watched();
         let mut own = Vec::new();
         let mut chain = match chain { None if watched => Some(&mut own), c => c };
-        let mut left = self.stale_tries();
+        let again = self.again(0);
         loop {
             match self.walk_once(host, rel, full, follow, c, cx, chain.as_deref_mut(), canon.as_deref_mut()) {
-                Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                Err(Wr::E(e)) if e == ESTALE && self.retry(&again) => {}
                 Ok(_) if watched && !host.walked(self.port.load(Relaxed), chain.as_deref().map_or(&[][..], |c| &c[..]), acts) => return Err(Wr::E(Errno(4100))),
                 r => return r,
             }
@@ -1790,6 +1793,27 @@ impl Serve {
     /// How often a name is looked up again when its inode was gone at the next step: another file has got the name meanwhile, which
     /// may happen again and again. (On Linux the walk holds the inode.) A remote file system means something else by ESTALE.
     fn stale_tries(&self) -> u32 { if crate::fast::remote(self.port.load(Relaxed)) { 0 } else { 100 } }
+    /// The tries of one call, taken BEFORE its first walk. `free`: how many a remote file system gets whatever the reason.
+    fn again(&self, free: u32) -> Again {
+        Again { left: Cell::new(100), free: Cell::new(free), at: Cell::new((self.stale_tries() == 0).then(|| self.epoch())) }
+    }
+    /// After ESTALE: is the name looked up again? Of a remote file system only when this side has forgotten inodes since the try
+    /// began (drop_caches, too many of them): it then no longer knows a number that the walk has just got, which the server never
+    /// said was gone. Such a file system moves the epoch before anybody can miss the number.
+    fn retry(&self, a: &Again) -> bool {
+        if a.left.get() == 0 { return false; }
+        if let Some(was) = a.at.get() {
+            let now = self.epoch();
+            a.at.set(Some(now));
+            if now == was {
+                if a.free.get() == 0 { return false; }
+                a.free.set(a.free.get() - 1);
+                return true;
+            }
+        }
+        a.left.set(a.left.get() - 1);
+        true
+    }
     /// The error `e` of a call on `ino`, which a name has just led to. When the inode is gone, its attributes are dropped, so that
     /// the next try asks the file system for the name. Without that, all tries find the same cached name while a rename or unlink
     /// that has changed the file system already is held up before it tells the caches.
@@ -1961,14 +1985,14 @@ impl Serve {
     pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         let n = self.walk_for(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut(), true)?;
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
-        let (mut chain, mut left) = (Vec::new(), self.stale_tries());
+        let (mut chain, again) = (Vec::new(), self.again(0));
         let (n, d) = loop {
             let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon.as_deref_mut(), true)?;
             break (n, match host.file_mount_dir(full) {
                 None if chain.len() >= 2 => {
                     let dir = chain[chain.len() - 2];
                     match self.iview(host, dir).map_err(|e| self.gone(dir, e)) {
-                        Err(e) if e == ESTALE && left > 0 => { left -= 1; continue; }
+                        Err(e) if e == ESTALE && self.retry(&again) => continue,
                         v => Some(Self::meta(&v?)),
                     }
                 }
@@ -1985,10 +2009,10 @@ impl Serve {
     pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<(Vec<u8>, u32), Option<Errno>> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let (mut links, mut left) = (host.links_used(full), self.stale_tries());
+        let (mut links, again) = (host.links_used(full), self.again(0));
         let r = loop {
             match self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links) {
-                Err(Wr::E(e)) if e == ESTALE && left > 0 => { left -= 1; links = host.links_used(full); }
+                Err(Wr::E(e)) if e == ESTALE && self.retry(&again) => links = host.links_used(full),
                 r => break r,
             }
         };
@@ -2695,7 +2719,7 @@ impl Serve {
             VFS_FSYNC => reply(0),
             VFS_READLINK => {
                 let full = host.cstr(a(0));
-                let mut left = self.stale_tries();
+                let again = self.again(0);
                 loop {
                     let n = match self.walk(host, self.rl(full), full, false, &c, &cx) { Ok(n) => n, Err(r) => return self.wr(host, r) };
                     if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
@@ -2703,7 +2727,7 @@ impl Serve {
                     let mut t = Vec::new();
                     match self.link_target(n.ino, &mut t) {
                         // Replaced since the walk: what has the name now is read.
-                        Err(e) if e == ESTALE && left > 0 => { left -= 1; self.drop_inode(n.ino); }
+                        Err(e) if e == ESTALE && self.retry(&again) => self.drop_inode(n.ino),
                         Err(e) => return er(e),
                         Ok(()) => {
                             let k = t.len().min(a(2) as usize);
@@ -2721,9 +2745,16 @@ impl Serve {
                 let full = host.cstr(a(0));
                 // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
                 let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
-                match self.walk(host, self.rl(full), full, true, &c, &cx) {
-                    Ok(n) => match self.access_node(&n, a(1) as u32 & 7, &c, &cx) { Ok(()) => reply(0), Err(e) => er(e) },
-                    Err(r) => self.wr(host, r),
+                let again = self.again(0);
+                loop {
+                    return match self.walk(host, self.rl(full), full, true, &c, &cx) {
+                        Ok(n) => match self.access_node(&n, a(1) as u32 & 7, &c, &cx) {
+                            Err(e) if e == ESTALE && self.retry(&again) => continue,
+                            Err(e) => er(e),
+                            Ok(()) => reply(0),
+                        },
+                        Err(r) => self.wr(host, r),
+                    };
                 }
             }
             VFS_FD_PATH => {
@@ -3002,13 +3033,14 @@ impl Serve {
                 if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, full, c, cx, budget); }
                 // O_CREAT through a dangling symlink creates its target.
                 if follow && budget > 0 {
+                    let again = self.again(0);
                     if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
                             // It appeared after the caller's links were resolved.
                             if host.strict_links() { return er(Errno(4100)); }
                             match self.link_target(l.ino, &mut t) {
-                                Err(e) if e == ESTALE && self.stale_tries() > 0 => return self.open_x(host, msg, full, c, cx, budget - 1),
+                                Err(e) if e == ESTALE && self.retry(&again) => return self.open_x(host, msg, full, c, cx, budget - 1),
                                 Err(e) => return er(e),
                                 Ok(()) => {}
                             }
@@ -3065,9 +3097,9 @@ impl Serve {
         let rep = |r: i64| { let mut m = reply(r); if r <= -DEVNODE_BASE && r > -FIFO_BASE { lc.node.get().put(&mut m); } m };
         // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
         // stale cached view and look the name up again (Linux LOOKUP_REVAL).
-        let mut left = self.stale_tries().max(1);
-        while r == ESTALE.neg() && left > 0 {
-            left -= 1;
+        // (One try is free: the walk before the first open is not covered by `again`.)
+        let again = self.again(1);
+        while r == ESTALE.neg() && self.retry(&again) {
             self.drop_inode(ino);
             let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
             let cred = lc.cred();
@@ -3258,11 +3290,10 @@ impl Serve {
     }
 
     fn xattr_read(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
-        let mut left = if matches!(msg.tag, VFS_FGETXATTR | VFS_FLISTXATTR) { 0 } else { self.stale_tries() };
+        let again = self.again(0);
         loop {
             let m = self.xattr_read_once(host, msg, c, cx);
-            if left == 0 || !is_stale(&m) { return m; }
-            left -= 1;
+            if !is_stale(&m) || matches!(msg.tag, VFS_FGETXATTR | VFS_FLISTXATTR) || !self.retry(&again) { return m; }
         }
     }
     fn xattr_read_once(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {

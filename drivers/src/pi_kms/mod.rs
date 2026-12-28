@@ -46,6 +46,7 @@ pub mod scaler;
 pub mod timing;
 pub mod yuv;
 
+pub use hotplug::conn_a_connected;
 pub use modeset::{big_allowed, boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
 
 use crate::fx16::Fx16;

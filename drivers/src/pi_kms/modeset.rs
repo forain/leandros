@@ -195,7 +195,7 @@ fn hw_modeset(ms: &Ms, m: &Mode, head: usize) -> Result<(), &'static str> {
     wr(c0, 1 << 30);
     wr(ch(0, CH_CTRL1), rd(ch(0, CH_CTRL1)) & !1);
     wr(c0, CTRL0_ENB | (((m.hdisplay - 1) & 0x1fff) << 16) | ((m.vdisplay - 1) & 0x1fff));
-    hdmi::enable(p, pv, m, ms.ppc, ms.sink_hdmi, m.tmds_hz(), ms.pv_ctl)?;
+    hdmi::enable(p, pv, m, ms.ppc, ms.sink_hdmi, m.tmds_hz(), super::hotplug::port1_tmds(), ms.pv_ctl)?;
     // verify: the channel runs this list, frames advance, the scheduler is active
     let f0 = p.frames();
     let t0 = sched::monotonic_ns();

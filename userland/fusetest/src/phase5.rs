@@ -130,14 +130,14 @@ unsafe fn path5(buf: &mut [u8; 80], name: &[u8]) -> *const u8 {
     buf.as_ptr()
 }
 unsafe fn open5(name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(path5(&mut p, name), fl, 0) }
-/// One byte of the daemon's own buffer ("peek" = mm's, "peekk" = keep's), -1 on error.
+/// One byte of the daemon's own buffer ("peek" = mm's, "peekk" = keep's), -errno on error.
 unsafe fn peek(name: &[u8], off: usize) -> i32 {
     let f = open5(name, O_RDONLY);
-    if f < 0 { return -1; }
+    if f < 0 { return -get_errno(); }
     let mut b = [0u8; 1];
     let n = syscall4(nr5::PREAD64, f as usize, b.as_mut_ptr() as usize, 1, off);
     close(f);
-    if n == 1 { b[0] as i32 } else { -1 }
+    match n { 1 => b[0] as i32, 0 => -1, e => e as i32 }
 }
 unsafe fn pread1(f: i32, off: usize) -> i32 {
     let mut b = [0u8; 1];
@@ -340,6 +340,39 @@ pub unsafe fn phase5() {
         if lost != 0 { say(b" first: round "); num(first.0 as i64); say(b" found "); num(first.1 as i64); }
         say(b"\n");
         verdict(b"fuse5_open_store_close_vs_drop_caches", runs && done == 400 && lost == 0);
+    }
+
+    // The inodes are dropped between the steps of a call by path (LOOKUP, then GETATTR, ACCESS or OPEN): the name is looked up
+    // again, and nobody sees ESTALE for a file that is there. Three that drop, so that one drop comes right after the other.
+    {
+        let mut dr = [0i32; 3];
+        for d in dr.iter_mut() {
+            *d = fork();
+            if *d == 0 {
+                loop {
+                    let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+                    if d < 0 || write(d, b"3".as_ptr(), 1) != 1 { exit(1); }
+                    close(d);
+                }
+            }
+        }
+        let (mut bad, mut first) = ([0i64; 3], 0);
+        let mut p = [0u8; 80];
+        path5(&mut p, b"peek");
+        for _ in 0..3000 {
+            let mut st = [0u8; 256];
+            let r = syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0);
+            if r != 0 { if first == 0 { first = -r as i32; } bad[0] += 1; }
+            let r = access_rc(&p, 4);
+            if r != 0 { if first == 0 { first = -r as i32; } bad[1] += 1; }
+            let f = open5(b"peek", O_RDONLY);
+            if f < 0 { if first == 0 { first = get_errno(); } bad[2] += 1; } else { close(f); }
+        }
+        let mut runs = true;
+        for d in dr { let mut st = 0i32; runs &= wait4(d, &mut st, 1, core::ptr::null_mut()) == 0; kill_child(d); }
+        say(b"  of 3000 failed: stat="); num(bad[0]); say(b" access="); num(bad[1]); say(b" open="); num(bad[2]);
+        say(b" first errno="); num(first as i64); say(b"\n");
+        verdict(b"fuse5_by_path_vs_drop_caches", runs && bad == [0; 3]);
     }
 
     // MAP_PRIVATE stays private: the store is local, read(2) and shared mappers see the file's byte, and nothing is written back

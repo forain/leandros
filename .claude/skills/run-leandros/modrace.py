@@ -5,7 +5,7 @@ often the loop went round nobody knows before: 97718 times in an emulated guest,
 than the race. So the control has a limit in time, and the growth it shows is taken as it is, not multiplied: a control cut
 short allows less growth, never more.
 
-`reload` and `judge_reload` are the check of fatmodtest and ext4modtest that load and rmmod alone give the memory back. A leak grows
+`reload` and `judge_reload` are the check of fatmodtest, ext4modtest, fsmodtest and fusemodtest that load and rmmod alone give the memory back. A leak grows
 with the cycles, a cache fills up once, so memory is read after 50, 100 and 200 cycles. Three things are kept out of the figure:
 clean page cache (dropped), stacks of dead tasks that the kernel keeps for reuse (counted out), and stacks still on their way
 there (waited for, up to SETTLE_S). A stack that stays in use is not counted out: a module that leaves a thread behind must show.

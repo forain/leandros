@@ -333,12 +333,12 @@ _CA_TESTS = (
     ("audit", r"""o=$(apk audit 2>&1); r=$?; echo "$o" | tail -n 3; test $r = 0 && ! echo "$o" | grep -E '^[A-Za-z+-]+ (usr/share/zoneinfo/|(usr/)?bin/new[ug]idmap|usr/sbin/unix_chkpwd)'"""),
     ("pam_reinstall", r"""if apk info -e linux-pam-leandros >/dev/null; then apk fix --reinstall linux-pam-leandros && [ -u /usr/sbin/unix_chkpwd ] && [ -O /usr/sbin/unix_chkpwd ]; else echo "linux-pam-leandros is not in this image"; fi"""),
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
-    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
+    ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | grep -E '^(ERROR|WARNING)'; echo "$o" | tail -n 3)"; n=1; fi; done; [ $n = 0 ] || echo "marked broken: $(awk '/^P:/ {p = substr($0, 3)} /^f:.*[fs]/ {print p}' /lib/apk/db/installed)"; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex
-COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 400)\"; __f=1; }; }; "
+COSMICAPK_CHECK = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"cosmicapk: $1: PASS\" || { echo \"cosmicapk: $1: FAIL: $(echo $__o | tail -c 2000)\"; __f=1; }; }; "
                    + " ".join(f"t {n} {_shlex.quote(c)};" for n, c in _CA_TESTS) + " test $__f = 0")
 
 # Frosted glass (blur) of COSMIC: off by default on the Raspberry Pi 5 (renderer path v3d), on on every other machine, and the
@@ -1140,6 +1140,7 @@ SUITES = {
                 "host:hostcratetest.py lib/ext4-core",
                 "host:hostcratetest.py lib/xfs-core",
                 "host:hostcratetest.py lib/xfs-log",
+                "host:hostcratetest.py servers/f2fs",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
                 "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
@@ -1424,7 +1425,7 @@ SUITES = {
     "hdmiaud": ["host:hdmiaudtest.py"],
     # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
     "hostunit": ["host:hostunittest.py"],
-    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
+    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log", "host:hostcratetest.py servers/f2fs"],  # host tests of the crates of the system
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
@@ -1949,7 +1950,8 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
 # Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
-# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs.) On any other
+# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs; the video
+# suite: on an aarch64 host, Linux or macOS, without ffmpeg.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
@@ -2083,6 +2085,15 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
                             f.seek(sz - EV_LOG_MAX)
                         _ev_write(os.path.join(d, "host-" + os.path.basename(p)), f.read())
         step(serial)
+        def pictures():
+            # those a host suite left for this (powerctltest: the login screen)
+            import glob
+            for p in sorted(glob.glob(f"/tmp/leandros*{rid}*.png")) if cmd.startswith("host:") and rid else []:
+                if os.path.getmtime(p) >= snap["t"]:
+                    with open(p, "rb") as f:
+                        _ev_write(os.path.join(d, os.path.basename(p)), f.read(EV_LOG_MAX))
+                    os.unlink(p)
+        step(pictures)
         def qerr():
             import glob
             ps = ([driver.QEMU_STDERR_LOG] if shared_vm else []) + (
@@ -2266,6 +2277,9 @@ def host_run(c, timeout, arch=None, scale=1.0):
                 out += f"\nFAIL {script}: skipped, but the QEMU of an x86_64 host has to have {HOST_NEEDS_QEMU[c]}\n"
             else:
                 st = "skip"
+        # The video suite needs ffmpeg on the host, which an aarch64 machine (macOS says arm64) may lack.
+        if c == "host:virglsessiontest.py video" and platform.machine() in ("aarch64", "arm64") and r.returncode == 0 and re.search(r"^virglsessiontest: SKIP \(", out, re.M):
+            st = "skip"
         # A full image build needs checkouts and files that only a build machine has.
         if c == "host:fastbuildtest.py --full" and r.returncode == 0 and re.search(r"^fastbuildtest: SKIP \(", out, re.M):
             st = "skip"

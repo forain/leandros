@@ -324,6 +324,12 @@ impl Client {
         { let mut s = self.st.lock(); s.heard = now; s.last = Some((quiet, now.saturating_add(total))); }
         self.wake_all();
     }
+    /// The time of [`finish_within`](Self::finish_within) is up, or the client is stopped: no request of a program is waited for any more.
+    pub fn is_over(&self) -> bool {
+        let now = self.env.now_ns();
+        let s = self.st.lock();
+        s.stop != 0 || s.last.is_some_and(|(quiet, end)| now >= end || now >= s.heard.saturating_add(quiet))
+    }
     /// Sleep `ns` unless there is a reason to give up.
     pub(crate) fn pause(&self, who: Who, ns: u64) -> Res<()> { self.pause_in(who, ns, self.env.now_ns()) }
     /// [`pause`](Self::pause) as a part of a wait that began at `since`.

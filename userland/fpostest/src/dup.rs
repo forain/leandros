@@ -94,6 +94,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
     std::fs::write(&plugf, b"P").unwrap();
     let sh = Shared::new(1);
     let (t, fdn, res) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let why = AtomicU32::new(0); // errno of the last copy that failed
     let (opened, looked) = (sh.ctl(5), sh.ctl(6)); // for the child of fork
     let (mut hit, mut unsound, mut shared, mut fail) = (0, 0, 0, 0);
     let copy = |fd: i32, over: i32| -> i32 {
@@ -134,7 +135,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
                     let c = copy(fd, over);
                     t.done.store(cur, SeqCst);
                     while opened.load(SeqCst) < cur { std::hint::spin_loop(); }
-                    res.store(if c < 0 { if matches!(errno(), 9 | 2) { 0 } else { 3 } } else { judge(c) }, SeqCst);
+                    res.store(if c < 0 { let e = errno(); if matches!(e, 9 | 2) { 0 } else { why.store(e as u32, SeqCst); 3 } } else { judge(c) }, SeqCst);
                     // the main thread looks at the new object while the copy is still open
                     looked.store(cur, SeqCst);
                     while t.tid.load(SeqCst) < cur { std::hint::spin_loop(); }
@@ -173,6 +174,7 @@ pub fn dup_race(o: &mut Out, dir: &str, how: &str, pipes: bool) {
     });
     let bad: [(usize, &str); 3] = if pipes { [(unsound, "copies of the pipe without its bytes"), (shared, "new pipes that lost theirs"), (fail, "failed")] }
         else { [(unsound, "copies without a position"), (shared, "new files that share the copy's position"), (fail, "failed")] };
+    if fail != 0 { println!("    dupclose {how}: errno {} of the last copy that failed", why.load(SeqCst)); }
     close_say(o, format!("{dir} dupclose {how} {}", if pipes { "pipe" } else { "file" }), rnd.i as usize, hit, &bad);
     for f in fill { unsafe { close(f); } }
     if how == "std" { let f = opn("/dev/null", O_RDONLY); if f != 0 { unsafe { dup2(f, 0); close(f); } } }

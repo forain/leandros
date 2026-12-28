@@ -94,6 +94,8 @@ struct P1 {
 }
 static PORT1: Mutex<Option<P1>> = Mutex::new(None);
 static P1_UP: AtomicBool = AtomicBool::new(false);
+/// TMDS rate of the mode HDMI1 was last brought up in; means something only while `P1_UP`.
+static P1_TMDS: AtomicU64 = AtomicU64::new(0);
 
 fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
@@ -242,7 +244,7 @@ fn port1_up(hd: usize, e: &edid::Edid) {
     let Some(snap) = modeset::snapshot() else { log("[pikms] hdmi1: no modeset state (HDMI0 mode unknown), not bringing the port up\n"); return };
     let m = snap.cur;
     if !e.modes().iter().any(|x| *x == m) {
-        log(&format!("[pikms] hdmi1: the sink's EDID does not list HDMI0's mode {}; not bringing the port up (the shared clocks cannot be retuned)\n", fmt_mode(&m)));
+        log(&format!("[pikms] hdmi1: the sink's EDID does not list HDMI0's mode {}; not bringing the port up\n", fmt_mode(&m)));
         note_err("sink lacks the hdmi0 mode");
         return;
     }
@@ -268,6 +270,7 @@ fn bring_up_locked(hd: usize, snap: modeset::Snap, m: Mode, sink_hdmi: bool) -> 
             let mut g = PORT1.lock();
             let ups = g.as_ref().map_or(0, |p| p.ups) + 1;
             *g = Some(P1 { port, up: true, head, since_ns: sched::monotonic_ns(), mode: m, ups, last_err: String::new() });
+            P1_TMDS.store(m.tmds_hz(), Ordering::Relaxed);
             P1_UP.store(true, Ordering::Release);
             Ok(head)
         }
@@ -289,6 +292,14 @@ pub(super) fn sink_view() -> (bool, Vec<u8>, Vec<Mode>, bool) {
     let p = &r[1];
     (p.connected && p.edid_ok, p.raw.clone(), p.list.clone(), p.hdmi)
 }
+/// What the DRM core reports for HDMI-A-1 (`bpolicy::conn_a`).
+pub fn conn_a_connected() -> bool {
+    let b = crtcb::available();
+    let r = RECS.lock();
+    bpolicy::conn_a(r[0].known, r[0].connected, b && r[1].connected && r[1].edid_ok)
+}
+/// HDMI1's TMDS rate, 0 while the port is off (what HDMI0's modeset must leave the shared clocks able to serve).
+pub(super) fn port1_tmds() -> u64 { if P1_UP.load(Ordering::Acquire) { P1_TMDS.load(Ordering::Relaxed) } else { 0 } }
 pub(super) fn drm_is_up() -> bool { P1_UP.load(Ordering::Acquire) }
 /// Bring HDMI1 up in `m` for the DRM core (an empty list; the first flip shows the picture).
 pub(super) fn drm_up(m: Mode, sink_hdmi: bool) -> Result<usize, &'static str> {
@@ -348,7 +359,7 @@ fn hw_up(p: &hdmi::Port, m: &Mode, snap: modeset::Snap, head: usize, sink_hdmi: 
     wr(ch(1, CH_BGND1), 0);
     wr(ch(1, CH_CTRL1), (rd(ch(1, CH_CTRL1)) & !1) | 1 << 8);
     wr(c0, CTRL0_ENB | (((m.hdisplay - 1) & 0x1fff) << 16) | ((m.vdisplay - 1) & 0x1fff));
-    hdmi::enable(p, pv, m, snap.ppc, sink_hdmi, m.tmds_hz(), snap.pv_ctl)?;
+    hdmi::enable(p, pv, m, snap.ppc, sink_hdmi, m.tmds_hz(), snap.cur.tmds_hz(), snap.pv_ctl)?;
     let f0 = p.frames();
     let t0 = sched::monotonic_ns();
     loop {
