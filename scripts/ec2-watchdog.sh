@@ -24,14 +24,23 @@ start|run)
     for i in "$@"; do [[ "$i" =~ ^i-[0-9a-zA-Z]+$ ]] || die "not an instance id: $i"; done
     if [[ "$cmd" == start ]]; then
         mkdir -p "$DIR" || die "cannot make $DIR"
+        for i in "$@"; do rm -f "$DIR/$i.pid"; done
         own=(setsid)
         if [[ -n "${EC2_WATCHDOG_NO_SETSID:-}" ]] || ! command -v setsid >/dev/null; then own=(env); set -m; fi
         "${own[@]}" nohup "$self" run "$mins" "$region" "$profile" "$@" >>"$DIR/watchdog.log" 2>&1 </dev/null &
         pid=$!
-        for i in "$@"; do echo "$pid" > "$DIR/$i.pid"; done
-        echo "$pid"
-        exit 0
+        # Back only when the watchdog itself runs: it writes the pid files. While setsid, nohup and bash replace each other,
+        # ps shows no command line for a moment, and `stop` would take the process for a stranger and leave it.
+        for (( t = 0; t < 600; t++ )); do
+            [[ "$(cat "$DIR/${!#}.pid" 2>/dev/null)" == "$pid" ]] && { echo "$pid"; exit 0; }
+            kill -0 "$pid" 2>/dev/null || { wait "$pid" && { echo "$pid"; exit 0; }; die "the watchdog ended at once, see $DIR/watchdog.log"; }
+            sleep 0.05
+        done
+        kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null
+        die "the watchdog did not start within 30 s"
     fi
+    mkdir -p "$DIR" || die "cannot make $DIR"
+    for i in "$@"; do echo "$$" > "$DIR/$i.pid"; done
     args=(--region "$region"); [[ "$profile" != - ]] && args+=(--profile "$profile")
     echo "$(date -u +%FT%TZ) ec2-watchdog $$: $* end in $mins min"
     sleep $(( mins * ${EC2_WATCHDOG_SECS_PER_MIN:-60} ))

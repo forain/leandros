@@ -61,7 +61,7 @@ test_cap() {
     "${E[@]}" EC2_MAX_MINUTES=abc "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && bad "EC2_MAX_MINUTES=abc was accepted" || ok "EC2_MAX_MINUTES that is no number is refused"
     "${E[@]}" EC2_MAX_MINUTES=0 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && bad "EC2_MAX_MINUTES=0 was accepted" || ok "EC2_MAX_MINUTES=0 is refused"
     [[ ! -e "$tmp/calls" ]] && ok "a refused cap launched nothing" || bad "a refused cap called aws: $(cat "$tmp/calls")"
-    "${E[@]}" EC2_MAX_MINUTES=2 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && ok "run with a cap" || bad "run with a cap failed"
+    "${E[@]}" EC2_MAX_MINUTES=5 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && ok "run with a cap" || bad "run with a cap failed"
     local pid; pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
     running() { [[ "$(ps -ww -o command= -p "$1" 2>/dev/null)" == *ec2-watchdog.sh* ]]; }
     [[ -n "$pid" ]] && running "$pid" && ok "a watchdog runs after the script ended" || bad "no watchdog after run"
