@@ -1294,7 +1294,8 @@ pub fn mark_memfd(pid: u32, fd: usize, name: fscore::fast::MemfdName, made: &[u8
 /// memfd_create on the memfs mount `port`: the new descriptor. The file is made with its name and seals, and no path is
 /// walked. None: it cannot be done this way, or not at all; nothing has been left behind.
 pub fn memfd_open(pid: u32, port: u32, mode: u32, name: fscore::fast::MemfdName, seals: u32, cloexec: bool) -> Option<usize> {
-    if inotify::armed() { return None; } // the watchers are told by the open of a path
+    // Whoever watches the directory of the memfds or the whole mount, or is asked before an open, hears of it by the open of a path.
+    if inotify::may_watch(MEMFD_MOUNT.as_bytes()) || inotify::perm_watched() { return None; }
     let pid = sched::tgid_of(pid);
     let flags = O_TMPFILE_BITS | O_RDWR | if cloexec { O_CLOEXEC } else { 0 };
     let id = fscore::fast::memfd_open(port, pid, flags, mode, name, seals)?;
@@ -1302,6 +1303,8 @@ pub fn memfd_open(pid: u32, port: u32, mode: u32, name: fscore::fast::MemfdName,
     // Everything has its reference before the descriptor has a number: from then on another thread can close it.
     let desc = ofd::alloc_file(writer_port(&kind, flags));
     tmp_fdref_inc(&kind);
+    // The note that the open of a path leaves: without it every write would ask for the path.
+    if inotify::files_watched() { inotify_note(desc, MEMFD_MOUNT.as_bytes(), true, false); }
     let fd = {
         let mut tbls = TblSlot::new();
         get_or_create(open_table(pid), &mut tbls).and_then(|tbl| {

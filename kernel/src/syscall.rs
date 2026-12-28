@@ -6091,6 +6091,20 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
             return -27;
         }
     }
+    // A memfd on memfs is asked directly: no message, no credentials, and the mappings are looked up only if there are any.
+    if let Some((port, id)) = file.mounted().filter(|f| memfs_server::anon_port() == Some(f.0) && file.allows(true)) {
+        if let Some((r, mapped)) = memfs_server::anon_truncate(port, id as u64, length as u64) {
+            if r != 0 { return r; }
+            if vfs::inotify::files_watched() { vfs::inotify_fd_event(sched::tgid_of(pid), fd, vfs::inotify::IN_MODIFY, Some(file)); }
+            if mapped {
+                for cap in mmap_caps_get(port, id as u64).into_iter().flatten() {
+                    mmap_zap(cap, (length as u64).saturating_add(4095) & !4095);
+                    mmap_file_ref(cap, false);
+                }
+            }
+            return 0;
+        }
+    }
     // A mapped f2fs file (tmpfs is handled inside the VFS): once its end
     // moves down, every mapping loses the pages past it, so the next touch
     // re-faults and gets SIGBUS, as on Linux. Until 2026-10-19 the mapper

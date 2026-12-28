@@ -1149,6 +1149,25 @@ static ANON: Once<Arc<Mnt>> = Once::new();
 /// The port of the instance that `anon_prefix` made.
 pub fn anon_port() -> Option<u32> { ANON.get().map(|m| m.port) }
 
+/// ftruncate of the memfd behind open-file slot `file_id` of `port`, which the caller found open for writing: 0 or a negative
+/// errno, and whether the file is mapped (then the caller takes what lies past the new end out of the mappings). None: it is no
+/// memfd, or one whose set-id bits, file capabilities or attributes have a say; VFS_FTRUNCATE knows all of that.
+pub fn anon_truncate(port: u32, file_id: u64, size: u64) -> Option<(isize, bool)> {
+    let m = anon_by_port(port)?;
+    let _change = m.serve.changing()?;
+    let (ino, false) = m.serve.file(file_id)? else { return None };
+    {
+        let s = m.fs.st.lock_keyed(&ST);
+        let n = s.nodes.get(&ino)?;
+        if n.attr.mode & 0o6000 != 0 || !n.xattrs.is_empty() || n.attr.attributes & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 { return None; }
+    }
+    let r = m.fs.setattr(Ino(ino), &SetAttr { mask: sa::SIZE, size, ..SetAttr::default() }, &Cx::default());
+    m.serve.drop_inode(ino);
+    // After the change: who maps it from here on finds the new size.
+    let mapped = m.fs.st.lock_keyed(&ST).nodes.get(&ino).map_or(false, |n| n.pins != 0);
+    Some((match r { Ok(_) => 0, Err(e) => e.neg() as isize }, mapped))
+}
+
 fn anon_by_port(p: u32) -> Option<&'static Arc<Mnt>> { ANON.get().filter(|m| m.port == p) }
 
 /// What [`mnt_by_port`] found.
