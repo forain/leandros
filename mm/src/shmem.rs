@@ -42,14 +42,21 @@ static LIVE_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 /// `mm.shmmax_mb=`: the most shared memory (these objects and [`OTHER`]) there may be, in pages. 0: no limit of its own.
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
-/// Pages of memfds and of the built-in tmpfs, counted here by their owner. Mounted tmpfs has a limit of its own (`size=`).
+/// Pages of memfds and of the built-in tmpfs (the VFS pool and the memfs instances that replace it), counted here by their owner. Mounted tmpfs has a limit of its own (`size=`).
 pub static OTHER: AtomicUsize = AtomicUsize::new(0);
 pub fn set_limit(pages: usize) { LIMIT.store(pages, Ordering::Relaxed); }
 /// Would `n` more pages of shared memory pass the limit? Several CPUs may pass it by a page each.
 #[inline]
 pub fn over_limit(n: usize) -> bool {
-    let max = LIMIT.load(Ordering::Relaxed);
-    max != 0 && LIVE_PAGES.load(Ordering::Relaxed) + OTHER.load(Ordering::Relaxed) + n > max
+    n > room()
+}
+/// Pages of shared memory that may still be added before the limit (`usize::MAX`: no limit).
+#[inline]
+pub fn room() -> usize {
+    match LIMIT.load(Ordering::Relaxed) {
+        0 => usize::MAX,
+        max => max.saturating_sub(LIVE_PAGES.load(Ordering::Relaxed)).saturating_sub(OTHER.load(Ordering::Relaxed)),
+    }
 }
 
 /// Live shared anonymous objects.

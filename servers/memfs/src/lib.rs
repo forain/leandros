@@ -89,6 +89,8 @@ pub struct MountOpts {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub noswap: bool,
+    /// Set by the kernel for memfds and the built-in trees: the pages also count against `mm.shmmax_mb` (`mm::shmem`).
+    pub shm: bool,
 }
 
 fn parse_count(v: &str, ram_pages: u64, pages: bool) -> Option<u64> {
@@ -205,6 +207,8 @@ struct St {
     /// Inode-space bytes in use / allowed (0 = unlimited).
     ispace: u64,
     max_ispace: u64,
+    /// `used` is also part of `mm::shmem::OTHER` and stays below its limit ([`MountOpts::shm`]).
+    shm: bool,
 }
 
 const SEAL_SEAL: u32 = 1;
@@ -221,6 +225,20 @@ const FIRST_SEQ: u64 = 2;
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
 
 impl St {
+    /// `n` more pages in use.
+    fn use_pages(&mut self, n: u64) {
+        self.used += n;
+        if self.shm { mm::shmem::OTHER.fetch_add(n as usize, Ordering::Relaxed); }
+    }
+    fn free_pages(&mut self, n: u64) {
+        self.used -= n;
+        if self.shm { mm::shmem::OTHER.fetch_sub(n as usize, Ordering::Relaxed); }
+    }
+    /// Pages that may still be charged: the instance's own size, and the shared-memory limit where that counts.
+    fn room_pages(&self) -> u64 {
+        let own = if self.max_pages == 0 { u64::MAX } else { self.max_pages.saturating_sub(self.used) };
+        if self.shm { own.min(mm::shmem::room() as u64) } else { own }
+    }
     fn mk(&mut self, mode: u32, parent: u64, uid: u32, gid: u32, rdev: u64) -> u64 {
         // The serial counter skips the reserved identity ranges of the VFS (pipes, tmpfs pool, console, vts, pty, block).
         if self.next_ino >= 0x3000_0000 && self.next_ino < 0x6000_0000 { self.next_ino = 0x6000_0000; }
@@ -299,7 +317,7 @@ impl St {
         let n = self.nodes.get(&ino)?;
         if n.attr.nlink != 0 || n.opens != 0 || n.pins != 0 || ino == 1 { return None; }
         let n = self.nodes.remove(&ino)?;
-        self.used -= n.ext.n;
+        self.free_pages(n.ext.n);
         self.ispace = self.ispace.saturating_sub(n.ibytes);
         if n.attr.kind() == S_IFREG { Some(ino) } else { None }
     }
@@ -312,12 +330,13 @@ impl St {
     /// Charge every page of `[p0, p1]` (fallocate): ENOSPC charges nothing. Extent arithmetic, so a
     /// range of 2^60 pages costs the same as one page (and never loops).
     fn charge_all(&mut self, ino: u64, p0: u64, p1: u64) -> R<()> {
+        let room = self.room_pages();
         let n = self.nodes.get(&ino).ok_or(ESTALE)?;
         let mut need = 0u64;
         let mut p = p0;
         while let Some((a, b)) = n.ext.hole_from(p, p1) {
             need = need.saturating_add(b - a + 1);
-            if self.max_pages != 0 && self.used.saturating_add(need) > self.max_pages { return Err(ENOSPC); }
+            if need > room { return Err(ENOSPC); }
             if b >= p1 { break; }
             p = b + 1;
         }
@@ -328,13 +347,13 @@ impl St {
             if b >= p1 { break; }
             p = b + 1;
         }
-        self.used += need;
+        self.use_pages(need);
         Ok(())
     }
     /// Charge pages `[p0, p1]` until the limit: returns (newly charged extents, last page of the
     /// leading run that is now charged).
     fn charge_upto(&mut self, ino: u64, p0: u64, p1: u64) -> (Vec<(u64, u64)>, Option<u64>) {
-        let (max, mut used) = (self.max_pages, self.used);
+        let (room, mut taken) = (self.room_pages(), 0u64);
         let Some(n) = self.nodes.get_mut(&ino) else { return (Vec::new(), None) };
         let mut newly = Vec::new();
         let mut last = None;
@@ -344,12 +363,11 @@ impl St {
                 None => { last = Some(p1); break; }
                 Some((a, b)) => {
                     if a > p { last = Some(a - 1); }
-                    let avail = if max == 0 { u64::MAX } else { max.saturating_sub(used) };
                     let want = b - a + 1;
-                    let take = want.min(avail);
+                    let take = want.min(room - taken);
                     if take > 0 {
                         n.ext.insert(a, a + take - 1);
-                        used += take;
+                        taken += take;
                         newly.push((a, a + take - 1));
                         last = Some(a + take - 1);
                     }
@@ -358,12 +376,13 @@ impl St {
                 }
             }
         }
-        self.used = used;
+        self.use_pages(taken);
         (newly, last)
     }
     fn uncharge_ranges(&mut self, ino: u64, ranges: &[(u64, u64)]) {
         if let Some(n) = self.nodes.get_mut(&ino) {
-            for &(a, b) in ranges { self.used -= n.ext.remove(a, b); }
+            let gone = ranges.iter().map(|&(a, b)| n.ext.remove(a, b)).sum();
+            self.free_pages(gone);
         }
     }
 }
@@ -392,7 +411,7 @@ impl MemFs {
         let ram = mm::buddy::total_pages() as u64;
         let mut st = St { nodes: BTreeMap::new(), next_ino: 1, used: 0,
                           max_pages: o.size_pages.unwrap_or(ram / 2), max_inodes: o.nr_inodes.unwrap_or(ram / 2),
-                          ispace: 0, max_ispace: 0 };
+                          ispace: 0, max_ispace: 0, shm: o.shm };
         st.max_ispace = st.max_inodes.saturating_mul(INODE_COST);
         let mode = S_IFDIR | o.mode.unwrap_or(0o1777) as u32;
         let r = st.mk(mode, 1, uid, gid, 0);
@@ -788,7 +807,7 @@ impl InodeOps for MemFs {
             if sa.mask & sa::SIZE != 0 && sa.size < old {
                 let nn = s.nodes.get_mut(&ino.0).unwrap();
                 let gone = nn.ext.remove(first_gone, u64::MAX);
-                s.used -= gone;
+                s.free_pages(gone);
             }
             let n = s.nodes.get_mut(&ino.0).unwrap();
             if sa.mask & sa::SIZE != 0 {
@@ -1194,7 +1213,12 @@ fn finalize(m: &Mnt) {
     fscore::serve::unregister(m.port);
     vfs_server::close_doors(m.port);
     m.serve.shutdown();
-    let keys: Vec<u64> = { let s = m.fs.st.lock_keyed(&ST); s.nodes.iter().filter(|(_, n)| n.attr.kind() == S_IFREG).map(|(i, _)| *i).collect() };
+    let keys: Vec<u64> = {
+        let mut s = m.fs.st.lock_keyed(&ST);
+        // Every page goes with the instance, whose nodes are not reaped one by one.
+        if core::mem::take(&mut s.shm) { mm::shmem::OTHER.fetch_sub(s.used as usize, Ordering::Relaxed); }
+        s.nodes.iter().filter(|(_, n)| n.attr.kind() == S_IFREG).map(|(i, _)| *i).collect()
+    };
     m.fs.drop_keys(&keys);
     port::close(m.port);
     vfs_server::mnt::sb_put(m.sb); // the shared superblock registry entry (frees its anonymous device)
@@ -1250,7 +1274,7 @@ pub fn anon_prefix() -> Option<&'static str> {
     if ANON.get().is_some() { return Some(ANON_PREFIX); }
     let _one = ANON_UP.lock();
     if ANON.get().is_none() {
-        let o = MountOpts::default();
+        let o = MountOpts { shm: true, ..Default::default() };
         if mount_inner(ANON_PREFIX, &o, 0, 0, vfs_server::MountFlags { nodev: true, ..Default::default() }, None, "tmpfs") != 0 { return None; }
         let m = find_mnt(ANON_PREFIX)?;
         m.fs.anon.store(true, Ordering::Relaxed);
@@ -1711,6 +1735,32 @@ mod tests {
             fs.readdir(Ino(dir), n.next, plus, &mut n).unwrap();
             if n.v.len() == had { return n.v; }
         }
+    }
+
+    /// Memfds and the built-in trees stay below the shared-memory limit and give their share back; a mounted tmpfs has only its own.
+    #[test]
+    fn the_shared_memory_limit_counts_kernel_instances_only() {
+        let other = || mm::shmem::OTHER.load(Ordering::Relaxed);
+        let o = MountOpts { size_pages: Some(0), nr_inodes: Some(64), shm: true, ..Default::default() };
+        let (fs, own) = (MemFs::new(&o, 0, 0), MemFs::new(&MountOpts { shm: false, ..o.clone() }, 0, 0));
+        mm::shmem::set_limit(10);
+        let (mut s, mut p) = (fs.st.lock_keyed(&ST), own.st.lock_keyed(&ST));
+        let ino = s.mk(S_IFREG | 0o600, 1, 0, 0, 0);
+        assert_eq!(s.charge_all(ino, 0, 10), Err(ENOSPC));
+        assert_eq!((s.used, other()), (0, 0));
+        assert_eq!(s.charge_all(ino, 2, 5), Ok(()));
+        assert_eq!(s.charge_upto(ino, 0, 99), (alloc::vec![(0, 1), (6, 9)], Some(9)));
+        assert_eq!((s.used, other()), (10, 10));
+        assert_eq!(s.charge_all(ino, 3, 4), Ok(())); // charged already
+        let q = p.mk(S_IFREG | 0o600, 1, 0, 0, 0);
+        assert_eq!(p.charge_all(q, 0, 99), Ok(()));
+        assert_eq!((p.used, other()), (100, 10));
+        s.uncharge_ranges(ino, &[(0, 1), (6, 6)]);
+        assert_eq!((s.used, other()), (7, 7));
+        s.nodes.get_mut(&ino).unwrap().attr.nlink = 0;
+        assert_eq!(s.reap(ino), Some(ino));
+        assert_eq!((s.used, other()), (0, 0));
+        mm::shmem::set_limit(0);
     }
 
     /// Every directory lists `.` and `..` first, whatever the size of the buffer, and the parent follows a rename.

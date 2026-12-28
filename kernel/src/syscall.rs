@@ -13597,7 +13597,7 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
     let mut done = Vec::new();
     for (bit, mp, mode, dirs) in trees {
         if want & bit == 0 { continue; }
-        let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
+        let o = memfs_server::MountOpts { mode: Some(mode), shm: true, ..Default::default() };
         let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
         vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
         if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(2)) == 0 // MS_NOSUID
