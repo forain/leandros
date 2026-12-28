@@ -549,6 +549,7 @@ impl MemFs {
         let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
         if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
         let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
+        if nd.ext.hole_from(pg, last).is_none() { return (bits(0, last - pg), false); }
         let before = s.used;
         if self.anon.load(Ordering::Relaxed) { let _ = s.charge_all(ino, pg, last); } // ENOSPC charges nothing
         let ext = &s.nodes[&ino].ext;
@@ -1076,12 +1077,14 @@ impl FileOps for MemFs {
     }
     fn release(&self, ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
-        let key = {
+        let (key, pinned) = {
             let mut s = self.st.lock_keyed(&ST);
-            if let Some(n) = s.nodes.get_mut(&ino.0) { n.opens = n.opens.saturating_sub(1); }
-            s.reap(ino.0)
+            let mut pinned = false;
+            if let Some(n) = s.nodes.get_mut(&ino.0) { n.opens = n.opens.saturating_sub(1); pinned = n.opens == 0 && n.pins != 0; }
+            (s.reap(ino.0), pinned)
         };
         if let Some(k) = key { self.drop_keys(&[k]); }
+        else if pinned && self.anon.load(Ordering::Relaxed) { fscore::fast::pinned_closed(self.port.load(Ordering::Relaxed), ino.0); }
     }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> { self.read_ino(ino, off, dst, len) }
@@ -1601,6 +1604,9 @@ impl fscore::fast::FastFs for MemFast {
         let key = { let mut s = m.fs.st.lock_keyed(&ST); if let Some(n) = s.nodes.get_mut(&ino) { n.pins = n.pins.saturating_sub(1); } s.reap(ino) };
         if let Some(k) = key { m.fs.drop_keys(&[k]); }
         reap_detached();
+    }
+    fn keep_pin(&self, port: u32, ino: u64) -> bool {
+        anon_by_port(port).map_or(false, |m| m.fs.st.lock_keyed(&ST).nodes.get(&ino).map_or(false, |n| n.opens != 0))
     }
 }
 

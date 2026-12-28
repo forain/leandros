@@ -5654,7 +5654,9 @@ impl VmaRegion {
         while idx + m < end && self.lazy_pages.get(idx + m).copied().unwrap_or(0) == 0
             && self.cache_pgoff(idx + m) == Some(pg + m as u64)
         { m += 1; }
-        let mut run = [0usize; FA_MAX];
+        // Most mappings are small: no need to clear a big array for them.
+        let (mut small, mut big);
+        let run: &mut [usize] = if m <= 8 { small = [0usize; 8]; &mut small } else { big = [0usize; FA_MAX]; &mut big };
         let got = crate::pagecache::lookup_run(key, pg, self.flags.contains(PageFlags::EXECUTE), &mut run[..m]);
         let mut w = 0u64;
         if write && got != 0 {

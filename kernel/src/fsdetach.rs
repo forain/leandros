@@ -83,6 +83,7 @@ pub(crate) fn start_reaper() -> bool {
     if REAPER_STARTED.swap(true, Ordering::AcqRel) { return true; }
     fscore::serve::set_release_hook(released);
     fscore::detach::set_kick_hook(kick_reap);
+    fscore::fast::set_pinned_closed_hook(crate::syscall::mmap_files_closed);
     let ok = sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_some();
     if !ok { REAPER_STARTED.store(false, Ordering::Release); }
     ok
