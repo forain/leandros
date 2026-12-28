@@ -654,9 +654,15 @@ impl MemFs {
         let r = filemap::write(&fm, ino, cx, old, off, src, len);
         let done = if r > 0 { r as u64 } else { 0 };
         let mut rolled_back = false;
+        // The page where the copy stopped may be dirty though nothing of it counts (`pagecache::write_with`): it stays charged.
+        let stop = (off + done) / PG;
+        let stopped_dirty = done < len as u64 && fm.key(ino).and_then(|k| mm::pagecache::first_dirty(k, stop)) == Some(stop);
         let mut s = self.st.lock_keyed(&ST);
-        // Give back the pages past what landed.
-        let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
+        // Give back the pages past what landed. Not those of a mapped file: a store may have found its page charged by this
+        // write and asked for nothing, and a dirty page without a charge reads as a hole (SEEK_DATA) and escapes the size limit.
+        // Such a page counts until it is punched or cut off, as one a store touched does.
+        let mapped = s.nodes.get(&ino.0).is_some_and(|n| n.pins != 0);
+        let keep_last = if mapped { Some(u64::MAX) } else if stopped_dirty { Some(stop) } else if done == 0 { None } else { Some((off + done - 1) / PG) };
         let back: Vec<(u64, u64)> = newly.iter().filter_map(|&(a, b)| match keep_last {
             None => Some((a, b)),
             Some(k) if b > k => Some((a.max(k + 1), b)),
