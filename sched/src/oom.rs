@@ -617,8 +617,8 @@ pub fn memcg_step(cg: crate::cgroup::CgId, need: usize) -> bool {
     crate::ksync::must_finish_begin();
     if PICKING.swap(true, Ordering::Acquire) { crate::ksync::must_finish_end(); return true; }
     // Nobody has to end for what can be read again, nor for what can be written back first.
-    let cached = mm::memcg::stat(cg)[mm::memcg::FILE] != 0;
-    if cached && (memcg_reclaim(cg, now) || wb::group(cg, now)) {
+    // Shared memory is never written back.
+    if mm::memcg::has_cache(cg) && memcg_reclaim(cg, now) || mm::memcg::stat(cg)[mm::memcg::FILE] != 0 && wb::group(cg, now) {
         PICKING.store(false, Ordering::Release);
         crate::ksync::must_finish_end();
         return true;

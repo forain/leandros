@@ -13509,10 +13509,10 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         p = write_u32(buf, p, cached.min(used) as u32);
         p = write_lit(buf, p, b" kB\nDirty:          ");
         p = write_u32(buf, p, (mm::pagecache::dirty_pages() * 4) as u32);
-        // Shared anonymous memory (MAP_SHARED|MAP_ANONYMOUS, /dev/zero):
-        // frames held by live `mm::shmem` objects.
+        // Shared memory as Linux counts it: anonymous objects (MAP_SHARED|MAP_ANONYMOUS, /dev/zero, System V), the
+        // tmpfs and memfd pool, and the data of memfs files (tmpfs mounts, memfds), which is in `Cached` as well.
         p = write_lit(buf, p, b" kB\nShmem:          ");
-        p = write_u32(buf, p, (mm::shmem::pages() * 4) as u32);
+        p = write_u32(buf, p, ((mm::shmem::pages() + tmpfs_used_pages() + mm::pagecache::mem_pages()) * 4) as u32);
         // Frames held by DMA/hypervisor pins (`pin_user_page`), in pages (diagnostic: blkzctest).
         p = write_lit(buf, p, b" kB\nPinnedPages:    ");
         p = write_u32(buf, p, mm::pageref::pinned_total() as u32);

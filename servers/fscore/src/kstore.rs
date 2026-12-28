@@ -35,7 +35,7 @@ impl PageStore for KStore {
         let n = mm::buddy::user_budget(n);
         if n == 0 { return (0, 0); }
         // The pages are charged to the caller's cgroup, which may have room for fewer (`memcg=1`).
-        mm::memcg::alloc_run(n, |n| {
+        mm::memcg::alloc_run(if self.mem { mm::memcg::SHMEM } else { mm::memcg::FILE }, n, |n| {
         let mut order = 0usize;
         while (1usize << order) < n { order += 1; }
         loop {

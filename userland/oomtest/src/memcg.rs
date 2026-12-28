@@ -152,6 +152,30 @@ fn group() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("the other process of the group: status {st:#x}"))
 }
 
+/// The pages of a memfd are `shmem` in memory.stat and in `Shmem:` of /proc/meminfo.
+fn memfd_counts() -> Result<(), String> {
+    extern "C" { fn memfd_create(n: *const std::ffi::c_char, fl: u32) -> i32; }
+    let g = Cg::new(ROOT, "oomt9m")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        use std::io::Write;
+        let shmem = || fs::read_to_string("/proc/meminfo").unwrap_or_default().lines()
+            .find_map(|l| l.strip_prefix("Shmem:")?.split_whitespace().next()?.parse::<i64>().ok()).unwrap_or(-1) * 1024;
+        let was = shmem();
+        // SAFETY: a new descriptor that only this File owns.
+        let mut f: fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(memfd_create(c"memcg".as_ptr(), 0)) };
+        if f.write_all(&vec![1u8; 8 * M as usize]).is_err() { return 1; }
+        if stat(&d, "shmem") < 8 * M { return 2; }
+        if stat(&d, "file") < stat(&d, "shmem") { return 3; }
+        // Others may free a little meanwhile.
+        if shmem() - was < 7 * M { return 4; }
+        0
+    }));
+    want(st == 0, || format!("status {st:#x} (1: no memfd of 8 MiB, 2: it is not in `shmem`, 3: not in `file`, 4: not in Shmem: of meminfo)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after exit"))
+}
+
 /// Shared anonymous memory counts, as `shmem`, and meets the limit.
 fn shared_counts() -> Result<(), String> {
     let g = Cg::new(ROOT, "oomt8")?;
@@ -580,7 +604,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_listener", listener_at_limit), ("memcg_unix", unix_at_limit), ("memcg_udp_server", udp_server_at_limit), ("memcg_dying", dying_counted), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_memfd", memfd_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_listener", listener_at_limit), ("memcg_unix", unix_at_limit), ("memcg_udp_server", udp_server_at_limit), ("memcg_dying", dying_counted), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad
