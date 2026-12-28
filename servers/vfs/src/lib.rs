@@ -12958,6 +12958,9 @@ pub fn set_proc_sd(f: fn() -> Option<alloc::string::String>) {
     PROC_SD.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// The run-time state of `vfs.mnttree=`. Everyone may read it, as `/proc/cmdline`.
+fn gen_leandros_mnttree() -> Option<VnodeKind> { proc_snapshot(b"/tmp/.leandros_mnttree", mnt::first_tree_text().as_bytes(), false) }
+
 fn gen_leandros_sd() -> Option<VnodeKind> {
     let f = PROC_SD.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -14208,7 +14211,7 @@ fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// and what a `/proc/<pid>` directory lists. `/proc/<pid>/fd` is served too
 /// (`proc_pid_fd_dir`); the rest of `/proc/<pid>/` is still `/proc/self/`-only.
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
-const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
+const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd", b"/proc/leandros_mnttree",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_prev", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
@@ -15383,6 +15386,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 Ok(v)  => v,
                 Err(e) => return err_reply(e as i32),
             }
+        } else if lookup_path == b"/proc/leandros_mnttree" {
+            match gen_leandros_mnttree() { Some(v) => v, None => return err_reply(-12) }
         } else if lookup_path == b"/proc/leandros_sd" {
             match gen_leandros_sd() {
                 Some(v) => v,

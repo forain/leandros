@@ -266,3 +266,14 @@ fn thousands() {
         assert!((2..7).all(|ns| g[&ns].mnts.len() == 2));
     }
 }
+
+/// `vfs.mnttree=`: 0 and off switch it off, anything else on, and the last one counts.
+#[test]
+fn option() {
+    for (line, want) in [("a vfs.mnttree=1", true), ("vfs.mnttree=0", false), ("vfs.mnttree=on", true), ("vfs.mnttree=off b", false), ("vfs.mnttree=0 vfs.mnttree=1", true),
+                         ("vfs.mnttree=1 vfs.mnttree=0", false), ("vfs.mnttree=1 vfs.mnttree", true), ("xvfs.mnttree=0", true)] {
+        crate::devtmpfs::set_cmdline(line);
+        assert_eq!(super::super::first_tree_wanted(), want, "{line}");
+    }
+    assert_eq!(super::super::first_tree_text(), "mode off\nwanted on\nerror 0\n");
+}

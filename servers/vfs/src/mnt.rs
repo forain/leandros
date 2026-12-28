@@ -636,10 +636,19 @@ pub fn copy(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool) -> Resul
     while !copy_once(src, dst, dst_owner, owner_changed, false)? {}
     Ok(())
 }
-/// `vfs.mnttree=1`: PID 1 gets a mount namespace with a tree of its own, and with it everything it starts.
+/// `vfs.mnttree=` (0 or off: no, the default): PID 1 gets a mount namespace with a tree of its own, and with it everything it starts.
 static FIRST_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub(crate) fn want_first_tree() { FIRST_TREE.store(true, Ordering::Relaxed); }
+pub(crate) fn want_first_tree(on: bool) { FIRST_TREE.store(on, Ordering::Relaxed); }
 pub fn first_tree_wanted() -> bool { FIRST_TREE.load(Ordering::Relaxed) }
+/// The error number (positive) that making it ended with.
+static FIRST_TREE_ERR: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+pub fn first_tree_failed(e: i32) { FIRST_TREE_ERR.store(e.saturating_abs(), Ordering::Relaxed); }
+/// `/proc/leandros_mnttree`: whether PID 1 has a tree (`mode`), what the command line asks for, and why there is none all the same (0:
+/// no error, init has not changed the root yet or never does).
+pub(crate) fn first_tree_text() -> alloc::string::String {
+    let word = |on| if on { "on" } else { "off" };
+    alloc::format!("mode {}\nwanted {}\nerror {}\n", word(prop::on()), word(first_tree_wanted()), FIRST_TREE_ERR.load(Ordering::Relaxed))
+}
 /// The tree of that namespace, `dst`: what namespace 0 shows now.
 pub fn copy_first(dst: NsId) -> Result<(), i32> {
     while !copy_once(0, dst, 0, false, true)? {}

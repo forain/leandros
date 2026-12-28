@@ -16325,9 +16325,10 @@ fn enter_first_tree() {
         Ok::<(), isize>(())
     })();
     match r {
-        Ok(()) => crate::serial_print_str("[VFS] vfs.mnttree=1: init runs in a mount namespace with a tree\n"),
+        Ok(()) => crate::serial_print_str("[VFS] vfs.mnttree: init runs in a mount namespace with a tree\n"),
         Err(e) => {
-            crate::serial_print_str(&alloc::format!("[VFS] vfs.mnttree=1: no mount tree for init (error {}), going on without\n", e));
+            crate::serial_print_str(&alloc::format!("[VFS] vfs.mnttree: no mount tree for init (error {}), going on without\n", e));
+            vfs::mnt::first_tree_failed(e as i32);
             vfs::mnt::reap();
         }
     }
