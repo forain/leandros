@@ -55,6 +55,7 @@ pub mod gdwake;
 pub mod wakestat;
 pub mod pcsample;
 pub mod sysacct;
+pub mod cpusplit;
 pub mod runqueue;
 pub mod rt;
 pub mod ring;
@@ -10463,11 +10464,13 @@ fn scheduler_run_loop() -> ! {
             // Steal (the vCPU was runnable but not running) is not the task's
             // time: Linux takes it out of the rq clock too.
             let stolen = unsafe { arch_steal_ns_self(id) }.saturating_sub(steal0);
-            let run_ns = out_ns.saturating_sub(dispatched_ns).saturating_sub(stolen);
+            let wall_ns = out_ns.saturating_sub(dispatched_ns);
+            let run_ns = wall_ns.saturating_sub(stolen);
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
+            let (user, sys) = cpusplit::ran(wall_ns, stolen, sys);
             slot::account(idx, run_ns, sys, nr, acc, t0);
-            CPU_SYS_NS[id].fetch_add(if page_table == 0 { run_ns } else { sys.min(run_ns) }, Ordering::Relaxed);
+            count_cpu(id, if page_table == 0 { (0, run_ns) } else { (user, sys) });
             // Charged to the cgroup the task was in when it was dispatched.
             if limited { cgcpu::charge(d.cg, id, run_ns, out_ns); }
             {
@@ -10820,14 +10823,17 @@ fn scheduler_run_loop() -> ! {
             // aarch64: wfi. Entered and left with IRQs masked.
             let idle_acc = &CPU_IDLE_NS[id.min(MAX_CPUS - 1)];
             let before = idle_acc.load(Ordering::Relaxed);
-            idle_acc.store(NAPPING | (before.wrapping_sub(t_idle) & !NAPPING), Ordering::Relaxed);
+            let steal0 = unsafe { arch_steal_ns_self(id) };
+            idle_acc.store(cpusplit::nap_begin(before, t_idle, steal0), Ordering::Relaxed);
             unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
-            idle_acc.store(before + idle_ns, Ordering::Relaxed);
+            // The CPU waited for the host to run it again after the wake-up: that is stolen time, not idle time.
+            let stolen = unsafe { arch_steal_ns_self(id) }.saturating_sub(steal0);
+            idle_acc.store(before + idle_ns.saturating_sub(stolen), Ordering::Relaxed);
             if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
@@ -10835,33 +10841,60 @@ fn scheduler_run_loop() -> ! {
     }
 }
 
-/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi). Written by that CPU only. While it is parked: `NAPPING`
-/// and, modulo 2^63, that sum minus the time the nap began, so that one load tells a reader the sum with the running nap in it.
+/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi), stolen time not included. Written by that CPU only.
+/// While it is parked: what `cpusplit::nap_begin` made of it, so that one load tells a reader the sum with the running nap in it.
 static CPU_IDLE_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Nanoseconds each CPU ran system calls and tasks without a user address space. Written by that CPU at switch-back.
-static CPU_SYS_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
-/// Cumulative kernel nanoseconds of `cpu` (/proc/stat); what runs there right now counts once it is switched out.
-pub fn cpu_sys_ns(cpu: usize) -> u64 { CPU_SYS_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
+/// Nanoseconds each CPU ran user code, and system calls and tasks without a user address space. Written by that CPU at switch-back.
+static CPU_RAN_NS: [Pad<[AtomicU64; 2]>; MAX_CPUS] = [const { Pad([const { AtomicU64::new(0) }; 2]) }; MAX_CPUS];
 
-const NAPPING: u64 = 1 << 63;
+/// Only `cpu` itself, at switch-back after `slot::account`: no locked instructions needed. Release: who sees these sees that
+/// the dispatch is over (`run_t0`) too, and does not count it twice.
+#[inline]
+fn count_cpu(cpu: usize, (user, sys): (u64, u64)) {
+    let [u, s] = &CPU_RAN_NS[cpu].0;
+    u.store(u.load(Ordering::Relaxed) + user, Ordering::Release);
+    s.store(s.load(Ordering::Relaxed) + sys, Ordering::Release);
+}
 
-/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included.
+/// Cumulative `(user, kernel)` nanoseconds of `cpu` (/proc/stat), the dispatch that is on included. Read without a lock while the
+/// CPU goes on, so a look can be off by a system call that ends just then; the next one is right again.
+pub fn cpu_ran_ns(cpu: usize) -> (u64, u64) {
+    let cpu = cpu.min(MAX_CPUS - 1);
+    loop {
+        let [u, s] = [0, 1].map(|i| CPU_RAN_NS[cpu].0[i].load(Ordering::Acquire));
+        let i = CURRENT_SLOT[cpu].load(Ordering::Relaxed);
+        if i >= runqueue::MAX_TASKS { return (u, s); }
+        let slot = &slot::SCHED[i];
+        let t0 = slot.run.run_t0.load(Ordering::Acquire);
+        if t0 == 0 || slot.run.run_cpu.load(Ordering::Relaxed) as usize != cpu { return (u, s); }
+        let steal0 = slot.run.run_steal0.load(Ordering::Relaxed);
+        let kernel_task = slot.m_pt.load(Ordering::Relaxed) == 0;
+        let now = monotonic_ns();
+        let sys = sysacct::running_ns(cpu, now);
+        let stolen = cpu_steal_ns(cpu).saturating_sub(steal0);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if slot.run.run_t0.load(Ordering::Relaxed) != t0 { continue; }
+        let (du, ds) = cpusplit::ran(now.saturating_sub(t0), stolen, sys);
+        return if kernel_task { (u, s + du + ds) } else { (u + du, s + ds) };
+    }
+}
+
+/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included. It can fall a little: that the
+/// end of a nap was stolen shows only when the CPU runs again.
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
     let acc = &CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)];
     let mut v = acc.load(Ordering::Acquire);
-    let now = loop {
-        if v & NAPPING == 0 { return v; }
+    loop {
+        if v & cpusplit::NAPPING == 0 { return v; }
         let now = monotonic_ns();
+        let steal = cpu_steal_ns(cpu);
         // The nap must still be on after the clock was read, or time after its end would count.
         core::sync::atomic::fence(Ordering::SeqCst);
         let w = acc.load(Ordering::Acquire);
-        if w == v { break now; }
+        if w == v { return cpusplit::nap_sum(v, now, steal); }
         v = w;
-    };
-    let sum = v.wrapping_add(now) & !NAPPING;
-    // More than there was time for: the first nap began after `now` by the clock of that CPU.
-    if sum > now { 0 } else { sum }
+    }
 }
 
 /// Run the registered fd/pipe/socket teardown for `pid`, if one is installed.

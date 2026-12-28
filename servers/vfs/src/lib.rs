@@ -13479,24 +13479,17 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
     }
 
     if path == b"/proc/stat" {
+        use sched::cpusplit::Shown;
         let mut p = 0;
         // Real per-CPU accounting in jiffies: idle = time parked in hlt/wfi, steal = taken by the hypervisor, the rest is
         // system (system calls, kernel threads) or user time.
         let ncpu = sched::active_cpu_count();
         let up_j = uptime_sec * 100 + (ticks % 100);
+        static SHOWN: Mutex<[Shown; sched::MAX_CPUS]> = Mutex::new([Shown::NEW; sched::MAX_CPUS]);
         let row = |c: usize| -> [u64; 4] {
-            let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            let steal = (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
-            let busy = up_j - idle - steal;
-            // Kernel time is known once a task is switched out. Until then it counts as user time, but neither figure
-            // that was shown may go back (`busy` can by one, from rounding): what is new since the last look is there to divide.
-            static SEEN: Mutex<[(u64, u64); sched::MAX_CPUS]> = Mutex::new([(0, 0); sched::MAX_CPUS]);
-            let mut g = SEEN.lock();
-            let (busy0, user0) = g[c];
-            let busy = busy.max(busy0);
-            let user = busy.saturating_sub(sched::cpu_sys_ns(c) / 10_000_000).max(user0).min(user0 + (busy - busy0));
-            g[c] = (busy, user);
-            [user, busy - user, idle, steal]
+            let mut shown = SHOWN.lock();
+            let (user, sys) = sched::cpu_ran_ns(c);
+            shown[c].look(up_j, sched::cpu_idle_ns(c), sched::cpu_steal_ns(c), user, sys)
         };
         let mut rows = [[0u64; 4]; sched::MAX_CPUS];
         let mut sum = [0u64; 4];

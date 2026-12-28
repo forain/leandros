@@ -1,0 +1,13 @@
+# Host tests of the split of CPU time for /proc/stat (sched/src/cpusplit.rs). Own workspace:
+#
+#   cd sched/cpusplit-tests && cargo test
+[package]
+name = "cpusplit-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
