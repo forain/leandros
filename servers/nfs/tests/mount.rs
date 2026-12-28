@@ -15,9 +15,9 @@ fn opts(extra: &str) -> Opts {
 /// A mount with the generic layer in front, as the kernel builds it. The `Serve` is kept for good: its address names the mount's pages.
 struct M { fs: Arc<NfsFs>, sv: &'static Arc<Serve> }
 impl std::ops::Deref for M { type Target = NfsFs; fn deref(&self) -> &NfsFs { &self.fs } }
-fn mount(s: &Arc<Server>, extra: &str) -> M {
-    let e: Arc<HostEnv> = s.env();
-    let fs = NfsFs::mount(e, opts(extra)).unwrap();
+fn mount(s: &Arc<Server>, extra: &str) -> M { mount_in(&s.env(), opts(extra)) }
+fn mount_in(e: &Arc<HostEnv>, o: Opts) -> M {
+    let fs = NfsFs::mount(e.clone(), o).unwrap();
     let sv = Serve::new(fs.clone(), "/");
     let w: std::sync::Weak<dyn std::any::Any + Send + Sync> = Arc::downgrade(&sv) as _;
     fs.bind_serve(w);
@@ -842,4 +842,55 @@ fn killed_programs_leave_nothing_on_the_server() {
     }
     m.shutdown();
     assert_eq!((s.live_opens(), s.live_clients()), (0, 0));
+}
+
+/// The flush thread is in the middle of a WRITE of a file when the mount ends: the end waits for it and writes the rest.
+#[test]
+fn unmount_waits_for_the_write_of_the_flush_thread() {
+    let s = Server::new();
+    let env = s.env();
+    let a = mount_in(&env, opts(""));
+    let (ino, fh) = create(&a, a.root(), b"f");
+    write(&a, ino, fh, 0, &[1; 4096]).unwrap();
+    let key = fscore::fast::key_of(kenv::sb_of(a.sv).unwrap(), ino.0).unwrap();
+    let (held, is_held) = std::sync::mpsc::channel();
+    {
+        // The last one is run first: by the pass that takes the page. The other one by the WRITE, which nobody can overtake by then.
+        let mut h = kenv::heap_store().after_live.lock();
+        h.push((key, Box::new(move || { held.send(()).unwrap(); std::thread::sleep(Duration::from_millis(300)); })));
+        h.push((key, Box::new(|| ())));
+    }
+    a.sync_fs(false).unwrap();
+    is_held.recv_timeout(Duration::from_secs(20)).unwrap();
+    write(&a, ino, fh, 4096, &[2; 4096]).unwrap();
+    a.shutdown();
+    assert_eq!(s.stable(s.find(ROOT_INO, b"f").unwrap()), [[1; 4096], [2; 4096]].concat());
+    assert_eq!(*env.logs.lock().unwrap(), [""; 0]);
+}
+
+/// The same with a server that is gone: the end of the mount does not wait for ever for the flush thread, which waits for the server.
+#[test]
+fn unmount_without_a_server_while_the_flush_thread_writes() {
+    let s = Server::new();
+    let env = s.env();
+    let mut o = opts("timeo=5");
+    o.last = (1_000_000_000, 60_000_000_000);
+    let a = mount_in(&env, o);
+    let (ino, fh) = create(&a, a.root(), b"f");
+    write(&a, ino, fh, 0, b"never written").unwrap();
+    let key = fscore::fast::key_of(kenv::sb_of(a.sv).unwrap(), ino.0).unwrap();
+    let (held, is_held) = std::sync::mpsc::channel();
+    {
+        let mut h = kenv::heap_store().after_live.lock();
+        h.push((key, Box::new(move || held.send(()).unwrap())));
+        h.push((key, Box::new(|| ())));
+    }
+    s.lock().refuse = true;
+    s.drop_connections();
+    a.sync_fs(false).unwrap();
+    is_held.recv_timeout(Duration::from_secs(20)).unwrap();
+    let t = Instant::now();
+    a.shutdown();
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    assert!(env.logs.lock().unwrap().iter().any(|l| l.contains("not all data")));
 }
