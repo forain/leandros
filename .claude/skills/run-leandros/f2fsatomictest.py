@@ -8,9 +8,10 @@ Before the fix every such open counted as a writer, hit cp_throttle and ran a lo
 checkpoint (56-200 s F2FS_MOUNTS holds). Gates: worst probe < 500 ms, no
 reader waits >= 500 ms for another request of the disk, no VIRTIO_BLK* [LOCKHOLD] >= 1 s that is
 longer than the one request it covers, no `[F2FS] long hold`
->= 1000 ms in the serial log, no `[WDOG]` line.
+>= 1000 ms in the serial log, no `[WDOG]` line that a pause of the host does not explain (hostpause.py).
 Usage: LEANDROS_RUN_ID=<id> python3 f2fsatomictest.py [aarch64|x86_64]
 """
+import hostpause
 import imgclone
 import os, re, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,12 +98,11 @@ def main():
         lw = [int(x) for x in re.findall(r"\[LOCKWAIT\] VIRTIO_BLK_(?:RD|ATOMIC): .*?slept (\d+) ms", log)]
         if lw:
             ok = False; print(f"FAIL: readers waited {sorted(lw)[-3:]} ms for the disk")
-        if "[WDOG]" in log:
-            ok = False; print("FAIL: watchdog line in the serial log")
-            wl = [l for l in log.splitlines() if "[WDOG]" in l]
-            p0 = [l for l in wl if re.search(r"\bpid=0\b", l)]
-            print(f"WDOG lines: {len(wl)} (pid=0 dead-tick/host-steal: {len(p0)}, pid!=0: {len([l for l in wl if re.search(r'pid=[1-9]', l)])})")
-            for l in wl[:12]: print("  " + l[:220])
+        faults, silent, pauses = hostpause.wdog(log)
+        for p in pauses[:12]: print(f"the host paused a CPU: {p[:300]}")
+        if faults or silent:
+            ok = False; print("FAIL: watchdog line in the serial log that a pause of the host does not explain")
+            for l in (faults + silent)[:12]: print("  " + l[:300])
             keep = os.path.join(out, "serial.log"); open(keep, "w").write(log); print("serial log kept: " + keep)
         # The kernel's ktest lines go straight to the UART (no console lock) and a "start"
         # line can be lost in boot-time output; a "N polls" line (every 30 s) proves the

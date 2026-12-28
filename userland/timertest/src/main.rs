@@ -19,7 +19,7 @@ mod rt;
 use rt::syscall;
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 mod posixtime;
 mod timex;
@@ -390,14 +390,26 @@ unsafe fn test_timer_oneshot_signal_delivery() -> bool {
 
 // ── 3. Periodic timer: missed-interval catch-up + overrun accounting ────────
 
+// `timer_getoverrun` twice, in the handler: SIGALRM is blocked there, so no other expiry is dequeued between the reads or before
+// them, however late the thread runs. Outside, the timer goes on and its next signal changes the count.
+static OVERRUN_TIMER: AtomicUsize = AtomicUsize::new(0);
+static OVERRUN: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
+
+extern "C" fn overrun_handler(_sig: c_int) {
+    if SIGALRM_COUNT.fetch_add(1, Ordering::SeqCst) != 0 { return; }
+    for o in &OVERRUN { o.store(unsafe { timer_getoverrun(OVERRUN_TIMER.load(Ordering::SeqCst) as timer_t) }, Ordering::SeqCst); }
+}
+
 unsafe fn test_timer_periodic_overrun() -> bool {
     let name = b"timer_periodic_overrun\0";
     SIGALRM_COUNT.store(0, Ordering::SeqCst);
-    if !install_sigalrm_handler() { return report(name, false); }
+    let act = sigaction { sa_handler: Some(overrun_handler), sa_flags: 0, sa_restorer: None, sa_mask: 0, _mask_pad: [0; 15] };
+    if sigaction(SIGALRM, &act, core::ptr::null_mut()) != 0 { return report(name, false); }
 
     let mut evp = zeroed_sigevent(SIGALRM);
     let mut tid: timer_t = core::ptr::null_mut();
     if timer_create(CLOCK_REALTIME, &mut evp, &mut tid) != 0 { return report(name, false); }
+    OVERRUN_TIMER.store(tid as usize, Ordering::SeqCst);
 
     // 20ms period with SIGALRM BLOCKED for ~300 ms: the first expiry stays
     // pending and the ~14 later ones must be folded into the overrun count
@@ -429,8 +441,7 @@ unsafe fn test_timer_periodic_overrun() -> bool {
     // — it changes only at the next dequeue (Linux `it_overrun_last`; 14 and
     // 14 on Linux 7.2 for exactly this sequence). It used to be a running
     // count that each read reset to 0.
-    let overrun = timer_getoverrun(tid);
-    let overrun_again = timer_getoverrun(tid);
+    let (overrun, overrun_again) = (OVERRUN[0].load(Ordering::SeqCst), OVERRUN[1].load(Ordering::SeqCst));
 
     timer_delete(tid);
     print_kv(b"  periodic_overrun=\0", overrun.max(0) as u64);

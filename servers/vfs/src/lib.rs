@@ -12469,7 +12469,7 @@ fn gen_rqhold() -> Option<VnodeKind> {
     // For a wakeup that was late: which CPU did not tick in time then, and what it did (`sched::wedge::tick_note`).
     sched::wedge::for_each_late_tick(|cpu, t| {
         let _ = write!(s, "# late_tick {} cpu {} gap_ms {} at_ms {} pid {} idle {} pc {:#x}", t.n, cpu, t.gap_ms, t.at_ms, t.pid, t.idle as u8, t.pc);
-        for (name, v) in [("stolen_ms", t.stolen_ms), ("due_ms", t.due_ms), ("ran_ms", t.ran_ms)] {
+        for (name, v) in [("stolen_ms", t.stolen_ms), ("due_ms", t.due_ms), ("ran_ms", t.ran_ms), ("idle_ms", Some(t.idle_ms)), ("host", t.by_host().map(|h| h as u64))] {
             if let Some(ms) = v { let _ = write!(s, " {} {}", name, ms); }
         }
         let _ = writeln!(s);

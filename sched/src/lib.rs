@@ -8455,6 +8455,8 @@ fn watchdog_over(id: usize, t: wedge::LateTick) {
     if let Some(ms) = t.stolen_ms { s(", taken by the host for "); n(ms); s(" ms"); }
     if let Some(ms) = t.due_ms { s(", timer due for "); n(ms); s(" ms"); }
     if let Some(ms) = t.ran_ms { s(", executed for "); n(ms); s(" ms"); }
+    if t.idle_ms > 0 { s(", idle for "); n(t.idle_ms); s(" ms"); }
+    if let Some(h) = t.by_host() { s(if h { ", host 1" } else { ", host 0" }); }
     s("\n");
 }
 
@@ -8627,7 +8629,7 @@ pub fn timer_tick_irq(elapsed: u64) {
     let (idle, now) = (cpu_idle(cpu), CURRENT_PID[cpu].load(Ordering::Relaxed));
     let pid = if now == 0 && !idle { LAST_RAN_PID[cpu].load(Ordering::Relaxed) } else { now };
     let stolen = unsafe { arch_steal_known(cpu) }.then(|| cpu_steal_ns(cpu));
-    let late = wedge::tick_note(cpu, monotonic_ns(), pid, idle, stolen);
+    let late = wedge::tick_note(cpu, monotonic_ns(), pid, idle, stolen, cpu_idle_ns(cpu));
     if WD_TOLD[cpu].load(Ordering::Relaxed) {
         WD_TOLD[cpu].store(false, Ordering::Relaxed);
         if let Some(l) = late { watchdog_over(cpu, l); }

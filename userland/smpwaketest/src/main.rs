@@ -300,9 +300,86 @@ unsafe fn note_late(lat_us: i64) {
     if i < LOSSES { LATE[i] = (lat_us, now_ms()); }
 }
 
+// A subtest is judged by a round in which the host let the guest run. Up to so many rounds; the last one counts as it is.
+const ROUNDS: u32 = 5;
+static ROUND: AtomicU32 = AtomicU32::new(0);
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+unsafe fn in_rounds(test: unsafe fn() -> bool) -> bool {
+    for round in 0..ROUNDS {
+        ROUND.store(round, Ordering::SeqCst);
+        AGAIN.store(false, Ordering::SeqCst);
+        if test() { return true; }
+        if !AGAIN.load(Ordering::SeqCst) { return false; }
+    }
+    false
+}
+
+// The number after ` key ` in a line of /proc/rqhold.
+fn field(line: &[u8], key: &[u8]) -> Option<i64> {
+    let mut words = line.split(|&b| b == b' ');
+    while let Some(w) = words.next() {
+        if w != key { continue; }
+        let d = words.next()?;
+        if d.is_empty() || !d.iter().all(|b| b.is_ascii_digit()) { return None; }
+        return Some(d.iter().fold(0i64, |v, &b| v.saturating_mul(10).saturating_add((b - b'0') as i64)));
+    }
+    None
+}
+
+// True when the host, not the kernel, made each of these waits (us, end in ms) late: a CPU that the kernel's record says the host
+// did not run (`host 1`) was away for at least half of the wait, and without that time the wait is within the limit.
+fn host_paused(waits: &[(i64, i64)], rqhold: &[u8]) -> bool {
+    !waits.is_empty() && waits.iter().all(|&(lat_us, end)| {
+        let lat = lat_us / 1000;
+        rqhold.split(|&b| b == b'\n').any(|l| {
+            if !l.starts_with(b"# late_tick ") || field(l, b"host") != Some(1) { return false; }
+            let (Some(gap), Some(at)) = (field(l, b"gap_ms"), field(l, b"at_ms")) else { return false };
+            let away = at.min(end) - (at - gap).max(end - lat);
+            away * 2 >= lat && lat - away < PASS_MAX_US / 1000
+        })
+    })
+}
+
+// The rule itself, on a record of a machine that paused the guest: a fault of the kernel must never pass as a pause.
+fn test_host_paused_rule() -> bool {
+    let pause = b"# lock x\n# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 3 idle_ms 0 host 1\n";
+    let masked = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 820 idle_ms 0 host 0\n";
+    let unknown = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 idle_ms 0\n";
+    let wait = [(807_000, 56_195)];
+    let ok = host_paused(&wait, pause)
+        && !host_paused(&wait, masked)                             // interrupts masked
+        && !host_paused(&wait, unknown)                            // no evidence
+        && !host_paused(&wait, b"")                                // every CPU ticked: the wakeup was late
+        && !host_paused(&[(807_000, 58_000)], pause)               // a pause at another time
+        && !host_paused(&[(1_900_000, 56_195)], pause)             // more than the pause explains
+        && !host_paused(&[wait[0], (300_000, 50_000)], pause)      // one of two waits
+        && !host_paused(&[], pause);
+    puts_line(if ok { b"host_paused_rule: PASS\0" } else { b"host_paused_rule: FAIL\0" });
+    ok
+}
+
+fn puts_line(s: &[u8]) { unsafe { puts(s.as_ptr()); } }
+
+static mut RQHOLD: [u8; 1 << 17] = [0; 1 << 17];
+
+// The kernel's record of late ticks, in /proc/rqhold; the length read into RQHOLD.
+unsafe fn read_rqhold() -> usize {
+    let buf = &mut *core::ptr::addr_of_mut!(RQHOLD);
+    let fd = open(b"/proc/rqhold\0".as_ptr(), 0);
+    let mut len = 0usize;
+    while fd >= 0 && len < buf.len() - 1 {
+        let r = read(fd, buf.as_mut_ptr().add(len), buf.len() - 1 - len);
+        if r <= 0 { break; }
+        len += r as usize;
+    }
+    if fd >= 0 { close(fd); }
+    len
+}
+
 // The late waits, then the CPUs that took their timer tick late (gap_ms before at_ms, same clock). A late tick that covers the
 // wait: that CPU did not run, or ran with interrupts masked. None: every CPU was alive and the wakeup itself was late.
-unsafe fn report_late() {
+unsafe fn report_late(len: usize) {
     let n = LATE_N.swap(0, Ordering::SeqCst) as usize;
     if n == 0 { return; }
     for &(lat, at) in LATE.iter().take(n) {
@@ -317,16 +394,7 @@ unsafe fn report_late() {
         text(b"  a wait of "); num(lat / 1000, &mut text); text(b" ms ended at_ms "); num(at, &mut text); text(b"\0");
         puts(line.as_ptr());
     }
-    static mut BUF: [u8; 1 << 17] = [0; 1 << 17];
-    let buf = &mut *core::ptr::addr_of_mut!(BUF);
-    let fd = open(b"/proc/rqhold\0".as_ptr(), 0);
-    let mut len = 0usize;
-    while fd >= 0 && len < buf.len() - 1 {
-        let r = read(fd, buf.as_mut_ptr().add(len), buf.len() - 1 - len);
-        if r <= 0 { break; }
-        len += r as usize;
-    }
-    if fd >= 0 { close(fd); }
+    let buf = &mut *core::ptr::addr_of_mut!(RQHOLD);
     if len == 0 { puts(b"  /proc/rqhold could not be read\0".as_ptr()); return; }
     let (mut from, mut found) = (0usize, false);
     for i in 0..len {
@@ -341,9 +409,15 @@ unsafe fn report_late() {
     if !found { puts(b"  no cpu took a timer tick late since boot\0".as_ptr()); }
 }
 
-// "<name>: PASS/FAIL max=<ms>ms avg_us=<us>us iters=<n>[ lost=<n>]\n"
+// "<name>: PASS/FAIL/AGAIN max=<ms>ms avg_us=<us>us iters=<n>[ lost=<n>]\n". AGAIN: late, no wake lost, and the host is the
+// reason (`host_paused`): `in_rounds` measures anew.
 fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost: Option<i64>) -> bool {
     unsafe {
+        let late = LATE_N.load(Ordering::SeqCst) as usize;
+        let len = if late > 0 { read_rqhold() } else { 0 };
+        let again = !ok && lost == Some(0) && LOSS_N.load(Ordering::SeqCst) == 0 && (1..=LOSSES).contains(&late) && ROUND.load(Ordering::SeqCst) + 1 < ROUNDS
+            && host_paused(&(&*core::ptr::addr_of!(LATE))[..late], &(&*core::ptr::addr_of!(RQHOLD))[..len]);
+        AGAIN.store(again, Ordering::SeqCst);
         let mut line = [0u8; 200];
         let mut p = 0usize;
         macro_rules! put { ($s:expr) => { for &b in $s { line[p] = b; p += 1; } } }
@@ -359,14 +433,14 @@ fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost
             while k > 0 { k -= 1; line[p] = d[k]; p += 1; }
         }} }
         put!(name);
-        put!(if ok { b": PASS " } else { b": FAIL " });
+        put!(if ok { &b": PASS "[..] } else if again { &b": AGAIN (the host paused a CPU) "[..] } else { &b": FAIL "[..] });
         put!(b"max="); num!(max_ms); put!(b"ms avg_us="); num!(avg_us);
         put!(b"us iters="); num!(iters);
         if let Some(l) = lost { put!(b" lost="); num!(l); }
         put!(b"\n\0");
         puts(line.as_ptr());
         report_losses();
-        report_late();
+        report_late(len);
     }
     ok
 }
@@ -1320,13 +1394,14 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     puts(b"--- smpwaketest start ---\n\0".as_ptr());
 
     let mut failures = 0;
-    if !test_futex_pingpong_2threads() { failures += 1; }
-    if !test_futex_pingpong_4threads() { failures += 1; }
-    if !test_eventfd_pingpong_2threads() { failures += 1; }
-    if !test_wake_from_wfi_idle() { failures += 1; }
-    if !test_futex_pingpong_under_spin_load() { failures += 1; }
-    if !test_futex_pingpong_under_yield_load() { failures += 1; }
-    if !test_eventfd_pingpong_under_spin_load() { failures += 1; }
+    if !test_host_paused_rule() { failures += 1; }
+    if !in_rounds(test_futex_pingpong_2threads) { failures += 1; }
+    if !in_rounds(test_futex_pingpong_4threads) { failures += 1; }
+    if !in_rounds(test_eventfd_pingpong_2threads) { failures += 1; }
+    if !in_rounds(test_wake_from_wfi_idle) { failures += 1; }
+    if !in_rounds(test_futex_pingpong_under_spin_load) { failures += 1; }
+    if !in_rounds(test_futex_pingpong_under_yield_load) { failures += 1; }
+    if !in_rounds(test_eventfd_pingpong_under_spin_load) { failures += 1; }
     if !test_pipe_epollet_under_poller_herd() { failures += 1; }
     if !test_pipe_epollet_child_stdout_herd() { failures += 1; }
 
