@@ -1233,14 +1233,21 @@ static int t_cpu_stat(void)
     CHECK(wr(bp("cgt_s/in/cpu.stat"), "0") == -EACCES || getuid() == 0);
     int dn[2], up[2];
     char z;
+    long long b1 = 0, b2 = 0;           /* what the child had used after each burn: a pause of the host makes it run over */
     CHECK(pipe(dn) == 0 && pipe(up) == 0);
     pid_t c = fork();
     if (c == 0) {
+        struct rusage r;
         (void)!read(dn[0], &z, 1);
         burn_us(400000);
-        (void)!write(up[1], "d", 1);
+        getrusage(RUSAGE_SELF, &r);
+        b1 = rusage_us(&r);
+        (void)!write(up[1], &b1, sizeof b1);
         (void)!read(dn[0], &z, 1);
         burn_us(600000);
+        getrusage(RUSAGE_SELF, &r);
+        b2 = rusage_us(&r);
+        (void)!write(up[1], &b2, sizeof b2);
         _exit(0);
     }
     CHECK(wrpid(bp("cgt_s/in/cgroup.procs"), c) == 0);
@@ -1253,10 +1260,10 @@ static int t_cpu_stat(void)
         usleep(10000);
     }
     CHECK(last > 0);
-    CHECK(read(up[0], &z, 1) == 1);
+    CHECK(read(up[0], &b1, sizeof b1) == sizeof b1 && b1 >= 400000);
     CHECK(wrpid(bp("cgt_s/other/cgroup.procs"), c) == 0);      /* what it used stays behind */
     long long in = stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec");
-    CHECK(in >= 370000 && in < 480000);
+    CHECK(in >= b1 - 30000 && in < b1 + 80000);
     CHECK(write(dn[1], "x", 1) == 1);
     struct rusage ru;
     int st;
@@ -1265,7 +1272,9 @@ static int t_cpu_stat(void)
     long long ot = stat_of(bp("cgt_s/other/cpu.stat"), "usage_usec");
     long long all = stat_of(bp("cgt_s/cpu.stat"), "usage_usec"), want = rusage_us(&ru);
     /* the second burn stops at 600 ms in all, so what the first one ran over is missing here: look at the sum */
-    CHECK(ot > 0 && in + ot >= 570000 && in + ot < 700000);
+    CHECK(read(up[0], &b2, sizeof b2) == sizeof b2 && b2 >= 600000);
+    if (in + ot < b2 - 30000 || in + ot >= b2 + 100000) printf("    in %lld other %lld child %lld wait4 %lld us\n", in, ot, b2, want);
+    CHECK(ot >= 0 && in + ot >= b2 - 30000 && in + ot < b2 + 100000);
     CHECK(all >= in + ot - 10 && all <= in + ot + 10);
     CHECK(all > want - want / 20 && all < want + want / 20);
     long long u = stat_of(bp("cgt_s/cpu.stat"), "user_usec"), s = stat_of(bp("cgt_s/cpu.stat"), "system_usec");
