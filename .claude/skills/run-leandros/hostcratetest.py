@@ -11,8 +11,10 @@ Usage: hostcratetest.py [arch] [--part N/M | crate directory ...]   (arch ignore
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
@@ -60,6 +62,23 @@ def with_tests():
     return found
 
 
+def ram_dir(base="/dev/shm", need=4 << 30):
+    """A new directory in memory for the tests' disk images, or None. They write a 64 MB image for every cut they check: on a
+    slow disk servers/f2fs took over 30 minutes for the 6 of a fast one. Removes those of runs that were killed."""
+    try:
+        for n in os.listdir(base):
+            m = re.fullmatch(r"hostcrate-(\d+)-\w+", n)
+            if m and not os.path.exists(f"/proc/{m[1]}") and os.stat(os.path.join(base, n)).st_uid == os.getuid():
+                shutil.rmtree(os.path.join(base, n), ignore_errors=True)
+        with open("/proc/meminfo") as f:
+            avail = int(re.search(r"^MemAvailable:\s+(\d+) kB", f.read(), re.M)[1]) << 10
+        if min(avail, shutil.disk_usage(base).free) < need:
+            return None
+        return tempfile.mkdtemp(prefix=f"hostcrate-{os.getpid()}-", dir=base)
+    except (OSError, TypeError):
+        return None
+
+
 def main():
     args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
     bad = 0
@@ -86,11 +105,17 @@ def main():
     target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-crates"))
     # optimised, with the overflow and debug checks of a debug build: the XFS tests take minutes otherwise
     env = {"CARGO_BUILD_WARNINGS": "deny", "CARGO_PROFILE_DEV_OPT_LEVEL": "2", **os.environ, "CARGO_UNSTABLE_WARNINGS": "true"}
+    ram = ram_dir()
+    if ram:
+        env["TMPDIR"] = ram
+    print(f"hostcratetest: test files in {ram or 'the usual place, too little memory'}", flush=True)
     for c in args or list(CRATES)[part - 1::parts]:
         r = subprocess.run([CARGO, "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host, "--target-dir", target,
                             *{**CRATES, **SLOW}.get(c, [])], cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
         n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))
         result(c.replace("/", "_"), r.returncode == 0 and n > 0, n, r.stdout[-2500:] + r.stderr[-3000:])
+    if ram:
+        shutil.rmtree(ram, ignore_errors=True)
     return 1 if bad else 0
 
 
