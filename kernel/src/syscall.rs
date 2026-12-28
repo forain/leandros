@@ -724,8 +724,10 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
             if e.refs == 0 {
                 let (port, ino, key, hold, anon) = (e.port, e.ino, e.key, e.hold, e.anon);
                 tbl.remove(i);
-                fscore::fast::unpin(port, ino);
                 drop(tbl);
+                // Not under the table's lock, which every file fault takes: the last pin of a deleted file or a closed memfd
+                // frees all its pages. A mapping made meanwhile has an entry and a pin of its own.
+                fscore::fast::unpin(port, ino);
                 // Releasing the held handle sleeps for the daemon: queue it for the flusher (see `drain_map_holds`).
                 if hold != 0 { drop_later(port, hold - 1); }
                 if !anon { file_name_forget(cap); }

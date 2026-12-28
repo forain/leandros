@@ -502,8 +502,11 @@ impl MemFs {
         Some(Fm { store: &KSTORE, aops: self, maps: &self.maps, sb: self.sbid()?, policy: WritePolicy::Memory })
     }
     fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of(self.sbid()?, ino) }
+    /// Free the pages of inodes that are gone. The CPU is given up now and then where the caller holds no lock; nobody else
+    /// knows the pages, so a kill waits.
     fn drop_keys(&self, keys: &[u64]) {
-        for &i in keys { if let Some(k) = self.key(i) { KSTORE.drop_file(k); } }
+        let _run = sched::ksync::must_finish();
+        for &i in keys { if let Some(k) = self.key(i) { mm::pagecache::drop_file_paced(k); } }
     }
     fn io_of(&self, ino: Ino) -> R<Arc<RwLock<()>>> {
         self.st.lock_keyed(&ST).nodes.get(&ino.0).map(|n| n.io.clone()).ok_or(ESTALE)
@@ -1246,7 +1249,7 @@ impl fscore::detach::Detached for MemDetached {
 }
 
 /// Ask the kernel reaper to finish the detached mounts whose last handle and mapping are gone. Never finalizes inline:
-/// this runs under locks (unpin under MMAP_FILES) and must not run another filesystem's finalize.
+/// this runs under locks (unpin where an address space drops its last mapping) and must not run another filesystem's finalize.
 fn reap_detached() { fscore::detach::kick(); }
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
@@ -1715,6 +1718,9 @@ mod tests {
     #[unsafe(no_mangle)] extern "C" fn arch_monotonic_ns() -> u64 { 1 }
     #[unsafe(no_mangle)] extern "C" fn arch_cpu_id() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn serial_write_byte_direct(_: u8) {}
+    #[unsafe(no_mangle)] extern "C" fn arch_interrupt_save() -> usize { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_interrupt_restore(_: usize) {}
+    #[unsafe(no_mangle)] extern "C" fn arch_serial_putc(_: u8) {}
 
     /// Takes `max` names a call, as a small buffer does.
     struct Names { v: Vec<(Vec<u8>, u64)>, max: usize, next: u64 }

@@ -620,37 +620,41 @@ pub fn next_key(from: u64) -> Option<u64> { cache_lock().files.range(from..).nex
 /// stay with it, detached), dirty data included — the file is gone or its
 /// identity is about to be reused. In-flight fills find no placeholder and
 /// discard what they read. While the file is mapped its key stays known (`next_key`), with an entry that says nothing else.
-pub fn drop_file(key: u64) {
+pub fn drop_file(key: u64) { drop_file_as(key, false) }
+
+/// [`drop_file`] for a file that may be as large as the memory: the CPU is given up now and then if the caller holds no lock.
+/// The pages are known to nobody else, so the caller must be one that a kill waits for (`ksync::must_finish`).
+pub fn drop_file_paced(key: u64) { drop_file_as(key, true) }
+
+fn drop_file_as(key: u64, paced: bool) {
     if key == 0 { return; }
-    // No allocation proportional to the file size here: the owned page map is taken under the
-    // lock and walked after it is released.
-    let pages = {
+    // The owned page map is taken under the lock, which costs the same for every size, and walked after it is released.
+    let old = {
         let mut c = cache_lock();
         shrink_slot(key).fetch_add(1, Ordering::SeqCst);
         let users = c.files.get(&key).map_or(0, |fe| fe.users);
-        let old = if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) };
-        match old {
-            Some(fe) => {
-                let pages = fe.pages;
-                // As `note_gone` for each page, with one change of every counter (`fe` is gone).
-                let (mut cached, mut dirty, mut mapped, mut filling) = (0usize, 0usize, 0usize, 0usize);
-                for (_, p) in pages.iter() {
-                    if p.state == ST_UPTODATE && p.phys != 0 {
-                        cached += 1;
-                        dirty += (p.flags & F_DIRTY != 0) as usize;
-                        mapped += (p.flags & F_MAPPED != 0) as usize;
-                    } else if p.state == ST_FILLING { filling += 1; }
-                }
-                for (c, n) in [(&CACHED, cached), (&DIRTY, dirty), (&MAPPED, mapped), (&FILLING, filling)] {
-                    if n != 0 { c.fetch_sub(n, Ordering::Relaxed); }
-                }
-                pages
-            }
-            None => return,
-        }
+        if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) }
     };
-    for (_, p) in pages.iter() {
-        if p.state == ST_UPTODATE && p.phys != 0 { crate::pageref::unref_or_free(p.phys, 0); }
+    let Some(fe) = old else { return };
+    // As `note_gone` for each page, with one change of every counter per batch. Until then the counters are too high, never
+    // too low.
+    let mut it = fe.pages.iter();
+    loop {
+        let (mut seen, mut cached, mut dirty, mut mapped, mut filling) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for (_, p) in it.by_ref().take(crate::vmm::TEARDOWN_BATCH) {
+            seen += 1;
+            if p.state == ST_UPTODATE && p.phys != 0 {
+                cached += 1;
+                dirty += (p.flags & F_DIRTY != 0) as usize;
+                mapped += (p.flags & F_MAPPED != 0) as usize;
+                crate::pageref::unref_or_free(p.phys, 0);
+            } else if p.state == ST_FILLING { filling += 1; }
+        }
+        for (c, n) in [(&CACHED, cached), (&DIRTY, dirty), (&MAPPED, mapped), (&FILLING, filling)] {
+            if n != 0 { c.fetch_sub(n, Ordering::Relaxed); }
+        }
+        if seen < crate::vmm::TEARDOWN_BATCH { return; }
+        if paced { crate::vmm::teardown_resched(); }
     }
 }
 
