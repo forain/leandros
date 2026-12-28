@@ -184,7 +184,7 @@ static void short_write(void)
     ok("short_write_source", src != MAP_FAILED);
     if (src == MAP_FAILED) return;
     memset(src, 's', 4096);
-    munmap(src + 4096, LEN - 4096);
+    mprotect(src + 4096, LEN - 4096, PROT_NONE); // not unmapped: a later mmap could land there
     for (int append = 0; append < 2; append++) {
         int m = syscall(SYS_memfd_create, "short", 0);
         char *p = m >= 0 && ftruncate(m, 4096) == 0 ? mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0) : MAP_FAILED;
@@ -203,7 +203,7 @@ static void short_write(void)
         if (append) munmap(p, 4096);
         close(m);
     }
-    munmap(src, 4096);
+    munmap(src, LEN);
 }
 
 static int maps_names(const void *p, const char *name)
