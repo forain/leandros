@@ -1553,10 +1553,14 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
         v.extend_from_slice(c);
         Ok(v)
     };
+    let mut descriptors = Vec::new();
+    descriptors.try_reserve_exact(dd.len() + cfg.len()).map_err(|_| "oom: configuration descriptor")?;
+    descriptors.extend_from_slice(&dd);
+    descriptors.extend_from_slice(&cfg);
     let mut info = crate::UsbDeviceInfo {
         bus, port, route, slot, address, vendor, product, speed,
         class: if dev_class != 0 { dev_class } else { ci.first_class },
-        manufacturer, product_name, mass_storage: false, interface: 0, hid: 0,
+        manufacturer, product_name, mass_storage: false, interface: 0, hid: 0, descriptors: Arc::new(descriptors),
     };
 
     if dev_class == 0x09 {

@@ -81,6 +81,8 @@ pub struct UsbDeviceInfo {
     pub interface: u8,
     /// HID roles configured (`hid::ROLE_*` bits; 0 = not a HID device).
     pub hid: u8,
+    /// The device descriptor and the checked first configuration, as `/sys` and usbfs show them.
+    pub descriptors: Arc<Vec<u8>>,
 }
 
 type Controller = Arc<Mutex<xhci::Xhci>>;

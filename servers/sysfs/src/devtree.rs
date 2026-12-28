@@ -200,6 +200,7 @@ impl UsbDev {
         v.push(("uevent".into(), uevent("usb", usb_path(d), Arc::new(move || Some(props.clone())))));
         v.push(("subsystem".into(), up(if d.is_root() { 3 } else { 4 }, "bus/usb")));
         if d.is_root() { v.push(("descriptors".into(), Spec::bin(&usb::hub_descriptors(d), 0o444))); return v; }
+        if !d.descriptors.is_empty() { v.push(("descriptors".into(), Spec::bin(&d.descriptors, 0o444))); }
         v.push(("remove".into(), usb::remove_attr(d)));
         if let Some(i) = d.storage {
             let name = format!("{}:1.{i}", usb::name(d));
