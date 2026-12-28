@@ -1,7 +1,7 @@
 //! The program path of each process (`EXE_PATHS`), and what a rename or a removal of the program does to it.
 extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
-use mm::hmap::{HMap, Node};
+use mm::hmap::{ByPid, Node};
 use spin::Mutex;
 
 // PATH_MAX, as the kernel's path layer allows since lane chrootgaps: a deeper
@@ -45,9 +45,9 @@ pub struct ExeRec {
     pub _text: Option<ExeText>,
 }
 /// `moves`: calls of [`moved`].
-pub struct ExePaths { pub map: HMap<u32, ExeRec, 256>, moves: u64 }
+pub struct ExePaths { pub map: ByPid<ExeRec>, moves: u64 }
 impl ExePaths {
-    pub const fn new() -> Self { ExePaths { map: HMap::new(), moves: 0 } }
+    pub const fn new() -> Self { ExePaths { map: ByPid::new(), moves: 0 } }
     #[inline]
     pub fn get(&self, tgid: u32) -> Option<&[u8]> {
         if tgid == 0 { return None; }

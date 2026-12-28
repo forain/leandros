@@ -6924,11 +6924,11 @@ type FdTableGuard = sched::lockwatch::TrackedGuard<'static, ProcFdTable>;
 
 /// Every process's fd table, keyed by tgid.
 struct FdTables {
-    map: mm::hmap::HMap<u32, FdTableRef, 256>,
+    map: mm::hmap::ByPid<FdTableRef>,
 }
 
 impl FdTables {
-    const fn new() -> Self { Self { map: mm::hmap::HMap::new() } }
+    const fn new() -> Self { Self { map: mm::hmap::ByPid::new() } }
 }
 
 static FD_TABLES: sched::lockwatch::TrackedMutex<FdTables, { sched::lockwatch::L_FD_TABLES }> =

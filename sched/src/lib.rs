@@ -6661,8 +6661,8 @@ pub fn exec_kept_swap(which: usize, mut k: Option<TaskKept>) -> Option<TaskKept>
     k
 }
 
-/// Per-process facts by tgid or tid, behind a spin lock each.
-type ByPid<V> = mm::hmap::HMap<Pid, V, 256>;
+// Per-process facts by tgid or tid, behind a spin lock each.
+use mm::hmap::ByPid;
 use exepath::{ExePaths, ExeRec, EXE_PATH_MAX};
 pub use exepath::{ExeMnt, ExeText, EXE_TEXT_FILES};
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
