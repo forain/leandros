@@ -69,27 +69,27 @@ extern "C" fn kthread_main(arg: usize) -> ! {
 /// thread's exe path, e.g. `[kworker]`). Task context or boot context.
 /// Returns None when the task table is full or memory is exhausted.
 pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Option<KThread> {
-    let done = Arc::new(KCompletion::new());
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = Box::new(Start { f: Box::new(f), done: done.clone(), stop: stop.clone() });
-    let raw = Box::into_raw(st);
-    // Registered before the thread can run, under the same lock it reads.
-    let mut flags = STOP_FLAGS.lock();
+    let done = Arc::try_new(KCompletion::new()).ok()?;
+    let stop = Arc::try_new(AtomicBool::new(false)).ok()?;
+    let st = Box::try_new(Start { f: Box::try_new(f).ok()?, done: done.clone(), stop: stop.clone() }).ok()?;
     let mut nm = [0u8; 32];
     let n = name.len().min(nm.len() - 2);
     nm[0] = b'[';
     nm[1..1 + n].copy_from_slice(&name.as_bytes()[..n]);
     nm[1 + n] = b']';
-    let pid = match crate::spawn_with_arg_named(kthread_main, raw as usize, &nm[..n + 2]) {
-        Some(p) => p,
-        None => {
-            drop(flags);
-            unsafe { drop(Box::from_raw(raw)); }
-            return None;
-        }
-    };
-    flags.push((pid, stop.clone()));
-    drop(flags);
+    let raw = Box::into_raw(st);
+    // SAFETY (both): the thread, which would take it, does not run.
+    let undo = || unsafe { drop(Box::from_raw(raw)) };
+    // The task's memory is taken before the lock, under which the heap cannot wait.
+    let Some(task) = crate::kthread_task(kthread_main, raw as usize, &nm[..n + 2]) else { undo(); return None };
+    let pid = task.pid;
+    // Registered before the thread can run.
+    STOP_FLAGS.lock().push((pid, stop.clone()));
+    if crate::kthread_start(task).is_none() {
+        STOP_FLAGS.lock().retain(|(p, _)| *p != pid);
+        undo();
+        return None;
+    }
     Some(KThread { pid, done, stop })
 }
 

@@ -123,6 +123,13 @@ impl Drop for Finalizing { fn drop(&mut self) { if let Some(nr) = self.0 { final
 /// How long [`wait_begun`] waits for the servers of mounts without a device while nothing moves.
 const QUIET_NS: u64 = 1_000_000_000;
 
+/// Wait until the end of the mount on `port` that is under way now is through. One that still waits for its last user is not waited
+/// for. `pause` sleeps a little; false: give up.
+pub fn wait_port(port: u32, pause: &mut dyn FnMut() -> bool) {
+    // (The mark of the reaper goes only after the thread that does the rest has one of its own.)
+    while FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Port(p) | Who::Served(_, p) if p == port)) { if !pause() { return; } }
+}
+
 /// Wait for the unmounts under way now, not for those that begin later. sync(2) needs it: a mount that is being torn down is in
 /// no list any more and takes no sync, the teardown writes its data. `pause` sleeps for a moment; false: give up (a kill).
 /// A block device of a file system in the kernel is waited for until it is through. The others depend on a server, which may be any user's process: for them the

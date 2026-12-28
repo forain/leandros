@@ -242,6 +242,14 @@ static int run_nested(void)
 
 /* Security: a /proc dirfd of another mount namespace must never reach the host (or another task's root) through the
  * /proc/<pid|self>/{root,cwd} magic links. In a pivoted container, in a nested mount namespace, all of these must fail. */
+/* Is fd the root directory of this process? The link self/root (and self/cwd here) may lead there: proc_pid_get_link() jumps to
+ * the path in the task's own fs_struct (Linux fs/proc/base.c), which is no way out. */
+static int own_root(int fd)
+{
+    struct stat a, b;
+    return fstat(fd, &a) == 0 && stat("/", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
 static void esc_cases(const char *tag, int pfd)
 {
     char n[96], p[64]; int fd;
@@ -251,7 +259,8 @@ static void esc_cases(const char *tag, int pfd)
         for (int op = 0; op < 2; op++) {
             snprintf(n, sizeof n, "%s_esc_%s_%s", tag, rel[i], op ? "opath" : "rdonly");
             OA(fd, pfd, rel[i], op ? (O_PATH | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC));
-            T(n, fd < 0); if (fd >= 0) close(fd);
+            int own = !strcmp(rel[i], "self/root") || !strcmp(rel[i], "self/root/") || !strcmp(rel[i], "self/cwd");
+            T(n, fd < 0 || (own && own_root(fd))); if (fd >= 0) close(fd);
         }
     }
     snprintf(p, sizeof p, "%d/root/etc/passwd", (int)getppid());

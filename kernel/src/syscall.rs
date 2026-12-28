@@ -15326,6 +15326,8 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
         let (set, clr) = vfs::ms_set_clear(flags);
+        // Linux ignores MS_REC here: one mount changes, not those below it (do_reconfigure_mnt, do_remount).
+        let rec = flags & MS_REC != 0 && sched::ns::first_mntns() == 0;
         // Without MS_BIND the volume changes, too. (Linux asks for CAP_SYS_ADMIN over the user namespace that mounted it.)
         if flags & MS_BIND == 0 {
             let data = || -> Result<alloc::string::String, isize> {
@@ -15340,20 +15342,20 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                     .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, if sched::ns::first_mntns() != 0 { None } else { Some(flags) }, &data)).unwrap_or(0);
                 if r != 0 { return r; }
                 if own { return volume_remounted(mns, &e, &target, set, clr); }
-                return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+                return ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
             }
             if let Some(sb) = tmpfs_at(mns, &target) {
                 if !vfs::mnt::sb_admin(sb) { return -1; }
                 let was = vfs::mnt::sb_ro(sb);
                 let r = tmpfs_sb_remount(sb, flags & 1 != 0, None, &data);
                 if r != 0 { return r; }
-                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
                 // Refused for the mount (a locked flag): then the file system is as before.
                 if r != 0 { tmpfs_sb_remount(sb, was, None, &|| Ok(alloc::string::String::new())); }
                 return r;
             }
         }
-        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
     }
     let moves = flags & (MS_REMOUNT | MS_MOVE | MS_BIND) == MS_MOVE && sched::ns::first_mntns() != 0;
     if (flags & (MS_REMOUNT | MS_MOVE) != 0 && !moves) || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
@@ -15502,7 +15504,7 @@ fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef
 }
 
 /// `vfs.mnttree=1`: a further mount of a volume that is mounted already shows the same one, as Linux `get_tree_bdev`; EBUSY when only
-/// one of the two is to be read-only. None: `source` is no such volume of the type `ty`.
+/// one of the two is to be read-only, or `tns` shows the volume already (`do_add_mount`). None: `source` is no such volume of the type `ty`.
 fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flags: usize, mflags: u8) -> Option<isize> {
     if !host_tree(mns) { return None; }
     let (line, boot) = (crate::boot_cmdline(), crate::boot_disk());
@@ -15513,7 +15515,8 @@ fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flag
     let root = e.prefix.as_bytes();
     // Held until the mount has a reference of its own. A volume from boot has no superblock here, and stays.
     let sb = if vfs::mnt::is_sb_path(root) { vfs::mnt::sb_get_of_path(root)? } else { 0 };
-    let r = if e.rdonly != (flags & 1 != 0) { -16 } else {
+    let here = volume_at(mns, tns).is_some_and(|(m, _)| m.prefix == e.prefix && m.device == e.device);
+    let r = if here || e.rdonly != (flags & 1 != 0) { -16 } else {
         match vfs::mnt::add_mount(mns, tns, root, sb, e.fstype, e.device.as_bytes(), mflags) { Ok(_) => 0, Err(e) => e as isize }
     };
     if sb != 0 { vfs::mnt::sb_put(sb); }
@@ -15553,14 +15556,16 @@ fn volume_at(mns: sched::ns::NsId, target: &[u8]) -> Option<(vfs::MountEntry, bo
     let (sb, root, fs) = vfs::mnt::shown_by(mns, target)?;
     let e = if sb != 0 { vfs::top_mount_at(core::str::from_utf8(&vfs::mnt::sb_root(sb)?).ok()?)? } else { vfs::mount_of_path(&root)? };
     // Built-in trees (/proc, /tmp) are below the volume of `/` by path only.
-    (e.fstype == fs && !fs.starts_with("fuse")).then_some((e, true))
+    (e.fstype == fs).then_some((e, true))
 }
 
 /// The volume `e` was remounted by the mount at `target`, which gets the flags. Whether files are open for writing was the volume's to ask
 /// (`f2fs_ro=force`). What a volume from boot had for itself is every mount's own since the tree was made.
 fn volume_remounted(mns: sched::ns::NsId, e: &vfs::MountEntry, target: &[u8], set: u8, clr: u8) -> isize {
     const RELATIME: usize = 1 << 21;
-    vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(0));
+    // A tmpfs that is nosuid itself was made where one always is (`vfs::tmpfs_always_nosuid`), and stays so for every bind of it.
+    let keep = if e.fstype == "tmpfs" && e.nosuid { 2 } else { 0 }; // MS_NOSUID
+    vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(keep));
     vfs::set_mount_atime(e.port, RELATIME, true);
     vfs::set_mount_own(e.port, Some(false), false);
     match vfs::mnt::setattr(mns, target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
@@ -15606,9 +15611,15 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
         umount_force_begin(&target, true);
     }
+    // The FUSE file system whose last mount goes.
+    let fuse_of = |sb| if sched::ns::first_mntns() == 0 { None } else {
+        drain_map_holds(); // files that are unmapped by now are no users
+        vfs::mnt::sb_root(sb).and_then(|r| vfs::top_mount_at(core::str::from_utf8(&r).ok()?)).filter(|e| e.fstype.starts_with("fuse")).map(|e| e.port)
+    };
     for _ in 0..vfs::mnt::moves::TRIES {
         let mut asked = None;
         let mut leaving = None;
+        let mut fuse = None;
         if vfs::mnt::prop::on() {
             // As below, for all mounts that go: the copies on shared mounts, too.
             if flags & MNT_DETACH == 0 {
@@ -15618,6 +15629,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                         if used(true) { return -16; }
                         if let Some(sb) = last {
                             if memfs_server::sb_busy(sb) || ovl_sb_busy(sb) { return -16; }
+                            fuse = fuse_of(sb);
                             if let Some(e) = vfs::mnt::sb_root(sb).and_then(|r| served_on(&r)) {
                                 if served_busy(e.port) { return -16; }
                                 if !crate::fstype::sync_for_umount(e.port) { return -4; }
@@ -15639,6 +15651,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             }
             if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
                 if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb)) { return -16; }
+                if local == 1 { fuse = fuse_of(sb); }
                 // The last mount of a volume. What takes long is written while it is still there: a caller who is killed meanwhile
                 // leaves it as it was. Files may be opened in that time.
                 if let Some(e) = (local == 1).then(|| vfs::mnt::sb_root(sb)).flatten().and_then(|r| served_on(&r)) {
@@ -15652,9 +15665,21 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
         let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_deref()) }
             else { vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) };
         return match r {
-            Ok(()) => 0,
+            Ok(()) => {
+                // Its daemon has what was written and has answered DESTROY when this returns; a signal that ends the caller ends the wait.
+                if let Some(port) = fuse {
+                    fscore::detach::wait_port(port, &mut || { sched::kthread::msleep(1); !sched::signal::ending_signal_pending() });
+                }
+                0
+            }
             Err(vfs::mnt::UMOUNT_OTHER) => continue, // it has the name since the look above
-            Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
+            Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => {
+                // Another umount may have taken the mount since the path was looked up: the name counts, not what it led to.
+                let now = if sched::ns::first_mntns() != 0 {
+                    match fscore::room::copy(target.ns_bytes()) { Ok(p) => KPath::from_ns(p).ok(), Err(e) => return e as isize }
+                } else { None };
+                follow_exists(now.as_ref().unwrap_or(&target)).err().unwrap_or(-22)
+            }
             Err(e) => e as isize,
         };
     }
@@ -15945,7 +15970,9 @@ fn fuse_sb_destroy(root: &[u8]) {
 #[cfg(any(feature = "drv-fuse-fs", feature = "mod-fuse-fs"))]
 fn mount_fuse_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, mflags: u8) -> isize {
     let disk = fstype == "fuseblk" || fstype.starts_with("fuseblk.");
-    if disk && !host_tree(mns) { return -22; } // the device is claimed for the administrator of the machine only
+    let host = host_tree(mns);
+    if disk && !host { return -22; } // the device is claimed for the administrator of the machine only
+    let flags = if host { flags & 1 } else { flags }; // as in `mount_served_ns`: the other flags are those of the mount node
     let source = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(source) = core::str::from_utf8(&source) else { return -22 };
     if !crate::fsdetach::start_reaper() { return -12; } // the end of the mount needs it
