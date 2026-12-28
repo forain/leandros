@@ -6,6 +6,8 @@
 //! long lists is taken without the lock ([`Room`]), and the step starts again.
 
 use super::*;
+use super::index::{Ended, Names, Reach, Tree, NO};
+use core::cmp::Ordering::{Equal, Less};
 
 type Trees = BTreeMap<NsId, MntNs>;
 
@@ -71,30 +73,21 @@ fn shows<'a>(m: &Mnt, at: &'a [u8]) -> Option<&'a [u8]> {
     Some(if rest.is_empty() { b"/" } else { rest })
 }
 
-/// All mounts but `skip` that a change at the backing path `at` on a mount of `from`'s group reaches: its peers, and the slaves of
-/// every group reached with their peers. (A mount that does not show the place is left out, not what receives from it.)
+/// All mounts but `skip` (sorted) that a change at the backing path `at` on a mount of `from`'s group reaches, see [`Reach::run`].
+/// (A mount that does not show the place is left out, not what receives from it.)
 fn receivers(g: &Trees, from: Level, sb: SbId, at: &[u8], skip: &[u32], mut new: impl FnMut() -> u32) -> Result<(Vec<Level>, Vec<Recv>), i32> {
-    let (mut levels, mut out) = (Vec::new(), Vec::new());
+    let mut out = Vec::new();
+    let reached = Reach::new(g)?.run(from.group, skip, |r| {
+        if r.m.sb != sb { return Ok(()); }
+        let Some(mp) = shows(r.m, at) else { return Ok(()) };
+        push(&mut out, Recv { ns: r.ns, id: r.m.id, mp: boxed(mp)?, level: r.level, slave: r.slave })
+    })?;
+    let mut levels = Vec::new();
     push(&mut levels, from)?;
-    let mut l = 0;
-    while l < levels.len() {
-        let gr = levels[l].group;
-        for (&ns, t) in g.iter() {
-            for m in t.mnts.iter().filter(|m| (m.group == gr || m.master == gr) && !skip.contains(&m.id)) {
-                let slave = m.group != gr;
-                if slave && m.group != 0 {
-                    if !levels.iter().any(|x| x.group == m.group) {
-                        let groups = list(levels[l].groups.iter().map(|_| new()))?;
-                        let masters = list(levels[l].groups.iter().copied())?;
-                        push(&mut levels, Level { group: m.group, groups, masters })?;
-                    }
-                    continue; // comes with its peers
-                }
-                if m.sb != sb { continue; }
-                if let Some(mp) = shows(m, at) { push(&mut out, Recv { ns, id: m.id, mp: boxed(mp)?, level: l, slave })?; }
-            }
-        }
-        l += 1;
+    for &(group, l) in reached.iter().skip(1) {
+        let groups = list(levels[l].groups.iter().map(|_| new()))?;
+        let masters = list(levels[l].groups.iter().copied())?;
+        push(&mut levels, Level { group, groups, masters })?;
     }
     Ok((levels, out))
 }
@@ -111,6 +104,7 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
     if s.iter().any(|m| m.unbindable) { return Err(-22); }
     let mut skip = list(s.iter().map(|m| m.id))?;
     push(&mut skip, p.id)?;
+    skip.sort_unstable();
     let (mut ids, all) = (Groups::new(), &*g);
     let mut new = || ids.next(all, s);
     let from = Level { group: p.group, groups: list(s.iter().map(|m| if m.group != 0 { m.group } else { new() }))?, masters: list(s.iter().map(|m| m.master))? };
@@ -137,7 +131,9 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
     let mut copies: Vec<(NsId, Mnt)> = Vec::new();
     copies.try_reserve_exact(n).map_err(|_| -12)?;
     let mut lifted: Vec<(NsId, u32, u32, Box<[u8]>)> = Vec::new();
-    let on = list(s.iter().map(|m| s.iter().position(|x| x.id == m.parent).unwrap_or(top) as u32))?;
+    let mut ids = list(s.iter().enumerate().map(|(k, m)| (m.id, k as u32)))?;
+    ids.sort_unstable();
+    let on = list(s.iter().map(|m| ids.binary_search_by_key(&m.parent, |x| x.0).map_or(top as u32, |k| ids[k].1)))?;
     let (tip, made) = (top_of(s, top) as u32, if n > 0 { made_now(1) } else { 0 });
     for (i, r) in recv.iter().enumerate() {
         let base = room.first + (i * s.len()) as u32;
@@ -155,12 +151,20 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
             }
             copies.push((r.ns, c));
         }
-        for q in tree.mnts.iter().filter(|q| q.parent == r.id && q.mp == r.mp) { push(&mut lifted, (r.ns, q.id, base + tip, boxed(b"/")?))?; }
+    }
+    let mut to = list(recv.iter().enumerate().map(|(i, r)| (r.id, i as u32)))?;
+    to.sort_unstable();
+    for &(ns, _) in per.iter().filter(|_| !to.is_empty()) {
+        for (i, q) in g[&ns].mnts.iter().enumerate() {
+            let Ok(k) = to.binary_search_by_key(&q.parent, |x| x.0) else { continue };
+            let k = to[k].1 as usize;
+            if recv[k].ns == ns && recv[k].mp == q.mp { push(&mut lifted, (ns, i as u32, room.first + (k * s.len()) as u32 + tip, boxed(b"/")?))?; }
+        }
     }
 
     // Nothing fails from here on.
-    for (ns, id, parent, mp) in lifted {
-        if let Some(q) = g.get_mut(&ns).and_then(|t| t.mnts.iter_mut().find(|m| m.id == id)) { (q.parent, q.mp) = (parent, mp); }
+    for (ns, i, parent, mp) in lifted {
+        if let Some(q) = g.get_mut(&ns).and_then(|t| t.mnts.get_mut(i as usize)) { (q.parent, q.mp) = (parent, mp); }
     }
     for (to, c) in copies {
         let Some(t) = g.get_mut(&to) else { continue };
@@ -185,76 +189,176 @@ fn changed(g: &mut Trees, ns: NsId) {
     sched::ns::mnt_event(ns);
 }
 
+/// Mounts of several trees that go.
+struct Leave { trees: Pages<Tree>, set: Pages<(u32, u32)> }
+impl Leave {
+    /// (Place in the list of trees, and in the table of that one.)
+    fn iter(&self) -> impl Iterator<Item = (usize, u32)> + '_ { self.set.iter().map(|&(k, i)| (k as usize, i)) }
+    fn ids<'a>(&'a self, g: &'a Trees) -> impl Iterator<Item = (NsId, u32)> + 'a { self.iter().map(|(k, i)| { let ns = self.trees[k].ns; (ns, g[&ns].mnts[i as usize].id) }) }
+}
+// `Tree::st`: the mount goes; also what receives from it cannot keep it; something of it is left.
+const GOES: u8 = 1;
+const FIRST: u8 = 2;
+const LEFT: u8 = 4;
+
+/// Order of the backing paths of two places, each a mount and a mount point on it.
+fn cmp_places(a: (&Mnt, &[u8]), b: (&Mnt, &[u8])) -> core::cmp::Ordering {
+    let two = |(m, mp): (&'_ Mnt, &'_ [u8])| ((&*m.root != b"/") as usize * m.root.len(), (mp != b"/") as usize * mp.len());
+    let ((ar, am), (br, bm)) = (two(a), two(b));
+    if a.0.root[..ar] == b.0.root[..br] { return a.1[..am].cmp(&b.1[..bm]); }
+    a.0.root[..ar].iter().chain(&a.1[..am]).cmp(b.0.root[..br].iter().chain(&b.1[..bm]))
+}
+
 /// The mounts that go when the one with `id` in `ns` is unmounted (`all`: with all below it): itself first, and those at the same place
 /// of whatever receives from its parent. One of these with other mounts on it stays, except when they are on its root.
-fn leaving(g: &Trees, ns: NsId, id: u32, all: bool) -> Result<Vec<(NsId, u32)>, i32> {
-    let t = &g.get(&ns).ok_or(-22)?.mnts;
-    let mut set: Vec<(NsId, u32)> = Vec::new();
-    push(&mut set, (ns, id))?;
-    let mut i = 0;
-    while all && i < set.len() {
-        let of = t.iter().find(|m| m.id == set[i].1).ok_or(-22)?;
-        for c in t.iter().filter(|c| c.parent == of.id && !(of.over_root && carried(c))) { push(&mut set, (ns, c.id))?; }
-        i += 1;
+fn leaving(g: &Trees, ns: NsId, id: u32, all: bool) -> Result<Leave, i32> {
+    let t = &g.get(&ns).ok_or(-22)?.mnts[..];
+    let i = t.iter().position(|m| m.id == id).ok_or(-22)? as u32;
+    let mut l = Leave { trees: Pages::new(), set: Pages::new() };
+    let mut own = Tree::new(ns, t)?;
+    l.set.push((0, i))?;
+    let (mut first, mut k) = (1, 0);
+    while all && k < first {
+        let of = l.set[k].1;
+        for c in own.on(of).filter(|&c| !(t[of as usize].over_root && carried(&t[c as usize]))) { l.set.push((0, c))?; first += 1; }
+        k += 1;
     }
-    let first = set.len();
-    for i in 0..first {
-        let Some(m) = t.iter().find(|m| m.id == set[i].1) else { continue };
-        let Some(p) = t.iter().find(|p| p.id == m.parent && p.group != 0) else { continue };
-        let Some(at) = place(p, &m.mp)? else { continue };
-        for r in receivers(g, Level { group: p.group, groups: Vec::new(), masters: Vec::new() }, p.sb, &at, &[p.id], || 0)?.1 {
-            // The lowest one: others stand on it.
-            if let Some(c) = g[&r.ns].mnts.iter().find(|c| c.parent == r.id && c.mp == r.mp) {
-                if !set.contains(&(r.ns, c.id)) { push(&mut set, (r.ns, c.id))?; }
+    for &(_, i) in l.set.iter() { own.st[i as usize] = GOES | FIRST; }
+    l.trees.push(own)?;
+
+    // Those of them on shared mounts, sorted by group and place; `k` is the place in the set.
+    let Leave { mut trees, mut set } = l;
+    let up = list(trees[0].par.iter().copied())?;
+    let node = |k: u32| set[k as usize].1 as usize;
+    let on = |k: u32| up[node(k)];
+    let mut keys: Vec<u32> = Vec::new();
+    for k in 0..first as u32 {
+        let p = on(k);
+        if p != NO && t[p as usize].group != 0 && !moves::is_out(&t[node(k)].mp) { push(&mut keys, k)?; }
+    }
+    if keys.is_empty() { return Ok(Leave { trees, set }); }
+    let place = |k: u32| (&t[on(k) as usize], &t[node(k)].mp[..]);
+    keys.sort_unstable_by(|&a, &b| {
+        let (x, y) = (place(a), place(b));
+        (x.0.group, x.0.sb).cmp(&(y.0.group, y.0.sb)).then_with(|| cmp_places(x, y)).then(a.cmp(&b))
+    });
+
+    // What others lose, as a chain for each mount of the set: (tree, mount it is on, mount, next).
+    let mut found: Pages<(u32, u32, u32, u32)> = Pages::new();
+    let mut n = 0;
+    let mut chains: Pages<(u32, u32)> = Pages::filled(first, (NO, NO))?;
+    let mut by = Reach::new(g)?;
+    let mut known: Pages<u32> = Pages::filled(g.len(), NO)?; // the places of all trees in `trees`
+    if let Some(k) = g.keys().position(|&n| n == ns) { known[k] = 0; }
+    for keys in keys.chunk_by(|&a, &b| place(a).0.group == place(b).0.group) {
+        by.run(place(keys[0]).0.group, &[], |r| {
+            if known[r.tree] == NO {
+                known[r.tree] = trees.len() as u32;
+                trees.push(Tree::new(r.ns, &g[&r.ns].mnts)?)?;
             }
+            let (k, t) = (known[r.tree], &g[&r.ns].mnts[..]);
+            for c in trees[k as usize].on(r.i as u32) {
+                let mp = &t[c as usize].mp[..];
+                if moves::is_out(mp) { continue; }
+                let cmp = |key: u32| { let p = place(key); p.0.sb.cmp(&r.m.sb).then_with(|| cmp_places(p, (r.m, mp))) };
+                // The first one there that is not on this very mount.
+                let same = keys[keys.partition_point(|&key| cmp(key) == Less)..].iter().take_while(|&&key| cmp(key) == Equal);
+                let Some(&key) = same.filter(|&&key| k != 0 || on(key) != r.i as u32).next() else { continue };
+                if !is_sb_path(&r.m.root) && is_sb_path(&try_join(&r.m.root, if mp == b"/" { b"" } else { mp })?) { continue; }
+                let (head, tail) = chains[key as usize];
+                // The lowest one: others stand on it.
+                if tail != NO && (found[tail as usize].0, found[tail as usize].1) == (k, r.i as u32) { continue; }
+                found.push((k, r.i as u32, c, NO))?;
+                if tail != NO { found[tail as usize].3 = n; }
+                chains[key as usize] = (if head == NO { n } else { head }, n);
+                n += 1;
+            }
+            Ok(())
+        })?;
+    }
+    for k in 0..first {
+        let mut f = chains[k].0;
+        while f != NO {
+            let (tree, _, c, next) = found[f as usize];
+            let st = &mut trees[tree as usize].st[c as usize];
+            if *st & GOES == 0 { *st |= GOES; set.push((tree, c))?; }
+            f = next;
         }
     }
-    // Would something be left of `c`: it stays, or a mount on its root does and takes its place?
-    fn left(t: &[Mnt], c: &Mnt, goes: &dyn Fn(u32) -> bool) -> bool { !goes(c.id) || t.iter().any(|q| q.parent == c.id && &*q.mp == b"/" && left(t, q, goes)) }
-    // From the end, where the ones further down are; again while one that stays keeps the one below it.
-    loop {
-        let n = set.len();
-        for i in (first..n).rev() {
-            let (ns, id) = set[i];
-            let t = &g[&ns].mnts;
-            let goes = |id: u32| set.contains(&(ns, id));
-            let Some(m) = t.iter().find(|m| m.id == id) else { continue };
-            // A locked one covers something that its namespace may not see; it goes only with its parent.
-            if (m.locked & LOCK_MNT != 0 && !goes(m.parent))
-                || t.iter().any(|c| c.parent == id && &*c.mp != b"/" && !(m.over_root && carried(c)) && left(t, c, &goes)) { set.remove(i); }
-        }
-        if set.len() == n { return Ok(set); }
+    for x in trees.iter_mut() { stay(&g[&x.ns].mnts, x)?; }
+    let mut left = Pages::new();
+    for &(k, i) in set.iter() { if trees[k as usize].st[i as usize] & GOES != 0 { left.push((k, i))?; } }
+    Ok(Leave { trees, set: left })
+}
+/// Which ones of the mounts that others lose they keep: one that is locked and goes without its parent (it covers something that its
+/// namespace may not see), and one with something left on it, but for its root.
+fn stay(t: &[Mnt], x: &mut Tree) -> Result<(), i32> {
+    // (mount, whether it stays or something of it is left)
+    let mut todo: Pages<(u32, bool)> = Pages::new();
+    let locked = |i: u32, x: &Tree| x.st[i as usize] & (GOES | FIRST) == GOES && t[i as usize].locked & LOCK_MNT != 0;
+    for i in 0..t.len() as u32 {
+        let p = x.par[i as usize];
+        let goes = p != NO && x.st[p as usize] & GOES != 0;
+        if locked(i, x) && !goes { todo.push((i, true))?; }
+        if x.st[i as usize] & GOES == 0 && goes { x.st[i as usize] |= LEFT; todo.push((i, false))?; }
     }
+    while let Some((i, stays)) = todo.pop() {
+        if stays {
+            if x.st[i as usize] & GOES == 0 { continue; }
+            x.st[i as usize] &= !GOES;
+            for c in x.on(i).filter(|&c| locked(c, x)) { todo.push((c, true))?; }
+            if x.st[i as usize] & LEFT == 0 { x.st[i as usize] |= LEFT; todo.push((i, false))?; }
+            continue;
+        }
+        let (p, m) = (x.par[i as usize], &t[i as usize]);
+        if p == NO || x.st[p as usize] & GOES == 0 { continue; }
+        if &*m.mp == b"/" {
+            // It takes the place of `p`.
+            if x.st[p as usize] & LEFT == 0 { x.st[p as usize] |= LEFT; todo.push((p, false))?; }
+        } else if x.st[p as usize] & FIRST == 0 && !(t[p as usize].over_root && carried(m)) { todo.push((p, true))?; }
+    }
+    Ok(())
 }
 
 /// A mount that an umount would take.
 /// `at` is empty when it is covered.
 pub struct Leaving { pub ns: NsId, pub id: u32, pub at: Vec<u8>, pub made: u64 }
+pub struct Asked(Pages<Leaving>);
+impl Asked {
+    /// For a mount that [`umount`] refuses.
+    pub const fn none() -> Self { Asked(Pages::new()) }
+    pub fn iter(&self) -> impl Iterator<Item = &Leaving> { self.0.iter() }
+}
 /// What umount2 of `target` without MNT_DETACH would take, and the superblock that nobody would have any more then, if it is one of
 /// the mount there. None for a mount [`umount`] refuses with EINVAL.
-pub fn umount_asks(ns: NsId, target: &[u8]) -> Result<Option<(Vec<Leaving>, Option<SbId>)>, i32> {
+pub fn umount_asks(ns: NsId, target: &[u8]) -> Result<Option<(Asked, Option<SbId>)>, i32> {
     let g = NS.lock();
     let t = &g.get(&ns).ok_or(-22)?.mnts;
     let Some((i, _)) = walk_idx(t, target).filter(|&(i, off)| at_mount(target, off) && t[i].parent != 0 && t[i].locked & LOCK_MNT == 0) else { return Ok(None) };
     let sb = t[i].sb;
-    let (mut v, mut of) = (Vec::new(), 0);
-    for (ns, id) in leaving(&g, ns, t[i].id, false)? {
-        let t = &g[&ns].mnts;
-        let Some(k) = t.iter().position(|m| m.id == id) else { continue };
-        of += (t[k].sb == sb) as u32;
+    let l = leaving(&g, ns, t[i].id, false)?;
+    let (mut v, mut of) = (Pages::new(), 0);
+    // For many mounts an index of the names.
+    let mut names: Pages<Option<Names>> = Pages::new();
+    for x in l.trees.iter() { names.push(if l.set.len() > 16 { Some(x.names(&g[&x.ns].mnts)?) } else { None })?; }
+    for (k, i) in l.iter() {
+        let x = &l.trees[k];
+        let t = &g[&x.ns].mnts;
+        let m = &t[i as usize];
+        of += (m.sb == sb) as u32;
         // Whoever is at its path is in another mount when one covers it.
-        let at = ns_mountpoint(t, k);
-        let shown = walk_idx(t, &at).is_some_and(|(i, _)| i == k);
-        push(&mut v, Leaving { ns, id, at: if shown { at } else { Vec::new() }, made: t[k].made })?;
+        let at = x.mountpoint(t, i)?;
+        let shown = match &names[k] { Some(n) => n.shown(i), None => walk_idx(t, &at).is_some_and(|(k, _)| k == i as usize) };
+        v.push(Leaving { ns: x.ns, id: m.id, at: if shown { at } else { Vec::new() }, made: m.made })?;
     }
-    Ok(Some((v, (sb != 0 && sb_refs(sb) == Some(of)).then_some(sb))))
+    Ok(Some((Asked(v), (sb != 0 && sb_refs(sb) == Some(of)).then_some(sb))))
 }
 
 /// [`super::umount`] with propagation. `asked`: only while these are the mounts that go.
-pub fn umount(ns: NsId, target: &[u8], detach: bool, asked: Option<&[Leaving]>) -> Result<(), i32> {
+pub fn umount(ns: NsId, target: &[u8], detach: bool, asked: Option<&Asked>) -> Result<(), i32> {
     if !gone_room(16) { return Err(-12); }
     let _run = sched::ksync::must_finish(); // the mounts are gone before their superblocks are
-    let (dead, sbs) = {
+    let dead = {
         let mut g = NS.edit();
         let t = &g.get(&ns).ok_or(-22)?.mnts;
         let (i, off) = walk_idx(t, target).ok_or(-22)?;
@@ -263,69 +367,52 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool, asked: Option<&[Leaving]>) 
         if !detach && t.iter().any(|c| c.parent == m.id && !(m.over_root && carried(c))) { return Err(-16); }
         let id = m.id;
         let set = leaving(&g, ns, id, detach)?;
-        if asked.is_some_and(|a| a.len() != set.len() || a.iter().zip(&set).any(|(a, s)| (a.ns, a.id) != *s)) { return Err(UMOUNT_OTHER); }
-        remove(&mut g, &set)?
+        if asked.is_some_and(|a| !a.iter().map(|a| (a.ns, a.id)).eq(set.ids(&g))) { return Err(UMOUNT_OTHER); }
+        remove(&mut g, set)?
     };
-    for sb in sbs { sb_put(sb); }
+    for m in dead.iter() { sb_put(m.sb); }
     drop(dead);
     orphan_mark_dirty();
     Ok(())
 }
 
-/// Take the mounts `set` off their trees: they, and their superblocks, which the caller gives back without the lock.
-fn remove(g: &mut Trees, set: &[(NsId, u32)]) -> Result<(Vec<Mnt>, Vec<SbId>), i32> {
-    let (mut dead, mut sbs, mut gone, mut ended) = (Vec::new(), Vec::new(), Pages::new(), Vec::new());
-    if !gone.reserve(set.len()) { return Err(-12); }
-    dead.try_reserve_exact(set.len()).map_err(|_| -12)?;
-    for &(ns, id) in set {
-        let t = &g[&ns].mnts;
-        let Some(m) = t.iter().find(|m| m.id == id) else { continue };
-        push(&mut sbs, m.sb)?;
-        gone.append([gone_of(m, t.iter().filter(|c| c.parent == id && c.locked & LOCK_MNT != 0))?]);
-        push(&mut ended, (m.group, m.master))?;
+/// Take the mounts that go off their trees. The caller gives their superblocks back without the lock. Err: nothing is changed.
+fn remove(g: &mut Trees, l: Leave) -> Result<Pages<Mnt>, i32> {
+    let (mut dead, mut gone, mut ended) = (Pages::new(), Pages::new(), Ended::new(l.set.len())?);
+    for (k, i) in l.iter() {
+        let x = &l.trees[k];
+        let t = &g[&x.ns].mnts;
+        let m = &t[i as usize];
+        gone.push(gone_of(m, x.on(i).map(|c| &t[c as usize]).filter(|c| c.locked & LOCK_MNT != 0))?)?;
+        ended.add(m)?;
     }
-    if !note_gone(gone) { return Err(-12); }
-    // What came along onto `/` goes back, and what is on the root of a mount that goes gets its place.
-    let mut again = true;
-    while core::mem::take(&mut again) {
-        for &(ns, id) in set {
-            let Some(t) = g.get_mut(&ns).map(|t| &mut t.mnts) else { continue };
-            let Some(i) = t.iter().position(|m| m.id == id) else { continue };
-            let below = t[i].parent;
-            if t[i].over_root { again |= carry(t, id, below) != 0; }
-            if let Some(q) = t.iter().rposition(|q| q.parent == id && &*q.mp == b"/" && !set.contains(&(ns, q.id))) {
-                t[q].parent = below;
-                let mp = core::mem::take(&mut t[i].mp);
-                t[i].mp = core::mem::replace(&mut t[q].mp, mp);
-                again = true;
+    if !dead.reserve(l.set.len()) || !note_gone(gone) { return Err(-12); }
+    for Tree { ns, mut par, st, .. } in l.trees {
+        let goes = |i: usize| st[i] & GOES != 0;
+        let Some(t) = g.get_mut(&ns).map(|t| &mut t.mnts).filter(|t| (0..t.len()).any(goes)) else { continue };
+        // What came along onto `/` goes back, and what is on the root of a mount that goes gets its place.
+        for i in (0..t.len()).rev().filter(|&i| !goes(i)) {
+            while par[i] != NO && goes(par[i] as usize) {
+                let p = par[i] as usize;
+                if &*t[i].mp == b"/" {
+                    let mp = core::mem::take(&mut t[p].mp);
+                    t[p].mp = core::mem::replace(&mut t[i].mp, mp);
+                } else if !(t[p].over_root && carried(&t[i])) { break; }
+                (t[i].parent, par[i]) = (t[p].parent, par[p]);
             }
         }
-    }
-    for &(ns, id) in set {
-        if let Some(t) = g.get_mut(&ns).map(|t| &mut t.mnts) { if let Some(i) = t.iter().position(|m| m.id == id) { dead.push(t.remove(i)); } }
+        let mut i = 0;
+        dead.append(t.extract_if(.., |_| { i += 1; goes(i - 1) }));
         changed(g, ns);
     }
-    end_groups(g, &ended);
-    Ok((dead, sbs))
-}
-
-/// Mounts with these (group, master) went or left their groups: the slaves of a group without members receive from its master.
-pub(super) fn end_groups(g: &mut Trees, was: &[(u32, u32)]) {
-    // As often as a master of the list may have ended itself.
-    for _ in 0..was.len() {
-        let mut any = false;
-        for &(gr, master) in was.iter().filter(|w| w.0 != 0) {
-            if !g.values().any(|t| t.mnts.iter().any(|m| m.master == gr)) || g.values().any(|t| t.mnts.iter().any(|m| m.group == gr)) { continue; }
-            for m in g.values_mut().flat_map(|t| t.mnts.iter_mut()).filter(|m| m.master == gr) { m.master = master; }
-            any = true;
-        }
-        if !any { return; }
-    }
+    ended.end(g);
+    Ok(dead)
 }
 
 /// The namespace with the mounts `t` ended.
 pub(super) fn ended(g: &mut Trees, t: &[Mnt]) {
-    if let Ok(was) = list(t.iter().map(|m| (m.group, m.master))) { end_groups(g, &was); }
+    let Ok(mut e) = Ended::new(t.len()) else { return };
+    if t.iter().all(|m| e.add(m).is_ok()) { e.end(g); }
 }
 
 /// [`super::move_mnt`] with propagation.
@@ -397,7 +484,7 @@ fn change(g: &mut Trees, ns: NsId, ids: &[u32], mode: usize) {
             _ => (0, 0, mode == MS_UNBINDABLE),
         };
         if let Some(m) = g.get_mut(&ns).and_then(|t| t.mnts.iter_mut().find(|m| m.id == id)) { (m.group, m.master, m.unbindable) = to; }
-        if alone && to.0 == 0 { end_groups(g, &[(gr, master)]); }
+        if alone && to.0 == 0 { for m in g.values_mut().flat_map(|t| &mut t.mnts).filter(|m| m.master == gr) { m.master = master; } }
     }
     if let Some(t) = g.get_mut(&ns) { t.seq += 1; }
 }
@@ -426,7 +513,7 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     let take = |g: &mut Trees, p: &[u8], all: bool| -> Result<usize, i32> {
         let id = at(g, A, p).map(|i| g[&A].mnts[i].id).ok_or(-22)?;
         let set = leaving(g, A, id, all)?;
-        remove(g, &set).map(|x| x.0.len())
+        remove(g, set).map(|x| x.len())
     };
     // Shared mounts at /x and /y of A; in B a peer at /p, a slave at /s, and one that is slave and shared at /t with a slave of it at
     // /u; /q shows only what is below `sub`.
@@ -484,3 +571,7 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     change(&mut g, A, &[3, 1], MS_SHARED);
     out.push(("prop_group_again", (g[&A].mnts[2].group, g[&A].mnts[0].group) == (1, 2)));
 }
+
+#[cfg(test)]
+#[path = "prop_test.rs"]
+mod test;

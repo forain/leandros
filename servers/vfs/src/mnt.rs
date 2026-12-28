@@ -136,6 +136,7 @@ impl Table {
 }
 /// Counts the changes to the trees of the mount namespaces.
 pub fn trees_gen() -> u64 { NS.gen() }
+mod index;
 mod pages;
 use pages::Pages;
 pub mod moves;
@@ -715,12 +716,18 @@ fn walk_idx(t: &[Mnt], path: &[u8]) -> Option<(usize, usize)> {
 
 /// Indices of every mount below mount id `id` (transitively).
 fn descendants(t: &[Mnt], id: u32) -> Result<Vec<usize>, i32> {
+    // (id of a mount, place of one on it)
+    let mut on: Vec<(u32, u32)> = Vec::new();
+    on.try_reserve_exact(t.len()).map_err(|_| -12)?;
+    on.extend(t.iter().enumerate().map(|(i, m)| (m.parent, i as u32)));
+    on.sort_unstable();
     let mut out: Vec<usize> = Vec::new();
     let mut frontier: Vec<u32> = Vec::new();
     push(&mut frontier, id)?;
     while let Some(p) = frontier.pop() {
-        for (i, m) in t.iter().enumerate() {
-            if m.parent == p && !out.contains(&i) { push(&mut out, i)?; push(&mut frontier, m.id)?; }
+        for o in on[on.partition_point(|o| o.0 < p)..].iter().take_while(|o| o.0 == p) {
+            push(&mut out, o.1 as usize)?;
+            push(&mut frontier, t[o.1 as usize].id)?;
         }
     }
     Ok(out)

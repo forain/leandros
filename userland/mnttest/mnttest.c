@@ -6072,8 +6072,101 @@ static void reapkill_suite(void) {
     for (int i = 4; i >= 0; i--) rmdir(dirs[i]);
 }
 
+/* A tree of a thousand mounts that three other namespaces have too: one umount takes the mounts of all of them, each time the
+ * right ones. The times are printed only; how long a machine takes is no fault. */
+#define BIG "/tmp/mnttest-big"
+#define BIG_SRC "/tmp/mnttest-bigsrc"
+#define BIG_N 32
+#define BIG_PEERS 3
+static int big_count(int *itself) {
+    static char l[4096];
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    int n = 0;
+    *itself = 0;
+    if (!f) return -1;
+    while (fgets(l, sizeof l, f)) { n += strstr(l, " " BIG "/") != NULL; *itself += strstr(l, " " BIG " ") != NULL; }
+    fclose(f);
+    return n;
+}
+static int big_peer(int fd) {
+    int v[2]; char c = 0;
+    if (unshare(CLONE_NEWNS) != 0) return 1;
+    while (write(fd, "r", 1) == 1 && read(fd, &c, 1) == 1) {
+        v[0] = big_count(&v[1]);
+        if (write(fd, v, sizeof v) != sizeof v) return 2;
+    }
+    return 0;
+}
+/* `below` mounts below BIG here and in the peers, where BIG itself is always there. */
+static int big_all(const char *when, const int *fd, int below, int itself) {
+    int v[2], ok; char c;
+    v[0] = big_count(&v[1]);
+    ok = v[0] == below && v[1] == itself;
+    if (!ok) printf("  %s: %d mounts and %d here, not %d and %d\n", when, v[0], v[1], below, itself);
+    for (int i = 0; i < BIG_PEERS; i++) {
+        /* the peer is ready ("r"), then it counts */
+        if (read(fd[i], &c, 1) != 1 || write(fd[i], "c", 1) != 1 || recv(fd[i], v, sizeof v, MSG_WAITALL) != sizeof v) { printf("  %s: peer %d is gone\n", when, i); return 0; }
+        if (v[0] != below || v[1] != 1) { printf("  %s: %d mounts and %d in peer %d, not %d and 1\n", when, v[0], v[1], i, below); ok = 0; }
+    }
+    return ok;
+}
+static int big_child(int arg) {
+    int fd[BIG_PEERS], sv[2], n = 0; char p[128]; pid_t pid[BIG_PEERS];
+    fails = arg;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (unshare(CLONE_NEWNS) != 0 || mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) return 2;
+    if (mount("tmpfs", BIG_SRC, "tmpfs", 0, NULL) != 0 || mount("tmpfs", BIG, "tmpfs", 0, NULL) != 0 || mount("", BIG, NULL, MS_SHARED, NULL) != 0) return 3;
+    for (int i = 0; i < BIG_N; i++) {
+        snprintf(p, sizeof p, BIG_SRC "/m%d", i); if (mkdir(p, 0755) != 0) return 4;
+        snprintf(p, sizeof p, BIG "/x%d", i); if (mkdir(p, 0755) != 0) return 4;
+    }
+    for (int i = 0; i < BIG_PEERS; i++) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || (pid[i] = fork()) < 0) return 5;
+        if (pid[i] == 0) {
+            close(sv[0]);
+            for (int k = 0; k < i; k++) close(fd[k]);
+            _exit(big_peer(sv[1]));
+        }
+        close(sv[1]); fd[i] = sv[0];
+    }
+    /* All of them have their namespace before the first mount. */
+    int ok = big_all("before", fd, 0, 1);
+    long long t0 = now_ns();
+    if (mount(BIG_SRC, BIG "/x0", NULL, MS_BIND, NULL) != 0) { printf("  bind: %s\n", strerror(errno)); return 6; }
+    for (int i = 0; i < BIG_N - 1; i++) { snprintf(p, sizeof p, BIG "/x0/m%d", i); n += mount(BIG_SRC, p, NULL, MS_BIND, NULL) != 0; }
+    for (int i = 1; i < BIG_N; i++) { snprintf(p, sizeof p, BIG "/x%d", i); n += mount(BIG "/x0", p, NULL, MS_BIND | MS_REC, NULL) != 0; }
+    long long t1 = now_ns();
+    report("big_mounts_made", ok && n == 0);
+    report("big_mounts_in_all", big_all("made", fd, BIG_N * BIG_N, 1));
+    /* x0 to x31 are peers: each loses the mount on its m0. */
+    long long t2 = now_ns();
+    int r = umount2(BIG "/x0/m0", 0);
+    long long t3 = now_ns();
+    report("big_umount_of_one_place", r == 0 && big_all("one place", fd, BIG_N * (BIG_N - 1), 1));
+    /* The mount itself is on a private one, so it goes here only; those on it go everywhere. */
+    long long t4 = now_ns();
+    r = umount2(BIG, MNT_DETACH);
+    long long t5 = now_ns();
+    report("big_umount_of_the_tree", r == 0 && big_all("tree", fd, 0, 0));
+    printf("  big: %d mounts in %d namespaces: made in %lld us, umount of %d in %lld us, of the rest in %lld us\n", BIG_N * BIG_N * (BIG_PEERS + 1),
+           BIG_PEERS + 1, (t1 - t0) / 1000, BIG_N * (BIG_PEERS + 1), (t3 - t2) / 1000, (t5 - t4) / 1000);
+    ok = 1;
+    for (int i = 0; i < BIG_PEERS; i++) close(fd[i]);
+    for (int i = 0; i < BIG_PEERS; i++) { int st = 0; if (waitpid(pid[i], &st, 0) != pid[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0; }
+    report("big_peers_done", ok);
+    return fails ? 1 : 0;
+}
+static void big_suite(void) {
+    if (!tree_on()) { printf("big_mounts: SKIP (mounts reach other namespaces with a mount tree for init only)\n"); return; }
+    mkdir(BIG, 0755); mkdir(BIG_SRC, 0755);
+    fflush(stdout);
+    report("big_mounts", nn_in_child(big_child, 0));
+    rmdir(BIG); rmdir(BIG_SRC);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "reapkill")) { reapkill_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "big")) { big_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "mntpoll")) { mntpoll_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
@@ -6126,6 +6219,7 @@ int main(int argc, char **argv) {
     nscd_suite();
     nsrun_suite();
     mntpoll_suite();
+    big_suite();
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
 }

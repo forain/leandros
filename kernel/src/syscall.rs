@@ -15638,7 +15638,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                         }
                         leaving = Some(all);
                     }
-                    Ok(None) => leaving = Some(Vec::new()), // refused below
+                    Ok(None) => leaving = Some(vfs::mnt::prop::Asked::none()), // refused below
                     Err(e) => return e as isize,
                 }
             }
@@ -15662,7 +15662,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                 }
             }
         }
-        let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_deref()) }
+        let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_ref()) }
             else { vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) };
         return match r {
             Ok(()) => {

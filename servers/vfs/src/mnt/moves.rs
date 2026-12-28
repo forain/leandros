@@ -797,10 +797,10 @@ fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId
             continue;
         }
         // The peer groups of the mounts that go, which may end with them.
-        let mut was = Vec::new();
-        if prop::on() { for &(ns, id) in off.iter().filter(|_| !dead.is_empty()).flat_map(|o| &o.gone) {
-            if let Some(m) = g.get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)).filter(|m| m.group != 0) { try_push(&mut was, (m.group, m.master))?; }
-        } }
+        let mut was = index::Ended::new(off.iter().map(|o| o.gone.len()).sum())?;
+        if let Some(o) = off.as_ref().filter(|_| prop::on() && !dead.is_empty()) {
+            for (&ns, n) in g.iter() { for m in &n.mnts { if o.gone.binary_search(&(ns, m.id)).is_ok() { was.add(m)?; } } }
+        }
         // The tables of namespace 0 first: another mount there may have been made since the plan.
         let Some(d) = ns0::moved(plan0) else { return Err(-11) };
         *dead0 = d;
@@ -808,7 +808,7 @@ fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId
         if let Some(o) = off.filter(|_| !dead.is_empty()) {
             for (&ns, n) in g.iter_mut() { n.mnts.retain(|m| o.gone.binary_search(&(ns, m.id)).is_err()); }
             (*sbs, *left) = (o.sbs, o.left);
-            prop::end_groups(&mut g, &was);
+            was.end(&mut g);
         }
         bump_of(id);
         return Ok(());
