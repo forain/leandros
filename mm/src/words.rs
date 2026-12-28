@@ -5,51 +5,68 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
-#[derive(Clone, Default)]
-pub struct Words {
-    /// The words, once there are more than one (then `one` is not used).
-    v:    Vec<u64>,
-    one:  u64,
-    /// `one` is the only word. False with an empty `v`: no word.
-    only: bool,
+/// As big as a `Vec`: every VMA has one.
+#[derive(Clone)]
+pub enum Words {
+    /// The only word.
+    One(u64),
+    /// None, or more than one.
+    Many(Vec<u64>),
 }
+const _: () = assert!(core::mem::size_of::<Words>() == core::mem::size_of::<Vec<u64>>());
 
 impl Words {
-    pub const fn new() -> Self { Words { v: Vec::new(), one: 0, only: false } }
+    pub const fn new() -> Self { Words::Many(Vec::new()) }
 
     /// Make it `need` words, the new ones 0; it never gets shorter. False: no memory, nothing changed.
     pub fn grow(&mut self, need: usize) -> bool {
         if self.len() >= need { return true; }
-        if need == 1 { (self.one, self.only) = (0, true); return true; }
-        if self.v.try_reserve(need - self.v.len()).is_err() && !crate::spare::grow(&mut self.v, need) { return false; }
-        if self.only { self.v.push(self.one); self.only = false; }
-        self.v.resize(need, 0);
+        match self {
+            Words::One(w) => {
+                let w = *w;
+                let mut v = Vec::new();
+                if !Self::grow_vec(&mut v, need) { return false; }
+                v[0] = w;
+                *self = Words::Many(v);
+                true
+            }
+            Words::Many(v) if need == 1 && v.capacity() == 0 => { *self = Words::One(0); true }
+            Words::Many(v) => Self::grow_vec(v, need),
+        }
+    }
+
+    fn grow_vec(v: &mut Vec<u64>, need: usize) -> bool {
+        if v.try_reserve(need - v.len()).is_err() && !crate::spare::grow(v, need) { return false; }
+        v.resize(need, 0);
         true
     }
 
     pub fn truncate(&mut self, n: usize) {
-        if n == 0 { self.only = false; }
-        self.v.truncate(n);
+        match self {
+            Words::One(_) => if n == 0 { *self = Words::new(); },
+            Words::Many(v) => v.truncate(n),
+        }
     }
 
     /// `clone` that can fail.
     pub fn try_clone(&self) -> Option<Self> {
-        let mut v = Vec::new();
-        v.try_reserve_exact(self.v.len()).ok()?;
-        v.extend_from_slice(&self.v);
-        Some(Words { v, one: self.one, only: self.only })
+        let v = match self { Words::One(w) => return Some(Words::One(*w)), Words::Many(v) => v };
+        let mut c = Vec::new();
+        c.try_reserve_exact(v.len()).ok()?;
+        c.extend_from_slice(v);
+        Some(Words::Many(c))
     }
 
     /// Heap memory it has.
-    pub fn bytes(&self) -> usize { self.v.capacity() * 8 }
+    pub fn bytes(&self) -> usize { match self { Words::One(_) => 0, Words::Many(v) => v.capacity() * 8 } }
 }
 
 impl Deref for Words {
     type Target = [u64];
-    fn deref(&self) -> &[u64] { if self.only { core::slice::from_ref(&self.one) } else { &self.v } }
+    fn deref(&self) -> &[u64] { match self { Words::One(w) => core::slice::from_ref(w), Words::Many(v) => v } }
 }
 impl DerefMut for Words {
-    fn deref_mut(&mut self) -> &mut [u64] { if self.only { core::slice::from_mut(&mut self.one) } else { &mut self.v } }
+    fn deref_mut(&mut self) -> &mut [u64] { match self { Words::One(w) => core::slice::from_mut(w), Words::Many(v) => v } }
 }
 
 #[cfg(test)]

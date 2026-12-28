@@ -2072,9 +2072,8 @@ impl AddressSpace {
         -> bool
     {
         let span = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
-        if !self.map_lazy_file_held(virt, size, flags, file_cap, file_off, span, MAP_SHARED | MAP_EOF_SIGBUS) { return false; }
-        if wide != 0 { if let Some(r) = self.starting_at(virt) { (r.fa.wide, r.fa.key) = (wide as u8, key); } }
-        true
+        let fa = FaState { wide: wide as u8, key: if wide != 0 { key } else { 0 }, ..Default::default() };
+        self.map_lazy_file_held(virt, size, flags, file_cap, file_off, span, MAP_SHARED | MAP_EOF_SIGBUS, fa)
     }
 
     fn map_lazy_file_with(
@@ -2088,7 +2087,7 @@ impl AddressSpace {
         map_flags: u32,
     ) -> bool {
         // The caller has a reference of its own meanwhile.
-        let ok = self.map_lazy_file_held(virt, size, flags, file_cap, file_off, file_len, map_flags);
+        let ok = self.map_lazy_file_held(virt, size, flags, file_cap, file_off, file_len, map_flags, FaState::default());
         if ok { file_retain(file_cap); }
         ok
     }
@@ -2103,6 +2102,7 @@ impl AddressSpace {
         file_off: u64,
         file_len: u64,
         map_flags: u32,
+        fa: FaState,
     ) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
         if !is_file_backed(file_cap) { return note_fail(FAIL_BAD_FILECAP); }
@@ -2142,7 +2142,7 @@ impl AddressSpace {
             shm_pgoff: 0,
             vmo: 0,
             via: 0,
-            fa: FaState::default(),
+            fa,
         });
         true
     }
