@@ -8113,7 +8113,10 @@ impl ExecProbe {
     /// Like Linux's `open_exec` the open needs no read permission: an
     /// execute-only file (04711 root) still runs. The caller has checked the
     /// path's execute permission, and checks the held inode's once more.
-    fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> {
+    fn open(path: &str, pid: u32) -> Result<ExecProbe, isize> { ExecProbe::open_as(path, pid, false) }
+    /// `once`: the links of `path` were not resolved. Err(`VFS_ELINKRACE`) when that has to be done first.
+    fn open_as(path: &str, pid: u32, once: bool) -> Result<ExecProbe, isize> {
+        const LINKS: isize = vfs::VFS_ELINKRACE as isize;
         const O_NONBLOCK: usize = 0o4000;
         let errno = |e: isize| if e == -2 { 0 } else { e };
         // The descriptor only ever exists in this private table, which `p` closes: no other thread can put another
@@ -8127,7 +8130,7 @@ impl ExecProbe {
         // check, no credential change, and anything but a regular file is EACCES.
         let mut fd = {
             let g = vfs::exec_open_guard(key);
-            let r = open_kernel_path(path, O_NONBLOCK, 0);
+            let r = if once { open_kernel_path_once(path, O_NONBLOCK) } else { open_kernel_path(path, O_NONBLOCK, 0) };
             (p.honoured, p.unreadable) = g.finish_ex();
             r
         };
@@ -8137,6 +8140,7 @@ impl ExecProbe {
             // execute-only file fails: reopen with kernel rights, but only a regular file (the
             // VFS refuses FIFOs and devices before any open), and only the inode the path names.
             if p.honoured { return Err(-13); }
+            if once { return Err(LINKS); }
             let kp = KPath::resolved(path.as_bytes());
             let mut pst = [0u8; STAT_SIZE];
             let m = match proc_own_file_fd(path.as_bytes()) {
@@ -8239,13 +8243,38 @@ impl ExecText {
 }
 impl Drop for ExecText { fn drop(&mut self) { sched::exec_text_set(self.0, None); } }
 
+/// The path of a program with its links resolved, and what the check and the open of the file say when they were made already
+/// (`exec_permitted`, [`ExecProbe::open`]). With `vfs.mnttree=1` and nothing but the root mount on the way the open itself finds out
+/// whether there is a link, so that a path without one is not walked once more just to know. An open that worked, or found
+/// no file, met none.
+fn exec_follow_links(kp: KPath, pid: u32) -> Result<(KPath, Option<Result<ExecProbe, isize>>), isize> {
+    if kp.outside || kp.far || kp.via.is_some() || !vfs::plain_exec(kp.ptr(), kp.bytes()) { return Ok((ns_follow_links(kp)?, None)); }
+    let r = match core::str::from_utf8(kp.bytes()) {
+        // (A link on the way is followed for this answer.)
+        Ok(path) => match exec_permitted(&kp, pid) {
+            0 => ExecProbe::open_as(path, pid, true),
+            e => Err(e),
+        },
+        Err(_) => Err(vfs::VFS_ELINKRACE as isize),
+    };
+    if matches!(r, Err(e) if e == vfs::VFS_ELINKRACE as isize) { return Ok((ns_follow_links(kp)?, None)); }
+    Ok((kp, Some(r)))
+}
+
 /// Open the ELF interpreter (PT_INTERP) `path`, the backing path of `kp`, with the checks of the program itself, as
 /// Linux does (`open_exec`): the caller may execute it, and its mount is not noexec. The probe is what gets mapped.
-fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText) -> Result<ExecProbe, isize> {
-    if path_noexec(kp) { return Err(-13); }
-    let perm = exec_permitted(kp, pid);
-    if perm != 0 { return Err(perm); }
-    let mut p = ExecProbe::open(path, pid).map_err(|e| if e == 0 { -2 } else { e })?;
+/// `opened`: what [`exec_follow_links`] knows of it.
+fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText, opened: Option<Result<ExecProbe, isize>>) -> Result<ExecProbe, isize> {
+    let opened = match opened {
+        Some(r) => r,
+        None => {
+            if path_noexec(kp) { return Err(-13); }
+            let perm = exec_permitted(kp, pid);
+            if perm != 0 { return Err(perm); }
+            ExecProbe::open(path, pid)
+        }
+    };
+    let mut p = opened.map_err(|e| if e == 0 { -2 } else { e })?;
     if held_mount(&p, kp).0 { return Err(-13); }
     let perm = held_exec_perm(&mut p, pid);
     if perm != 0 { return Err(perm); }
@@ -8336,7 +8365,7 @@ fn path_noexec(kp: &KPath) -> bool {
     if kp.via.map_or(false, |m| vfs::rec_flags_on(m, kp.bytes()) & vfs::mnt::MNT_NOEXEC != 0) || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return true; }
     // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
     if kp.ctx_pid != 0 {
-        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
+        if let Some(cx) = vfs::mnt::callctx_look(kp.ctx_pid, kp.ptr()) {
             if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return true; }
         }
     }
@@ -8748,6 +8777,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let pid = current_pid();
     // The file of a descriptor is opened at once, by handle; its name is only what /proc/<pid>/exe shows.
     let mut by_fd: Option<ExecProbe> = None;
+    // The checks and the open of `kpath`, when they were made to resolve it.
+    let mut opened: Option<Result<ExecProbe, isize>> = None;
     let link = match proc_own_exec_fd(kpath.bytes()) {
         Some(fd) => alloc::format!("/proc/self/fd/{}", fd),
         None => alloc::string::String::new(),
@@ -8759,7 +8790,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             Err(0) => return -2,
             Err(e) => return e,
         }
-    } else { match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e } };
+    } else { match exec_follow_links(kpath, pid) { Ok((k, o)) => { opened = o; k } Err(e) => return e } };
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
     // sweep: pin it now (dropped again on any early return).
     let mut memfd_ref = match proc_own_fd(kpath.bytes()) {
@@ -8796,8 +8827,11 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             Some(p) => p,
             None => {
                 // Path search + ACLs, as the caller; the held inode is checked below.
-                { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
-                match ExecProbe::open(cur, pid) {
+                let r = match opened.take() {
+                    Some(r) => r,
+                    None => { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } ExecProbe::open(cur, pid) }
+                };
+                match r {
                     Ok(p) => p,
                     // No such file: the initrd is asked below. (Landlock knows no path in there.)
                     Err(0) => {
@@ -8849,8 +8883,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         next.extend(head_args.into_iter().skip(1));
         head_args = next;
 
-        kpath = match resolve_ns(interp).and_then(KPath::from_ns).and_then(ns_follow_links) {
-            Ok(k) => k,
+        // (An exec holds one open file at a time.)
+        drop(p);
+        kpath = match resolve_ns(&head_args[0]).and_then(KPath::from_ns).and_then(|k| exec_follow_links(k, pid)) {
+            Ok((k, o)) => { opened = o; k }
             Err(e) => return e,
         };
         depth += 1;
@@ -9130,7 +9166,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // In a mount namespace the interpreter's symlinks resolve in
         // namespace space too (an absolute link is anchored at the pivoted
         // root, never at the host volume).
-        let interp_kp = match resolve_ns(&raw[..plen]).and_then(KPath::from_ns).and_then(ns_follow_links) {
+        let (interp_kp, opened) = match resolve_ns(&raw[..plen]).and_then(KPath::from_ns).and_then(|k| exec_follow_links(k, pid)) {
             Ok(k) => k,
             Err(e) => return e,
         };
@@ -9146,7 +9182,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
         let itext = ExecText(sched::EXEC_INTERP);
-        let ip = match open_elf_interp(&interp_kp, interp_path, pid, &itext) {
+        let ip = match open_elf_interp(&interp_kp, interp_path, pid, &itext, opened) {
             Ok(p) => p,
             Err(e) => {
                 if e == -2 {
@@ -12033,6 +12069,14 @@ fn open_kernel_path(path: &str, flags: usize, mode: usize) -> isize {
         }
     }
     vfs_open_resolved(kp.ptr(), flags, mode)
+}
+
+/// [`open_kernel_path`] of a path whose links were not resolved, for a task in a mount namespace: `VFS_ELINKRACE` when there is one.
+fn open_kernel_path_once(path: &str, flags: usize) -> isize {
+    if path.len() >= HOST_PATH_MAX { return -36; } // ENAMETOOLONG
+    let kp = KPath::resolved(path.as_bytes());
+    let msg = make_vfs_msg(vfs::VFS_OPEN, &[kp.ptr() as u64, flags as u64, pack_create_mode(0), vfs::OPEN_ONCE]);
+    vfs_open_finish(&vfs::handle(&msg, current_pid()), kp.ptr(), flags)
 }
 
 /// The user's open(2) flags in the layout the VFS and the filesystems use,
@@ -18702,15 +18746,15 @@ impl KPath {
     fn tree(&self) -> (sched::ns::NsId, Option<Vec<u8>>) {
         let cur = sched::current_mntns();
         if self.ctx_pid == 0 { return (cur, None); }
-        match vfs::mnt::callctx_get(self.ctx_pid, self.ptr()) {
-            Some(vfs::mnt::CallCtx { ns: Some(n), ns_path, .. }) if n != cur => (n, Some(ns_path)),
-            _ => (cur, None),
+        match vfs::mnt::callctx_look(self.ctx_pid, self.ptr()) {
+            Some(c) => match c.ns { Some(n) if n != cur => (n, Some(c.ns_path.clone())), _ => (cur, None) },
+            None => (cur, None),
         }
     }
     /// The mount the path is on, as a descriptor opened by it remembers it. None: none that has a record.
     fn mnt(&self) -> Option<vfs::MntRec> {
         if self.via.is_some() || self.ctx_pid == 0 { return self.via; }
-        let cx = vfs::mnt::callctx_get(self.ctx_pid, self.ptr()).filter(|c| c.mnt_id != 0)?;
+        let cx = vfs::mnt::callctx_look(self.ctx_pid, self.ptr()).filter(|c| c.mnt_id != 0)?;
         Some(match cx.hidden_flags {
             Some(f) => (u16::MAX, cx.mnt_id, f),
             None => { let n = cx.ns.unwrap_or_else(sched::current_mntns); (n, cx.mnt_id, vfs::mnt::flags_of(n, cx.mnt_id)) }

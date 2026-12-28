@@ -268,6 +268,16 @@ pub fn translate(ns: NsId, path: &[u8]) -> Option<Xlat> {
     walk(&g.get(&ns)?.mnts, path)
 }
 
+/// Is `path` of the tree `ns` the backing path of the same name, in mount `id` with no other one on the way, and has `id` (all of a
+/// volume, mounted on `/`) none of `flags` and no pin? What [`translate`] would say of it, without a copy.
+pub fn on_root(ns: NsId, id: u32, path: &[u8], flags: u8) -> bool {
+    let g = NS.lock();
+    let Some(t) = g.get(&ns).map(|n| &n.mnts[..]) else { return false };
+    let Some(m) = root_idx(t).map(|r| &t[top_of(t, r)]) else { return false };
+    m.id == id && &*m.root == b"/" && m.pin.is_none() && m.flags & flags == 0
+        && path.len() > 1 && !is_sb_path(path) && next_mount(t, id, path).is_none()
+}
+
 /// True when namespace path `ns_path` (normalised, absolute) is exactly the
 /// mountpoint of a non-root mount (Linux: rename/unlink/rmdir give EBUSY).
 pub fn is_mount_root(ns: NsId, ns_path: &[u8]) -> bool {
@@ -1902,13 +1912,16 @@ pub fn callctx_moves(ptr: usize) -> NsId {
     if sh.m.lock().get(Thread(pid)).map_or(false, |v| v.iter().any(|o| o.c.ptr == ptr && far(&o.c))) { moves::ANY } else { own }
 }
 
-pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
+pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> { Noted::copy(callctx_ref(pid, ptr)) }
+/// [`callctx_get`] without a copy of the paths. The first value says whether the note is parked, not the field.
+pub fn callctx_ref(pid: u32, ptr: usize) -> Option<(bool, Arc<CallCtx>)> {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
     if sh.n.load(Ordering::Acquire) == 0 { return None; }
-    let e = sh.m.lock().get(Thread(pid)).and_then(|v| v.iter().find(|o| o.c.ptr == ptr).map(Noted::hold));
-    Noted::copy(e)
+    sh.m.lock().get(Thread(pid)).and_then(|v| v.iter().find(|o| o.c.ptr == ptr).map(Noted::hold))
 }
+/// [`callctx_ref`] for a reader that does not ask whether the note is parked.
+pub fn callctx_look(pid: u32, ptr: usize) -> Option<Arc<CallCtx>> { callctx_ref(pid, ptr).map(|(_, c)| c) }
 
 // ── Kernel selftest (reachable as /proc/mntselftest) ────────────────────────
 
