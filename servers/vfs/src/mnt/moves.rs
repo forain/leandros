@@ -296,7 +296,7 @@ fn hashes0(p: &[u8], f: &mut dyn FnMut(u64)) {
     hashes(p, b"", f);
     for n in p.split(|&c| c == b'/').filter(|n| !n.is_empty()) { f(name_hash(n)); }
 }
-fn all_hashes(t: &BTreeMap<NsId, MntNs>, gone: &GoneTab, f: &mut dyn FnMut(u64)) {
+fn all_hashes(t: &BTreeMap<NsId, MntNs>, gone: &Pages<Gone>, f: &mut dyn FnMut(u64)) {
     for n in t.values() {
         let mut last = 0;
         for (i, m) in n.mnts.iter().enumerate() {
@@ -735,13 +735,13 @@ impl Move {
     /// The rename is done (`ok`: the directories are at their new places now), or did not happen.
     pub fn finish(self, ok: bool) {
         let Move { id, late } = self;
-        let (mut sbs, mut left, mut dead0): (Vec<SbId>, Vec<Gone>, Vec<Vec<u8>>) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut sbs, mut left, mut dead0): (Vec<SbId>, Pages<Gone>, Vec<Vec<u8>>) = (Vec::new(), Pages::new(), Vec::new());
         let what = ACTIVE.lock().iter().find(|a| a.id == id).map(|a| (a.pairs.clone(), a.exchange));
         if let (true, Some((pairs, exchange))) = (ok, what) {
             at_last(|| trees(id, &pairs, exchange, late, &mut sbs, &mut left, &mut dead0));
             at_last(|| gones(&pairs, exchange));
             at_last(|| lists(&pairs, exchange));
-            if !left.is_empty() { gone_room(left.len()); note_gone(left); }
+            if left.len() != 0 { gone_room(left.len()); note_gone(left); }
             for d in dead0 { ns0::remove(&d); }
             NS.touch();
             bump_of(id);
@@ -756,11 +756,11 @@ impl Move {
 
 /// What goes with the mounts on directories that are replaced: worked out on copies of their trees, without the lock, for the state
 /// `gen` of the table.
-struct Off { gen: u64, gone: Vec<(NsId, u32)>, sbs: Vec<SbId>, left: Vec<Gone> }
+struct Off { gen: u64, gone: Vec<(NsId, u32)>, sbs: Vec<SbId>, left: Pages<Gone> }
 
 /// The mount trees, and the tables of namespace 0 with them: a copy of a tree is made before or after ([`super::copy`]). All
 /// or, without memory, nothing.
-fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId>, left: &mut Vec<Gone>, dead0: &mut Vec<Vec<u8>>) -> Result<(), i32> {
+fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId>, left: &mut Pages<Gone>, dead0: &mut Vec<Vec<u8>>) -> Result<(), i32> {
     let mut off: Option<Off> = None;
     let mut at: Vec<u8> = Vec::new();
     loop {
@@ -793,7 +793,7 @@ fn trees(id: u32, pairs: &[Pair], exchange: bool, late: bool, sbs: &mut Vec<SbId
             }
             let gen = NS.gen();
             drop(g);
-            off = Some(take_off(gen, trees, new, dead));
+            off = Some(take_off(gen, trees, new, dead)?);
             continue;
         }
         // The peer groups of the mounts that go, which may end with them.
@@ -820,24 +820,22 @@ fn put(m: &mut Mnt, mp: Option<Box<[u8]>>, root: Option<Box<[u8]>>) {
     if let Some(r) = root { m.root = r; }
 }
 /// The mounts `dead` and what is on them, taken off the copies `trees`, in which the others have their new places (`new`) by then.
-fn take_off(gen: u64, mut trees: Vec<(NsId, Vec<Mnt>)>, new: Vec<(NsId, usize, Option<Box<[u8]>>, Option<Box<[u8]>>)>, dead: Vec<(NsId, u32)>) -> Off {
-    let mut o = Off { gen, gone: Vec::new(), sbs: Vec::new(), left: Vec::new() };
+fn take_off(gen: u64, mut trees: Vec<(NsId, Vec<Mnt>)>, new: Vec<(NsId, usize, Option<Box<[u8]>>, Option<Box<[u8]>>)>, dead: Vec<(NsId, u32)>) -> Result<Off, i32> {
+    let mut o = Off { gen, gone: Vec::new(), sbs: Vec::new(), left: Pages::new() };
     for (ns, i, mp, root) in new { if let Some(m) = trees.iter_mut().find(|t| t.0 == ns).and_then(|t| t.1.get_mut(i)) { put(m, mp, root); } }
     for (ns, m) in dead {
         let Some(t) = trees.iter_mut().find(|t| t.0 == ns).map(|t| &mut t.1).filter(|t| t.iter().any(|x| x.id == m)) else { continue };
         let was: Vec<u32> = t.iter().map(|x| x.id).collect();
-        take_tree(t, m, &mut o.sbs, &mut o.left);
+        o.sbs.extend(take_tree(t, m, |gone| { let r = o.left.reserve(gone.len()); if r { o.left.append(gone); } r })?);
         o.gone.extend(was.into_iter().filter(|i| !t.iter().any(|x| x.id == *i)).map(|i| (ns, i)));
     }
     o.gone.sort_unstable();
-    o
+    Ok(o)
 }
 
 /// What mounts that are gone cover.
 fn gones(pairs: &[Pair], exchange: bool) -> Result<(), i32> {
-    // (An `Arc` cannot say that there is no memory: it is made without the lock, for the list that the entry had then.)
-    type Covers = Arc<[Box<[u8]>]>;
-    let mut found: Vec<(u32, Option<Box<[u8]>>, Covers, Option<Vec<Box<[u8]>>>)> = Vec::new();
+    let mut found: Vec<(u32, Option<Box<[u8]>>, Covers, Option<Covers>)> = Vec::new();
     for e in GONE.lock().iter() {
         let root = place(pairs, exchange, &e.root)?;
         let mut covers = None;
@@ -850,12 +848,12 @@ fn gones(pairs: &[Pair], exchange: bool) -> Result<(), i32> {
                     None => { let c = try_box(c, b"")?; try_push(&mut v, c)?; }
                 }
             }
-            covers = Some(v);
+            covers = Some(fscore::room::arc(v)?);
         }
         if root.is_some() || covers.is_some() { try_push(&mut found, (e.id, root, e.covers.clone(), covers))?; }
     }
     if found.is_empty() { return Ok(()); }
-    let mut new: Vec<(u32, Option<Box<[u8]>>, Covers, Option<Covers>)> = found.into_iter().map(|(id, r, was, c)| (id, r, was, c.map(Arc::from))).collect();
+    let mut new = found;
     new.sort_unstable_by_key(|n| n.0);
     let mut g = GONE.lock();
     // Another rename, of other names, changed one meanwhile: again, before anything is changed here.

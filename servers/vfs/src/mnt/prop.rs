@@ -274,13 +274,14 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool, asked: Option<&[Leaving]>) 
 
 /// Take the mounts `set` off their trees: they, and their superblocks, which the caller gives back without the lock.
 fn remove(g: &mut Trees, set: &[(NsId, u32)]) -> Result<(Vec<Mnt>, Vec<SbId>), i32> {
-    let (mut dead, mut sbs, mut gone, mut ended) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut dead, mut sbs, mut gone, mut ended) = (Vec::new(), Vec::new(), Pages::new(), Vec::new());
+    if !gone.reserve(set.len()) { return Err(-12); }
     dead.try_reserve_exact(set.len()).map_err(|_| -12)?;
     for &(ns, id) in set {
         let t = &g[&ns].mnts;
         let Some(m) = t.iter().find(|m| m.id == id) else { continue };
         push(&mut sbs, m.sb)?;
-        push(&mut gone, gone_of(t, m))?;
+        gone.append([gone_of(m, t.iter().filter(|c| c.parent == id && c.locked & LOCK_MNT != 0))?]);
         push(&mut ended, (m.group, m.master))?;
     }
     if !note_gone(gone) { return Err(-12); }
@@ -291,7 +292,7 @@ fn remove(g: &mut Trees, set: &[(NsId, u32)]) -> Result<(Vec<Mnt>, Vec<SbId>), i
             let Some(t) = g.get_mut(&ns).map(|t| &mut t.mnts) else { continue };
             let Some(i) = t.iter().position(|m| m.id == id) else { continue };
             let below = t[i].parent;
-            if t[i].over_root { again |= !carry(t, id, below).is_empty(); }
+            if t[i].over_root { again |= carry(t, id, below) != 0; }
             if let Some(q) = t.iter().rposition(|q| q.parent == id && &*q.mp == b"/" && !set.contains(&(ns, q.id))) {
                 t[q].parent = below;
                 let mp = core::mem::take(&mut t[i].mp);
@@ -339,7 +340,7 @@ pub(super) fn move_mnt(ns: NsId, src: &[u8], dst: &[u8]) -> Result<(), i32> {
         if !at_mount(src, soff) { return Err(-22); }
         if t[si].parent == 0 || t[si].over_root || t[si].locked & LOCK_MNT != 0 { return Err(-22); }
         if t.iter().any(|p| p.id == t[si].parent && p.group != 0) { return Err(-22); }
-        let (sid, mut below) = (t[si].id, descendants(t, t[si].id));
+        let (sid, mut below) = (t[si].id, descendants(t, t[si].id)?);
         let (di, _) = walk_idx(t, dst).ok_or(-2)?;
         if di == si || below.contains(&di) { return Err(-40); }
         let (parent, mp) = attach_point(t, dst)?;
@@ -380,7 +381,7 @@ pub(super) fn set(ns: NsId, at: Result<&[u8], u32>, mode: usize, rec: bool) -> R
     }.ok_or(-22)?;
     let mut ids = Vec::new();
     push(&mut ids, t[i].id)?;
-    if rec { for k in descendants(t, t[i].id) { push(&mut ids, t[k].id)?; } }
+    if rec { for k in descendants(t, t[i].id)? { push(&mut ids, t[k].id)?; } }
     change(&mut g, ns, &ids, mode);
     Ok(())
 }
