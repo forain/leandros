@@ -828,6 +828,32 @@ fn populate_fills_the_cache_and_copies_nothing() {
     assert_eq!(populate(&fm, INO, size, 100, P), None);
 }
 
+/// A file that has nothing to read gets its frames one at a time: the fill ends where they do and leaves no page marked busy.
+#[test]
+fn a_file_of_zeros_is_filled_as_far_as_the_frames_reach() {
+    struct Zeros;
+    impl AddressSpaceOps for Zeros {
+        fn only_zeros(&self) -> bool { true }
+        fn read_run(&self, _: Ino, _: u64, _: &mut [u8]) -> R<usize> { panic!("asked for data") }
+    }
+    let size = 100 * P as u64 - 5;
+    for (frames, reach) in [(4096, 100), (80, 80), (0, 0)] {
+        let (st, maps) = (MemStore::new(frames), Mappings::new());
+        let fm = Fm { store: &st, aops: &Zeros, maps: &maps, sb: SbId(3), policy: WritePolicy::Memory };
+        assert_eq!(populate(&fm, INO, size, 0, 100 * P), if reach == 0 { None } else { Some(size as usize) });
+        let k = key(&fm);
+        assert_eq!((st.cached_of(k), st.frames_in_use()), (reach, reach));
+        let mut one = [0usize; 1];
+        for pg in 0..reach as u64 {
+            assert_eq!(fm.store.pin_run(k, pg, &mut one), Run::Hit(1), "page {pg}");
+            // SAFETY: the page is pinned.
+            assert!(unsafe { std::slice::from_raw_parts(fm.store.page_ptr(one[0]) as *const u8, P) }.iter().all(|&b| b == 0));
+            fm.store.unpin(&one);
+        }
+        if reach < 100 { assert_eq!(fm.store.pin_run(k, reach as u64, &mut one), Run::Miss, "no page stays busy"); }
+    }
+}
+
 #[test]
 fn invalidate_range_flushes_dirty_then_drops() {
     let e = env(4096);

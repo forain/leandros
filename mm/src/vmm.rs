@@ -2058,14 +2058,40 @@ impl AddressSpace {
         file_cap: usize,
         file_off: u64,
     ) -> bool {
+        if !self.map_shared_file_held(virt, size, flags, file_cap, file_off, file_fault_window(file_cap)) { return false; }
+        file_retain(file_cap);
+        true
+    }
+
+    /// [`map_shared_file`](Self::map_shared_file) by a caller that has a reference to `file_cap` and knows the pages the file wants a
+    /// fault (`wide`). If this returns true the reference is the mapping's, which gives it back when it goes.
+    pub fn map_shared_file_held(&mut self, virt: usize, size: usize, flags: PageFlags, file_cap: usize, file_off: u64, wide: usize)
+        -> bool
+    {
         let span = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
-        if !self.map_lazy_file_with(virt, size, flags, file_cap, file_off, span,
-                                    MAP_SHARED | MAP_EOF_SIGBUS) { return false; }
-        if let Some(r) = self.starting_at(virt) { r.fa.wide = file_fault_window(file_cap) as u8; }
+        if !self.map_lazy_file_held(virt, size, flags, file_cap, file_off, span, MAP_SHARED | MAP_EOF_SIGBUS) { return false; }
+        if wide != 0 { if let Some(r) = self.starting_at(virt) { r.fa.wide = wide as u8; } }
         true
     }
 
     fn map_lazy_file_with(
+        &mut self,
+        virt: usize,
+        size: usize,
+        flags: PageFlags,
+        file_cap: usize,
+        file_off: u64,
+        file_len: u64,
+        map_flags: u32,
+    ) -> bool {
+        // The caller has a reference of its own meanwhile.
+        let ok = self.map_lazy_file_held(virt, size, flags, file_cap, file_off, file_len, map_flags);
+        if ok { file_retain(file_cap); }
+        ok
+    }
+
+    /// The mapping takes over a reference of the caller's if this returns true.
+    fn map_lazy_file_held(
         &mut self,
         virt: usize,
         size: usize,
@@ -2094,7 +2120,6 @@ impl AddressSpace {
         if flags.contains(PageFlags::WRITABLE) { prot |= PROT_WRITE; }
         if flags.contains(PageFlags::EXECUTE)  { prot |= PROT_EXEC; }
 
-        file_retain(file_cap);
         self.put_vma(slot, VmaRegion {
             start: virt,
             end,
@@ -5576,11 +5601,11 @@ impl VmaRegion {
     }
 
     /// [`install_cached`](Self::install_cached) of the absent pages from `idx` on, those with a bit in `written` (only the
-    /// first 64 can have one) as written; returns how many were mapped. With `mm.farun=1` the page tables, the frame table and
-    /// the written bits are each touched once for the run.
+    /// first 64 can have one) as written; returns how many were mapped. With `mm.farun=1`, and always for a file that asks for
+    /// wide faults (a memfd on memfs), the page tables, the frame table and the written bits are each touched once for the run.
     fn install_cached_run(&mut self, root: usize, idx: usize, frames: &[usize], written: u64) -> usize {
         let is_w = |k: usize| k < 64 && written >> k & 1 != 0;
-        if !FARUN.load(Ordering::Relaxed) {
+        if self.fa.wide == 0 && !FARUN.load(Ordering::Relaxed) {
             let mut k = 0usize;
             while k < frames.len() && self.install_cached(root, idx + k, frames[k], is_w(k)) { k += 1; }
             return k;

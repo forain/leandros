@@ -1147,6 +1147,8 @@ impl AddressSpaceOps for MemFs {
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
     fn read_run(&self, _ino: Ino, _off: u64, _buf: &mut [u8]) -> R<usize> { Ok(0) }
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Ok(0) }
+    /// The anonymous files only: they are mapped to be filled at once, as the pool of the VFS does it.
+    fn only_zeros(&self) -> bool { self.anon.load(Ordering::Relaxed) }
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.size_and_reg(ino).map(|x| x.0)) }
 }
 

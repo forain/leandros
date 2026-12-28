@@ -289,6 +289,8 @@ pub trait AddressSpaceOps {
     /// starting where the last ended doubles it) instead of Linux's request-sized `ra_window_read`.
     /// No fs sets it any more (f2fs dropped it: it over-read random 4 KiB reads 4x).
     fn ra_fault_sizing(&self) -> bool { false }
+    /// No page of a file has anything to read: what is not in the page cache is zeros. A fill then asks for nothing.
+    fn only_zeros(&self) -> bool { false }
     fn iomap_begin(&self, _ino: Ino, _off: u64, _len: u64, _op: IoOp) -> R<IoMap> { Err(EOPNOTSUPP) }
     fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
     /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.
