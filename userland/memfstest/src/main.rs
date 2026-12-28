@@ -792,6 +792,160 @@ unsafe fn truncate_race() {
     umnt(M2);
 }
 
+/// Rounds that two processes run in step: words in shared memory which each side sets to the number of the round.
+#[derive(Clone, Copy)]
+struct Steps { w: *mut u32, end: u64 }
+impl Steps {
+    unsafe fn new() -> Option<Steps> {
+        let p = syscall6(MMAP, 0, 4096, 3, 0x21, usize::MAX, 0);
+        if p > 0 { Some(Steps { w: p as *mut u32, end: mono_ns() + 60_000_000_000 }) } else { None }
+    }
+    unsafe fn get(&self, i: usize) -> u32 { core::ptr::read_volatile(self.w.add(i)) }
+    unsafe fn set(&self, i: usize, v: u32) { core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst); core::ptr::write_volatile(self.w.add(i), v); }
+    /// Until word `i` is `v`. False: word 0 says stop, or the other side is gone (a minute is over).
+    unsafe fn wait(&self, i: usize, v: u32) -> bool {
+        let mut n = 0u32;
+        while self.get(i) != v {
+            n += 1;
+            if n % 256 == 0 {
+                if self.get(0) != 0 || mono_ns() > self.end { return false; }
+                sched_yield();
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        true
+    }
+    /// A little time that differs from round to round, so that the two calls meet at different points.
+    unsafe fn delay(&self, r: u32) { for _ in 0..(r % 64) * 64 { self.get(1); } }
+    unsafe fn finish(self, pid: i32) {
+        self.set(0, 1);
+        if pid > 0 { waitst(pid); }
+        syscall3(nr::MUNMAP, self.w as usize, 4096, 0);
+    }
+}
+
+/// One process makes the file 8 pages longer, by a write or by ftruncate, while another fallocates only the first of them:
+/// in either order the file ends where the first one put its end, with the bytes in it.
+unsafe fn fallocate_vs_grow(fd: isize, name: &[u8]) {
+    const LEN: u64 = 8 * 4096;
+    static DATA: [u8; LEN as usize] = [0x5a; LEN as usize];
+    let Some(st) = Steps::new() else { verdict(name, false); return };
+    let pid = fork();
+    if pid == 0 {
+        let mut r = 1u32;
+        while st.wait(1, r) {
+            st.delay(r);
+            let x = syscall4(FALLOCATE, fd as usize, 0, (r as u64 * LEN) as usize, 4096);
+            st.set(3, x as u32);
+            st.set(2, r);
+            r += 1;
+        }
+        exit(0);
+    }
+    let until = mono_ns() + 2_000_000_000;
+    let mut ok = fd >= 0 && pid > 0 && syscall3(FTRUNCATE, fd as usize, LEN as usize, 0) == 0;
+    let mut r = 0u32;
+    while ok && r < 20_000 && mono_ns() < until {
+        r += 1;
+        let base = r as u64 * LEN;
+        let by_write = r % 4 != 0;
+        st.set(1, r);
+        let x = if by_write { pwr(fd, &DATA, base) == LEN as isize } else { syscall3(FTRUNCATE, fd as usize, (base + LEN) as usize, 0) == 0 };
+        let there = st.wait(2, r);
+        let size = syscall3(LSEEK, fd as usize, 0, 2) as i64;
+        let mut b = [0xffu8; 1];
+        let n = prd(fd, &mut b, base + LEN - 1);
+        ok = x && there && st.get(3) == 0 && size == (base + LEN) as i64 && n == 1 && b[0] == if by_write { 0x5a } else { 0 };
+        if !ok {
+            note(b"round", r as i64); note(b"by_write", by_write as i64); note(b"grown", x as i64); note(b"fallocate", st.get(3) as i32 as i64);
+            note(b"size", size); note(b"wanted", (base + LEN) as i64);
+        }
+        // Give the pages back now and then.
+        if r % 64 == 0 { ok &= syscall4(FALLOCATE, fd as usize, 3, 0, base as usize) == 0; }
+    }
+    st.finish(pid);
+    verdict(name, ok && r > 0);
+}
+
+/// The last page of a file goes, by ftruncate or by a hole, while another process maps the file and touches that page. Whichever
+/// came first, afterwards the mapping shows the file: zeros where the page was, and a store in it is read back from the file.
+unsafe fn truncate_vs_map(f: &[u8], name: &[u8]) {
+    const PAGES: usize = 64;
+    const LAST: usize = (PAGES - 1) * 4096;
+    static DATA: [u8; 65536] = [0x5a; 65536];
+    let fd = openp(f, O_CREAT | O_RDWR, 0o644);
+    let sink = openp(b"/tmp/memfsmnt/tvm_sink\0", O_CREAT | O_RDWR, 0o600);
+    let Some(st) = Steps::new() else { verdict(name, false); return };
+    let pid = fork();
+    if pid == 0 {
+        let mut r = 1u32;
+        while st.wait(1, r) {
+            st.delay(r);
+            let p = syscall6(MMAP, 0, PAGES * 4096, 3, 1, fd as usize, 0);
+            if p <= 0 { exit(1); }
+            let m = (p as *mut u8).add(LAST);
+            // The kernel reads the page: past the end of the file that is EFAULT and no SIGBUS.
+            syscall4(PWRITE, sink as usize, m as usize, 1, 0);
+            st.set(2, r);
+            if !st.wait(3, r) { break; }
+            st.set(5, core::ptr::read_volatile(m) as u32);
+            core::ptr::write_volatile(m, 0x77);
+            st.set(4, r);
+            if !st.wait(6, r) { break; }
+            syscall3(nr::MUNMAP, p as usize, PAGES * 4096, 0);
+            st.set(7, r);
+            r += 1;
+        }
+        exit(0);
+    }
+    let until = mono_ns() + 2_000_000_000;
+    let mut ok = fd >= 0 && sink >= 0 && pid > 0;
+    let mut r = 0u32;
+    while ok && r < 20_000 && mono_ns() < until {
+        r += 1;
+        for i in 0..PAGES / 16 { ok &= pwr(fd, &DATA, (i * 65536) as u64) == 65536; }
+        let hole = r % 2 == 0;
+        st.set(1, r);
+        let x = if hole { syscall4(FALLOCATE, fd as usize, 3, 4096, LAST) } else { syscall3(FTRUNCATE, fd as usize, 4096, 0) };
+        let mut there = st.wait(2, r);
+        // Back to the old length: the page is a hole now.
+        let y = if hole { 0 } else { syscall3(FTRUNCATE, fd as usize, PAGES * 4096, 0) };
+        st.set(3, r);
+        there = there && st.wait(4, r);
+        let seen = st.get(5);
+        let mut b = [0u8; 1];
+        prd(fd, &mut b, LAST as u64);
+        st.set(6, r);
+        there = there && st.wait(7, r);
+        ok = ok && x == 0 && y == 0 && there && seen == 0 && b[0] == 0x77;
+        if !ok {
+            note(b"round", r as i64); note(b"hole", hole as i64); note(b"rc", x as i64); note(b"regrow", y as i64);
+            note(b"in step", there as i64); note(b"mapping shows", seen as i64); note(b"file has", b[0] as i64);
+        }
+    }
+    st.finish(pid);
+    closef(fd); closef(sink);
+    unlinkp(f); unlinkp(b"/tmp/memfsmnt/tvm_sink\0");
+    verdict(name, ok && r > 0);
+}
+
+unsafe fn size_races() {
+    let f = b"/tmp/memfsmnt/fvg\0";
+    let fd = openp(f, O_CREAT | O_RDWR, 0o644);
+    fallocate_vs_grow(fd, b"fallocate_vs_grow");
+    closef(fd);
+    unlinkp(f);
+    if cmdline_has(b"memfd.memfs=1") {
+        let fd = syscall3(MEMFD_CREATE, b"fvg\0".as_ptr() as usize, 2 /* MFD_ALLOW_SEALING */, 0);
+        let sealed = syscall3(leandros_libc::syscall::nr::FCNTL, fd as usize, 1033 /* F_ADD_SEALS */, 2 /* F_SEAL_SHRINK */) == 0;
+        verdict(b"fallocate_vs_grow_seal", sealed);
+        fallocate_vs_grow(fd, b"fallocate_vs_grow_memfd");
+        closef(fd);
+    } else { skip(b"fallocate_vs_grow_memfd"); }
+    truncate_vs_map(b"/tmp/memfsmnt/tvm\0", b"truncate_vs_map_tmpfs");
+    truncate_vs_map(b"/home/.memfst_tvm\0", b"truncate_vs_map_home");
+}
+
 /// The source of a write is not all there: what can be read is written, the size follows, and a page that only has to be
 /// brought in (injected with `mm.failinj=1`: every copy under the inode's lock meets an absent page) costs nothing but time.
 /// `pool`: the same on a file of the built-in tmpfs (`/tmp`), whose reads also copy under its locks.
@@ -1543,7 +1697,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         many_files(); rename_special();
         big_file(); xattrs(); acl_mode(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); write_absent_source(false); write_absent_source(true); write_busy_page(); setgid_strip(); chown_drops_setid(); overlay_upper(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); size_races(); write_absent_source(false); write_absent_source(true); write_busy_page(); setgid_strip(); chown_drops_setid(); overlay_upper(); xattr_budget();
         umount_pins(); umount_bind_cwd(); umount_bind_open(false); umount_bind_open_ns(); umount_lazy(); builtin_trees(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
