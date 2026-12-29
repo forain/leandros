@@ -796,6 +796,25 @@ check("vdectest_gets_its_boot_option",
       and not runtests.needs_vdec_test(["/bin/camtest --probe", "/bin/true"]))
 
 
+def _gate(arch, kvm, *args):
+    """(status, output) of the kvmgate suite for a kernel with CONFIG_KVM=`kvm`; nothing boots."""
+    real, out = runtests.kernel_cfg, io.StringIO()
+    runtests.kernel_cfg = lambda a, sym: kvm
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = runtests.main([arch, "harness-gate", "--suite", "kvmgate", *args], _claimed=True)
+    finally:
+        runtests.kernel_cfg = real
+    return rc, out.getvalue()
+
+
+check("kvmgate_lists_with_any_kernel", all(_gate(a, k, "--list") == (0, "kvmgate\n") for a in ("aarch64", "x86_64") for k in ("y", "m", None)))
+_rc, _out = _gate("aarch64", "m")
+check("kvmgate_is_not_applicable_to_a_kvm_module", _rc == 0 and "=== kvmgate: RC=0 [skip" in _out and "not applicable: " in _out)
+_rc, _out = _gate("aarch64", None)
+check("kvmgate_without_kvm_fails", _rc == 1 and "=== kvmgate: RC=1 [fail" in _out)
+
+
 def _nowhere():
     own = runtests.own_boot()
     return [s for s in runtests.SUITES if not runtests.where(s, own)]

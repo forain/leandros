@@ -82,6 +82,7 @@ Options:
                              kvmgen   host:kvmgentest.py alone (CONFIG_KVM=m kernel, farm: --kcfg kvmmod): the kvm module's hooks called from inside another module: no unpin or TLB flush refused
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: fleet run <sha> --kcfg kvm)
+                                      --list boots nothing; not applicable (skip) off aarch64 and with KVM as a module
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
@@ -2766,6 +2767,16 @@ KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2",
 KVMGATE = ["kvm", "kvmv2", "kvmmte", "kvmvhe"]
 
 
+def kvmgate_na(arch):
+    """Why the gate does not apply to this build, or None. Its sub-suites are for aarch64, and it tests the built-in KVM:
+    a kernel with KVM as a module (`--kcfg kvmmod`) has nothing for it."""
+    if arch != "aarch64":
+        return "the gate is for aarch64 only"
+    if kernel_cfg(arch, "KVM") == "m":
+        return "the gate needs CONFIG_KVM=y, this kernel has KVM as a module"
+    return None
+
+
 def kernel_has(arch, sym):
     """True if the build's resolved Kconfig (build-all.sh: target/kconfig-<arch>/.config) sets CONFIG_<sym>=y."""
     try:
@@ -2823,6 +2834,7 @@ def run_meta(arch, tag, subs, k):
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
     rid = os.environ.get("LEANDROS_RUN_ID", "runtests")
     lock, sem, res = threading.Lock(), threading.Semaphore(max(1, k)), {}
+    t0 = time.time()
 
     def one(s):
         with sem:
@@ -2858,6 +2870,8 @@ def run_meta(arch, tag, subs, k):
     for t in ths:
         t.join()
     ok = all(res.get(s) == 0 for s in subs)
+    failed = sum(1 for s in subs if res.get(s) != 0)
+    print(f"=== kvmgate: RC={0 if ok else 1} [ok, {time.time() - t0:.1f}s] fails={failed}")   # the row of the listed command
     print(f"boots failed: {sum(1 for s in subs if res.get(s) != 0)}/{len(subs)}; overall: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
@@ -3288,15 +3302,22 @@ def main(argv, _claimed=False):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
-    others = [x for x in suites if x not in SMALL_RAM]
-    small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
-    if small and (others or cmds or len(small) > 1) and not list_only:
-        return run_small_split(arch, tag, rest, others, small, cmds)
+    # Suites that run by themselves: the small guests, and kvmgate, which is one command that starts runtests processes.
+    apart = list(dict.fromkeys(x for x in suites if x in SMALL_RAM or x == "kvmgate"))
+    others = [x for x in suites if x not in apart]
+    small = [x for x in apart if x in SMALL_RAM]
+    if apart and (others or cmds or len(apart) > 1) and not list_only:
+        return run_small_split(arch, tag, rest, others, apart, cmds)
     if {"straysweep", "memguard"} & set(suites) and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
-    if suites == ["kvmgate"]:
+    if suites == ["kvmgate"] and not cmds and not list_only and filter_cmds(["kvmgate"], only_f, skip_f):
+        if why := kvmgate_na(arch):
+            print(f"=== kvmgate: RC=0 [skip, 0.0s] fails=0 not applicable: {why}")
+            print_skips({"kvmgate": [{"status": "skip"}]})
+            print("boots failed: 0/0; overall: PASS")
+            return 0
         if not kernel_has(arch, "KVM"):
-            print("=== kvmgate kconfig preflight: RC=1 [fail, 0.0s] fails=1 kernel built without CONFIG_KVM=y "
+            print("=== kvmgate: RC=1 [fail, 0.0s] fails=1 kconfig preflight: kernel built without CONFIG_KVM=y "
                   "(farm: fleet run <sha> --kcfg kvm; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
@@ -3305,7 +3326,7 @@ def main(argv, _claimed=False):
         if s not in SUITES:
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
-        cmds += SUITES[s]
+        cmds += ["kvmgate"] if s == "kvmgate" else SUITES[s]
     cmds = filesystems_as_built(cmds, arch)
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
