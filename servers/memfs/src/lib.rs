@@ -740,6 +740,33 @@ impl MemFs {
             }
         }
     }
+    /// Take the pages `[first, last]` of `ino` and their charge away; `drop_pages` takes a range out of the cache. The caller
+    /// holds the inode's `io` lock for writing.
+    ///
+    /// The charge goes first: a store fault takes a dirty page for charged and does not ask, so no dirty page may stay behind
+    /// without one. A store that is let in between the two steps charges its page and then loses it, so what was charged
+    /// meanwhile is taken away again, with its pages, until nothing came in between. A store let in after that keeps both (one
+    /// let in before finds its frame gone and asks again).
+    fn punch_pages(&self, ino: u64, first: u64, last: u64, mut drop_pages: impl FnMut(u64, u64)) {
+        // Threads that store into the range without end must not keep the caller here. What is left charged after that is only
+        // counted too high, until the next punch, truncate or the file's end.
+        const ROUNDS: usize = 8;
+        let mut gone: Vec<(u64, u64)> = alloc::vec![(first, last)];
+        for round in 0..=ROUNDS {
+            {
+                let mut s = self.st.lock_keyed(&ST);
+                let Some(n) = s.nodes.get_mut(&ino) else { return };
+                if round > 0 {
+                    let came = n.stored.take().unwrap_or_default();
+                    gone = came.m.range(..=last).filter(|(_, &e)| e >= first).map(|(&a, &e)| (a.max(first), e.min(last))).collect();
+                    if gone.is_empty() || round == ROUNDS { return; }
+                }
+                n.stored = Some(Ext::default());
+                s.uncharge_ranges(ino, &gone);
+            }
+            for &(a, b) in &gone { drop_pages(a, b); }
+        }
+    }
     fn punch_once(&self, ino: Ino, off: u64, len: u64) -> R<()> {
         let io = self.io_of(ino)?;
         let _io = io.write();
@@ -776,12 +803,7 @@ impl MemFs {
             }
         }
         if last_full_excl > first_full {
-            // A memfd's pages go last: a write fault takes a dirty page for charged and does not ask, so none may stay behind that
-            // came in between.
-            let anon = self.anon.load(Ordering::Relaxed);
-            if !anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
-            self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
-            if anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
+            self.punch_pages(ino.0, first_full, last_full_excl - 1, |a, b| { MEMSTORE.invalidate_range(key, a, b); });
         }
         if let Some(n) = self.st.lock_keyed(&ST).nodes.get_mut(&ino.0) { let t = now(); n.attr.mtime_ns = t; n.attr.ctime_ns = t; }
         Ok(())
@@ -1840,6 +1862,42 @@ mod tests {
         assert_eq!(s.reap(ino), Some(ino));
         assert_eq!((s.used, other()), (0, 0));
         mm::shmem::set_limit(0);
+    }
+
+    /// A store fault that comes between the two halves of a punch loses its page, so it must not leave a charge behind.
+    #[test]
+    fn a_store_during_a_punch_leaves_no_charge() {
+        let o = MountOpts { size_pages: Some(64), nr_inodes: Some(64), ..Default::default() };
+        let fs = MemFs::new(&o, 0, 0);
+        let ino = {
+            let mut s = fs.st.lock_keyed(&ST);
+            let ino = s.mk(S_IFREG | 0o600, 1, 0, 0, 0);
+            s.nodes.get_mut(&ino).unwrap().attr.size = 32 * PG;
+            s.charge_all(ino, 0, 31).unwrap();
+            ino
+        };
+        let state = || {
+            let s = fs.st.lock_keyed(&ST);
+            let n = &s.nodes[&ino];
+            (s.used, n.ext.m.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), n.stored.is_some())
+        };
+        // One store inside, one outside the range, before the pages go; one more while the second round runs.
+        let mut calls = Vec::new();
+        fs.punch_pages(ino, 4, 11, |a, b| {
+            calls.push((a, b));
+            if calls.len() == 1 { assert!(fs.page_mkwrite(ino, 6) && fs.page_mkwrite(ino, 20)); }
+            if calls.len() == 2 { assert!(fs.page_mkwrite(ino, 9)); }
+        });
+        assert_eq!(calls, [(4, 11), (6, 6), (9, 9)]);
+        assert_eq!(state(), (24, alloc::vec![(0, 3), (12, 31)], false));
+        // A store after the punch keeps its charge.
+        assert!(fs.page_mkwrite(ino, 6));
+        assert_eq!(state().0, 25);
+        // One that comes every time does not keep the punch from ending.
+        let mut n = 0;
+        fs.punch_pages(ino, 4, 11, |_, _| { n += 1; fs.page_mkwrite(ino, 5); });
+        assert!(n < 20);
+        assert_eq!(state(), (25, alloc::vec![(0, 3), (5, 5), (12, 31)], false));
     }
 
     /// Every directory lists `.` and `..` first, whatever the size of the buffer, and the parent follows a rename.
