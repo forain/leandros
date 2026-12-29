@@ -1,14 +1,26 @@
 //! What apk's output and database say about a change that has ended. No dependencies: ports/sysbus-tests includes this
 //! file verbatim.
 
-/// The end of apk's output, after the errors it named earlier: the end alone may only say "1 error". A warning counts too: a
-/// file or a directory whose owner or mode could not be set is only a warning in apk's text, but one of its errors.
+/// apk's error lines, then the end of its output: the end alone may only say "1 error". A warning counts too: a file or a
+/// directory whose owner or mode could not be set is only a warning in apk's text, but one of its errors. Warnings never
+/// push an error out.
 /// `broken`: the packages marked as broken, named when the text has no reason (apk counts them again in every change).
 pub fn failure_lines(out: &str, broken: &[String]) -> String {
     let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let end = lines.len().saturating_sub(3);
-    let named = |l: &&str| l.starts_with("ERROR") || l.starts_with("WARNING") || l.contains("error:");
-    let mut msg: Vec<&str> = lines[..end].iter().copied().filter(named).take(3).collect();
+    let error = |l: &str| l.starts_with("ERROR") || l.contains("error:");
+    let named = |l: &&str| error(l) || l.starts_with("WARNING");
+    let (mut errors, mut warnings) = (10u32, 3u32);
+    let mut msg: Vec<&str> = lines[..end]
+        .iter()
+        .copied()
+        .filter(|l| {
+            let left = if error(l) { &mut errors } else if named(l) { &mut warnings } else { return false };
+            let take = *left > 0;
+            *left = left.saturating_sub(1);
+            take
+        })
+        .collect();
     msg.extend(&lines[end..]);
     let mut msg = msg.join("; ");
     if !broken.is_empty() && !lines.iter().any(named) {
@@ -81,6 +93,12 @@ mod tests {
         }
         assert_eq!(failure_lines(&text(""), &[]), short);
         assert_eq!(failure_lines(&text(""), &["b".into()]), format!("{short}; broken by an earlier change: b"));
+    }
+
+    #[test]
+    fn warnings_do_not_push_an_error_out_of_the_message() {
+        let out = "WARNING: a\nWARNING: b\nWARNING: c\nWARNING: d\nERROR: htop-1.post-install: script exited with error 1\nx\ny\nz\n";
+        assert_eq!(failure_lines(out, &[]), "WARNING: a; WARNING: b; WARNING: c; ERROR: htop-1.post-install: script exited with error 1; x; y; z");
     }
 
     #[test]
