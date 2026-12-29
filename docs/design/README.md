@@ -10,6 +10,7 @@ Design records are the working documents written *before* (or while) a subsystem
 | [AArch64 boot investigation](aarch64-boot-investigation.md) | Getting the AArch64 target from Limine hand-off to a shell: virtual timer, HHDM page-table access, UART relocation, I-cache maintenance | [Kernel › Boot](../kernel/boot.md), [Kernel › AArch64](../kernel/arch-aarch64.md) |
 | [MediaTek Bluetooth set-up sequence](btmtk-wmt-sequence.md) | What the controller answers during set-up, the basis of the `btmtk` driver | [Servers › Bluetooth](../servers/bluetooth.md) |
 | [sshd privilege separation](sshd-privsep.md) | Process model, monitor protocol and sandbox of `sshd` | [Servers › Security](../servers/security.md) |
+| [Swap memory](swap.md) | Anonymous memory on a swap partition (`vm.swap=1`), and the interface for hibernation | Not built yet |
 
 The file-system records (`fscore-*`, `fs-module-abi`, `fs-range-ops`, `devtmpfs`, `overlay`, `vfs`, `colddrop`) are lane-by-lane status logs with measurements; their current description is [Servers › fscore](../servers/fscore.md) and [Servers › Filesystems](../servers/filesystems.md).
 
