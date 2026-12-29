@@ -54,6 +54,15 @@ required-features = ["kernel"]
 name = "perm_all"
 required-features = ["kernel"]
 [[test]]
+name = "detach"
+required-features = ["kernel"]
+[[test]]
+name = "settle"
+required-features = ["kernel"]
+[[test]]
+name = "watched_walks"
+required-features = ["kernel"]
+[[test]]
 name = "detach_open"
 required-features = ["kernel"]
 [[test]]
