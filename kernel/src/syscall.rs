@@ -43,6 +43,8 @@ mod coredump;
 mod syncfile_ioctl;
 #[path = "landlock.rs"]
 mod landlock;
+#[path = "mlock.rs"]
+mod mlock;
 #[path = "sysvipc.rs"]
 pub(crate) mod sysvipc;
 #[path = "aio.rs"]
@@ -1267,6 +1269,7 @@ mod nr {
     pub const MUNLOCK:        usize = 229;
     pub const MLOCKALL:       usize = 230;
     pub const MUNLOCKALL:     usize = 231;
+    pub const MLOCK2:         usize = 284;
     pub const CLOCK_GETRES:   usize = 114;
     pub const PREAD64:        usize = 67;
     pub const PWRITE64:       usize = 68;
@@ -1569,6 +1572,7 @@ mod nr {
     pub const MUNLOCK:        usize = 150;
     pub const MLOCKALL:       usize = 151;
     pub const MUNLOCKALL:     usize = 152;
+    pub const MLOCK2:         usize = 325;
     pub const CLOCK_GETRES:   usize = 229;
     pub const PREAD64:        usize = 17;
     pub const PWRITE64:       usize = 18;
@@ -3170,7 +3174,11 @@ fn dispatch_inner(
         PRCTL        => sys_prctl(a0, a1, a2, a3, a4),
         MADVISE      => sys_madvise(a0, a1, a2),
         MSYNC        => sys_msync(a0, a1, a2),
-        MLOCK | MUNLOCK | MLOCKALL | MUNLOCKALL => 0,
+        MLOCK => mlock::sys_mlock(a0, a1),
+        MLOCK2 => mlock::sys_mlock2(a0, a1, a2),
+        MUNLOCK => mlock::sys_munlock(a0, a1),
+        MLOCKALL => mlock::sys_mlockall(a0),
+        MUNLOCKALL => mlock::sys_munlockall(),
         CLOCK_GETRES => sys_clock_getres(a0, a1),
         PREAD64      => sys_pread64(a0, a1, a2, a3),
         PWRITE64     => sys_pwrite64(a0, a1, a2, a3),
@@ -3643,8 +3651,13 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>, anon: AnonFile) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    let lock = mlock::of_new(flags & mlock::MAP_LOCKED != 0);
+    let flags = flags & !mlock::MMAP_LOCK | if lock != 0 { mlock::MMAP_LOCK } else { 0 };
     let r = sys_mmap_fd(addr, len, prot, flags, fd, off);
     if flags & 0x10 != 0 { replaced_flush(); } // MAP_FIXED
+    if lock != 0 && r >= 0 {
+        if let Err(e) = mlock::new_mapping(r as usize, len, lock) { return e; }
+    }
     r
 }
 
@@ -3873,6 +3886,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         None    => return -22,
     };
     if end > USER_SPACE_END { return -22; }
+    if flags & mlock::MMAP_LOCK != 0 {
+        if let Err(e) = mlock::may_map(flags & mlock::MAP_LOCKED != 0, len) { return e; }
+    }
 
     // ── Anonymous mmap ────────────────────────────────────────────────────────
     if flags & MAP_ANONYMOUS != 0 {
@@ -4590,6 +4606,10 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     if addr & (mm::buddy::PAGE_SIZE - 1) != 0 { return -22; }
     if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 { return -22; }
     if flags & MS_ASYNC != 0 && flags & MS_SYNC != 0 { return -22; }
+    if flags & MS_INVALIDATE != 0 {
+        let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
+        if with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some() { return -16; } // EBUSY
+    }
     let keys = match with_current_address_space(|as_| as_.shared_file_keys(addr, len)) {
         Some(Some(k)) => k,
         Some(None) => return -12,
@@ -4835,6 +4855,10 @@ fn sys_mremap(
     };
     // RLIMIT_AS, and RLIMIT_DATA for a private writable mapping.
     let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
+    if src.locked && new_len > old_len {
+        let limit = mlock::limit();
+        if with_current_address_space(|a| mlock::over(a, new_len - old_len, limit)) == Some(true) { return -11; } // EAGAIN
+    }
     if more != 0 && !vm_limits_admit(more, src.data) { return -12; }
 
     // Shrink: the tail goes, and without MREMAP_FIXED that is all.
@@ -4917,6 +4941,9 @@ fn sys_mremap(
         ps("\n");
     }
     replaced_flush();
+    if r >= 0 && src.locked && grow > 0 {
+        mlock::fill(r as usize + old_len, r as usize + new_len, mm::vmm::LockFill::Range, true);
+    }
     r
 }
 
@@ -7650,6 +7677,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
     let mut join = None; // where to go on joining VMAs, once the pages are done
     let (mut alone, mut gone) = (false, None); // see `protect_again`
+    let mut locked = false;
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
@@ -7668,6 +7696,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         if !as_.mprotect_begin(a0, end - a0, prot as u32) { return -22; } // EINVAL
         hole = end < e0;
         e0 = end;
+        locked = as_.locked_pages() != 0;
         at = as_.mprotect_pages(a0, e0, &mut width);
         (alone, gone) = as_.protect_again(a0, e0);
         if at >= e0 && !alone { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
@@ -7684,6 +7713,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         }).unwrap_or((e0, None));
     }
     if let Some((s, e)) = gone { join_vmas(s, e); }
+    // Locked private pages that become writable get their own copies now, as on Linux.
+    if r == 0 && locked && prot & 2 != 0 { mlock::fill(a0, e0, mm::vmm::LockFill::PrivateLocked, true); }
     if r == 0 && hole { -12 } else { r }
 }
 
@@ -7703,13 +7734,21 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_KEEPONFORK: usize = 19;
     const MADV_POPULATE_READ: usize = 22;
     const MADV_POPULATE_WRITE: usize = 23;
+    const MADV_COLD: usize = 20;
+    const MADV_PAGEOUT: usize = 21;
+    const MADV_DONTNEED_LOCKED: usize = 24;
     const MADV_GUARD_INSTALL: usize = 102;
     const MADV_GUARD_REMOVE: usize = 103;
     // Linux looks at the advice before the range.
     if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_FREE | MADV_REMOVE | MADV_DONTFORK | MADV_DOFORK | MADV_DONTDUMP | MADV_DODUMP | MADV_WIPEONFORK
-        | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
+        | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_DONTNEED_LOCKED | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
         let r = abi_noop::madvise(advice);
-        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+        if r != 0 { return r as isize; }
+        let locked = || {
+            let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
+            with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some()
+        };
+        return if addr & 0xFFF != 0 || (matches!(advice, MADV_COLD | MADV_PAGEOUT) && locked()) { -22 } else { 0 };
     }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
@@ -7748,10 +7787,18 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     }
     // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
     let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
+    // Locked pages stay: Linux drops what is before them and answers EINVAL.
+    let (mut end, mut locked) = (end, false);
     while at < end && advice != MADV_GUARD_REMOVE {
         let step = with_current_address_space_mut(|as_| {
             root = as_.root();
-            if covered.is_none() { covered = Some(as_.covers(addr, end)); }
+            if covered.is_none() {
+                if as_.locked_pages() != 0 && matches!(advice, MADV_DONTNEED | MADV_FREE) {
+                    if let Some(l) = as_.first_locked(addr, end) { (end, locked) = (l, true); }
+                    if at >= end { return end; }
+                }
+                covered = Some(as_.covers(addr, end));
+            }
             as_.drop_pages(at, end, &mut width, true)
         });
         let Some(next) = step else { return -22 };
@@ -7775,6 +7822,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         }
         join_vmas(addr, end);
     }
+    if locked { return -22; }
     if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
 }
 
@@ -7855,6 +7903,7 @@ fn sys_brk(new_end: usize) -> isize {
     let page = mm::buddy::PAGE_SIZE;
     // After this many turns everything is done in one hold.
     let mut tries = 0;
+    let mut grown = None; // the old break, when the new pages are locked
     let r = loop {
         // Every step below counts from this break; when another thread moved it in between, start again.
         let from = if new_end == 0 { None } else { with_current_address_space(|a| (a.heap_start, a.current_break())) };
@@ -7865,6 +7914,8 @@ fn sys_brk(new_end: usize) -> isize {
                 let lim = sched::current_rlimit(sched::task::RLIMIT_DATA);
                 let heap_over = lim != sched::task::RLIM_INFINITY && (new_end - start) as u64 > lim;
                 if heap_over || !vm_limits_admit(new_end - cur, false) { return cur as isize; }
+                grown = if mlock::of_new(false) != 0 { Some(cur) } else { None };
+                if grown.is_some() && mlock::may_map(false, new_end - cur).is_err() { return cur as isize; }
             }
             // A large shrink goes in bounded holds, from the top down, each of which moves the break.
             let to = new_end.saturating_add(page - 1) & !(page - 1);
@@ -7886,6 +7937,9 @@ fn sys_brk(new_end: usize) -> isize {
             Some(Some(r)) => break r,
         }
     };
+    if let Some(cur) = grown.filter(|&c| r > c as isize) {
+        mlock::fill(cur.next_multiple_of(page), (r as usize).next_multiple_of(page), mm::vmm::LockFill::Range, true);
+    }
     if new_end != 0 && r >= 0 && (r as usize) < new_end {
         let _ = enomem_map_site("brk/refused");
     }

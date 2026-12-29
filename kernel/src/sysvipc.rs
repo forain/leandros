@@ -87,10 +87,12 @@ fn do_shmat(id: i32, addr: usize, flags: u32) -> Result<usize, isize> {
         let end = at.checked_add(len).ok_or(EINVAL)?;
         if end > USER_SPACE_END { return Err(ENOMEM); }
     }
+    let lock = mlock::of_new(false);
+    if lock != 0 { mlock::may_map(false, len)?; }
     let prot = 1 | if write { 2 } else { 0 } | if exec { 4 } else { 0 };
     let remap = flags & SHM_REMAP != 0;
     if remap && len > UNMAP_CHUNK_PAGES * page { unmap_chunked_reserve(at, len); }
-    with_current_address_space_mut(|as_| {
+    let at = with_current_address_space_mut(|as_| {
         let at = if at == 0 { mmap_place(as_, 0, len, MmapCand::Any).ok_or(ENOMEM)? }
             else if remap { if !as_.unmap_range(at, len) { return Err(ENOMEM); } at }
             else if as_.range_is_free(at, len) { at } else { return Err(EINVAL) };
@@ -98,7 +100,9 @@ fn do_shmat(id: i32, addr: usize, flags: u32) -> Result<usize, isize> {
         // mprotect can never give a read-only attach write access.
         if !write && !as_.mark_nomaywrite(at, len) { as_.unmap_range(at, len); return Err(ENOMEM); }
         Ok(at)
-    }).unwrap_or(Err(EINVAL))
+    }).unwrap_or(Err(EINVAL))?;
+    if lock != 0 { mlock::new_mapping(at, len, lock)?; }
+    Ok(at)
 }
 
 /// shmdt(2): every piece of the attachment made at `addr` that is still there, in bounded holds.

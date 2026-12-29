@@ -14787,9 +14787,10 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             p = write_lit(buf, p, b"\n");
         }
         let kb = |pages: usize| pages as u64 * KB_PER_PAGE;
-        let rows: [(&[u8], u64); 12] = [
+        let rows: [(&[u8], u64); 13] = [
             (b"VmPeak:\t", kb(mc.peak)),
             (b"VmSize:\t", kb(mc.size)),
+            (b"VmLck:\t", kb(mc.locked)),
             (b"VmHWM:\t", kb(mc.hwm)),
             (b"VmRSS:\t", kb(mc.rss())),
             (b"RssAnon:\t", kb(mc.rss_anon)),

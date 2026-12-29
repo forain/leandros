@@ -526,6 +526,18 @@ const GUARD_PROT_SHIFT: u32 = 21;
 const GUARD_PROT: u32 = 7 << GUARD_PROT_SHIFT;
 /// `MADV_DONTDUMP` marker, likewise: the range stays out of core files.
 pub const MAP_DONTDUMP: u32 = 1 << 26;
+/// mlock marker, likewise (bit 13 is the MAP_LOCKED of mmap(2), which is never stored as such): the pages stay in memory.
+pub const MAP_MLOCKED: u32 = 1 << 13;
+/// With [`MAP_MLOCKED`]: locked as they come, not brought in by the lock (`MLOCK_ONFAULT`, `MCL_ONFAULT`).
+pub const MAP_LOCK_ONFAULT: u32 = 1 << 14;
+/// With [`MAP_MLOCKED`], for the main stack under mlockall: only its first [`STACK_LOCKED`] pages count. The mapping has its full
+/// size from the start here, while Linux counts a stack as it grows.
+const MAP_LOCK_STACK: u32 = 1 << 15;
+pub const LOCK_BITS: u32 = MAP_MLOCKED | MAP_LOCK_ONFAULT | MAP_LOCK_STACK;
+/// The size of a new stack on Linux (`stack_guard_gap` aside): 132 KiB.
+const STACK_LOCKED: usize = 33;
+/// Did any program ever lock its future mappings? Else a new mapping has nothing to look for.
+pub static ANY_LOCK_FUTURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Range-invalidate hook (KVM stage 2): `fn(as_id, va, len)`, `as_id` being the
 /// address space's page-table root. Called with the address space's `busy`
@@ -831,6 +843,7 @@ pub const MAP_PLACEHOLDER: u32 = 1 << 19;
 const MAP_BITS: &[u32] = &[
     MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_PLACEHOLDER, MAP_WRITER, MAP_NOMAYWRITE, MAP_NOEXEC_MOUNT, MAP_FILE_COPY,
     MAP_EOF_SIGBUS, MAP_DONTFORK, MAP_WIPEONFORK, MAP_GUARD, GUARD_PROT, MAP_DONTDUMP,
+    MAP_MLOCKED, MAP_LOCK_ONFAULT, MAP_LOCK_STACK,
 ];
 const _: () = {
     let (mut i, mut seen) = (0, 0u32);
@@ -840,6 +853,15 @@ const _: () = {
         i += 1;
     }
 };
+
+/// How many pages of `[start, end)` count as locked in a mapping with `map_flags`, below a main stack that ends at `stack_top`.
+/// A sum over parts of a range is the value of the range.
+#[inline]
+fn lock_cost(stack_top: usize, start: usize, end: usize, map_flags: u32) -> usize {
+    if map_flags & MAP_MLOCKED == 0 { return 0; }
+    let from = if map_flags & MAP_LOCK_STACK != 0 { stack_top.saturating_sub(STACK_LOCKED * PAGE_SIZE) } else { 0 };
+    end.saturating_sub(start.max(from)) / PAGE_SIZE
+}
 
 /// Page flags of anonymous memory with protection `prot`.
 fn anon_flags(prot: u32) -> PageFlags {
@@ -857,6 +879,27 @@ pub enum Populate {
     Fault(usize),
     /// A negative errno: nothing is mapped, or the mapping does not allow it.
     Fail(isize),
+}
+
+/// Which mappings [`AddressSpace::lock_populate_step`] brings in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockFill {
+    /// All but those locked on fault.
+    Range,
+    /// The same, but the main stack only from its lowest page in use on.
+    All,
+    /// The locked private ones that can be written.
+    PrivateLocked,
+}
+
+/// Answer of [`AddressSpace::lock_populate_step`].
+pub enum LockPopulate {
+    /// Everything up to this address is there, or is not meant to be.
+    Next(usize),
+    /// This page has to be faulted in, for writing or not.
+    Fault(usize, bool),
+    /// A mapping that allows no access; the address is its end.
+    NoAccess(usize),
 }
 
 /// The object behind `[start, stop)`, see [`AddressSpace::hole_at`].
@@ -1136,6 +1179,7 @@ pub struct MremapSource {
     pub ends_vma: bool,
     /// Private and writable: counts for RLIMIT_DATA.
     pub data: bool,
+    pub locked: bool,
 }
 
 /// Room kept free above the brk break when the heap lies in the window.
@@ -1148,8 +1192,8 @@ pub static PT_PAGES_PRUNED: AtomicUsize = AtomicUsize::new(0);
 pub struct AddressSpace {
     pub page_table_root: usize,
     /// The VMAs, in no order, with holes. Read it freely (with the address space held); VMAs come, go and change
-    /// their size only through `put_vma`, `take_vma` and `resize_vma`, which keep `index`, `free_slots`, `rss` and
-    /// `shape` in step.
+    /// their size only through `put_vma`, `take_vma` and `resize_vma`, which keep `index`, `free_slots`, `rss`, `locked`
+    /// and `shape` in step.
     pub regions: Vec<Option<VmaRegion>>,
     /// Which slot holds which range, sorted by address.
     index: VmaIndex,
@@ -1157,6 +1201,10 @@ pub struct AddressSpace {
     free_slots: Vec<u32>,
     /// Resident pages of all VMAs (the sum of their `resident_pages`), for the peak `VmHWM`.
     rss: usize,
+    /// Locked pages of all VMAs (the sum of `lock_cost`), for RLIMIT_MEMLOCK and `VmLck`.
+    locked: usize,
+    /// What a new mapping gets of [`LOCK_BITS`]: mlockall(MCL_FUTURE).
+    lock_future: u32,
     /// Virtual address where the heap begins (set by ELF loader; 0 = no heap).
     pub heap_start: usize,
     /// Where `execve` put the auxiliary vector on the stack (0: nowhere).
@@ -1364,6 +1412,7 @@ impl AddressSpace {
         self.index.clear();
         self.free_slots = Vec::new(); // the table stays empty from here on
         self.rss = 0;
+        self.locked = 0;
         for slot in self.regions.iter_mut() {
             if let Some(region) = slot.take() {
                 // A process may have 65 000 mappings with hardly a page in them.
@@ -1469,6 +1518,8 @@ impl AddressSpace {
             index: VmaIndex::new(),
             free_slots: Vec::new(),
             rss: 0,
+            locked: 0,
+            lock_future: 0,
             heap_start: 0,
             auxv: 0,
             heap_end: 0,
@@ -3052,6 +3103,7 @@ impl AddressSpace {
         else { self.free_slots.retain(|&s| s as usize != slot); }
         self.index.insert(r.start, r.end, slot as u32);
         self.rss += r.resident_pages();
+        self.locked += self.lock_cost(&r);
         self.regions[slot] = Some(r);
     }
 
@@ -3061,17 +3113,25 @@ impl AddressSpace {
         self.shape += 1;
         self.index.remove(r.start);
         self.rss = self.rss.saturating_sub(r.resident_pages());
+        self.locked = self.locked.saturating_sub(self.lock_cost(&r));
         self.free_slots.push(slot as u32);
         Some(r)
     }
 
     /// Move the end of the VMA in `slot`; the range it grows into is free. Not for a change of its page count.
     fn resize_vma(&mut self, slot: usize, end: usize) {
+        let top = self.stack_top;
         let Some(r) = self.regions[slot].as_mut() else { return };
         self.shape += 1;
         self.index.set_end(r.start, end);
+        let had = lock_cost(top, r.start, r.end, r.map_flags);
         r.end = end;
+        self.locked = (self.locked + lock_cost(top, r.start, end, r.map_flags)).saturating_sub(had);
     }
+
+    /// The pages of `r` that count as locked.
+    #[inline]
+    fn lock_cost(&self, r: &VmaRegion) -> usize { lock_cost(self.stack_top, r.start, r.end, r.map_flags) }
 
     /// Slot of the VMA that holds `va`; `find_hint` first.
     #[inline]
@@ -3131,9 +3191,11 @@ impl AddressSpace {
         self.index.clear();
         self.free_slots.clear();
         self.rss = 0;
+        self.locked = 0;
         if self.free_slots.try_reserve(self.regions.len()).is_err() { return false; }
         for e in parent.index.iter_from(0) {
-            let Some(Some(r)) = self.regions.get(e.slot as usize) else { continue };
+            let Some(Some(r)) = self.regions.get_mut(e.slot as usize) else { continue };
+            r.map_flags &= !LOCK_BITS; // a child has no locks
             if !self.index.prepare(r.start) { return false; }
             self.index.insert(r.start, r.end, e.slot);
             self.rss += r.resident_pages();
@@ -3149,6 +3211,7 @@ impl AddressSpace {
         live == self.index.len() && live + self.free_slots.len() == self.regions.len()
             && self.free_slots.iter().all(|&s| self.regions.get(s as usize).is_some_and(|r| r.is_none()))
             && self.rss == self.regions.iter().flatten().map(|r| r.resident_pages()).sum::<usize>()
+            && self.locked == self.regions.iter().flatten().map(|r| self.lock_cost(r)).sum::<usize>()
             && self.regions.iter().flatten().all(|r| !r.lazy || r.lazy_count == r.lazy_pages.count_present())
             && self.index.iter_from(0).all(|e| {
                 let ok = e.start >= end && self.regions[e.slot as usize].as_ref().is_some_and(|r| r.start == e.start && r.end == e.end);
@@ -3262,6 +3325,8 @@ impl AddressSpace {
                 else { r.written[split_idx / 64] &= (1u64 << (split_idx % 64)) - 1; }
             }
             let r_end = r.end;
+            // What moves to the tail is counted again when the tail goes in.
+            self.locked = self.locked.saturating_sub(lock_cost(self.stack_top, boundary, r_end, r.map_flags));
 
             // Left half: ends at boundary, keeps its file offset but its file
             // extent is clipped to what precedes the boundary.
@@ -3979,6 +4044,7 @@ impl AddressSpace {
             private_anon: r.file_cap == 0 && r.vmo == 0 && r.shm.is_none()
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
             ends_vma: end == r.end,
+            locked: r.map_flags & MAP_MLOCKED != 0,
             data: r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r),
         })
     }
@@ -4056,6 +4122,8 @@ impl AddressSpace {
         notify_range_invalidate(self.page_table_root, addr, old_len);
         let pt = self.page_table_root;
         let mut r = self.regions[idx].take().unwrap();
+        self.locked = self.locked.saturating_sub(self.lock_cost(&r));
+        r.map_flags &= !MAP_LOCK_STACK;
         let had = r.resident_pages();
         let old_pages = r.pages();
 
@@ -4126,6 +4194,7 @@ impl AddressSpace {
         self.index.insert(r.start, r.end, idx as u32); // room for it was made before the move
         self.index.remove(from);
         self.rss = (self.rss + r.resident_pages()).saturating_sub(had);
+        self.locked += self.lock_cost(&r);
         self.regions[idx] = Some(r);
     }
 
@@ -5053,7 +5122,7 @@ impl AddressSpace {
     /// back those they had. After an install the caller drops the pages ([`Self::drop_pages`]) and after both it brings the
     /// page-table entries in line ([`Self::mprotect_pages`]). Holes are passed over. Unlike on Linux a guard is a VMA of its own.
     pub fn set_guard(&mut self, addr: usize, end: usize, on: bool) -> isize {
-        if !self.only_private_anon(addr, end) { return -22; }
+        if !self.only_private_anon(addr, end) || (on && self.first_locked(addr, end).is_some()) { return -22; }
         // Only a guard is cut for a removal: the rest stays as it is.
         let cut = |s: &Self, b: usize| on || s.find(b).is_some_and(|r| r.map_flags & MAP_GUARD != 0);
         for b in [addr, end] { if cut(self, b) && self.try_split_at(b).is_err() { return -12; } }
@@ -5088,13 +5157,97 @@ impl AddressSpace {
         Populate::Next(va)
     }
 
+    /// Locked pages (`VmLck`).
+    pub fn locked_pages(&self) -> usize { self.locked }
+
+    /// The [`LOCK_BITS`] that new mappings get.
+    pub fn lock_future(&self) -> u32 { self.lock_future }
+
+    pub fn set_lock_future(&mut self, bits: u32) {
+        if bits != 0 { ANY_LOCK_FUTURE.store(true, Ordering::SeqCst); }
+        self.lock_future = bits;
+    }
+
+    /// How many pages mlockall(MCL_CURRENT) is measured by: all that is mapped, with the main stack at the size it counts for.
+    pub fn lockable_pages(&self) -> usize {
+        let spare = self.stack_top.checked_sub(1).and_then(|a| self.find(a)).map_or(0, |r| r.pages().saturating_sub(STACK_LOCKED));
+        (self.index.span() / PAGE_SIZE).saturating_sub(spare)
+    }
+
+    /// The pages of `[at, end)` that count as locked already. Walks the VMAs there.
+    pub fn locked_in(&self, at: usize, end: usize) -> usize {
+        self.overlapping(at, end).map(|r| lock_cost(self.stack_top, r.start.max(at), r.end.min(end), r.map_flags)).sum()
+    }
+
+    /// The first address in `[at, end)` whose mapping is locked.
+    pub fn first_locked(&self, at: usize, end: usize) -> Option<usize> {
+        if self.locked == 0 { return None; }
+        self.overlapping(at, end).find(|r| r.map_flags & MAP_MLOCKED != 0).map(|r| r.start.max(at))
+    }
+
+    /// mlock, munlock and mlockall: give the mappings of `[at, end)` (page aligned) the lock markers `bits`, as far as one bounded
+    /// hold goes. Returns where to go on, `end` when done. A hole is ENOMEM, unless `holes`; so is a VMA table without room for
+    /// a split. What came before keeps its new state, as on Linux. A device's window is never locked.
+    pub fn lock_step(&mut self, at: usize, end: usize, bits: u32, holes: bool) -> Result<usize, isize> {
+        let mut at = at;
+        for _ in 0..WALK_BUDGET / 2 {
+            if at >= end { return Ok(end); }
+            let Some(e) = self.index.from(at).filter(|e| e.start < end) else { return if holes { Ok(end) } else { Err(-12) } };
+            if e.start > at {
+                if !holes { return Err(-12); }
+                at = e.start;
+            }
+            let stop = e.end.min(end);
+            let Some(r) = self.regions[e.slot as usize].as_ref() else { return Err(-12) };
+            let stack = holes && bits & MAP_MLOCKED != 0 && self.is_stack_vma(r) && r.start == at && r.end == stop;
+            let bits = if stack { bits | MAP_LOCK_STACK } else { bits };
+            if r.file_cap != usize::MAX && r.map_flags & LOCK_BITS != bits {
+                if self.try_split_at(at).is_err() || self.try_split_at(stop).is_err() { return Err(-12); }
+                let Some(slot) = self.slot_of(at) else { return Err(-12) };
+                self.set_lock_bits(slot, bits);
+            }
+            at = stop;
+        }
+        Ok(at)
+    }
+
+    fn set_lock_bits(&mut self, slot: usize, bits: u32) {
+        let top = self.stack_top;
+        let Some(r) = self.regions[slot].as_mut() else { return };
+        let had = lock_cost(top, r.start, r.end, r.map_flags);
+        r.map_flags = r.map_flags & !LOCK_BITS | bits;
+        self.locked = (self.locked + lock_cost(top, r.start, r.end, r.map_flags)).saturating_sub(had);
+    }
+
+    /// Bringing in what was locked: the next page of `[at, end)` that is not there as its mapping needs it, in one bounded hold.
+    /// Private memory that can be written gets pages of its own at once. Holes are passed over.
+    pub fn lock_populate_step(&self, at: usize, end: usize, fill: LockFill) -> LockPopulate {
+        let mut va = at;
+        for _ in 0..WALK_BUDGET {
+            let Some(e) = self.index.from(va).filter(|e| va < end && e.start < end) else { return LockPopulate::Next(end) };
+            let Some(r) = self.regions[e.slot as usize].as_ref() else { return LockPopulate::Next(end) };
+            va = va.max(r.start);
+            let own = r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0;
+            if r.file_cap == usize::MAX || r.map_flags & MAP_LOCK_ONFAULT != 0
+                || (fill == LockFill::PrivateLocked && (!own || r.map_flags & MAP_MLOCKED == 0)) { va = r.end; continue; }
+            if r.prot & PROT_ACCESS == 0 { return LockPopulate::NoAccess(r.end); }
+            if fill == LockFill::All && va == r.start && self.is_stack_vma(r) {
+                va = r.lazy_pages.present().next().map_or(r.end, |(i, _)| r.start + i * PAGE_SIZE);
+                if va >= r.end { continue; }
+            }
+            if !self.page_ready(va, own) { return LockPopulate::Fault(va, own); }
+            va += PAGE_SIZE;
+        }
+        LockPopulate::Next(va.min(end))
+    }
+
     /// `madvise(MADV_REMOVE)`: what the first mapping in `[at, end)` shows there, and the part of the range it covers. None: nothing
     /// is mapped there.
     pub fn hole_at(&self, at: usize, end: usize) -> Result<Option<Hole>, isize> {
         let Some(r) = self.overlapping(at, end).next() else { return Ok(None) };
         let (start, stop) = (r.start.max(at), r.end.min(end));
         let skip = start - r.start;
-        if r.file_cap == usize::MAX || r.private_anon() { return Err(-22); }
+        if r.file_cap == usize::MAX || r.map_flags & MAP_MLOCKED != 0 || r.private_anon() { return Err(-22); }
         // Who could not make the mapping writable must not change the object either.
         let may_write = r.prot & PROT_WRITE != 0
             || (r.map_flags & MAP_NOMAYWRITE == 0 && !r.shm.as_ref().is_some_and(|m| m.sysv().is_some()));
@@ -5178,13 +5331,16 @@ impl AddressSpace {
         let tail = self.index.below(old_brk).map(|e| e.slot as usize).filter(|&i| self.regions[i].as_ref().is_some_and(|r|
             r.end == old_brk && r.start >= heap_start
             && r.lazy && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0 && r.shm.is_none() && r.file_cap == 0
-            && r.prot == PROT_READ | PROT_WRITE));
+            && r.prot == PROT_READ | PROT_WRITE && r.map_flags & LOCK_BITS == self.lock_future));
         match tail {
             Some(i) => self.resize_vma(i, new_end),
             None => {
                 let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
                 if !self.map_lazy(old_brk, new_end - old_brk, flags, false) {
                     return current_break as isize; // no VMA slot / OOM: unchanged break
+                }
+                if self.lock_future != 0 {
+                    if let Some(i) = self.slot_of(old_brk) { self.set_lock_bits(i, self.lock_future); }
                 }
             }
         }
@@ -5351,6 +5507,8 @@ pub struct MemCounters {
     /// Executable span (`VmExe`; libraries included, there is no exe/lib
     /// split).
     pub exe: usize,
+    /// Locked pages (`VmLck`).
+    pub locked: usize,
     /// Peak of `rss()` (`VmHWM`).
     pub hwm: usize,
     /// Peak of `size` (`VmPeak`).
@@ -5395,6 +5553,7 @@ pub struct VmaStat {
     pub device: bool,
     /// MADV_DONTDUMP.
     pub nodump: bool,
+    pub locked: bool,
     /// A System V segment: its key and identifier.
     pub sysv: Option<(i32, i32)>,
 }
@@ -5904,6 +6063,7 @@ impl AddressSpace {
             }
         }
         c.lists = lists.div_ceil(PAGE_SIZE);
+        c.locked = self.locked;
         c.rss_anon += self.arg_pages.load(core::sync::atomic::Ordering::Relaxed);
         c.hwm = self.hiwater_rss.max(c.rss());
         c.peak = self.hiwater_vm.max(c.size);
@@ -5986,6 +6146,7 @@ impl AddressSpace {
                     vmo: r.vmo,
                     device: r.file_cap == usize::MAX,
                     nodump: r.map_flags & MAP_DONTDUMP != 0,
+                    locked: r.map_flags & MAP_MLOCKED != 0,
                     sysv: r.shm.as_ref().and_then(|m| m.sysv()).map(|s| (s.key, s.id.load(Ordering::Relaxed))),
                     ..VmaStat::default()
                 }, true),
