@@ -3402,7 +3402,12 @@ def main():
         _bad = apkdb.check_deps(apkdb.parse_db(_db + _vdb["installed"]), [])
         if _bad:
             sys.exit("apk: unsatisfied dependencies: " + "; ".join(f"{a} -> {b}" for a, b in _bad[:20]))
+        # What this image asked for and shipped. The sync (scripts/pi_sync.py) reads it on a machine in use to tell
+        # what the user added with `apk add` from what an older image had.
+        _record = [f"w {w}" for w in _ap_world]
+        _record += [f"p {d['P']}" for d in apkdb.parse_db(_db + _vdb["installed"])]
         add_files_to_dir(_path_to_ino["/lib/apk/db"], [
+            ("leandros-image", ("\n".join(_record) + "\n").encode(), 0o100644),
             ("installed", _db + _vdb["installed"], 0o100644),
             ("triggers", _vdb["triggers"], 0o100644),
             ("scripts.tar.gz", _vdb["scripts.tar.gz"], 0o100644)])

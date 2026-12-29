@@ -150,6 +150,20 @@ def full_log_split(text, *needles):
     return (text[:m.start()], text[m.end():]) if m else None
 
 
+def full_log_has(text, *needles):
+    """Whether full_log_split finds one of the needles."""
+    return full_log_split(text, *needles) is not None
+
+
+def full_log_pieces(text, needle):
+    """text split at every place full_log_split finds the needle: one piece more than there are places."""
+    pieces = []
+    while split := full_log_split(text, needle):
+        pieces.append(split[0])
+        text = split[1]
+    return pieces + [text]
+
+
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
 # What the lock checker (lockdep=1) printed on the console of the VMs a test started and stopped itself: only while

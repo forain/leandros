@@ -47,7 +47,7 @@ Options:
                              ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
-                             xfsrwdata host:xfsrwdata.py alone (XFS file data with xfs.rw_data=1, a killed VM, recovery on the disk with xfs.rw_recover=1; Linux and xfs_repair check the images)
+                             xfsrwdata host:xfsrwdata.py alone (XFS file data with xfs.rw_data=1, a killed VM, recovery on the disk with xfs.rw_recover=1, clones with xfs.rw_reflink=1; Linux and xfs_repair check the images)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
@@ -79,8 +79,10 @@ Options:
                              kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmx86opt the same with kvm.irqchip, kvm.tsc_scaling, kvm.smm and kvm.large_pages on; what cannot be tested fails (AMD host only)
+                             kvmgen   host:kvmgentest.py alone (CONFIG_KVM=m kernel, farm: --kcfg kvmmod): the kvm module's hooks called from inside another module: no call of the module refused
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: fleet run <sha> --kcfg kvm)
+                                      --list boots nothing; not applicable (skip) off aarch64 and with KVM as a module
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
@@ -102,6 +104,7 @@ Options:
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             gpulock  host:gpulocktest.py alone (ktest=gpulock: a console print under the virtio-gpu lock returns, also from another module; opt-in)
                              vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
                              tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
@@ -164,7 +167,8 @@ Options:
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke
-                             gpugl    /bin/gpuprobe gl (needs --gpu virgl|venus)
+                             gpugl    /bin/gpuprobe gl (boots with virgl where the host has a GPU renderer, else "not applicable")
+                             fsspeed  /bin/ec2bench speed on /tmp and /home (file-system rows of a `fleet perf` speed test)
                            no commands and no --suite = regress
   --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
   --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
@@ -497,6 +501,12 @@ SYSTREE_CHECK = (
     "t ro_writes '! (echo x > /sys/class/drm/card0/uevent)'; "
     "t no_create '! touch /sys/class/drm/newfile && ! mkdir /sys/class/drm/newdir && ! rm /sys/class/drm/card0'; "
     "t block_dev_list 'ls /sys/class/block | grep -q .  && r=0; for d in /sys/class/block/*; do test -f $d/dev || r=1; done; test $r = 0'; "
+    "t input_name_is_text 'n=$(ls -d /sys/class/input/event*/device/name | head -1); test -z \"$n\" || test $(tr -d \"\\000\" < $n | wc -c) = $(wc -c < $n)'; "
+    "t proc_input_devices 'test -z \"$(ls -d /sys/class/input/event* 2>/dev/null)\" || { grep -q \"^N: Name=.*[^ ]\" /proc/bus/input/devices && grep -q \"^H: Handlers=.*event\" /proc/bus/input/devices && grep -q \"^B: EV=[0-9a-f]\" /proc/bus/input/devices; }'; "
+    "t proc_bus_list 'ls /proc | grep -qx bus && test \"$(ls /proc/bus/input)\" = devices'; "
+    "t ctxt_switches 'test $(grep ^voluntary_ctxt_switches: /proc/1/status | tr -dc 0-9) -gt 0 && grep -q ^nonvoluntary_ctxt_switches: /proc/1/status'; "
+    "t times_not_1970 'for f in /dev /dev/null /dev/tty0 /proc/1 /proc/1/status /proc/1/fd /proc/bus/input/devices /sys/class/input; do test $(stat -c %Y $f) -gt 1000000000 || exit 1; done'; "
+    "t fd_link_time 'test $(stat -c %Y /proc/self/fd/0) -gt 1000000000 && for f in /proc/$$/fd/*; do test $(stat -c %Y $f) -gt 1000000000 || exit 1; done'; "
     "t input_hotplug_dir 'test -d /sys/class/input && ls /sys/class/input | grep -q event'; "
     "t kernel_uevent_seqnum 'grep -Eq \"^[0-9]+$\" /sys/kernel/uevent_seqnum'; "
     "t module_dir 'test -d /sys/module && r=0; for m in /sys/module/*; do test \"$m\" = \"/sys/module/*\" || { test -d $m/parameters || r=1; test -f $m/initstate || test -z \"$(ls $m | grep -v ^parameters$)\" || r=1; }; done; test $r = 0'; "
@@ -1382,6 +1392,7 @@ SUITES = {
     "kvmx86": ["/bin/kvmtest all"],
     # The options that are off by default, all on: main() gives them to the kernel. The first command fails where something cannot be tested.
     "kvmx86opt": ["/bin/kvmtest -s caps kvmclock tsc tscscale tscdeadline segcheck pic ioapic largepages smm", "/bin/kvmtest all"],
+    "kvmgen": ["host:kvmgentest.py"],
     "kvmgate": [],  # meta-suite, see KVMGATE / run_meta (kvmcfgq)
     "kvmv2": ["/bin/kvmtest all"],
     # lane el2drop: a NON-KVM kernel entered at EL2 with E2H=1 + MMU on (Limine + virtualization=on) must boot and drop to EL1.
@@ -1662,6 +1673,7 @@ SUITES = {
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
+    "gpulock": ["host:gpulocktest.py"],  # ktest=gpulock, a console print under the virtio-gpu lock, also from another module. Opt-in.
     "vmatable": ["host:vmatabletest.py"],  # ktest=vmatable, the VMA table and its index against a page model. Opt-in.
     "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
@@ -1798,6 +1810,8 @@ SUITES = {
     "i915infence": ["/bin/i915test infence", "/bin/i915test holds"],
     "drm": ["/bin/drmsmoke"],
     "gpugl": ["/bin/gpuprobe gl"],
+    # The file-system rows of a speed test (`ec2bench speed --help`): each prints its BENCH lines and leaves nothing behind.
+    "fsspeed": [f"/bin/ec2bench speed {d} && ! ls -d {d}/pfspeed.* 2>/dev/null" for d in ("/tmp", "/home")],
     # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
     "drmfmts": ["/bin/drmsmoke --fmts"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
@@ -1845,9 +1859,9 @@ def guest_timeout(c, timeout, scale):
     return max([timeout] + [t * scale for k, t in GUEST_TIMEOUTS.items() if k in c])
 
 
-HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrwdata.py": 3000, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
+HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrwdata.py": 4800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmgentest.py": 1800, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsnesttest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "dbwindowstest.py": 5400, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 2700, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "dbwindowstest.py": 5400, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 5400
 HOST_TIMEOUTS["sdcardtest.py"] = 7200  # builds a kernel, then an emulated Pi 4
 HOST_TIMEOUTS["libfusetest.py"] = 900
@@ -1975,8 +1989,9 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
                    "host:sdcardtest.py": "the machine raspi4b",
                    **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
-# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
-# virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
+# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback). Without --gpu virgl|venus they run in a
+# guest with virgl where the host has a renderer, and are required there; where it has none (gpu_renderer_missing) they are
+# reported as skipped, "not applicable".
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
 # Commands of a kernel option that is off by default: (option, configs/<name>.config). Without it the image does not even have the
 # program (scripts/mkfs-f2fs-populated.py), and they are reported as skipped. With it they run, and a missing program is a failure.
@@ -2752,8 +2767,18 @@ def partition(cmds, k, dur):
 
 
 # kvmcfgq: suites that need a CONFIG_KVM=y kernel, and the merge-queue KVM gate (one runtests process each).
-KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig", "kvmx86", "kvmx86opt", "kvmqemux86"}
+KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig", "kvmx86", "kvmx86opt", "kvmqemux86", "kvmgen"}
 KVMGATE = ["kvm", "kvmv2", "kvmmte", "kvmvhe"]
+
+
+def kvmgate_na(arch):
+    """Why the gate does not apply to this build, or None. Its sub-suites are for aarch64, and it tests the built-in KVM:
+    a kernel with KVM as a module (`--kcfg kvmmod`) has nothing for it."""
+    if arch != "aarch64":
+        return "the gate is for aarch64 only"
+    if kernel_cfg(arch, "KVM") == "m":
+        return "the gate needs CONFIG_KVM=y, this kernel has KVM as a module"
+    return None
 
 
 def kernel_has(arch, sym):
@@ -2813,6 +2838,7 @@ def run_meta(arch, tag, subs, k):
     out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
     rid = os.environ.get("LEANDROS_RUN_ID", "runtests")
     lock, sem, res = threading.Lock(), threading.Semaphore(max(1, k)), {}
+    t0 = time.time()
 
     def one(s):
         with sem:
@@ -2848,6 +2874,8 @@ def run_meta(arch, tag, subs, k):
     for t in ths:
         t.join()
     ok = all(res.get(s) == 0 for s in subs)
+    failed = sum(1 for s in subs if res.get(s) != 0)
+    print(f"=== kvmgate: RC={0 if ok else 1} [ok, {time.time() - t0:.1f}s] fails={failed}")   # the row of the listed command
     print(f"boots failed: {sum(1 for s in subs if res.get(s) != 0)}/{len(subs)}; overall: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
@@ -3123,6 +3151,32 @@ def set_cmdline(img, cmdline):
 CARD_ALONE = re.compile(r"\b(venustest|drmsmoke|vttest|i915test|amdfaketest)\b")
 
 
+def gpu_renderer_missing(arch):
+    """Why this host has no GPU renderer for a virgl guest, or None: it has one, or that could not be told. In doubt the
+    guest runs, so that a broken renderer is a failure and never a skip."""
+    try:
+        exe = driver._qemu_bin(f"qemu-system-{arch}")
+        devs, disp = (subprocess.run([exe, o, "help"], capture_output=True, text=True, errors="replace", timeout=20)
+                      for o in ("-device", "-display"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if devs.returncode or disp.returncode:
+        return None
+    dev = "virtio-gpu-gl-pci" if arch == "aarch64" else "virtio-vga-gl"   # driver.py: what --virgl gives the guest
+    if f'"{dev}"' not in devs.stdout + devs.stderr:
+        return f"its QEMU has no {dev} device"
+    if "egl-headless" not in disp.stdout + disp.stderr:
+        return "its QEMU has no egl-headless display"
+    if sys.platform.startswith("linux") and not glob.glob("/dev/dri/renderD*"):
+        return "no DRM render node"
+    return None
+
+
+def needs_vdec_test(cmds):
+    """Whether a command uses the nodes of the vdec-test decoder, which the kernel creates only with `vdec.test=1`."""
+    return any(c.startswith("/bin/vdectest") or "/dev/video13" in c for c in cmds)
+
+
 def needs_the_card_alone(gpu, cmdline, cmds):
     has_card = gpu in ("venus", "virgl") or re.search(r"\b(i915|amdgpu)\.fake=[1-9]", cmdline or "")
     return bool(has_card) and any(CARD_ALONE.search(c) for c in cmds)
@@ -3137,6 +3191,7 @@ def needs_the_card_alone(gpu, cmdline, cmds):
 KCFG = {
     "kvmgate": "kvm", "kvm": "kvm", "kvmv2": "kvm", "kvmmte": "kvm", "kvmvhe": "kvm", "kvmx86": "kvm", "kvmx86opt": "kvm",
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
+    "kvmgen": "kvmmod",
     "nfs": "nfs",
     "usbfs": "usbfsmod",
 }
@@ -3147,9 +3202,10 @@ BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk"), _GL),
-    **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
+    "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
@@ -3271,15 +3327,22 @@ def main(argv, _claimed=False):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
-    others = [x for x in suites if x not in SMALL_RAM]
-    small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
-    if small and (others or cmds or len(small) > 1) and not list_only:
-        return run_small_split(arch, tag, rest, others, small, cmds)
+    # Suites that run by themselves: the small guests, and kvmgate, which is one command that starts runtests processes.
+    apart = list(dict.fromkeys(x for x in suites if x in SMALL_RAM or x == "kvmgate"))
+    others = [x for x in suites if x not in apart]
+    small = [x for x in apart if x in SMALL_RAM]
+    if apart and (others or cmds or len(apart) > 1) and not list_only:
+        return run_small_split(arch, tag, rest, others, apart, cmds)
     if {"straysweep", "memguard"} & set(suites) and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
-    if suites == ["kvmgate"]:
+    if suites == ["kvmgate"] and not cmds and not list_only and filter_cmds(["kvmgate"], only_f, skip_f):
+        if why := kvmgate_na(arch):
+            print(f"=== kvmgate: RC=0 [skip, 0.0s] fails=0 not applicable: {why}")
+            print_skips({"kvmgate": [{"status": "skip"}]})
+            print("boots failed: 0/0; overall: PASS")
+            return 0
         if not kernel_has(arch, "KVM"):
-            print("=== kvmgate kconfig preflight: RC=1 [fail, 0.0s] fails=1 kernel built without CONFIG_KVM=y "
+            print("=== kvmgate: RC=1 [fail, 0.0s] fails=1 kconfig preflight: kernel built without CONFIG_KVM=y "
                   "(farm: fleet run <sha> --kcfg kvm; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
@@ -3288,7 +3351,7 @@ def main(argv, _claimed=False):
         if s not in SUITES:
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
-        cmds += SUITES[s]
+        cmds += ["kvmgate"] if s == "kvmgate" else SUITES[s]
     cmds = filesystems_as_built(cmds, arch)
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
@@ -3399,7 +3462,7 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
-    if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
+    if ("regress" in suites or needs_vdec_test(cmds)) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
     if "regress" in suites:
         # The files oomtest failsites and sigorder write; idle until then. Each on its own: another suite of the run may have set one.
@@ -3415,6 +3478,13 @@ def main(argv, _claimed=False):
     # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).
     if any(c in ("/bin/smpwaketest", "/bin/cgtest cpu") for c in cmds) and "sched.tickcyc" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.tickcyc=1") if x)
+    no_renderer = gpu_renderer_missing(arch) if gpu == "none" and GPU_ONLY_CMDS & set(cmds) else None
+
+    def gpu_for(c):
+        return "virgl" if gpu == "none" and c in GPU_ONLY_CMDS and not no_renderer else gpu
+    # The greeter must not start a desktop on the card of a guest that was not asked to have one.
+    if any(gpu_for(c) != gpu for c in cmds) and "nvrm.desktop" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.
@@ -3476,10 +3546,11 @@ def main(argv, _claimed=False):
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
         booted = False
+        vm_gpu = gpu_for(cmds[0])   # the GPU of the VM that is up
         if cmds and all(self_boots(c) for c in cmds):
             booted = True  # every command boots its own VM: runtests boots none
         if not booted:
-            booted = boot_and_login(arch, mode, gpu, scale, run)
+            booted = boot_and_login(arch, mode, vm_gpu, scale, run)
         entry["boot"] = "ok" if booted else "failed"
         if not booted:
             all_ok = False
@@ -3505,7 +3576,7 @@ def main(argv, _claimed=False):
             state = {"vm": None, "was": None}
             for c in cmds:
                 def attempt(c, first=True):
-                    nonlocal after
+                    nonlocal after, vm_gpu
                     check_vm()
                     if driver._qemu_pid() is not None and lost_console() == "panic":   # after the last command had given its status
                         lost("panic")
@@ -3515,15 +3586,16 @@ def main(argv, _claimed=False):
                     except Exception:  # noqa: BLE001
                         snap = {"t": time.time(), "off": None}
                     try:
-                        if self_boots(c) and driver._qemu_pid() is not None:
+                        if driver._qemu_pid() is not None and (self_boots(c) or vm_gpu != gpu_for(c)):
                             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                        elif not self_boots(c) and driver._qemu_pid() is None:
-                            # an earlier self-booting script stopped our VM: boot it again
-                            if not boot_and_login(arch, mode, gpu, scale, run):
+                        if not self_boots(c) and driver._qemu_pid() is None:
+                            # an earlier self-booting script stopped our VM, or this command needs another GPU: boot (again)
+                            vm_gpu = gpu_for(c)
+                            if not boot_and_login(arch, mode, vm_gpu, scale, run):
                                 raise RuntimeError("reboot failed")
-                        if c in GPU_ONLY_CMDS and gpu == "none":
-                            r = {"rc": 0, "status": "skip", "secs": 0.0,
-                                 "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                        if c in GPU_ONLY_CMDS and gpu == "none" and no_renderer:
+                            why = f"not applicable: no GPU renderer on this host ({no_renderer})"
+                            r = {"rc": 0, "status": "skip", "secs": 0.0, "why": why, "output": f"SKIP {c}: {why}\n"}
                         elif not_built(c, arch):
                             r = {"rc": 0, "status": "skip", "secs": 0.0, "output": not_built(c, arch) + "\n"}
                         elif c.startswith("host:"):
@@ -3586,7 +3658,8 @@ def main(argv, _claimed=False):
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
                         try:  # a fresh boot: a failed guest command may have left the VM unusable
                             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                            if not boot_and_login(arch, mode, gpu, scale, run):
+                            vm_gpu = gpu_for(c)
+                            if not boot_and_login(arch, mode, vm_gpu, scale, run):
                                 raise RuntimeError("reboot failed")
                         except Exception:  # noqa: BLE001
                             pass
@@ -3603,7 +3676,7 @@ def main(argv, _claimed=False):
                     fcount = "? rc-only"  # failed with no parsable FAIL line
                 else:
                     fcount = "0"
-                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}", flush=True)
+                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}" + (f" {r['why']}" if r.get("why") else ""), flush=True)
                 if not ok or fails:
                     evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
                     if evd:

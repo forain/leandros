@@ -18,6 +18,7 @@ Usage: LEANDROS_RUN_ID=<lane> python3 nvmeebstest.py [aarch64|x86_64]
 """
 import imgclone
 import hashlib, json, os, re, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -91,7 +92,7 @@ def main():
         if rc != 0:
             print("FAIL: login\n" + out[-800:]); return 1
         log = serial_log(run_id)
-        check("Amazon quirks: DMA addresses limited to 48 bits, I/O timeout 300 s" in log, "quirks logged at probe")
+        check(driver.full_log_has(log, "Amazon quirks: DMA addresses limited to 48 bits, I/O timeout 300 s"), "quirks logged at probe")
         out = run("touch /ebs-rw-check && echo RWOK; cat /sys/class/block/nvme0n1/ro")
         check("RWOK" in out and re.search(r"^0$", out, re.M), "root disk writable without nvme.rw=1", out)
         out = run("cat /sys/class/block/nvme1n1/ro /sys/class/block/nvme1n1/device/serial")
@@ -108,7 +109,7 @@ def main():
         t0 = time.time(); warned = False
         while time.time() - t0 < 100 and not warned:
             time.sleep(5)
-            warned = any("[NVME]" in l and "still pending after 30 s" in l for l in serial_log(run_id).splitlines())
+            warned = any(driver.full_log_has(l, "[NVME]") and driver.full_log_has(l, "still pending after 30 s") for l in serial_log(run_id).splitlines())
         check(warned, f"stall warned after {time.time() - t0:.0f} s")
         throttle(0)
         nrc = None; t0 = time.time()
@@ -120,7 +121,7 @@ def main():
         out = run("sha256sum /tmp/nd.bin")
         check(nrc == 0 and ha in out, "stalled read completed with the pattern", out)
         log = serial_log(run_id)
-        bad = [l for l in log.splitlines() if "[NVME]" in l and re.search(r"TIMED OUT|controller reset \(attempt|marked dead", l)]
+        bad = [l for l in log.splitlines() if driver.full_log_has(l, "[NVME]") and re.search(r"TIMED OUT|controller reset \(attempt|marked dead", l)]
         check(not bad, "no controller reset before the 300 s cap", "\n".join(bad[-3:]))
         out = run("dd if=/dev/nvme1n1 bs=1M skip=40 count=4 2>/dev/null | sha256sum; echo ALIVE", "90")
         check(hb in out, "I/O after the stall", out)

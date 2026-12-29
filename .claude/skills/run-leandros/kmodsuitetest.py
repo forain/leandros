@@ -12,6 +12,7 @@ images of the tree under test are never touched. Then, in a QEMU guest with an e
               Pi 4 registers are RAM) and in a second boot with 1 GiB (they are nothing): ENODEV and no access
   iwlwifi / brcmf / ena / r8169 / nvidia   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
               (nvidia: x86_64 with libnvrm.a only, CONFIG_NVIDIA=m; ENODEV without a GPU; "skipped" line otherwise)
+  modprobe helper   a boot of its own with kmod.helper=1: the kernel's own loading obeys /etc/modprobe.d
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: kmodsuitetest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
@@ -91,7 +92,7 @@ def build():
         os.unlink(stale)
     with open(os.path.join(VAR, ".config"), "w") as f:
         f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\n" + ("CONFIG_NVIDIA=m\n" if NVIDIA_MOD else ""))
-    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA=" ".join(PI_MODS) if arch == "aarch64" else "", KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
+    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA=" ".join(("hellofs",) + (PI_MODS if arch == "aarch64" else ())), KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
     env.pop("KMOD_TEST", None)
     with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
         r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=VAR, env=env, stdout=lg,
@@ -182,6 +183,65 @@ def main():
                     pi4_untouched(f"after load #{i}")
         o = run("cat /proc/uptime; echo ALIVE_END")
         check(f"{mem}: guest alive after the Pi modules", re.search(r"^\d+\.\d+ ", o, re.M) is not None, o.strip()[-120:])
+
+    def cmdline(line):
+        r = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), os.path.join(VAR, f"leandros-limine-{arch}.img"), line],
+                           capture_output=True, text=True, errors="replace")
+        check(f"set the command line '{line}'", r.returncode == 0, r.stderr[-200:])
+        return r.returncode == 0
+
+    def helper_boot():
+        """kmod.helper=1: what the kernel loads by itself goes through modprobe, so /etc/modprobe.d counts."""
+        def has(o, *want):
+            lines = [l.strip() for l in o.replace("\r", "").splitlines()]
+            return all(w in lines for w in want)
+        # The kernel log also holds what the console shows, this command line too: [x]y does not match itself.
+        conf = "/etc/modprobe.d/kh.conf"
+        mnt = "mount -t %s -o ro none /mnt/kh 2>/dev/null"
+        o = run("mkdir -p /mnt/kh /root/kh /etc/modprobe.d; echo PATH=$(cat /proc/sys/kernel/modprobe); echo ON=$(dmesg | grep -a -c '[r]equested from modprobe from here'); echo H1_END")
+        check("helper: the path in /proc/sys/kernel/modprobe, on after the real root is mounted", has(o, "PATH=/usr/sbin/modprobe", "ON=1"), o.strip()[-200:])
+        # Without the option the kernel loads hellofs here: it does not read modprobe.d.
+        o = run(f"echo 'blacklist hellofs' > {conf}; {mnt % 'hellofs'}; echo M_RC=$?; echo LISTED=$(grep -c '^hellofs ' /proc/modules); "
+                f"rm {conf}; {mnt % 'hellofs'}; echo M2_RC=$?; echo LISTED2=$(grep -c '^hellofs ' /proc/modules); umount /mnt/kh; kmodctl rmmod hellofs; echo RM2_RC=$?; echo H2_END")
+        check("helper: a blacklist line stops the load for mount; without it the module is loaded",
+              has(o, "LISTED=0", "M2_RC=0", "LISTED2=1", "RM2_RC=0") and not has(o, "M_RC=0"), o.strip()[-250:])
+        o = run("i=0; while grep -q '^nvme ' /proc/modules && [ $i -lt 100 ]; do modprobe -r nvme 2>/dev/null || sleep 0.1; i=$((i+1)); done; echo GONE=$(grep -c '^nvme ' /proc/modules); "
+                f"echo 'alias fs-khnv nvme' > {conf}; echo 'options nvme spin=5 io_timeout=60' >> {conf}; {mnt % 'khnv'}; echo M_RC=$?; "
+                "echo P=$(cat /sys/module/nvme/parameters/spin)-$(cat /sys/module/nvme/parameters/io_timeout); echo H3_END")
+        check("helper: alias and options lines count", has(o, "GONE=0", "P=5-60") and not has(o, "M_RC=0"), o.strip()[-250:])
+        # An open of a node without a driver, also by a user who may open the node; not by one who may not.
+        o = run("modprobe -r virtio_net; mknod /dev/kh7 c 241 7; chmod 666 /dev/kh7; mknod /dev/kh8 c 241 8; chmod 600 /dev/kh8; "
+                f"echo 'alias char-major-241-* virtio_net' > {conf}; su leandro -c 'cat /dev/kh8' 2>/dev/null; echo DENIED=$(grep -c '^virtio_net ' /proc/modules); "
+                "su leandro -c 'cat /dev/kh7' 2>/dev/null; echo OPENED=$(grep -c '^virtio_net ' /proc/modules); rm /dev/kh7 /dev/kh8; echo H4_END")
+        check("helper: char-major alias on open, only for who may open the node", has(o, "DENIED=0", "OPENED=1"), o.strip()[-250:])
+        # What the helper runs as. The caller has a file open, a variable, a limit and another directory.
+        o = run("echo secret > /root/kh/secret; { echo 'id -u > /root/kh/out'; echo 'env >> /root/kh/out'; echo 'pwd >> /root/kh/out'; "
+                "echo 'grep -E \"^(CapEff|Uid)\" /proc/self/status >> /root/kh/out'; echo 'grep \"open files\" /proc/self/limits >> /root/kh/out'; "
+                "echo 'for f in /proc/$$/fd/*; do readlink $f; done >> /root/kh/out'; } > /root/kh/x.sh; "
+                f"echo 'alias fs-khinst khinst' > {conf}; echo 'install khinst /bin/sh /root/kh/x.sh' >> {conf}; "
+                f"su leandro -c '{mnt % 'khinst'}'; echo USER_RAN=$(ls /root/kh | grep -c '^out$'); "
+                f"sh -c 'cd /tmp; ulimit -n 77; export KHLEAK=1; exec 9</root/kh/secret; {mnt % 'khinst'}'; "
+                "echo RAN=$(ls /root/kh | grep -c '^out$'); echo UID0=$(head -n 1 /root/kh/out); echo HOME_OK=$(grep -c '^HOME=/$' /root/kh/out); echo CWD_OK=$(grep -c '^/$' /root/kh/out); "
+                "echo LEAKS=$(grep -c -e KHLEAK -e kh/secret -e ' 77 ' /root/kh/out); cat /root/kh/out; echo H5_END")
+        check("helper: an install line runs; not for a user who may not mount", has(o, "USER_RAN=0", "RAN=1"), o.strip()[-250:])
+        check("helper: root, a clean environment, cwd /, nothing of the caller", has(o, "UID0=0", "HOME_OK=1", "CWD_OK=1", "LEAKS=0"), o.strip()[-600:])
+        o = run("su leandro -c 'echo /tmp/evil > /proc/sys/kernel/modprobe' 2>/dev/null; echo W_RC=$?; echo PATH=$(cat /proc/sys/kernel/modprobe); echo H6_END")
+        check("helper: only root sets the path", has(o, "PATH=/usr/sbin/modprobe") and not has(o, "W_RC=0"), o.strip()[-200:])
+        # An install line that causes the same request again: depths 0 to 4 run, the next is refused.
+        o = run(f"echo 'alias fs-khrec khrec' > {conf}; echo 'install khrec echo x >> /root/kh/rec; {mnt % 'khrec'}' >> {conf}; {mnt % 'khrec'}; "
+                "echo RUNS=$(grep -c x /root/kh/rec); echo DEEP=$(dmesg | grep -a -c '[f]s-khrec: not asked for'); echo H7_END", 180)
+        check("helper: a request inside a helper's request ends at the fifth", has(o, "RUNS=5", "DEEP=1"), o.strip()[-250:])
+        # 50 at once; one more waits 5 s and is refused. Afterwards all places are free again.
+        o = run(f"echo 'alias fs-khslow khslow' > {conf}; echo 'install khslow echo x >> /root/kh/slow; sleep 20' >> {conf}; "
+                f"for i in $(seq 1 53); do {mnt % 'khslow'} & done; wait; echo SLOW=$(grep -c x /root/kh/slow); "
+                f"echo FULL=$(dmesg | grep -a -c '[f]s-khslow: not asked for: too many'); {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; echo H8_END", 240)
+        check("helper: at most 50 at once, and usable afterwards", has(o, "SLOW=50", "FULL=3", "M_RC=0"), o.strip()[-250:])
+        # No such program: the kernel loads directly, as without the option. An empty path: it loads nothing.
+        o = run(f"echo 'blacklist hellofs' > {conf}; echo /usr/sbin/kh-no-modprobe > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; "
+                f"echo SAID=$(dmesg | grep -a -c '[k]h-no-modprobe cannot be executed'); rm {conf}; echo '' > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo E_RC=$?; "
+                f"echo LISTED=$(grep -c '^hellofs ' /proc/modules); echo /usr/sbin/modprobe > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo M2_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; "
+                "rm -r /root/kh; echo H9_END")
+        check("helper: missing program -> direct loading; empty path -> none", has(o, "M_RC=0", "SAID=1", "LISTED=0", "M2_RC=0") and not has(o, "E_RC=0"), o.strip()[-300:])
 
     def console_clean(what):
         log = d("log", timeout=60)[1]
@@ -353,6 +413,16 @@ def main():
         if arch == "aarch64":
             pi_mods("4G")
         console_clean("")
+        d("stop", timeout=60)
+        if cmdline("kmod.helper=1"):
+            rc, out = d("start", arch, timeout=300)
+            if rc == 0:
+                rc, out = d("login", "root", "root", "180", timeout=400)
+            check("kmod.helper=1: boot and login", rc == 0, out[-300:] if rc else "")
+            if rc == 0:
+                helper_boot()
+                console_clean(" (kmod.helper=1)")
+        cmdline("")
         if arch == "aarch64":
             d("stop", timeout=60)
             env["LEANDROS_QEMU_MEM"] = "1G"   # RAM ends at 0x80000000: nothing behind the Pi 4 window

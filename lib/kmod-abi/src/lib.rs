@@ -480,6 +480,7 @@ pub const BUS_CHAR: u16 = 7;
 pub const BUS_DEVNODE: u16 = 8;
 
 pub mod alias;
+pub mod helper;
 pub mod params;
 pub mod blk;
 pub mod kvm;

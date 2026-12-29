@@ -126,6 +126,10 @@ static DMA: sched::ksync::KSpinLock<Vec<(KmodId, u64, u32)>> = sched::ksync::KSp
 
 pub fn note_page_alloc(phys: u64, order: u32) {
     let g = super::gate::running_owner().0;
+    // The records only serve the report at unload. The virtio-gpu module stays for good once its table is registered, and
+    // it allocates per command: its pages would only make the list, which every free walks, longer.
+    #[cfg(feature = "mod-virtio-gpu")]
+    if g == drivers::vgpu::owner_gen() { return; }
     if g != 0 && phys != 0 { DMA.lock().push((KmodId(g), phys, order)); }
 }
 /// Aligned power-of-two pieces covering [from, to) (bytes, page aligned).

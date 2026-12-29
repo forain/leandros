@@ -4,7 +4,7 @@ Private CONFIG_MODULES=y CONFIG_FUSE_FS=m variant of the tree. In the guest:
   no fuse        at boot: no fuse in /proc/modules or /proc/filesystems
   autoload       opening an unclaimed char 10:229 node loads fuse.ko (alias `char 10 229`); mount -t fuse autoloads it too (`fs fuse`)
   EBUSY          rmmod while /dev/fuse is open; while a mount exists; module Live each time; umount with an open file is EBUSY
-  daemon         the real fusemini daemon mounts, serves hello, lists, statfs; DESTROY on umount ends the daemon
+  daemon         the real fusemini daemon mounts, serves hello, lists, statfs; umount ends the daemon
   fusetest       the whole fuse suite (/bin/fusetest, 88 checks incl. page cache, writeback, notify, mmap/exec, hostile daemons) passes under =m
   reload x3      load / mount / read / EBUSY / umount / rmmod, three times
   race           100x mount/read/umount/exit against a background rmmod loop: no hang, no Zombie, memory <= control + 4 MiB, no fd leak

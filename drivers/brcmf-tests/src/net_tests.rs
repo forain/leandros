@@ -1406,6 +1406,40 @@ fn join_while_associated_disassociates_first() {
 }
 
 #[test]
+fn a_probe_join_reports_the_link_it_ended() {
+    // Joined, and then left again.
+    let mut d = up();
+    d.fw.on("join", join_ok());
+    d.join(psk_req(), &mut NoObserver, 5000).unwrap();
+    d.fw.on("join", join_ok());
+    d.opts.apply(&["pm=2"]);
+    d.probe_join(psk_req(), &mut NoObserver, 5000).unwrap();
+    assert!(!d.connected());
+    assert_eq!(d.poll_link(0).unwrap(), Some(Down::Probe));
+    assert_eq!(d.poll_link(0).unwrap(), None, "reported once");
+    // The manager's own join goes through and nothing old is reported on it.
+    d.fw.on("join", join_ok());
+    d.reconnect(&mut NoObserver, 5000).unwrap();
+    assert_eq!(d.poll_link(0).unwrap(), None);
+    assert!(d.connected());
+    // A refused join has ended the link as well.
+    d.fw.on("join", vec![evf(ev::SET_SSID, status::NO_NETWORKS, 0, 0, &[])]);
+    assert_eq!(d.probe_join(psk_req(), &mut NoObserver, 5000), Err(JoinFail::NoNetwork));
+    assert_eq!(d.poll_link(0).unwrap(), Some(Down::Probe));
+    // No link before: nothing to report.
+    d.fw.on("join", join_ok());
+    d.probe_join(psk_req(), &mut NoObserver, 5000).unwrap();
+    assert_eq!(d.poll_link(0).unwrap(), None);
+}
+
+#[test]
+fn retry_names_the_knobs_it_refuses() {
+    let CtlCmd::Retry(k) = parse_ctl("seq=8 retry sdclk=25000 pm=2 hs") else { panic!("retry") };
+    assert_eq!(bad_knobs(&k, |k, _| matches!(k, "sdclk" | "hs")), vec!["pm=2", "hs"]);
+    assert!(bad_knobs(&k[..1], |k, _| k == "sdclk").is_empty());
+}
+
+#[test]
 fn a_refused_group_key_gets_no_answer_and_goes_in_when_repeated() {
     use crate::wifi_crypto as wc;
     use wc::key_info as ki;

@@ -45,13 +45,7 @@ impl Gate {
     pub fn call<R>(&self, c: Class, f: impl FnOnce() -> R) -> Option<R> {
         let a = self.ctr(c);
         if a.fetch_add(1, SeqCst) & CLOSED != 0 { a.fetch_sub(1, SeqCst); return None; }
-        let prev = sched::kmodgen::get();
-        let pe = sched::kmodgen::entered_depth();
-        sched::kmodgen::set_entered_depth(sched::irqctx::irq_depth());
-        sched::kmodgen::set(self.id.0);
-        let r = f();
-        sched::kmodgen::set(prev);
-        sched::kmodgen::set_entered_depth(pe);
+        let r = { let _in = sched::kmodgen::Entered::enter(self.id.0); f() };
         a.fetch_sub(1, SeqCst);
         Some(r)
     }

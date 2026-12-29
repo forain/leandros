@@ -63,8 +63,9 @@ QEMU_VER=11.1.1
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VER.tar.xz
 QEMU_SHA=079ffbff8a7111bbc89022107cbabf3bbfd614d5fc9d7cc675991196aca12482
 VIRGL_VER=1.3.0
-VIRGL_URL=https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$VIRGL_VER/virglrenderer-$VIRGL_VER.tar.bz2
-VIRGL_SHA=088040d130eaa0458a978fe7867fbfb1fcf1fdff52bf3b27a00658828bc4189f
+VIRGL_REPO=https://gitlab.freedesktop.org/virgl/virglrenderer.git
+# A commit, not the tag's archive: GitLab packs archives anew, so their checksum changes.
+VIRGL_COMMIT=ca50e008863837e094747a69974dde3ae148aeaa
 EPOXY_VER=1.5.10
 EPOXY_URL=https://github.com/anholt/libepoxy/archive/refs/tags/$EPOXY_VER.tar.gz
 EPOXY_SHA=a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15
@@ -247,8 +248,9 @@ stage_epoxy() {
 
 stage_virgl() {
     stamp virgl && return 0
-    fetch "$VIRGL_URL" "$VIRGL_SHA" "virglrenderer-$VIRGL_VER.tar.bz2"
-    unpack "virglrenderer-$VIRGL_VER.tar.bz2" "$WORK/virglrenderer"
+    rm -rf "$WORK/virglrenderer"
+    net_git clone -q --depth 1 --branch "$VIRGL_VER" "$VIRGL_REPO" "$WORK/virglrenderer"
+    git -C "$WORK/virglrenderer" checkout -q "$VIRGL_COMMIT"
     # eventfd stand-in (an O_RDWR FIFO) so VIRGL_RENDERER_THREAD_SYNC works:
     # fences retire from virgl's sync thread instead of QEMU's 10 ms poll
     (cd "$WORK/virglrenderer" && patch -s -p1 < "$PATCHES/virglrenderer-1.3.0-macos-eventfd.patch")

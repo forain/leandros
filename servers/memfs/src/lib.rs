@@ -73,6 +73,9 @@ pub fn set_cmdline(cmdline: &str) {
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 
 fn now() -> i64 { sched::realtime_ns() as i64 }
+fn early_times(a: &mut Attr) {
+    for t in [&mut a.atime_ns, &mut a.mtime_ns, &mut a.ctime_ns, &mut a.btime_ns] { *t = sched::early_stamp(*t); }
+}
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] { match i { 0 => b"user.", 1 => b"trusted.", 2 => b"security.", _ => b"system." } }
@@ -203,6 +206,8 @@ struct Node {
     mname: fscore::fast::MemfdName,
     /// Made by the kernel (devtmpfs): `k_remove` deletes only such an inode (Linux `dev_mynode`).
     kmade: bool,
+    /// Its times are from before the wall clock was set and are shown with [`sched::early_stamp`], until somebody sets them.
+    early: bool,
 }
 
 struct St {
@@ -259,20 +264,25 @@ impl St {
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: FIRST_SEQ, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), stored: None, ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false });
+                                      ext: Ext::default(), stored: None, ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false, early: false });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
         let n = self.nodes.get(&ino)?;
         let mut a = n.attr;
         if a.kind() == S_IFREG { a.blocks = n.ext.n * 8; }
+        if n.early { early_times(&mut a); }
         // Said here, the attributes are cached as they are; else every first use of an inode asks for the ACL as well.
         if n.xattrs.is_empty() { a.attributes |= ATTR_NO_ACL; }
         Some(a)
     }
+    /// The times of an early node change without a call when the clock is set: not kept for long before that.
+    fn attr_ttl(&self, ino: u64) -> u64 {
+        if self.nodes.get(&ino).is_some_and(|n| n.early) && !sched::clock_was_set() { 1_000_000_000 } else { TTL_FOREVER }
+    }
     fn entry(&self, ino: u64) -> Entry {
         let a = self.attr_of(ino).unwrap_or_default();
-        Entry { ino: Ino(ino), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }
+        Entry { ino: Ino(ino), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: self.attr_ttl(ino) }
     }
     fn dir(&self, d: Ino) -> R<&Dir> {
         let n = self.nodes.get(&d.0).ok_or(ESTALE)?;
@@ -730,6 +740,33 @@ impl MemFs {
             }
         }
     }
+    /// Take the pages `[first, last]` of `ino` and their charge away; `drop_pages` takes a range out of the cache. The caller
+    /// holds the inode's `io` lock for writing.
+    ///
+    /// The charge goes first: a store fault takes a dirty page for charged and does not ask, so no dirty page may stay behind
+    /// without one. A store that is let in between the two steps charges its page and then loses it, so what was charged
+    /// meanwhile is taken away again, with its pages, until nothing came in between. A store let in after that keeps both (one
+    /// let in before finds its frame gone and asks again).
+    fn punch_pages(&self, ino: u64, first: u64, last: u64, mut drop_pages: impl FnMut(u64, u64)) {
+        // Threads that store into the range without end must not keep the caller here. What is left charged after that is only
+        // counted too high, until the next punch, truncate or the file's end.
+        const ROUNDS: usize = 8;
+        let mut gone: Vec<(u64, u64)> = alloc::vec![(first, last)];
+        for round in 0..=ROUNDS {
+            {
+                let mut s = self.st.lock_keyed(&ST);
+                let Some(n) = s.nodes.get_mut(&ino) else { return };
+                if round > 0 {
+                    let came = n.stored.take().unwrap_or_default();
+                    gone = came.m.range(..=last).filter(|(_, &e)| e >= first).map(|(&a, &e)| (a.max(first), e.min(last))).collect();
+                    if gone.is_empty() || round == ROUNDS { return; }
+                }
+                n.stored = Some(Ext::default());
+                s.uncharge_ranges(ino, &gone);
+            }
+            for &(a, b) in &gone { drop_pages(a, b); }
+        }
+    }
     fn punch_once(&self, ino: Ino, off: u64, len: u64) -> R<()> {
         let io = self.io_of(ino)?;
         let _io = io.write();
@@ -766,12 +803,7 @@ impl MemFs {
             }
         }
         if last_full_excl > first_full {
-            // A memfd's pages go last: a write fault takes a dirty page for charged and does not ask, so none may stay behind that
-            // came in between.
-            let anon = self.anon.load(Ordering::Relaxed);
-            if !anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
-            self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
-            if anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
+            self.punch_pages(ino.0, first_full, last_full_excl - 1, |a, b| { MEMSTORE.invalidate_range(key, a, b); });
         }
         if let Some(n) = self.st.lock_keyed(&ST).nodes.get_mut(&ino.0) { let t = now(); n.attr.mtime_ns = t; n.attr.ctime_ns = t; }
         Ok(())
@@ -826,6 +858,10 @@ impl InodeOps for MemFs {
         Ok(s.entry(*ino))
     }
     fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock_keyed(&ST).attr_of(ino.0).ok_or(ESTALE) }
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
+        let s = self.st.lock_keyed(&ST);
+        Ok((s.attr_of(ino.0).ok_or(ESTALE)?, s.attr_ttl(ino.0)))
+    }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         self.rw()?;
         let io = self.io_of(ino)?;
@@ -872,6 +908,7 @@ impl InodeOps for MemFs {
             }
             if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
             if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
+            if n.early && sa.mask & (sa::ATIME | sa::MTIME) != 0 { early_times(&mut n.attr); n.early = false; }
             if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
             if sa.mask & sa::ATIME_NOW != 0 { n.attr.atime_ns = t; }
             if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
@@ -1680,7 +1717,9 @@ fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, 
             Some(i) => { if s.nodes.get(&i).map_or(true, |n| n.dir.is_none()) { return -20; } i }
             None => {
                 let i = s.mk(S_IFDIR | 0o755, cur, 0, 0, 0);
-                s.nodes.get_mut(&i).unwrap().kmade = true;
+                let n = s.nodes.get_mut(&i).unwrap();
+                n.kmade = true;
+                n.early = !sched::clock_was_set();
                 s.add(cur, c, i);
                 s.nodes.get_mut(&cur).unwrap().attr.nlink += 1;
                 s.touch_dir(cur);
@@ -1697,6 +1736,7 @@ fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, 
     {
         let n = s.nodes.get_mut(&ino_n).unwrap();
         n.kmade = kmade;
+        n.early = !sched::clock_was_set();
     }
     if let K::Link(t) = &k {
         let nd = s.nodes.get_mut(&ino_n).unwrap();
@@ -1759,6 +1799,7 @@ pub fn devtmpfs_init() -> isize {
     let r = mount_inner("/dev", &o, 0, 0, Default::default(), None, "devtmpfs");
     if r != 0 { return r; }
     let Some(m) = find_mnt("/dev") else { return -2 };
+    if let Some(n) = m.fs.st.lock_keyed(&ST).nodes.get_mut(&1) { n.early = !sched::clock_was_set(); }
     DEV_FS.call_once(|| m);
     vfs_server::devtmpfs::start(dev_mknod, dev_remove);
     0
@@ -1821,6 +1862,42 @@ mod tests {
         assert_eq!(s.reap(ino), Some(ino));
         assert_eq!((s.used, other()), (0, 0));
         mm::shmem::set_limit(0);
+    }
+
+    /// A store fault that comes between the two halves of a punch loses its page, so it must not leave a charge behind.
+    #[test]
+    fn a_store_during_a_punch_leaves_no_charge() {
+        let o = MountOpts { size_pages: Some(64), nr_inodes: Some(64), ..Default::default() };
+        let fs = MemFs::new(&o, 0, 0);
+        let ino = {
+            let mut s = fs.st.lock_keyed(&ST);
+            let ino = s.mk(S_IFREG | 0o600, 1, 0, 0, 0);
+            s.nodes.get_mut(&ino).unwrap().attr.size = 32 * PG;
+            s.charge_all(ino, 0, 31).unwrap();
+            ino
+        };
+        let state = || {
+            let s = fs.st.lock_keyed(&ST);
+            let n = &s.nodes[&ino];
+            (s.used, n.ext.m.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), n.stored.is_some())
+        };
+        // One store inside, one outside the range, before the pages go; one more while the second round runs.
+        let mut calls = Vec::new();
+        fs.punch_pages(ino, 4, 11, |a, b| {
+            calls.push((a, b));
+            if calls.len() == 1 { assert!(fs.page_mkwrite(ino, 6) && fs.page_mkwrite(ino, 20)); }
+            if calls.len() == 2 { assert!(fs.page_mkwrite(ino, 9)); }
+        });
+        assert_eq!(calls, [(4, 11), (6, 6), (9, 9)]);
+        assert_eq!(state(), (24, alloc::vec![(0, 3), (12, 31)], false));
+        // A store after the punch keeps its charge.
+        assert!(fs.page_mkwrite(ino, 6));
+        assert_eq!(state().0, 25);
+        // One that comes every time does not keep the punch from ending.
+        let mut n = 0;
+        fs.punch_pages(ino, 4, 11, |_, _| { n += 1; fs.page_mkwrite(ino, 5); });
+        assert!(n < 20);
+        assert_eq!(state(), (25, alloc::vec![(0, 3), (5, 5), (12, 31)], false));
     }
 
     /// Every directory lists `.` and `..` first, whatever the size of the buffer, and the parent follows a rename.

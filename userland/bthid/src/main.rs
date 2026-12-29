@@ -595,7 +595,11 @@ impl Host {
                     // Reports arrive on the interrupt channel; a GET_REPORT
                     // answer (DATA|Feature) on control is not input.
                     let d = &mut self.devs[i];
-                    let Some(evs) = d.counts.packet(d.hid.as_mut(), d.intr == Some(cid), data) else { return };
+                    let interrupt = d.intr == Some(cid);
+                    let evs = d.counts.packet(d.hid.as_mut(), interrupt, data);
+                    // No input report, so before that decides.
+                    if report::vc_unplug(interrupt, data) { self.teardown(i, "virtual cable unplug"); return; }
+                    let Some(evs) = evs else { return };
                     for role in report::ROLES {
                         let fd = d.nodes[role as usize];
                         let mine: Vec<Ev> = evs.iter().copied().filter(|e| e.role == role).collect();
@@ -603,7 +607,6 @@ impl Host {
                         let ok = fd >= 0 && uinput_write(fd, &mine);
                         d.counts.wrote(mine.len(), ok);
                     }
-                    if data.first() == Some(&report::HIDP_VC_UNPLUG) { self.teardown(i, "virtual cable unplug"); }
                 }
             }
             EV_LINK if p.len() >= 8 => {

@@ -53,10 +53,10 @@ def main():
         for _ in range(60):
             time.sleep(5)
             log = serial_log(run_id)
-            if "[KTEST] summary:" in log: break
+            if driver.full_log_has(log, "[KTEST] summary:"): break
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkbatch" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
-        ok = driver.full_log_find(log, "[KTEST] blkbatch PASS") is not None and "[KTEST] summary:" in log
+        ok = driver.full_log_find(log, "[KTEST] blkbatch PASS") is not None and driver.full_log_has(log, "[KTEST] summary:")
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

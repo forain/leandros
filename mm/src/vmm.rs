@@ -978,9 +978,17 @@ pub enum DebugStore {
     Refused,
     /// The page has to be brought in first: carry the plan out and call again.
     Fault(FaultPlan),
+    /// The page lies in a mapping without access rights and is not in memory: get its bytes and call again with them.
+    Fetch(HiddenFrom),
 }
 
+/// Where a page of a mapping without access rights comes from, as seen at one moment: a store takes the bytes only while the
+/// mapping still says the same and nothing was cut off a file since.
+#[derive(Clone, Copy, PartialEq)]
+pub struct HiddenFrom { pub load: HiddenLoad, seq: u64 }
+
 /// Outcome of [`AddressSpace::load_no_access`].
+#[derive(Clone, Copy, PartialEq)]
 pub enum HiddenLoad {
     Done,
     Refused,
@@ -4557,16 +4565,17 @@ impl AddressSpace {
     /// A debugger's store into one page: also where the user may read but not write, if the mapping is private. The page then
     /// becomes the process's own copy and keeps its protection (Linux `FOLL_FORCE`). A shared mapping is written only where
     /// the user may write it, a device never. A read-only shared mapping of a file opened for reading is kept as a private one;
-    /// [`MAP_NOMAYWRITE`] tells.
-    pub fn debug_store(&mut self, va: usize, src: &[u8]) -> DebugStore {
+    /// [`MAP_NOMAYWRITE`] tells. `page`: what the last call asked for with [`DebugStore::Fetch`], a whole page.
+    pub fn debug_store(&mut self, va: usize, src: &[u8], page: Option<(&HiddenFrom, &[u8])>) -> DebugStore {
         let root = self.page_table_root;
         let page_va = va & !(PAGE_SIZE - 1);
         if src.len() > PAGE_SIZE - (va - page_va) { return DebugStore::Refused; }
         let present = self.virt_to_phys(va).is_some();
         let mkwrite = self.wants_mkwrite(page_va);
         let Some(r) = self.regions.iter_mut().flatten().find(|r| va >= r.start && va < r.end) else { return DebugStore::Refused };
-        if r.file_cap == usize::MAX || r.prot & PROT_ACCESS == 0 { return DebugStore::Refused; }
-        if r.flags.contains(PageFlags::WRITABLE) {
+        if r.file_cap == usize::MAX || r.map_flags & MAP_GUARD != 0 { return DebugStore::Refused; }
+        let no_access = r.prot & PROT_ACCESS == 0;
+        if !no_access && r.flags.contains(PageFlags::WRITABLE) {
             if !present || mkwrite { return DebugStore::Fault(self.plan_user_page_fault(va, true)); }
             return if self.write_user_buf(va, src) { DebugStore::Done } else { DebugStore::Refused };
         }
@@ -4574,7 +4583,10 @@ impl AddressSpace {
         if !private || r.prot & PROT_WRITE != 0 || !r.try_make_lazy() { return DebugStore::Refused; }
         let idx = (page_va - r.start) / PAGE_SIZE;
         let phys = r.lazy_pages.get(idx).copied().unwrap_or(0);
-        if phys == 0 { return DebugStore::Fault(self.plan_user_page_fault(va, false)); }
+        if phys == 0 {
+            if !no_access { return DebugStore::Fault(self.plan_user_page_fault(va, false)); }
+            return self.store_hidden(va, src, page);
+        }
         if !crate::buddy::is_ram(phys, PAGE_SIZE) || r.promote(root, idx, phys) != Fault::Handled { return DebugStore::Refused; }
         let exec = r.flags.contains(PageFlags::EXECUTE);
         let phys = r.lazy_pages[idx] + (va - page_va);
@@ -4585,6 +4597,41 @@ impl AddressSpace {
             crate::pagecache::invalidate_icache();
         }
         DebugStore::Done
+    }
+
+    /// [`debug_store`](Self::debug_store) to a page that is not in memory, of a private mapping without access rights: it gets
+    /// a page of its own, without a page-table entry, as `mprotect` leaves the resident ones.
+    fn store_hidden(&mut self, va: usize, src: &[u8], page: Option<(&HiddenFrom, &[u8])>) -> DebugStore {
+        let (page_va, at) = (va & !(PAGE_SIZE - 1), va % PAGE_SIZE);
+        let seq = backing_seq();
+        let Some(phys) = buddy_alloc_user(0) else { return DebugStore::Refused };
+        // SAFETY: the new frame is nobody else's yet.
+        let new = unsafe { core::slice::from_raw_parts_mut(crate::phys_to_virt(phys) as *mut u8, PAGE_SIZE) };
+        let out = match self.load_no_access(page_va, new) {
+            Some(HiddenLoad::Done) => None,
+            Some(load @ (HiddenLoad::File { .. } | HiddenLoad::Vmo { .. })) => {
+                let from = HiddenFrom { load, seq };
+                match page {
+                    Some((f, bytes)) if *f == from && bytes.len() == PAGE_SIZE => { new.copy_from_slice(bytes); None }
+                    _ => Some(DebugStore::Fetch(from)),
+                }
+            }
+            _ => Some(DebugStore::Refused),
+        };
+        if let Some(o) = out { buddy_free(phys, 0); return o; }
+        new[at..at + src.len()].copy_from_slice(src);
+        let put = self.faulting(va, |a, slot| {
+            let Some(r) = a.regions[slot].as_mut() else { return false };
+            let idx = (page_va - r.start) / PAGE_SIZE;
+            if !r.lazy_pages.try_prepare(idx, idx + 1) || !r.reserve_written(idx) { return false; }
+            r.lazy_pages[idx] = phys;
+            r.lazy_count += 1;
+            r.set_written(idx, true);
+            true
+        });
+        if put == Some(true) { return DebugStore::Done; }
+        buddy_free(phys, 0);
+        DebugStore::Refused
     }
 
     /// Tag the VMAs overlapping `[addr, addr+len)` as mapping a file from a
@@ -5360,9 +5407,10 @@ impl VmaRegion {
     fn pages(&self) -> usize { (self.end - self.start) / PAGE_SIZE }
 
     /// Resident page `page_idx` (frame `lazy_phys`) becomes this mapping's own: copied while it has another owner, otherwise
-    /// kept, and mapped with the region's protection either way.
+    /// kept, and mapped with the region's protection either way (without any access right: not mapped).
     fn promote(&mut self, page_table_root: usize, page_idx: usize, lazy_phys: usize) -> Fault {
         let page_va = self.start + page_idx * PAGE_SIZE;
+        let access = self.prot & PROT_ACCESS != 0;
         // Serialize the get→copy→dec promotion against clone_as and
         // against promotions in the sibling address space — see
         // cow::COW_LOCK's doc comment.
@@ -5375,7 +5423,7 @@ impl VmaRegion {
             // flush (a stale read-only entry elsewhere only re-faults and
             // lands here); drop this CPU's copy of the entry that faulted.
             if !self.reserve_written(page_idx) { return Fault::Oom; }
-            if !unsafe { map_page(page_table_root, page_va, lazy_phys, self.flags) } {
+            if access && !unsafe { map_page(page_table_root, page_va, lazy_phys, self.flags) } {
                 return Fault::Oom; // no memory for its page table
             }
             tlb_flush_local_page(page_va);
@@ -5422,7 +5470,7 @@ impl VmaRegion {
         let flushed = crate::paging::flush_wait(&mut ticket);
         // The frame changes: see `RangeInvalidateFn`.
         notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
-        if !unsafe { map_page(page_table_root, page_va, new_phys, self.flags) } {
+        if access && !unsafe { map_page(page_table_root, page_va, new_phys, self.flags) } {
             buddy_free(new_phys, 0);
             return Fault::Oom;
         }

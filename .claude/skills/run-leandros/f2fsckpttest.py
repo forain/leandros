@@ -301,7 +301,7 @@ def _main(argv):
                 if cpfail == 2:
                     gates.append(("checkpoint refused", False))
                 for pat, want in gates:
-                    got = pat in slog
+                    got = driver.full_log_has(slog, pat)
                     print(f"cpfsync iter {it}: serial {'has' if want else 'lacks'} {pat!r}: {'PASS' if got == want else 'FAIL'}", flush=True)
                     if got != want:
                         fails.append(f"cpfsync iter {it}: serial {'lacks' if want else 'has'} {pat!r}")
@@ -322,7 +322,7 @@ def _main(argv):
             o = run(guest, 240)
             rcs = {int(m.group(1)): int(m.group(2)) for m in re.finditer(r"RC (\d) (\d+)", o)}
             slog = open(driver.SERIAL_FULL_LOG, errors="replace").read() if os.path.exists(driver.SERIAL_FULL_LOG) else ""
-            armed = "cpfail test armed: mode 3" in slog
+            armed = driver.full_log_has(slog, "cpfail test armed: mode 3")
             good = [k for k, v in rcs.items() if v == 0]
             print(f"cpseq: armed={armed} fsync rcs {rcs}: {'PASS' if len(rcs) == 5 and not good else 'FAIL'}", flush=True)
             if not armed:

@@ -3140,6 +3140,106 @@ unsafe fn nodes() -> u32 {
     (0..16).filter(|&n| { let fd = open_event(n); if fd >= 0 { close(fd); } fd >= 0 }).fold(0, |m, n| m | 1 << n)
 }
 
+/// A keyboard with the keys A, B, C and Shift, made as a Bluetooth keyboard's
+/// is: `(uinput fd, N of its /dev/input/eventN)`.
+unsafe fn make_keyboard() -> Option<(c_int, u8)> {
+    let before = nodes();
+    let u = open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK);
+    if u < 0 { return None; }
+    let mut setup = [0u8; 92];
+    setup[0] = 5;
+    setup[8..14].copy_from_slice(b"vttest");
+    let mut ok = ioctl(u, 0x4004_5564, 1usize as *mut c_void) == 0;
+    for k in [KEY_A, KEY_B, KEY_C, KEY_LEFTSHIFT] { ok &= ioctl(u, 0x4004_5565, k as usize as *mut c_void) == 0; }
+    ok &= ioctl(u, 0x405c_5503, setup.as_mut_ptr() as *mut c_void) == 0
+        && ioctl(u, 0x5501, core::ptr::null_mut()) == 0;
+    let new = nodes() & !before;
+    if !ok || new == 0 { close(u); return None; }
+    Some((u, new.trailing_zeros() as u8))
+}
+
+const KEY_A: u16 = 30;
+const KEY_B: u16 = 48;
+const KEY_C: u16 = 46;
+const KEY_LEFTSHIFT: u16 = 42;
+
+/// One key edge and its SYN_REPORT.
+unsafe fn key(u: c_int, code: u16, value: i32) {
+    let mut e = [0u8; 48];
+    e[16] = 1;
+    e[18..20].copy_from_slice(&code.to_le_bytes());
+    e[20..24].copy_from_slice(&value.to_le_bytes());
+    write(u, e.as_ptr() as *const c_void, 48);
+}
+
+unsafe fn tap(u: c_int, code: u16) { key(u, code, 1); key(u, code, 0); }
+
+/// The next byte the terminal `fd` reads, 0 if none comes.
+unsafe fn typed(fd: c_int) -> u8 {
+    let mut b = 0u8;
+    if poll_in(fd, 10000) { read(fd, &mut b as *mut u8 as *mut c_void, 1); }
+    b
+}
+
+/// A keyboard made through uinput types on the text console, but not while it
+/// is grabbed or a graphical session has the console; a held key repeats, and
+/// one that goes away lets go of its keys. What must not arrive is proved by
+/// the key after it, which has to be the next byte.
+unsafe fn t_uinput_console_keys(tty0: c_int) -> bool {
+    let fd = open(b"/dev/tty6\0".as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    let Some((u, n)) = make_keyboard() else { close(fd); return report(b"uinput_console_keys", false); };
+    let mut tio = [0u8; 64];
+    ioctl(fd, TCGETS, tio.as_mut_ptr() as *mut c_void);
+    let was = tio;
+    tio[12..16].fill(0); // no echo, no lines
+    ioctl(fd, TCSETS, tio.as_mut_ptr() as *mut c_void);
+    let sid = login_pause(fd); // or it reads the keys
+    let there = fd >= 0 && switch_to(tty0, 6);
+
+    tap(u, KEY_A);
+    let plain = typed(fd);
+    key(u, KEY_LEFTSHIFT, 1);
+    tap(u, KEY_A);
+    key(u, KEY_LEFTSHIFT, 0);
+    let shifted = typed(fd);
+
+    let ev = open_event(n);
+    let took = grab(ev) == 0;
+    tap(u, KEY_A);
+    ungrab(ev);
+    tap(u, KEY_B);
+    let grabbed = typed(fd);
+    close(ev);
+
+    let gfx = set_mode(fd, KD_GRAPHICS) == 0;
+    tap(u, KEY_A);
+    set_mode(fd, KD_TEXT);
+    tap(u, KEY_C);
+    let graphical = typed(fd);
+
+    key(u, KEY_A, 1);
+    let repeated = typed(fd) == b'a' && typed(fd) == b'a' && typed(fd) == b'a';
+    key(u, KEY_A, 0);
+    key(u, KEY_LEFTSHIFT, 1);
+    close(u);
+    let mut gone = 0;
+    if let Some((u, _)) = make_keyboard() {
+        tap(u, KEY_B);
+        // Repeats from before the release may still be queued.
+        loop { gone = typed(fd); if gone != b'a' { break; } }
+        close(u);
+    }
+
+    switch_to(tty0, 1);
+    ioctl(fd, TCSETS, was.as_ptr() as *mut c_void);
+    login_resume(sid);
+    close(fd);
+    out(b"  plain="); out_int(plain as c_int); out(b" shifted="); out_int(shifted as c_int);
+    out(b" after_grab="); out_int(grabbed as c_int); out(b" after_graphics="); out_int(graphical as c_int);
+    out(b" repeated="); out_int(repeated as c_int); out(b" after_unplug="); out_int(gone as c_int); out(b"\n");
+    report(b"uinput_console_keys", there && took && gfx && [plain, shifted, grabbed, graphical, gone] == *b"aAbcb" && repeated)
+}
+
 /// What uid 1000, in the caller's login session or in a new one (`login`),
 /// gets from opening node `n`: 0, or the errno.
 unsafe fn open_as_user(n: u8, login: bool) -> c_int {
@@ -3544,6 +3644,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     case(t_background_grab());
     case(t_shared_open_grab());
     case(t_evdev_login_gate(tty0));
+    case(t_uinput_console_keys(tty0));
     case(t_evdev_reader_limit(tty0));
     case(t_evdev_leader_places(tty0));
     case(t_evdev_broker(tty0));

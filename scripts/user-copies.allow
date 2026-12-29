@@ -165,6 +165,7 @@ servers/vfs/src/lib.rs put copy=1 the host side of a file system: data buffers c
 servers/vfs/src/lib.rs read_stat_id cast=2 a kernel stat buffer
 servers/vfs/src/lib.rs read_stat_mode cast=1 a kernel stat buffer
 servers/vfs/src/lib.rs read_stat_owner cast=2 a kernel stat buffer
+servers/vfs/src/lib.rs read_stat_rdev cast=1 a kernel stat buffer
 servers/vfs/src/lib.rs snap_write copy=1 validate_user_buf in the write call; else a kernel buffer
 servers/vfs/src/lib.rs stat copy=2 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
 servers/vfs/src/lib.rs tmp_getxattr_local cast=1 a kernel buffer of the system call

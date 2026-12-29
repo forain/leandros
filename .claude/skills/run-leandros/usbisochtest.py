@@ -22,6 +22,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 sys.path.insert(0, HERE)
 import sndwav  # noqa: E402
+import driver
 
 CMDLINE = "usb.isochtest=2000"
 SECONDS = 2.0
@@ -97,7 +98,7 @@ def main():
         while time.time() < deadline:
             log = serial_log(run_id)
             done = re.search(r"\[USB-ISOCH\] selftest done: .*", log)
-            if done or "[USB-ISOCH] selftest: open failed" in log: break
+            if done or driver.full_log_has(log, "[USB-ISOCH] selftest: open failed"): break
             time.sleep(3)
         for l in re.findall(r"\[USB-ISOCH\][^\n]*|\[usbisoch\][^\n]*", log)[:8]:
             print(l.strip())

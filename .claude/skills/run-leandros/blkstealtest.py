@@ -20,6 +20,7 @@ Usage: LEANDROS_RUN_ID=<id> python3 blkstealtest.py [aarch64|x86_64]
 import hostpause
 import imgclone
 import os, random, re, shutil, subprocess, sys, threading, time
+import driver
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -165,7 +166,7 @@ def main():
             # spinning) is the bug.
             faults, silent, _ = hostpause.wdog(log)
             wl = faults + silent
-            nall = log.count("took no timer tick")
+            nall = len(driver.full_log_pieces(log, "took no timer tick")) - 1
             holds = [int(x) for x in re.findall(r"\[F2FS\] long hold (\d+) ms", log)]
             print(f"WDOG: {nall} lines, {len(wl)} on CPUs that were not host-stalled; long holds: {sorted(holds)[-5:]}")
             if holds:

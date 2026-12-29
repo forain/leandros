@@ -123,6 +123,11 @@ pub fn load_image_with(img: &[u8], src: Source, args: &str) -> Result<KmodId, Km
             log("[kmod] refused: previous generation is a zombie / unloading\n");
             return Err(KmodErr::SlotBusy);
         }
+        if m.state == State::Failed {
+            // Not loaded, and not loadable again: see the end of this function.
+            log("[kmod] refused: its init failed and it could not be removed; reboot to load it again\n");
+            return Err(KmodErr::SlotBusy);
+        }
         log("[kmod] refused: name already loaded\n");
         return Err(KmodErr::Exists);
     }
@@ -212,6 +217,8 @@ pub fn load_image_with(img: &[u8], src: Source, args: &str) -> Result<KmodId, Km
         super::gate::remove(id);
         log(&alloc::format!("[kmod] {} init failed {}, slot freed\n", nm, rc));
     } else {
+        // What is left cannot be taken back (a permanent table is called without a gate, through pointers into these
+        // pages), so the pages and the name stay until reboot.
         registry::set_state(id, State::Failed);
         log(&alloc::format!("[kmod] {} init failed {}, {} pages leaked (registrations live)\n", nm, rc, pages.len()));
     }

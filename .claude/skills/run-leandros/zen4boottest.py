@@ -18,6 +18,7 @@ Needs /dev/kvm on an x86_64 host (SKIP otherwise: TCG cannot do `-cpu host`).
 x86_64 only. Usage: LEANDROS_RUN_ID=<lane> python3 zen4boottest.py
 """
 import os, re, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -73,7 +74,7 @@ def one_boot(run_id, tag, cmdline, mode, check):
         check(m and " failed" not in m.group(3) and "parked" not in m.group(3), f"{tag}: none failed/parked", m.group(0) if m else "")
         check(not re.search(r"(?i)panic|double fault|unhandled exception", log), f"{tag}: no panic/fault in the log")
         check(re.search(r"\[NVME\]|nvme\d+: PCI", log), f"{tag}: NVMe probed")
-        check("[XHCI]" in log and re.search(r"(?i)xhci.*(port|controller|HCIVERSION|bar)|\[XHCI\].*BAR", log), f"{tag}: xHCI probed")
+        check(driver.full_log_has(log, "[XHCI]") and re.search(r"(?i)xhci.*(port|controller|HCIVERSION|bar)|\[XHCI\].*BAR", log), f"{tag}: xHCI probed")
         check(re.search(r"\[HDA\] controller 8086:", log), f"{tag}: HDA probed")
         rc, out = drv("run", "nproc", "30", timeout=90)
         check(re.search(r"^\s*32\s*$", out, re.M), f"{tag}: nproc = 32", out)

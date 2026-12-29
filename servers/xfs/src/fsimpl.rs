@@ -23,6 +23,25 @@ pub(crate) struct XfsFs {
 }
 
 impl XfsFs {
+    /// The target of link `ino`; with `gen`, ESTALE when the number is another file's by now.
+    fn link_text(&self, ino: Ino, gen: Option<u32>, out: &mut Vec<u8>) -> R<()> {
+        let m = self.mount()?;
+        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
+        let other = |ip: &Inode| gen.is_some_and(|g| g != ip.d.gen);
+        if other(&ip) { return Err(fscore::ESTALE); }
+        if !ip.d.is_symlink() { return Err(fscore::EINVAL); }
+        *out = match &m.rw {
+            // a target in the inode is in the snapshot; one in a block may not be home yet
+            Some(rw) if ip.d.format != xfs_core::inode::FMT_LOCAL => {
+                let t = names::readlink(rw, ino.0)?;
+                // (read by number, after `ip`)
+                if gen.is_some() && other(&*m.iget(ino.0).map_err(|e| Errno(-e))?) { return Err(fscore::ESTALE); }
+                t
+            }
+            _ => m.fs.readlink(&ip).map_err(ferr)?,
+        };
+        Ok(())
+    }
     pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dirs: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
     fn rw(&self) -> R<&rw::Rw> { self.m.rw.as_ref().ok_or(fscore::EROFS) }
@@ -302,17 +321,8 @@ impl fscore::InodeOps for XfsFs {
         // the cookie is the place behind an entry
         m.fs.readdir_from(&ip, &map, cookie, |en, behind| sink.push(en.name, Ino(en.ino), dirkind(en.ftype), behind, None)).map_err(ferr)
     }
-    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let m = self.mount()?;
-        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
-        if !ip.d.is_symlink() { return Err(fscore::EINVAL); }
-        *out = match &m.rw {
-            // a target in the inode is in the snapshot; one in a block may not be home yet
-            Some(rw) if ip.d.format != xfs_core::inode::FMT_LOCAL => names::readlink(rw, ino.0)?,
-            _ => m.fs.readlink(&ip).map_err(ferr)?,
-        };
-        Ok(())
-    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> { self.link_text(ino, None, out) }
+    fn readlink_gen(&self, ino: Ino, gen: u32, out: &mut Vec<u8>) -> R<()> { self.link_text(ino, Some(gen), out) }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> { self.create_x(dir, name, n, mode, cx).map(|r| r.0) }
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         let rw = self.rw()?;
@@ -377,8 +387,9 @@ impl fscore::InodeOps for XfsFs {
 }
 
 impl fscore::RemapOps for XfsFs {
-    /// FICLONE and FICLONERANGE. The caller has checked both files and written nothing.
+    /// FICLONE and FICLONERANGE, and one destination of FIDEDUPERANGE (EBADE: the data differs). The caller has checked both files and written nothing.
     fn remap_range(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64, f: fscore::RemapFlags) -> R<u64> {
+        if f.0 == fscore::RemapFlags::DEDUPE { return self.file(d)?.dedupe_from(s.0, so, doff, len).map(|_| len); }
         if f.0 != fscore::RemapFlags::CLONE { return Err(fscore::errno::EOPNOTSUPP); }
         let (n, r) = self.file(d)?.clone_from(s.0, so, doff, len);
         r.map(|_| n)

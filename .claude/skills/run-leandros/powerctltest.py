@@ -162,7 +162,7 @@ def run(arch, scale):
     text = log_since(mark)
     denied = len(re.findall(r"requested by pid \d+ \(uid \d+\): DENIED", text))
     step("ssh_refused", denied >= 2 and "Access denied" in err and driver._qemu_pid() is not None
-         and "going down" not in text, f"denied={denied} rc_lines={out.count('rc=1')} err={err.strip()[-120:]!r}")
+         and not driver.full_log_has(text, "going down"), f"denied={denied} rc_lines={out.count('rc=1')} err={err.strip()[-120:]!r}")
 
     # 2. greeter user: CanReboot + Reboot on the greeter's bus
     if not step("greeter_up", wait_proc("cosmic-greeter", 180)):
@@ -177,12 +177,12 @@ def run(arch, scale):
     except Exception:  # noqa: BLE001
         pass
     t = time.time()
-    while time.time() - t < 60 * scale and "System is going down" not in log_since(mark):
+    while time.time() - t < 60 * scale and not driver.full_log_has(log_since(mark), "System is going down"):
         time.sleep(1)
     text = log_since(mark)
     m = re.search(r"reboot requested by pid \d+ \(uid (\d+)\): (\w+)", text)
     step("greeter_reboot", m and m.group(1) == "990" and m.group(2) == "authorised"
-         and "System is going down" in text, m.group(0) if m else text.strip()[-200:])
+         and driver.full_log_has(text, "System is going down"), m.group(0) if m else text.strip()[-200:])
     ser.close()  # one serial client at a time: `driver.py login` needs the socket
     if not step("boot2", root_login()):
         return
@@ -263,12 +263,12 @@ def run(arch, scale):
     except Exception:  # noqa: BLE001
         pass
     t = time.time()
-    while time.time() - t < 60 * scale and "System is going down" not in log_since(mark):
+    while time.time() - t < 60 * scale and not driver.full_log_has(log_since(mark), "System is going down"):
         time.sleep(1)
     text = log_since(mark)
     m = re.search(r"reboot requested by pid \d+ \(uid (\d+)\): (\w+)", text)
     step("user_reboot_cmd", m and m.group(1) == uid and m.group(2) == "authorised"
-         and "System is going down" in text, m.group(0) if m else text.strip()[-200:])
+         and driver.full_log_has(text, "System is going down"), m.group(0) if m else text.strip()[-200:])
     t = time.time()
     while time.time() - t < 30 * scale and not device_shutdown(log_since(mark)):
         time.sleep(1)

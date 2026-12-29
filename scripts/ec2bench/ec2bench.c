@@ -10,6 +10,7 @@
 //   blk PATH randread|randwrite|seqread|seqwrite BS THREADS SECS [direct=1] [size_mib]
 //   fsmkdata DIR | fs CASE DIR [secs]   (file-system rows, lane fsperf; see perfab-guest.sh group fs)
 //     case untar_tar: EC2BENCH_BUSYBOX (static busybox) extracts EC2BENCH_TAR (a real archive), then rm -r
+//   speed DIR [case...]   (`BENCH <fs>_<case>_ns=<n>` rows for `fleet perf`; `speed --help` says how to compare versions)
 //   the servers listen on every interface, or on EC2BENCH_BIND only
 //   (write modes need EC2BENCH_ALLOW_WRITE=1: they destroy the target's contents)
 #define _GNU_SOURCE
@@ -1247,6 +1248,192 @@ static void fs_bench(int argc, char **argv) {
     else fprintf(stderr, "fs: unknown case %s\n", c);
 }
 
+// ---- `speed DIR [case...]`: the file-system rows of a `fleet perf` speed test ----
+// Prints `BENCH <fs>_<case>_ns=<n>` (lower is better), the median of several repetitions. It works in a directory of its own below
+// DIR and removes it. One repetition of a timed loop lasts SP_SLICE; a case stops repeating after SP_CASE_NS once it has SP_MIN.
+#include <signal.h>
+#define SP_SIZE (64u << 20)   // the file of the read and copy cases
+#define SP_REPS 7
+#define SP_MIN 3
+#define SP_SLICE 300000000ull
+#define SP_CASE_NS 4000000000ull
+#define SP_COLD_FILES 1000
+static volatile sig_atomic_t sp_stop;
+static void sp_signal(int s) { sp_stop = s; }
+static const char *const sp_cases[] = {"seqread_cached", "seqread_cold", "randread_cached", "stat_hot", "stat_cold",
+                                       "stat_missing", "create_unlink", "write_fsync", "copy"};
+#define SP_NCASES (sizeof sp_cases / sizeof *sp_cases)
+static const char sp_help[] =
+    "usage: ec2bench speed DIR [case...]     (cases may also be comma separated; default: all)\n"
+    "  cases: seqread_cached seqread_cold randread_cached stat_hot stat_cold stat_missing create_unlink write_fsync copy\n"
+    "  Prints `BENCH <fs>_<case>_ns=<n>`, lower is better, median of up to 7 repetitions. The operation is: 4 KiB read\n"
+    "  (seqread_*, randread_cached) or copied and synced (copy), one stat (stat_*), one create plus unlink, one 4 KiB pwrite plus\n"
+    "  fsync. Needs about 140 MiB free in DIR; works in DIR/pfspeed.<pid> and removes it. The cold cases drop all caches and\n"
+    "  need root; on a file system in memory (tmpfs) they read the same as the cached ones.\n"
+    "  Speed test: fleet perf --arch <arch> <base sha> <head sha> -- /bin/ec2bench speed /tmp\n"
+    "  Both sides must have this command. To compare an older version, commit this file on top of it and take that commit as\n"
+    "  the base: git checkout <newer> -- scripts/ec2bench/ec2bench.c\n";
+
+// The type of the file system that holds `dir`: the mount with the longest matching mount point (the last one of equals).
+static void sp_fstype(const char *dir, char *out, size_t n) {
+    char real[4096], line[4096], mnt[1024], type[64];
+    size_t best = 0;
+    snprintf(out, n, "fs");
+    if (!realpath(dir, real)) return;
+    FILE *f = fopen("/proc/mounts", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%*s %1023s %63s", mnt, type) != 2) continue;
+        size_t l = strcmp(mnt, "/") ? strlen(mnt) : 0;
+        if (l >= best && strncmp(real, mnt, l) == 0 && (real[l] == '/' || real[l] == 0)) { best = l; snprintf(out, n, "%s", type); }
+    }
+    if (f) fclose(f);
+    for (char *p = out; *p; p++) if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))) *p = '_';
+}
+static int sp_file(const char *rel, size_t size) {
+    static char buf[1 << 20];
+    char p[512]; fs_path(p, sizeof p, rel);
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = (char)(i * 131 + (i >> 12));
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) return errno;
+    int err = 0;
+    for (size_t off = 0; off < size && !err && !sp_stop;) {
+        size_t k = size - off < sizeof buf ? size - off : sizeof buf;
+        ssize_t w = write(fd, buf, k);
+        if (w <= 0) err = w < 0 ? errno : ENOSPC; else off += (size_t)w;
+    }
+    close(fd);
+    return err;
+}
+static int sp_mkdata(int cases) {
+    char p[512]; int err = 0;
+    const char *ds[] = {"s", "s/a", "s/a/b", "s/a/b/c", "cold", "work"};
+    for (unsigned i = 0; i < sizeof ds / sizeof *ds; i++) { fs_path(p, sizeof p, ds[i]); if (mkdir(p, 0755)) return errno; }
+    if ((err = sp_file("s/a/b/c/f", 100))) return err;
+    if (cases & (1 << 4)) for (int i = 0; i < SP_COLD_FILES && !err; i++) { snprintf(p, sizeof p, "cold/f%04d", i); err = sp_file(p, 100); }
+    if (!err && (cases & (1 | 2 | 4 | 256))) err = sp_file("big", SP_SIZE);
+    sync();
+    return err;
+}
+static int sp_readall(int fd) {
+    static char buf[131072]; ssize_t r; size_t tot = 0;
+    if (lseek(fd, 0, SEEK_SET)) return errno;
+    while ((r = read(fd, buf, sizeof buf)) > 0) tot += (size_t)r;
+    return r < 0 ? errno : tot == SP_SIZE ? 0 : EIO;
+}
+// One repetition of case `c`: *ns = the time of one operation. Returns an errno.
+static int sp_rep(int c, double *ns) {
+    static char buf[131072];
+    char p[512], q[512]; struct stat st; int err = 0, fd = -1;
+    uint64_t t0, ops = 0;
+    if (c == 0 || c == 1 || c == 2) {
+        fs_path(p, sizeof p, "big");
+        if ((fd = open(p, O_RDONLY)) < 0) return errno;
+        if (c == 1) err = fs_drop(); else err = sp_readall(fd);
+        if (!err && c == 2) {
+            uint64_t s = 0x9e3779b97f4a7c15ull;
+            t0 = now_ns();
+            do {
+                for (int i = 0; i < 64 && !err; i++, ops++) {
+                    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                    if (pread(fd, buf, 4096, (off_t)((s % (SP_SIZE / 4096)) * 4096)) != 4096) err = errno ? errno : EIO;
+                }
+            } while (!err && !sp_stop && now_ns() - t0 < SP_SLICE);
+            *ns = (double)(now_ns() - t0) / (double)ops;
+        } else if (!err) {   // a cached read of the file is short: several of them make one repetition
+            t0 = now_ns();
+            do { err = sp_readall(fd); ops += SP_SIZE / 4096; } while (c == 0 && !err && !sp_stop && now_ns() - t0 < SP_SLICE);
+            *ns = (double)(now_ns() - t0) / (double)ops;
+        }
+        close(fd);
+    } else if (c == 3 || c == 5) {
+        fs_path(p, sizeof p, c == 3 ? "s/a/b/c/f" : "s/a/b/c/nope");
+        t0 = now_ns();
+        do {
+            for (int i = 0; i < 64 && !err; i++, ops++) {
+                if (stat(p, &st) == 0) err = c == 5 ? EEXIST : 0; else if (c != 5 || errno != ENOENT) err = errno;
+            }
+        } while (!err && !sp_stop && now_ns() - t0 < SP_SLICE);
+        *ns = (double)(now_ns() - t0) / (double)ops;
+    } else if (c == 4) {
+        if ((err = fs_drop())) return err;
+        t0 = now_ns();
+        for (int i = 0; i < SP_COLD_FILES && !err; i++) { snprintf(q, sizeof q, "%s/cold/f%04d", fs_root, i); if (stat(q, &st)) err = errno; }
+        *ns = (double)(now_ns() - t0) / SP_COLD_FILES;
+    } else if (c == 6) {
+        t0 = now_ns();
+        do {
+            for (int i = 0; i < 16 && !err; i++, ops++) {
+                snprintf(q, sizeof q, "%s/work/c%u", fs_root, (unsigned)(ops & 63));
+                if ((fd = open(q, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) err = errno; else { close(fd); if (unlink(q)) err = errno; }
+            }
+        } while (!err && !sp_stop && now_ns() - t0 < SP_SLICE);
+        *ns = (double)(now_ns() - t0) / (double)ops;
+    } else if (c == 7) {
+        fs_path(p, sizeof p, "work/wf");
+        if ((fd = open(p, O_CREAT | O_WRONLY, 0644)) < 0) return errno;
+        t0 = now_ns();
+        do {
+            if (pwrite(fd, buf, 4096, (off_t)((ops % 256) * 4096)) != 4096 || fsync(fd)) err = errno ? errno : EIO;
+            ops++;
+        } while (!err && !sp_stop && now_ns() - t0 < SP_SLICE);
+        *ns = (double)(now_ns() - t0) / (double)ops;
+        close(fd); unlink(p);
+    } else {
+        fs_path(p, sizeof p, "big"); fs_path(q, sizeof q, "work/copy");
+        int in = open(p, O_RDONLY);
+        if (in < 0) return errno;
+        if (!(err = sp_readall(in)) && lseek(in, 0, SEEK_SET)) err = errno;   // the source comes from the cache
+        int out = err ? -1 : open(q, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (!err && out < 0) err = errno;
+        ssize_t r = 0;
+        t0 = now_ns();
+        while (!err && (r = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)r) != r) err = errno ? errno : ENOSPC;
+        if (!err && (r < 0 || fsync(out))) err = errno;
+        *ns = (double)(now_ns() - t0) / (SP_SIZE / 4096);
+        close(in);
+        if (out >= 0) close(out);
+        unlink(q);
+    }
+    return err;
+}
+static int sp_rm(const char *p, const struct stat *st, int t, struct FTW *w) { (void)st; (void)t; (void)w; return remove(p); }
+static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static int speed(int argc, char **argv) {
+    if (argc < 3 || argv[2][0] == '-') { fputs(sp_help, argc < 3 ? stderr : stdout); return argc < 3 ? 2 : 0; }
+    int cases = 0;
+    for (int i = 3; i < argc; i++)
+        for (char *s = strtok(argv[i], ", "); s; s = strtok(0, ", ")) {
+            unsigned c = 0;
+            while (c < SP_NCASES && strcmp(s, sp_cases[c])) c++;
+            if (c == SP_NCASES) { fprintf(stderr, "speed: unknown case %s\n%s", s, sp_help); return 2; }
+            cases |= 1 << c;
+        }
+    if (!cases) cases = (1 << SP_NCASES) - 1;
+    char type[64];
+    sp_fstype(argv[2], type, sizeof type);
+    if (snprintf(fs_root, sizeof fs_root, "%s/pfspeed.%d", argv[2], (int)getpid()) >= (int)sizeof fs_root - 32) { fprintf(stderr, "speed: DIR is too long\n"); return 2; }
+    signal(SIGINT, sp_signal); signal(SIGTERM, sp_signal); signal(SIGHUP, sp_signal);
+    if (mkdir(fs_root, 0755)) { fprintf(stderr, "speed: %s: %s\n", fs_root, strerror(errno)); return 1; }
+    int rc = 0, err = sp_mkdata(cases);
+    if (err) { fprintf(stderr, "speed: setup in %s: %s\n", fs_root, strerror(err)); rc = 1; }
+    for (unsigned c = 0; c < SP_NCASES && !err && !sp_stop; c++) {
+        if (!(cases & (1 << c))) continue;
+        double v[SP_REPS]; int n = 0, e = 0;
+        uint64_t t0 = now_ns();
+        while (n < SP_REPS && !sp_stop && (n < SP_MIN || now_ns() - t0 < SP_CASE_NS)) {
+            if ((e = sp_rep((int)c, &v[n]))) break;
+            n++;
+        }
+        if (e) { fprintf(stderr, "speed: %s_%s: %s\n", type, sp_cases[c], strerror(e)); rc = 1; continue; }
+        if (sp_stop) break;
+        qsort(v, (size_t)n, sizeof *v, cmpd);
+        printf("BENCH %s_%s_ns=%.0f\n", type, sp_cases[c], (v[(n - 1) / 2] + v[n / 2]) / 2);
+        fflush(stdout);
+    }
+    if (nftw(fs_root, sp_rm, 16, FTW_DEPTH | FTW_PHYS)) { fprintf(stderr, "speed: could not remove %s\n", fs_root); rc = 1; }
+    return sp_stop ? 128 + sp_stop : rc;
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -1285,6 +1472,7 @@ int main(int argc, char **argv) {
     else if (IS("blk")) blk_bench(argc, argv);
     else if (IS("fsmkdata")) fs_mkdata(A(2));
     else if (IS("fs") && argc > 3) fs_bench(argc, argv);
+    else if (IS("speed")) return speed(argc, argv);
     else { fprintf(stderr, "unknown command %s\n", c); return 2; }
     return 0;
 }

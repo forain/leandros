@@ -99,11 +99,11 @@ def main(argv):
             while time.time() - t0 < 240 * scale:
                 text = log()
                 m = re.search(r"\[netwatch\] no network address after 20 s[^\r\n]*rebooting to the fallback entry", text)
-                if m and text.count("[netwatch] armed") >= 2:
+                if m and (len(driver.full_log_pieces(text, "[netwatch] armed")) - 1) >= 2:
                     break
                 time.sleep(2)
             line = re.search(r"\[netwatch\] no network address after 20 s[^\r\n]*", text)
-            rebooted = text.count("[netwatch] armed") >= 2
+            rebooted = (len(driver.full_log_pieces(text, "[netwatch] armed")) - 1) >= 2
             verdict("nonic", bool(line) and rebooted and driver._qemu_pid() == pid,
                     (line.group(0).strip() if line else "no netwatch line")
                     + ("" if rebooted else " (no reset seen)"))
@@ -124,9 +124,9 @@ def main(argv):
                     break
                 time.sleep(5)
             text = log()
-            dhcp = "[NET] DHCP configured" in text
-            verdict("withnic", lg.returncode == 0 and up > 40 and "[netwatch] no network" not in text and dhcp,
-                    f"uptime {up} s, dhcp={dhcp}, armed={text.count('[netwatch] armed')}")
+            dhcp = driver.full_log_has(text, "[NET] DHCP configured")
+            verdict("withnic", lg.returncode == 0 and up > 40 and not driver.full_log_has(text, "[netwatch] no network") and dhcp,
+                    f"uptime {up} s, dhcp={dhcp}, armed={len(driver.full_log_pieces(text, '[netwatch] armed')) - 1}")
             stop()
         # 3: address loss after carrier loss
         if want("loss"):
@@ -143,14 +143,14 @@ def main(argv):
                                 env=env, capture_output=True, text=True, errors="replace", timeout=1200)
             pid = driver._qemu_pid()
             t0 = time.time()
-            while time.time() - t0 < 120 * scale and "[NET] DHCP configured" not in log():
+            while time.time() - t0 < 120 * scale and not driver.full_log_has(log(), "[NET] DHCP configured"):
                 time.sleep(2)
             text = log()
-            dhcp = "[NET] DHCP configured" in text
-            armed0 = text.count("[netwatch] armed")
+            dhcp = driver.full_log_has(text, "[NET] DHCP configured")
+            armed0 = len(driver.full_log_pieces(text, "[netwatch] armed")) - 1
             time.sleep(15)  # link up: no netwatch reboot may happen
             text = log()
-            quiet = "[netwatch] network address lost" not in text and text.count("[netwatch] armed") == armed0
+            quiet = not driver.full_log_has(text, "[netwatch] network address lost") and (len(driver.full_log_pieces(text, "[netwatch] armed")) - 1) == armed0
             resp = driver._monitor_send("set_link net0 off")
             t1 = time.time()
             pat = r"\[netwatch\] network address lost for 10 s[^\r\n]*rebooting to the fallback entry"
@@ -165,7 +165,7 @@ def main(argv):
             rebooted = False
             t2 = time.time()
             while time.time() - t2 < 120 * scale:
-                if log().count("[netwatch] armed") > armed0:
+                if (len(driver.full_log_pieces(log(), "[netwatch] armed")) - 1) > armed0:
                     rebooted = True
                     break
                 time.sleep(1)

@@ -17,6 +17,8 @@ extern "C" {
     pub fn munmap(a: *mut c_void, len: usize) -> c_int;
     pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+    fn ftruncate(fd: c_int, len: i64) -> c_int;
+    fn clone(f: extern "C" fn(*mut c_void) -> c_int, stack: *mut c_void, flags: c_int, arg: *mut c_void, ...) -> c_int;
 }
 
 const EPERM: i64 = -1;
@@ -68,9 +70,9 @@ pub const PR_SET_PTRACER: c_int = 0x59616d61;
 const WALL: c_int = 0x4000_0000;
 
 #[cfg(target_arch = "x86_64")]
-pub mod nr { pub const PTRACE: i64 = 101; pub const GETPPID: i64 = 110; pub const CLONE: i64 = 56; }
+pub mod nr { pub const PTRACE: i64 = 101; pub const GETPPID: i64 = 110; pub const CLONE: i64 = 56; pub const MEMFD_CREATE: i64 = 319; }
 #[cfg(target_arch = "aarch64")]
-pub mod nr { pub const PTRACE: i64 = 117; pub const GETPPID: i64 = 173; pub const CLONE: i64 = 220; }
+pub mod nr { pub const PTRACE: i64 = 117; pub const GETPPID: i64 = 173; pub const CLONE: i64 = 220; pub const MEMFD_CREATE: i64 = 279; }
 
 pub unsafe fn pt(req: i64, pid: pid_t, addr: i64, data: i64) -> i64 { syscall(nr::PTRACE, req, pid as i64, addr, data) }
 
@@ -350,6 +352,77 @@ unsafe fn peeks() -> c_int {
     0
 }
 
+/// Pages of [`pokes`]: 0-4 private and without access rights (never touched, written before, of a file, of a memory file,
+/// touched only behind it), 5-6 private and read-only (anonymous, of a file), 7-8 shared (without rights, read-only).
+static mut HIDDEN: [i64; 9] = [0; 9];
+const POKED: u64 = 0x0123_4567_89ab_cdef;
+
+/// The tracee of [`pokes`]: the rights are as before, and what it finds is the tracer's word with the rest of the page as it was.
+unsafe fn after_pokes() -> ! {
+    let page = |i: usize| HIDDEN[i] as *mut u64;
+    let mut fds: [c_int; 2] = [0; 2];
+    if pipe(fds.as_mut_ptr()) != 0 { _exit(1); }
+    for i in 0..5 { if write(fds[1], page(i) as *const u8, 1) != -1 { _exit(10 + i as c_int); } }
+    if write(fds[1], b"x".as_ptr(), 1) != 1 || read(fds[0], page(5) as *mut u8, 1) != -1 { _exit(2); }
+    for i in 0..5 { if mprotect(page(i) as *mut _, 4096, 3) != 0 { _exit(20 + i as c_int); } }
+    for i in 0..7 { if *page(i).add(2) != POKED + i as u64 { _exit(30 + i as c_int); } }
+    if *page(0) != 0 || *page(1) != 0x77 || *(page(2) as *const u32) != u32::from_le_bytes(*b"\x7fELF") || *page(3) != 0x66 { _exit(3); }
+    // The pages are its own: a store goes through.
+    for i in 0..5 { *page(i) = 5; if *page(i) != 5 { _exit(40 + i as c_int); } }
+    _exit(0)
+}
+
+/// POKE into pages that the tracee itself may not write: a private mapping gets a copy, a shared one is refused.
+unsafe fn pokes() -> c_int {
+    let fd = open(b"/proc/self/exe\0".as_ptr(), O_RDONLY);
+    let mem = syscall(nr::MEMFD_CREATE, b"poke\0".as_ptr(), 0i64) as c_int;
+    let word = 0x66u64;
+    step!(1, fd >= 0 && mem >= 0 && ftruncate(mem, 4096) == 0 && write(mem, &word as *const u64 as *const u8, 8) == 8);
+    let map = |len: usize, prot: c_int, flags: c_int, fd: c_int| mmap(core::ptr::null_mut(), len, prot, flags, fd, 0) as i64;
+    HIDDEN = [map(4096, 0, 0x22, -1), map(4096, 3, 0x22, -1), map(4096, 0, 2, fd), map(4096, 0, 2, mem), map(8192, 3, 0x22, -1),
+        map(4096, 1, 0x22, -1), map(4096, 1, 2, fd), map(4096, 3, 0x21, -1), map(4096, 1, 1, mem)];
+    let at = HIDDEN;
+    step!(2, at.iter().all(|&a| a != -1));
+    *(at[1] as *mut u64) = 0x77;
+    *((at[4] + 4096) as *mut u64) = 0x88;
+    *(at[7] as *mut u64) = 0x99;
+    step!(3, mprotect(at[1] as *mut _, 4096, 0) == 0 && mprotect(at[4] as *mut _, 8192, 0) == 0 && mprotect(at[7] as *mut _, 4096, 0) == 0);
+    let c = traced_child(as_is, after_pokes);
+    step!(4, c > 0);
+    let get = |pid: pid_t, a: i64| { let mut w = 1u64; (pt(PEEKDATA, pid, a, &mut w as *mut u64 as i64), w) };
+    for i in 0..7 {
+        step!(10 + i as c_int, pt(POKEDATA, c, at[i] + 16, (POKED + i as u64) as i64) == 0 && get(c, at[i] + 16) == (0, POKED + i as u64));
+    }
+    step!(5, pt(POKEDATA, c, at[7], 1) == EIO && pt(POKEDATA, c, at[8], 1) == EIO);
+    step!(6, get(c, at[7]) == (0, 0x99) && get(c, at[8]) == (0, 0x66));
+    step!(7, pt(CONT, c, 0, 0) == 0);
+    let st = status_of(c);
+    if st != exited(0) { return match st { Some(s) if s & 0x7f == 0 => 100 + (s >> 8 & 0x7f), _ => 99 }; }
+    // Neither this process, which had the pages in common with it, nor the memory file got the words.
+    step!(8, mprotect(at[1] as *mut _, 4096, 1) == 0 && *(at[1] as *const u64) == 0x77 && *(at[1] as *const u64).add(2) == 0);
+    step!(9, *(at[8] as *const u64) == 0x66 && *(at[8] as *const u64).add(2) == 0);
+    // A tracee that runs in the tracer's own memory (a vfork child of another thread).
+    let stack = map(65536, 3, 0x22, -1);
+    // CLONE_VM, and SIGCHLD at the end.
+    let c = clone(shares_memory, (stack + 65536) as *mut c_void, 0x100 | 17, null_mut());
+    step!(20, c > 0 && status_of(c) == stopped(SIGSTOP));
+    for i in [0, 2, 3, 4, 5, 6] {
+        step!(21 + i as c_int, pt(POKEDATA, c, at[i] + 24, 7 + i as i64) == 0 && get(c, at[i] + 24) == (0, 7 + i as u64));
+    }
+    step!(28, pt(POKEDATA, c, at[7], 1) == EIO && pt(POKEDATA, c, at[8], 1) == EIO);
+    step!(29, *((at[5] + 24) as *const u64) == 12 && mprotect(at[0] as *mut _, 4096, 1) == 0 && *((at[0] + 24) as *const u64) == 7);
+    step!(30, pt(CONT, c, 0, 0) == 0 && status_of(c) == exited(0));
+    0
+}
+
+extern "C" fn shares_memory(_: *mut c_void) -> c_int {
+    unsafe {
+        if pt(TRACEME, 0, 0, 0) != 0 { _exit(98); }
+        kill(getpid(), SIGSTOP);
+        _exit(0)
+    }
+}
+
 pub unsafe fn term_self() -> ! { kill(getpid(), SIGTERM); _exit(7) }
 
 /// The tracer takes a signal away, lets it through, or gives another.
@@ -564,6 +637,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     f += case(b"ptrace_exec_limits\0", || unsafe { exec_limits() });
     f += case(b"ptrace_syscall_stops\0", || unsafe { syscall_stops() });
     f += case(b"ptrace_peek\0", || unsafe { peeks() });
+    f += case(b"ptrace_poke_private\0", || unsafe { pokes() });
     f += case(b"ptrace_signals\0", || unsafe { signals() });
     f += case(b"ptrace_group_stop\0", || unsafe { group_stop() });
     f += case(b"ptrace_events\0", || unsafe { events() });

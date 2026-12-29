@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 32] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat"];
+const EXTRA: [&str; 33] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat", "kvmgen"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -101,9 +101,10 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
-            #[cfg(feature = "drv-virtio-gpu")]
+            #[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
+            "kvmgen" => t_kvmgen(),
             "mkwrite" => t_mkwrite(),
             "pctrunc" => t_pctrunc(),
             "lateflush" => t_lateflush(),
@@ -2961,7 +2962,40 @@ fn t_kmodkapi() -> T {
     kmodkapi_kms_abi(&mut t);
     kmodkapi_k2b(&mut t);
     kmodkapi_nv(&mut t);
+    kmodkapi_failed_keep(&mut t);
     t
+}
+
+static FAILED_KEEP_INITS: AtomicU32 = AtomicU32::new(0);
+/// Stands for the init of a module that hands the kernel a permanent table and then fails.
+extern "C" fn failed_keep_init(cx: *const kmod_abi::KmodCtx) -> i32 {
+    FAILED_KEEP_INITS.fetch_add(1, Ordering::SeqCst);
+    crate::kmod::registry::note_registration(unsafe { (*cx).owner }, kmod_abi::RegKind::THERMAL_CLASS, 0);
+    -5
+}
+
+/// A failed init that leaves a permanent registration: the module stays, and a second load says so instead of
+/// "already loaded" (which `kmodload` covers for the other case: nothing left, the retry runs init again).
+/// Last in the test: the entry and its pages stay until reboot.
+fn kmodkapi_failed_keep(t: &mut T) {
+    use crate::kmod::{self, KmodErr, Source};
+    use mm::kmodwin;
+    #[cfg(target_arch = "x86_64")]
+    const M: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const M: u16 = 183;
+    let slot = (kmodwin::BASE + kmodwin::TEST_SLOT_OFF) as u64 + kmodwin::SLOT_ALIGN as u64;
+    let text = kmod_elf::text_tailcall(M, failed_keep_init as *const () as u64);
+    let img = kmod_elf::synth(M, kmod::buildid::build_id(), slot, "kt_keep", &text, b"kmodkapi", &[0; 8], 0);
+    let pages = kmodwin::present_pages();
+    let r = kmod::load_image(&img, Source::Ktest);
+    t.check(matches!(r, Err(KmodErr::Init(-5))), "failing init with a permanent registration -> Init(-5)");
+    let mut failed = false;
+    kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_keep" && m.state == kmod::State::Failed { failed = true; } });
+    t.check(failed && kmodwin::present_pages() > pages, "the module stays Failed, its pages mapped");
+    let r = kmod::load_image(&img, Source::Ktest);
+    t.check(matches!(r, Err(KmodErr::SlotBusy)), "a second load is EBUSY, not \"already loaded\"");
+    t.check(FAILED_KEEP_INITS.load(Ordering::SeqCst) == 1, "and init did not run again");
 }
 
 static KT_WAKES: AtomicU32 = AtomicU32::new(0);
@@ -4039,24 +4073,38 @@ impl Cksum {
 /// needs `VIRTIO_GPU`. Before the fix this spun forever (`[WDOG] ... spinning
 /// for VIRTIO_GPU held by` this CPU) and the test never finished; now the
 /// flush is put back and sent once the lock is free.
-#[cfg(feature = "drv-virtio-gpu")]
+/// All of it a second time as code of another loadable module (a generation no module has), as when a module prints
+/// while it loads: with the driver as a module its lock note was refused as that module's, and the print spun again.
+#[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
 fn t_gpulock() -> T {
     let mut t = T::new("gpulock");
+    if !drivers::vgpu::present() { t.skip("no virtio-gpu device"); return t; }
+    gpulock_print(&mut t, "from the kernel");
+    let prev = sched::kmodgen::get();
+    sched::kmodgen::set(u16::MAX);
+    gpulock_print(&mut t, "from another module");
+    let after = sched::kmodgen::get();
+    sched::kmodgen::set(prev);
+    t.check(after == u16::MAX, "the driver calls gave the caller's module generation back");
+    t
+}
+
+#[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
+fn gpulock_print(t: &mut T, who: &str) {
     let before = drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed);
     let t0 = now();
     {
         let _g = drivers::vgpu::lock_held();
-        t.check(drivers::framebuffer::gpu_held_here(), "VIRTIO_GPU held by this CPU");
+        t.check(drivers::framebuffer::gpu_held_here(), &format!("VIRTIO_GPU held by this CPU, {}", who));
         // Through the framebuffer console, not `log` (raw UART).
         crate::serial_print_str("[KTEST] gpulock: console line printed under VIRTIO_GPU\n");
     }
     let dt = now() - t0;
-    t.check(true, "console print under VIRTIO_GPU returned");
+    t.check(true, &format!("console print under VIRTIO_GPU returned, {}", who));
     say!("gpulock: print under the lock took {} us, re-entrant flushes put back {}",
          dt / 1000, drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed) - before);
     t.check(!drivers::framebuffer::gpu_held_here(), "VIRTIO_GPU released");
     drivers::framebuffer::fb_flush_deferred();
-    t
 }
 
 fn t_firmware(path: Option<&str>) -> T {
@@ -4831,6 +4879,28 @@ fn t_pctrunc() -> T {
     } else { for f in more { mm::buddy::free(f, 0); } }
     pc::truncate(key, P as u64);
     t.check(present(1) == 0 && present(0) == 1, "a truncate over several chunks leaves nothing behind it");
+    // Entries that `emergency_reclaim` emptied are not what a short look for room is spent on: one that begins in front of them
+    // finds the page behind them. The file counts as deleted, so its pages go at the first look.
+    let one = |pg: usize| match (pc::begin_fill(key, pg as u64, 1), mm::buddy::alloc(0)) {
+        (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, pg as u64, &[f], P) == 1,
+        (f, m) => { if let Some((tok, n)) = f { pc::abort_fill(key, tok, pg as u64, n); } if let Some(m) = m { mm::buddy::free(m, 0); } false }
+    };
+    let mut reached = false;
+    for _ in 0..3 { // others make room, too, and may move the place where the next look begins
+        pc::drop_file(key);
+        pc::set_size(key, (N * P) as u64);
+        pc::set_orphan(key);
+        let filled = (0..N).filter(|&pg| one(pg)).count();
+        for _ in 0..100 { if present(0) == 0 { break; } pc::emergency_reclaim(usize::MAX); }
+        if filled != N || present(0) != 0 || !one(0) || !one(N - 1) { continue; }
+        for _ in 0..100_000 { if pc::pin_page(key, 0).map(|f| pc::unpin(&[f])).is_none() { break; } pc::reclaim_scan(1, 1); }
+        pc::reclaim_scan(1, 1);
+        if present(0) == 0 { reached = true; break; }
+    }
+    t.check(reached, "a short look for room gets past emptied entries");
+    pc::drop_file(key);
+    pc::set_size(key, P as u64);
+    t.check(one(0), "a page to make room of");
     // A page that a fault waits for (`pc::hold`): what makes room leaves it, a truncate does not.
     let fill1 = || match (pc::begin_fill(key, 0, 1), mm::buddy::alloc(0)) {
         (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, 0, &[f], P) == 1,
@@ -4927,6 +4997,84 @@ fn t_kvmmem_writeback(t: &mut T, a: &mut mm::vmm::AddressSpace, told: impl Fn() 
     pc::drop_file(key);
     fscore::fast::detach(port);
     ipc::port::close(port);
+}
+
+#[cfg(not(all(feature = "mod-kvm", not(feature = "drv-kvm"))))]
+fn t_kvmgen() -> T { let mut t = T::new("kvmgen"); t.skip("KVM is not a module in this kernel"); t }
+
+/// Stands for a loaded file system whose write-back ends in the KVM hook: the generation of no loaded module.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+const KVMGEN_FOREIGN: u16 = u16::MAX;
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_UNPINNED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_LOST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_PUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The object-put hook (an fd of a VM or vCPU closed; the last one tears the VM down), called the same way.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_put(id: u32) {
+    let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+    crate::kvm_slot::obj_put_tramp(id);
+    KVMGEN_PUTS.fetch_add(1, Ordering::Relaxed);
+    if sched::kmodgen::get() != KVMGEN_FOREIGN { KVMGEN_LOST.store(true, Ordering::Relaxed); }
+}
+
+/// The vfs hooks for KVM objects with `put` as the middle one.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_obj_hooks(put: fn(u32)) {
+    vfs_server::set_kvm_hooks(crate::kvm_slot::obj_get_tramp, put, crate::kvm_slot::obj_count_tramp);
+}
+
+/// The range-invalidate hook of the kvm module, called from inside another module.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_hook(as_id: usize, va: usize, len: usize) {
+    let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+    let before = mm::pageref::pinned_total();
+    crate::kvm_slot::range_invalidate_tramp(as_id, va, len);
+    KVMGEN_UNPINNED.fetch_add(before.saturating_sub(mm::pageref::pinned_total()), Ordering::Relaxed);
+    if sched::kmodgen::get() != KVMGEN_FOREIGN { KVMGEN_LOST.store(true, Ordering::Relaxed); }
+}
+
+/// The kernel calls the kvm module from inside another module: the module's own calls back must not be refused, or pins of
+/// guest RAM leak and stale stage-2 translations stay. kvmgentest.py runs a guest and takes its RAM away meanwhile; the
+/// guest's process then exits, which puts its objects.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn t_kvmgen() -> T {
+    use crate::kvm_slot;
+    extern "C" { fn kapi_kvm_eventfd(owner: kmod_abi::KmodId, op: u32, slot: usize); }
+    let mut t = T::new("kvmgen");
+    let end = now() + 240_000_000_000;
+    while kvm_slot::owner().is_none() && now() < end { kthread::msleep(100); }
+    let Some(owner) = kvm_slot::owner() else { t.skip("the kvm module is not loaded (modules.load=kvm, a CPU that has it)"); return t };
+    t.check(owner != 0, "the module's generation is known");
+    let r0 = kvm_slot::refused();
+    t.check(r0 == 0, "no call of the module refused so far");
+    // That a refusal shows at all: operation 99 does nothing, let through or not.
+    {
+        let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+        unsafe { kapi_kvm_eventfd(kmod_abi::KmodId(owner), 99, 0) };
+    }
+    let r1 = kvm_slot::refused();
+    t.check(r1 == r0 + 1, "a call under a foreign generation is refused and counted");
+    mm::vmm::set_range_invalidate_hook(kvmgen_hook);
+    kvmgen_obj_hooks(kvmgen_put);
+    say!("kvmgen: ready");
+    let end = now() + 300_000_000_000;
+    // Until the guest RAM was taken away and the guest's process closed its last object.
+    let done = || KVMGEN_UNPINNED.load(Ordering::Relaxed) != 0 && KVMGEN_PUTS.load(Ordering::Relaxed) != 0 && kvm_slot::obj_count_tramp() == 0;
+    while !done() && kvm_slot::refused() == r1 && now() < end { kthread::msleep(100); }
+    mm::vmm::set_range_invalidate_hook(kvm_slot::range_invalidate_tramp);
+    kvmgen_obj_hooks(kvm_slot::obj_put_tramp);
+    let puts = KVMGEN_PUTS.load(Ordering::Relaxed);
+    t.check(puts > 0 && kvm_slot::obj_count_tramp() == 0, &format!("the guest's objects put from inside another module ({} puts)", puts));
+    let (n, r) = (KVMGEN_UNPINNED.load(Ordering::Relaxed), kvm_slot::refused() - r1);
+    t.check(n > 0, &format!("guest RAM unpinned from inside another module ({} pages)", n));
+    t.check(r == 0, &format!("no call of the module refused there ({} refused)", r));
+    t.check(!KVMGEN_LOST.load(Ordering::Relaxed), "the other module's generation is back after the call");
+    t
 }
 
 fn t_kvmmem() -> T {

@@ -724,20 +724,8 @@ impl fscore::InodeOps for F2fsFs {
             sched::kthread::cond_resched();
         }
     }
-    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let i = i32_of(ino)?;
-        let t = self.rd(|ms| {
-            let a = nat_lookup(ms, i);
-            if a == 0 { return Err(X_ESTALE); }
-            if inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT != S_IFLNK { return Err(X_EINVAL); }
-            let t = read_link_target(ms, i);
-            // The target is file data: a failed read stops nothing, but it is not an empty target either.
-            if ms.cache.read_failed { return Err(X_EIO); }
-            Ok(t)
-        })?;
-        out.extend_from_slice(&t);
-        Ok(())
-    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> { self.link_text(ino, None, out) }
+    fn readlink_gen(&self, ino: Ino, gen: u32, out: &mut Vec<u8>) -> R<()> { self.link_text(ino, Some(gen), out) }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         self.create_x(dir, name, n, mode, cx).map(|r| r.0)
     }
@@ -1043,6 +1031,25 @@ fn write_slot(port: u32, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: 
 }
 
 impl F2fsFs {
+    /// The target of link `ino`; with `gen`, ESTALE when the number is another file's by now.
+    fn link_text(&self, ino: Ino, gen: Option<u32>, out: &mut Vec<u8>) -> R<()> {
+        let i = i32_of(ino)?;
+        let t = self.rd(|ms| {
+            let a = nat_lookup(ms, i);
+            if a == 0 { return Err(X_ESTALE); }
+            let b = ms.cache.read(ms.dev, a as u64);
+            let (mode, now) = (inode_mode(b), r32(b, 68));
+            if ms.cache.read_failed { return Err(X_EIO); }
+            if gen.is_some_and(|g| g != now) { return Err(X_ESTALE); }
+            if mode & S_IFMT != S_IFLNK { return Err(X_EINVAL); }
+            let t = read_link_target(ms, i);
+            // The target is file data: a failed read stops nothing, but it is not an empty target either.
+            if ms.cache.read_failed { return Err(X_EIO); }
+            Ok(t)
+        })?;
+        out.extend_from_slice(&t);
+        Ok(())
+    }
     fn wr_at(&self, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
         write_slot(self.port, fh, src, len, at, pid)
     }

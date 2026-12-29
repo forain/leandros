@@ -199,6 +199,8 @@ pub trait Ctl<F> {
     fn poll(&mut self) -> Option<String>;
     /// `diag`: bus/chip/firmware-console dump of the running device.
     fn diag(&mut self, fw: &mut F, lines: usize);
+    /// The words of a `retry` that it would refuse.
+    fn retry_refuses<'a>(&self, knobs: &[&'a str]) -> Vec<&'a str>;
 }
 
 /// Integration entry point on the caller's thread: init sequence, then the
@@ -519,6 +521,7 @@ pub fn down_fail(d: Down) -> Fail {
         Down::SupFailed { status, reason: r } =>
             Fail::new(reason::FW_ERROR, alloc::format!("firmware supplicant failed (status {}, reason {})", status, r)),
         Down::JoinFailed { status, .. } => Fail::new(reason::TIMEOUT, alloc::format!("join failed (status {})", status)),
+        Down::Probe => Fail::new(reason::SUPERSEDED, "left for a join of the control file"),
     }
 }
 
@@ -601,7 +604,12 @@ impl<F: Fwil> BrcmfRadio<F> {
                 log(&alloc::format!("ctl: rxstat: {}", s));
                 *FW_RX.lock() = s;
             }
-            cfg::CtlCmd::Retry(_) => {
+            cfg::CtlCmd::Retry(knobs) => {
+                let bad = self.ctl.as_ref().map(|c| c.lock().retry_refuses(&knobs)).unwrap_or_default();
+                if !bad.is_empty() {
+                    log(&alloc::format!("ctl: unknown knob(s) {:?}; retry not run, wifi0 stays as it is (join knobs such as pm go with `join`)", bad));
+                    return;
+                }
                 log("ctl: retry: stopping wifi0 and re-probing the chip");
                 self.retry = Some(text);
                 self.retry_phase = 1;
@@ -612,7 +620,8 @@ impl<F: Fwil> BrcmfRadio<F> {
 
     /// `join [ssid=..]`: a direct scan + firmware join with the wifi.conf
     /// credentials, outside the manager, logging exactly where it stops. On
-    /// success the link is dropped again and autoconnect takes over.
+    /// success the link is dropped again. A link that was up is lost either way:
+    /// `poll_link` reports it, and the manager connects again.
     fn ctl_join(&mut self, want: Option<&str>) {
         if !self.dev.radio_on() { log("ctl: join: radio is off / init failed"); return; }
         let profiles: Vec<netctl_abi::profiles::Profile> = legacy_creds()
@@ -636,9 +645,10 @@ impl<F: Fwil> BrcmfRadio<F> {
         let key = if p.secret().is_empty() { Key::Open } else if self.dev.opts.akm == Some(8) { Key::Sae(p.secret().to_vec()) } else { Key::from_secret(p.secret()) };
         let req = JoinReq { ssid: ssid.clone(), bssid: Some(best.bss.bssid), channel: best.bss.channel, key };
         log(&alloc::format!("ctl: join '{}' via {} ch {} {} dBm", name, wm::fmt_mac(&best.bss.bssid), best.bss.channel, best.rssi));
-        let r = self.dev.join(req, &mut Obs { cx: None }, JOIN_TIMEOUT_MS);
+        set_link(false);
+        let r = self.dev.probe_join(req, &mut Obs { cx: None }, JOIN_TIMEOUT_MS);
         let line = match &r {
-            Ok(()) => alloc::format!("ctl join '{}': OK (rate {} kbit/s); left again, autoconnect takes over", name, self.dev.rate_kbps()),
+            Ok(rate) => alloc::format!("ctl join '{}': OK (rate {} kbit/s); left again, autoconnect takes over", name, rate),
             Err(e @ JoinFail::Fw(_)) => alloc::format!("ctl join '{}': FAILED {:?} at '{}' [{}] -> {}", name, e, self.dev.fail_cmd,
                                                        self.dev.opts.describe(), join_fail(*e).msg),
             Err(e) => alloc::format!("ctl join '{}': FAILED {:?} (handshake: {}) [{}] -> {}", name, e, self.dev.sup_used,
@@ -646,7 +656,6 @@ impl<F: Fwil> BrcmfRadio<F> {
         };
         log(&line);
         *JOIN_INFO.lock() = line;
-        if r.is_ok() { let _ = self.dev.disconnect(); }
     }
 
     /// Move frames both ways and service the bus for about `ms`. Returns a

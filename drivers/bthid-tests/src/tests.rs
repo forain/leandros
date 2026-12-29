@@ -443,3 +443,13 @@ fn leds_of_other_descriptors() {
     long.extend([0x75, 32, 0x96, 0, 4, 0x91, 1, 0xc0]);
     assert!(HidDevice::new(1, 1, &long).desc.outputs.is_empty());
 }
+
+#[test]
+fn a_device_ends_its_pairing_on_the_control_channel() {
+    assert!(vc_unplug(false, &[0x15]));
+    // The frame is no input report, set up or not: it must not be decided by that.
+    let mut d = HidDevice::new(0x2dc8, 0x3106, DESC_8BITDO);
+    assert_eq!(Counts::default().packet(Some(&mut d), false, &[0x15]), None);
+    assert!(!vc_unplug(true, &[0x15]));
+    for other in [&[][..], &[0x13], &[0xA1, 0x15], &[0x05]] { assert!(!vc_unplug(false, other)); }
+}

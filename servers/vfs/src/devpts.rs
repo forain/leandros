@@ -102,6 +102,7 @@ pub fn discard(id: u32) {
 
 /// The 'static backing path of live instance `id`.
 pub fn backing_static(p: &[u8]) -> Option<&'static [u8]> {
+    if !p.starts_with(PREFIX) { return None; }
     INST.lock().iter().find(|e| e.2 == p).map(|e| e.2)
 }
 

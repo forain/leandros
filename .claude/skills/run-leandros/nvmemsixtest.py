@@ -58,16 +58,19 @@ def cpu_ticks(text):
 def no_its(arch, run_id):
     """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
     about an ITS then; one that is there but did not start is a failure, not a reason to skip."""
-    return arch == "aarch64" and "[ITS] " not in serial_log(run_id)
+    import driver
+    return arch == "aarch64" and not driver.full_log_has(serial_log(run_id), "[ITS] ")
 
 
 def its_down(arch, run_id):
     """aarch64: the ITS of the machine is not in use."""
+    import driver
     log = serial_log(run_id)
-    return arch == "aarch64" and ("[ITS] ready" not in log or "ITS not used" in log)
+    return arch == "aarch64" and (not driver.full_log_has(log, "[ITS] ready") or driver.full_log_has(log, "ITS not used"))
 
 
 def one_mode(arch, run_id, mode, img, want_hash, base, check):
+    import driver
     boot_img = os.path.join(REPO, f"nvmemsix-{run_id}-{mode}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
@@ -94,9 +97,9 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         log = serial_log(run_id)
         if mode == "1":
             check(re.search(r"\[NVME\] nvme\d+: MSI-X vector 0 -> (IDT vector|LPI)", log), "msix=1: probe names the vector")
-            check("MSI-X) in" in log, "msix=1: I/O queue created in MSI-X mode")
+            check(driver.full_log_has(log, "MSI-X) in"), "msix=1: I/O queue created in MSI-X mode")
         else:
-            check("MSI-X vector 0" not in log and ", polled) in" in log, "msix=0: polled")
+            check(not driver.full_log_has(log, "MSI-X vector 0") and driver.full_log_has(log, ", polled) in"), "msix=0: polled")
         t0 = drv("run", "head -1 /proc/stat", "30", timeout=90)[1]
         out = drv("run", WORKLOAD, str(int(120 * SCALE)), timeout=200 * SCALE)[1]
         check(want_hash in out, f"msix={mode}: data through the controller is correct", out)
@@ -113,13 +116,13 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         while True:  # the statistics line comes at power-off; with msix=0 there is none to wait for
             time.sleep(8)
             log = serial_log(run_id)
-            if mode != "1" or "MSI-X interrupts since boot:" in log or time.time() - t_off > 30 * SCALE: break
+            if mode != "1" or driver.full_log_has(log, "MSI-X interrupts since boot:") or time.time() - t_off > 30 * SCALE: break
         m = re.findall(r"nvme\d+: MSI-X interrupts since boot: (\d+)", log)
         if mode == "1":
             check(m and max(int(x) for x in m) >= BLOCKS // 64, "msix=1: interrupt counter rose", str(m))
-            check("first MSI-X interrupt" in log, "msix=1: first interrupt logged")
+            check(driver.full_log_has(log, "first MSI-X interrupt"), "msix=1: first interrupt logged")
         else:
-            check(not m and "first MSI-X interrupt" not in log, "msix=0: no interrupts counted", str(m))
+            check(not m and not driver.full_log_has(log, "first MSI-X interrupt"), "msix=0: no interrupts counted", str(m))
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

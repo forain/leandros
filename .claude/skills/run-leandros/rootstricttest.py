@@ -21,6 +21,7 @@ Usage: LEANDROS_RUN_ID=<lane> python3 rootstricttest.py [aarch64|x86_64] [a b c 
 """
 import imgclone
 import hashlib, json, os, re, shutil, subprocess, sys, time, uuid
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -167,11 +168,11 @@ def strict_fail(t, case, cmdline, sticks, expect_log):
     proc = None
     try:
         proc = t.up_async(t.arch, env)
-        ok, log = t.wait_log(rid, lambda l: l.count(INIT_LINE) >= 2, 200)
-        t.check(f"{case}: machine restarted (init ran twice)", ok, f"init lines: {log.count(INIT_LINE)}")
+        ok, log = t.wait_log(rid, lambda l: (len(driver.full_log_pieces(l, INIT_LINE)) - 1) >= 2, 200)
+        t.check(f"{case}: machine restarted (init ran twice)", ok, f"init lines: {len(driver.full_log_pieces(log, INIT_LINE)) - 1}")
         t.check(f"{case}: nothing mounted as root",
-                "F2FS mounted successfully" not in log and "falling back to /dev/vdb" not in log)
-        t.check(f"{case}: console says why", expect_log in log,
+                not driver.full_log_has(log, "F2FS mounted successfully") and not driver.full_log_has(log, "falling back to /dev/vdb"))
+        t.check(f"{case}: console says why", driver.full_log_has(log, expect_log),
                 "\n".join(l for l in log.splitlines() if "root" in l.lower())[-600:])
     finally:
         if proc:
@@ -191,7 +192,7 @@ def case_a(t, g):
             dev = t.root_dev(env)
             t.check("a: / is on the USB stick", bool(dev and dev.startswith("sd")), f"root on {dev}")
         log = serial(rid)
-        t.check("a: vdb not mounted as root", "falling back to /dev/vdb" not in log)
+        t.check("a: vdb not mounted as root", not driver.full_log_has(log, "falling back to /dev/vdb"))
     finally:
         drv("stop", timeout=60, env=env)
 
@@ -201,11 +202,11 @@ def case_b(t, g):
     before = sha256_file(t.rootimg)
     try:
         proc = t.up_async(t.arch, env)   # `start` waits for a login prompt that never comes
-        ok, log = t.wait_log(rid, lambda l: l.count(INIT_LINE) >= 2, 200)
-        t.check("b: machine restarted (init ran twice)", ok, f"init lines: {log.count(INIT_LINE)}")
-        t.check("b: vdb never mounted", "F2FS mounted successfully" not in log and "falling back to /dev/vdb" not in log)
-        t.check("b: console names the wanted root", f"root=PARTUUID={g}" in log, "\n".join(l for l in log.splitlines() if "root" in l.lower())[-600:])
-        t.check("b: root.fail=reboot message", "root.fail=reboot: restarting" in log)
+        ok, log = t.wait_log(rid, lambda l: (len(driver.full_log_pieces(l, INIT_LINE)) - 1) >= 2, 200)
+        t.check("b: machine restarted (init ran twice)", ok, f"init lines: {len(driver.full_log_pieces(log, INIT_LINE)) - 1}")
+        t.check("b: vdb never mounted", not driver.full_log_has(log, "F2FS mounted successfully") and not driver.full_log_has(log, "falling back to /dev/vdb"))
+        t.check("b: console names the wanted root", driver.full_log_has(log, f"root=PARTUUID={g}"), "\n".join(l for l in log.splitlines() if driver.full_log_has(l.lower(), "root"))[-600:])
+        t.check("b: root.fail=reboot message", driver.full_log_has(log, "root.fail=reboot: restarting"))
     finally:
         proc.kill()
         drv("stop", timeout=60, env=env)
@@ -217,7 +218,7 @@ def case_c(t, g):
     rid, env = t.boot_env("c", f"root=PARTUUID={g} rootwait=90", [])
     try:
         proc = t.up_async(t.arch, env)
-        ok, log = t.wait_log(rid, lambda l: "Waiting for the root device root=" in l, 150)
+        ok, log = t.wait_log(rid, lambda l: driver.full_log_has(l, "Waiting for the root device root="), 150)
         t.check("c: init waits for the named root", ok)
         time.sleep(10)
         rc1, _ = drv("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": "hotc",
@@ -235,7 +236,7 @@ def case_c(t, g):
             dev = t.root_dev(env)
             t.check("c: / is on the hot-added stick", bool(dev and dev.startswith("sd")), f"root on {dev}")
         log = serial(rid)
-        t.check("c: no fallback", "falling back to /dev/vdb" not in log)
+        t.check("c: no fallback", not driver.full_log_has(log, "falling back to /dev/vdb"))
     finally:
         drv("stop", timeout=60, env=env)
 

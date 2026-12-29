@@ -1120,6 +1120,50 @@ static void t_link_linked_dir(void)
     if (system(cmd)) {}
 }
 
+/* A name that goes, or gets another one, through a linked directory: the directory that has it and the file itself report it. */
+static void t_remove_linked_dir(void)
+{
+    char a[128], b[128]; struct got g[8];
+    mkd("rl"); mkd("rl/d"); touch("rl/d/f"); mkd("rl/d/m");
+    path(a, "rl/cur"); int r = symlink("d", a);
+    int ifd = inotify_init1(IN_NONBLOCK), w1 = watch(ifd, "rl/d", IN_DELETE | IN_MOVE), w2 = watch(ifd, "rl/d/f", IN_DELETE_SELF);
+    path(a, "rl/cur/f"); r |= unlink(a);
+    path(a, "rl/cur/m"); r |= rmdir(a);
+    int n = drain(ifd, g, 8), del = 0, dir = 0, self = 0, ign = 0;
+    for (int i = 0; i < n; i++) {
+        del += g[i].wd == w1 && g[i].mask == IN_DELETE && !strcmp(g[i].name, "f");
+        dir += g[i].wd == w1 && g[i].mask == (IN_DELETE | IN_ISDIR) && !strcmp(g[i].name, "m");
+        self += g[i].wd == w2 && g[i].mask == IN_DELETE_SELF;
+        ign += g[i].wd == w2 && g[i].mask == IN_IGNORED;
+    }
+    int ok = r == 0 && n == 4 && del == 1 && dir == 1 && self == 1 && ign == 1;
+    if (!ok) printf("  remove_linked_dir%s: r=%d n=%d delete=%d dir=%d self=%d ignored=%d\n", tg, r, n, del, dir, self, ign);
+    report("t_remove_linked_dir", ok);
+
+    /* Through the link, from the link to the directory's own name, and over a file that is there. */
+    static const char *const way[3][2] = { { "rl/cur/a", "rl/cur/b" }, { "rl/cur/b", "rl/d/c" }, { "rl/d/c", "rl/cur/e" } };
+    touch("rl/d/a"); touch("rl/d/e");
+    int w3 = watch(ifd, "rl/d/a", IN_MOVE_SELF | IN_ATTRIB), bad = 0;
+    for (int i = 0; i < 3; i++) {
+        path(a, way[i][0]); path(b, way[i][1]); r = rename(a, b);
+        n = drain(ifd, g, 8);
+        int from = 0, to = 0, moved = 0;
+        for (int k = 0; k < n; k++) {
+            from += g[k].wd == w1 && g[k].mask == IN_MOVED_FROM && !strcmp(g[k].name, strrchr(a, '/') + 1);
+            to += g[k].wd == w1 && g[k].mask == IN_MOVED_TO && !strcmp(g[k].name, strrchr(b, '/') + 1);
+            moved += g[k].wd == w3 && g[k].mask == IN_MOVE_SELF;
+        }
+        if (r || n != 3 || from != 1 || to != 1 || moved != 1) { bad++; printf("  rename_linked_dir%s: %d: r=%d n=%d from=%d to=%d self=%d\n", tg, i, r, n, from, to, moved); }
+    }
+    /* The watch goes on under the new name. */
+    path(a, "rl/d/e"); r = chmod(a, 0600); n = drain(ifd, g, 8);
+    if (r || n != 1 || g[0].wd != w3 || g[0].mask != IN_ATTRIB) { bad++; printf("  rename_linked_dir%s: after: r=%d n=%d\n", tg, r, n); }
+    report("t_rename_linked_dir", !bad);
+    close(ifd); path(a, "rl");
+    char cmd[160]; snprintf(cmd, sizeof cmd, "rm -rf %s", a);
+    if (system(cmd)) {}
+}
+
 /* O_TRUNC on a device or FIFO changes nothing: no MODIFY; on a regular file there is one, also when it is empty. */
 static void t_trunc_special(void)
 {
@@ -2627,6 +2671,60 @@ static void t_fanperm_no_answer(void)
     report("t_fanperm_no_answer", ok);
 }
 
+/* The first byte of the file that event `e` came with, '-' without a descriptor. */
+static char fan_first(const struct fev *e) { char c = '?'; if (e->fd < 0) return '-'; return pread(e->fd, &c, 1, 0) == 1 ? c : '?'; }
+
+/* A queued event is about its file, whatever happens to the name before it is read: a renamed file (or directory above it) comes with a
+ * descriptor, and a file that was replaced or deleted never with one of the next file of its name (Linux still opens the old file). */
+static void t_fan_follow(void)
+{
+    char d[128], d2[128], f[128], s[8] = ""; struct fev g[8]; int ok = 1;
+    path(d, "fo_d"); path(d2, "fo_e"); path(f, "fo_d/f"); mkd("fo_d");
+    int ffd = fan_new(), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d);
+#define FO_GET(want, ...) do { \
+        int n = fan_drain(ffd, g, 8); memset(s, 0, sizeof s); \
+        for (int i = 0; i < n && i < 7; i++) s[i] = fan_first(&g[i]); \
+        fan_closeall(g, n); \
+        const char *w[] = { __VA_ARGS__ }; int good = 0; \
+        for (unsigned i = 0; i < sizeof w / sizeof *w; i++) good |= !strcmp(s, w[i]); \
+        if (!good || mr) printf("  fan_follow%s: %s: mr=%d got '%s'\n", tg, want, mr, s); \
+        ok &= good && !mr; } while (0)
+    wr("fo_d/f", "old"); wr("fo_d/t", "new"); ren("fo_d/t", "fo_d/f");
+    FO_GET("replaced, renamed", "on", "-n");
+    int fd = open(f, O_WRONLY);
+    wr("fo_d/t", "third"); ren("fo_d/t", "fo_d/f"); close(fd);
+    FO_GET("renamed, closed after it was replaced", "tn", "t-");
+    rm("fo_d/f"); wr("fo_d/f", "old"); rm("fo_d/f"); wr("fo_d/f", "new");
+    FO_GET("deleted, new file of the name", "on", "-n");
+    wr("fo_d/f", "x"); int r = rename(d, d2);
+    FO_GET("directory renamed", "n");
+    ok &= r == 0;
+    wr("fo_e/f", "x"); r = fanotify_mark(ffd, FAN_MARK_REMOVE, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d2);
+    wr("fo_e/t", "third"); ren("fo_e/t", "fo_e/f");
+    FO_GET("replaced after the mark was removed", "n", "-");
+    ok &= r == 0;
+    /* The file was opened and replaced while there was only an inotify watch: the group comes after that. */
+    close(ffd);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC), wd = inotify_add_watch(ifd, base, IN_CLOSE_WRITE);
+    wr("fo_e/f", "x"); path(f, "fo_e/f"); fd = open(f, O_WRONLY);
+    wr("fo_e/t", "new"); ren("fo_e/t", "fo_e/f");
+    ffd = fan_new(); mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d2);
+    close(fd); close(ifd);
+    ok &= wd >= 0;
+    FO_GET("replaced before the group was made", "x", "-");
+    /* Something is mounted over the directory while an event waits: not the file of that name on the new volume. */
+    wr("fo_e/f", "old"); r = mount("none", d2, "tmpfs", 0, "");
+    if (r == 0) {
+        wr("fo_e/f", "new");
+        FO_GET("mounted over", "o", "-", "-n"); /* (the mark has the name here, so it sees the new file, too) */
+        umount2(d2, MNT_DETACH);
+    } else { printf("  fan_follow%s: no tmpfs: errno=%d\n", tg, errno); ok = 0; }
+#undef FO_GET
+    close(ffd);
+    rm("fo_e/f"); rm("fo_d/f"); rmdir(d2); rmdir(d);
+    report("t_fan_follow", ok);
+}
+
 static void t_fan_fs_fid(void)
 {
     char d[128], p[160]; path(d, "ffs"); mkdir(d, 0755); snprintf(p, sizeof p, "%s/f1", d);
@@ -2655,7 +2753,7 @@ static void t_hl_cases(void)
     t_fan_hardlink();
     t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
-    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read(); t_fanperm_no_answer();
+    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read(); t_fanperm_no_answer(); t_fan_follow();
 }
 
 /* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an
@@ -3212,7 +3310,7 @@ static void l2_l3_cases(void)
     t_note_rename_race(); t_note_number_race();
     /* (The links of a tmpfs are resolved elsewhere.) */
     if (strcmp(tg, "@tmpfs")) t_open_link();
-    t_create_link(); t_link_linked_dir(); t_fanperm_link(); t_fanperm_which();
+    t_create_link(); t_link_linked_dir(); t_remove_linked_dir(); t_fanperm_link(); t_fanperm_which();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();

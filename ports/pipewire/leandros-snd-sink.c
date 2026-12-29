@@ -66,7 +66,29 @@ struct data {
 	/* statistics, printed every ~10 s */
 	uint64_t cycles, bytes, underruns, last_report;
 	int64_t min_delay, max_delay;
+	/* graph cycles of pure silence since the last sounding one (GAP_MAX+1 = none before) */
+	uint32_t silent_run, graph_gaps;
 };
+
+/* A few silent cycles between sounding ones: the graph had no sound in time (a
+ * late client), so the gap was not made by the device or its driver. The audio
+ * session test counts these lines. */
+#define GAP_MAX 8
+static void watch_gap(struct data *d, const uint8_t *p, uint32_t size)
+{
+	uint32_t i = 0;
+	while (i < size && p[i] == 0)
+		i++;
+	if (i == size) {
+		if (d->silent_run <= GAP_MAX)
+			d->silent_run++;
+		return;
+	}
+	if (d->silent_run > 0 && d->silent_run <= GAP_MAX && ++d->graph_gaps <= 32)
+		fprintf(stderr, "leandros-snd-sink: silence inside sound: cycles=%u at cycle=%llu count=%u\n",
+			d->silent_run, (unsigned long long)d->cycles, d->graph_gaps);
+	d->silent_run = 0;
+}
 
 static uint64_t now_ns(void)
 {
@@ -156,6 +178,7 @@ static void on_process(void *userdata)
 		size = SPA_MIN(sd->chunk->size, sd->maxsize - offs);
 		size -= size % FRAME;
 		p = SPA_PTROFF(sd->data, offs, uint8_t);
+		watch_gap(d, p, size);
 		while (size > 0) {
 			ssize_t w = write(d->fd, p, size);
 			if (w < 0 && errno == EINTR)
@@ -249,7 +272,7 @@ static void do_quit(void *userdata, int signal_number)
 
 int main(int argc, char *argv[])
 {
-	struct data d = { .fd = -1, .min_delay = INT64_MAX, .corr = 1.0 };
+	struct data d = { .fd = -1, .min_delay = INT64_MAX, .corr = 1.0, .silent_run = GAP_MAX + 1 };
 	const struct spa_pod *params[1];
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));

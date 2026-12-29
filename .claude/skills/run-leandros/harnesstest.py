@@ -790,6 +790,48 @@ import nfsservertest  # noqa: E402
 _ch = [p for l in nfsservertest.SERVER.splitlines() for p in l.split(";") if "/channel" in p]
 check("the_nfs_servers_tables_get_whole_lines", len(_ch) == 3 and all(re.match(r"\s*(do )?echo ", p) for p in _ch) and "'all 1 \\x00000000 '" in nfsservertest.SERVER)
 # No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
+# The vdec-test nodes come from a boot option: whatever lists a command that uses them gets it (alonefast and alonenew did not).
+check("vdectest_gets_its_boot_option",
+      all(runtests.needs_vdec_test(runtests.SUITES[s]) for s in ("alonefast", "alonenew", "vdec", "v4l2comp"))
+      and not runtests.needs_vdec_test(["/bin/camtest --probe", "/bin/true"]))
+
+
+def _gate(arch, kvm, *args):
+    """(status, output) of the kvmgate suite for a kernel with CONFIG_KVM=`kvm`; nothing boots."""
+    real, out = runtests.kernel_cfg, io.StringIO()
+    runtests.kernel_cfg = lambda a, sym: kvm
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = runtests.main([arch, "harness-gate", "--suite", "kvmgate", *args], _claimed=True)
+    finally:
+        runtests.kernel_cfg = real
+    return rc, out.getvalue()
+
+
+check("kvmgate_lists_with_any_kernel", all(_gate(a, k, "--list") == (0, "kvmgate\n") for a in ("aarch64", "x86_64") for k in ("y", "m", None)))
+_rc, _out = _gate("aarch64", "m")
+check("kvmgate_is_not_applicable_to_a_kvm_module", _rc == 0 and "=== kvmgate: RC=0 [skip" in _out and "not applicable: " in _out)
+_rc, _out = _gate("aarch64", None)
+check("kvmgate_without_kvm_fails", _rc == 1 and "=== kvmgate: RC=1 [fail" in _out)
+
+
+def _renderer(devices, displays="egl-headless", nodes=("/dev/dri/renderD128",), rc=0):
+    """gpu_renderer_missing() for a QEMU and a host that look like this."""
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, rc, devices if "-device" in argv else displays, "")
+    with mock.patch.object(runtests.subprocess, "run", run), mock.patch.object(runtests.glob, "glob", lambda p: list(nodes)), \
+            mock.patch.object(runtests.sys, "platform", "linux"):
+        return runtests.gpu_renderer_missing("x86_64")
+
+
+_gl = 'name "virtio-vga-gl", bus PCI\n'
+check("a_host_with_a_renderer_runs_gpuprobe", _renderer(_gl) is None)
+check("no_renderer_is_told_with_its_reason",
+      "virtio-vga-gl" in _renderer('name "virtio-vga", bus PCI\n') and "egl-headless" in _renderer(_gl, "none")
+      and "render node" in _renderer(_gl, nodes=()))
+check("a_qemu_that_does_not_answer_is_no_proof", _renderer("", rc=1) is None)
+
+
 def _nowhere():
     own = runtests.own_boot()
     return [s for s in runtests.SUITES if not runtests.where(s, own)]
@@ -962,10 +1004,19 @@ with mock.patch.object(sys, "argv", ["mamesession.py", "x86_64", "t"]), tempfile
     import mamesession
 _keep = ["TRACE cosmic_comp::shell::focus: No previous window, focus fixup", "DEBUG cosmic_comp::shell::focus: Restoring focus to None",
          "[1.2] wl_seat#7.get_keyboard(new id wl_keyboard#9)", "[1.3] -> wl_keyboard#9.enter(4, wl_surface#3, array)",
-         "[1.4] zwlr_layer_surface_v1#12.destroy()", "[1.5] xdg_toplevel#8.set_app_id(\"mame\")"]
+         "[1.4] zwlr_layer_surface_v1#12.destroy()", "[1.5] xdg_toplevel#8.set_app_id(\"mame\")",
+         "WARN smithay::wayland::seat::keyboard: Failed write keymap to client in a tempfile", "[1.6]  -> wl_keyboard@9.keymap(1, 44, 60000)",
+         "[1.7]  -> xdg_toplevel@8.configure(0, 0, array)"]
 _drop = ["[1.6] -> wl_keyboard#9.key(5, 1, 6, 1)", "[1.7] wl_surface#3.commit()", "[1.8] wl_buffer#5.destroy()"]
 check("mamesession_keeps_the_focus_lines", mamesession.focus_trace("\n".join(_drop + _keep + _drop)) == _keep
       and "'" not in mamesession.COMP_WRAP + mamesession.GUEST_FILTER)
+# A run without focus says at which step the keyboard was lost.
+_way = ["[1.1]  <- wl_seat@7.get_keyboard, (9)", "[1.2]  -> wl_keyboard@9.keymap(1, 44, 60000)", "[1.3]  -> xdg_toplevel@8.configure(0, 0, array)",
+        "[1.4]  -> wl_keyboard@9.enter(4, wl_surface@3, array)"]
+check("mamesession_says_where_the_keyboard_was_lost",
+      [mamesession.lost_at(mamesession.focus_trace("\n".join(_way[:n]))).split(":")[0] for n in range(5)]
+      == ["get_keyboard", "keymap", "configure", "enter", "after enter"]
+      and "could not hand it over" in mamesession.lost_at(mamesession.focus_trace("\n".join(_way + [_keep[6]]))))
 check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRITE_WRAP
       and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True, errors="replace").stdout == mamesession.COMP_WRAP)
 
@@ -983,6 +1034,13 @@ check("serial_line_found_other_step", driver.full_log_find("[POWER] phase 6 fina
 check("serial_line_not_there", driver.full_log_find("[REBOOT] restart: quiesce=1\n[REBOOT] phase 1 done; next: reset\n"
       "[init] power-off requested by pid 1\n[REBOOT] bus mastering off\n", *_po) is None)
 check("short_serial_line_is_exact", driver.full_log_find("log in: ", "login:") is None)
+check("serial_line_has", driver.full_log_has(_mixed, *_po) and not driver.full_log_has("log in: ", "login:"))
+check("serial_line_counted", driver.full_log_pieces("x [netwatch] armed y [nettwatch] arrmed z", "[netwatch] armed") == ["x ", " y ", " z"]
+      and driver.full_log_pieces("none", "[netwatch] armed") == ["none"])
+# A test that reads the whole serial log finds a doubled line as well.
+import s3guesttest
+_s3 = "[PM] suspend\n[TSCSYNC] resume: registered again\nKERNEL PANNIC\n"
+check("serial_line_doubled_is_judged", not dict((n, ok) for n, ok, _ in s3guesttest.judge(_s3))["s3_no_panic"])
 
 # A watchdog report counts as a pause of the host only with evidence (hostpause.py); everything else stays a fault.
 import hostpause

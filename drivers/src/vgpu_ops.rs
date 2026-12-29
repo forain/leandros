@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 pub use crate::vgpu_abi::*;
 
@@ -20,10 +20,22 @@ fn ops() -> Option<&'static KVirtioGpuOps> {
     if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
-/// Install the module's table (the kapi layer checked size/version). False if one is installed.
-pub fn register_ops(t: &'static KVirtioGpuOps) -> bool {
-    OPS.compare_exchange(core::ptr::null_mut(), t as *const _ as *mut _, Ordering::AcqRel, Ordering::Acquire).is_ok()
+/// Generation of the module behind the table (0 = none yet).
+static OWNER: AtomicU16 = AtomicU16::new(0);
+
+/// Install the table of module generation `owner` (the kapi layer checked size/version). False if one is installed.
+/// The owner is stored first: the 100 Hz tick may enter the module as soon as the table is visible.
+pub fn register_ops(owner: u16, t: &'static KVirtioGpuOps) -> bool {
+    if owner == 0 || OWNER.compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    OPS.store(t as *const _ as *mut _, Ordering::Release);
+    true
 }
+/// Generation of the registered module (0 = none). Its table is never withdrawn.
+pub fn owner_gen() -> u16 { OWNER.load(Ordering::Acquire) }
+
+/// Around every call through the table (see `Entered`): a line printed inside another module ends in a console flush here.
+#[inline]
+fn in_module() -> ::sched::kmodgen::Entered { ::sched::kmodgen::Entered::enter(OWNER.load(Ordering::Relaxed)) }
 pub fn registered() -> bool { !OPS.load(Ordering::Acquire).is_null() }
 
 // ---- fence-event hook: kept kernel-side; the module's ISR reaches it through `kapi_vgpu_fence_event` ----
@@ -62,9 +74,9 @@ impl GBuf for HeldDev<'_> {
     fn gops(&self) -> &'static KVirtioGpuOps { self.ops }
     fn gbuf(&self) -> *mut GuardBuf { self.buf }
 }
-impl Drop for SyncGuard { fn drop(&mut self) { (self.ops.unlock)(self.buf.get()) } }
+impl Drop for SyncGuard { fn drop(&mut self) { let _in = in_module(); (self.ops.unlock)(self.buf.get()) } }
 impl Drop for HeldGuard {
-    fn drop(&mut self) { if let Some(o) = self.ops { (o.unlock)(self.buf.get()) } }
+    fn drop(&mut self) { if let Some(o) = self.ops { let _in = in_module(); (o.unlock)(self.buf.get()) } }
 }
 
 #[inline]
@@ -72,6 +84,7 @@ impl Drop for HeldGuard {
 pub fn lock_sync() -> Option<SyncGuard> {
     let ops = ops()?;
     let g = SyncGuard { ops, buf: UnsafeCell::new([0; 4]) };
+    let _in = in_module();
     if (ops.lock)(LOCK_SYNC, g.buf.get()) { Some(g) } else { core::mem::forget(g); None }
 }
 
@@ -80,6 +93,7 @@ pub fn lock_sync() -> Option<SyncGuard> {
 pub fn lock_held() -> HeldGuard {
     let Some(ops) = ops() else { return HeldGuard { ops: None, buf: UnsafeCell::new([0; 4]) } };
     let mut g = HeldGuard { ops: Some(ops), buf: UnsafeCell::new([0; 4]) };
+    let _in = in_module();
     if !(ops.lock)(LOCK_HELD, g.buf.get()) { g.ops = None; }
     g
 }
@@ -89,6 +103,7 @@ pub fn lock_held() -> HeldGuard {
 pub fn try_lock_held() -> Option<HeldGuard> {
     let ops = ops()?;
     let g = HeldGuard { ops: Some(ops), buf: UnsafeCell::new([0; 4]) };
+    let _in = in_module();
     if (ops.lock)(LOCK_HELD_TRY, g.buf.get()) { Some(g) } else { core::mem::forget(g); None }
 }
 
@@ -103,21 +118,21 @@ macro_rules! both {
     (ref: $( fn $name:ident(&self $(, $a:ident : $t:ty)*) -> $r:ty |$o:ident, $b:ident| $body:block )*) => {
         impl SyncGuard { $(
             #[inline]
-            pub fn $name(&self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); $body }
+            pub fn $name(&self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); let _in = in_module(); $body }
         )* }
         impl HeldDev<'_> { $(
             #[inline]
-            pub fn $name(&self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); $body }
+            pub fn $name(&self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); let _in = in_module(); $body }
         )* }
     };
     (mut: $( fn $name:ident(&mut self $(, $a:ident : $t:ty)*) -> $r:ty |$o:ident, $b:ident| $body:block )*) => {
         impl SyncGuard { $(
             #[inline]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); $body }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); let _in = in_module(); $body }
         )* }
         impl HeldDev<'_> { $(
             #[inline]
-            pub fn $name(&mut self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); $body }
+            pub fn $name(&mut self $(, $a: $t)*) -> $r { let ($o, $b) = (self.gops(), self.gbuf()); let _in = in_module(); $body }
         )* }
     };
 }
@@ -219,7 +234,7 @@ both! {
 macro_rules! global {
     ($( fn $name:ident($($a:ident : $t:ty),*) -> $r:ty = $none:expr; )*) => { $(
         #[inline]
-        pub fn $name($($a: $t),*) -> $r { match ops() { Some(o) => (o.$name)($($a),*), None => $none } }
+        pub fn $name($($a: $t),*) -> $r { match ops() { Some(o) => { let _in = in_module(); (o.$name)($($a),*) } None => $none } }
     )* };
 }
 global! {
@@ -236,21 +251,21 @@ global! {
 }
 /// A fence from a device that never existed cannot be pending.
 #[inline]
-pub fn fence_done(id: u64) -> bool { match ops() { Some(o) => (o.fence_done)(id), None => true } }
-pub fn mark_host_rendered(res_id: u32) { if let Some(o) = ops() { (o.mark_host_rendered)(res_id) } }
-pub fn unmark_host_rendered(res_id: u32) { if let Some(o) = ops() { (o.unmark_host_rendered)(res_id) } }
-pub fn fence_hold_set(mode: u32) { if let Some(o) = ops() { (o.fence_hold_set)(mode) } }
+pub fn fence_done(id: u64) -> bool { match ops() { Some(o) => { let _in = in_module(); (o.fence_done)(id) } None => true } }
+pub fn mark_host_rendered(res_id: u32) { if let Some(o) = ops() { let _in = in_module(); (o.mark_host_rendered)(res_id) } }
+pub fn unmark_host_rendered(res_id: u32) { if let Some(o) = ops() { let _in = in_module(); (o.unmark_host_rendered)(res_id) } }
+pub fn fence_hold_set(mode: u32) { if let Some(o) = ops() { let _in = in_module(); (o.fence_hold_set)(mode) } }
 pub fn primary_edid() -> Option<Vec<u8>> {
     let o = ops()?;
     // 255 extension blocks + base block is the EDID ceiling (32 KiB - 128).
     let mut v = alloc::vec![0u8; 32 * 1024];
-    let n = (o.primary_edid)(v.as_mut_ptr(), v.len());
+    let n = { let _in = in_module(); (o.primary_edid)(v.as_mut_ptr(), v.len()) };
     if n < 0 { return None; }
     v.truncate((n as usize).min(v.len()));
     Some(v)
 }
 pub fn cursor_update(pixels: &[u8], hot_x: u32, hot_y: u32, x: u32, y: u32) -> bool {
-    match ops() { Some(o) => (o.cursor_update)(pixels.as_ptr(), pixels.len(), hot_x, hot_y, x, y), None => false }
+    match ops() { Some(o) => { let _in = in_module(); (o.cursor_update)(pixels.as_ptr(), pixels.len(), hot_x, hot_y, x, y) } None => false }
 }
 
 // ---- hot shared atomics (kernel-owned; the module gets the pointer from `kapi_vgpu_register`) ----
@@ -263,10 +278,10 @@ pub fn cursor_update(pixels: &[u8], hot_x: u32, hot_y: u32, x: u32, y: u32) -> b
 // ---- statistics ----
 
 #[inline]
-pub fn stat(id: VgStat) -> u64 { match ops() { Some(o) => (o.stat)(id as u32), None => 0 } }
+pub fn stat(id: VgStat) -> u64 { match ops() { Some(o) => { let _in = in_module(); (o.stat)(id as u32) } None => 0 } }
 pub const WAIT_HIST_LEN: usize = 5;
 #[inline]
-pub fn wait_hist(i: usize) -> u64 { match ops() { Some(o) => (o.wait_hist)(i as u32), None => 0 } }
+pub fn wait_hist(i: usize) -> u64 { match ops() { Some(o) => { let _in = in_module(); (o.wait_hist)(i as u32) } None => 0 } }
 #[inline]
 pub fn order_for_bytes(bytes: usize) -> usize {
     let pages = ((bytes + 4095) >> 12).max(1);
@@ -281,13 +296,13 @@ pub const CURSOR_DEBUG: bool = false;
 #[inline] pub fn cursor_selftest() -> bool { false }
 /// KMS console bind: reuse/create the RAM-backed scanout; false = no device.
 #[inline]
-pub fn console_bind(w: &mut u32, h: &mut u32) -> bool { match ops() { Some(o) => (o.console_bind)(w, h), None => false } }
+pub fn console_bind(w: &mut u32, h: &mut u32) -> bool { match ops() { Some(o) => { let _in = in_module(); (o.console_bind)(w, h) } None => false } }
 /// Early console framebuffer: a module attaches its own through `kapi_console_fb_attach` once loaded.
 #[inline] pub fn console_setup(_w: u32, _h: u32) -> Option<(u64, usize, u32, u32, u32)> { None }
 pub fn fence_stats_text(s: &mut String) {
     let Some(o) = ops() else { return };
     let mut v = alloc::vec![0u8; 8192];
-    let n = (o.fence_stats_text)(v.as_mut_ptr(), v.len()).min(v.len());
+    let n = { let _in = in_module(); (o.fence_stats_text)(v.as_mut_ptr(), v.len()) }.min(v.len());
     if let Ok(t) = core::str::from_utf8(&v[..n]) { s.push_str(t); }
     crate::drm_device_interface::v3d_va_stats_text(s);
 }

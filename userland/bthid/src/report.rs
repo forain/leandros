@@ -379,6 +379,10 @@ pub const HIDP_FEATURE: u8 = 0x03;
 /// HID_CONTROL VIRTUAL_CABLE_UNPLUG.
 pub const HIDP_VC_UNPLUG: u8 = HIDP_CONTROL | 0x05;
 
+/// Does this frame end the pairing, from the device's side? Only the control
+/// channel carries HID_CONTROL.
+pub fn vc_unplug(interrupt: bool, frame: &[u8]) -> bool { !interrupt && frame.first() == Some(&HIDP_VC_UNPLUG) }
+
 /// Unwrap an interrupt-channel frame: `DATA|Input` header -> report bytes.
 pub fn hidp_input(frame: &[u8]) -> Option<&[u8]> {
     match frame.split_first() {

@@ -137,7 +137,7 @@ def main(argv):
         run("echo SYNC", 10)
         lf = f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-serial-full.log"
         o = open(lf, errors="replace").read() if os.path.exists(lf) else ""
-        return "\n".join(l for l in o.splitlines() if "F2FS" in l)
+        return "\n".join(l for l in o.splitlines() if driver.full_log_has(l, "F2FS"))
 
     def check(name, cond, detail=""):
         print(f"{name}: {'PASS' if cond else 'FAIL'} {detail}", flush=True)
@@ -175,7 +175,7 @@ def main(argv):
     r = mount()
     lg = dmesg()
     check("mask: mounts", "MOUNT_OK" in r)
-    check("mask: unknown-features log line", "unknown features" in lg and "read-only" in lg, lg[-200:])
+    check("mask: unknown-features log line", driver.full_log_has(lg, "unknown features") and driver.full_log_has(lg, "read-only"), lg[-200:])
     w = run("echo x > /mnt/cp/new.txt 2>&1; echo WRC=$?; cat /mnt/cp/c.txt")
     check("mask: write refused", "WRC=0" not in w, w[-120:])
     check("mask: data readable", "gamma" in w)
@@ -224,8 +224,8 @@ def main(argv):
         r = mount()
         lg = dmesg()
         check("badjournal: mounts", "MOUNT_OK" in r, r[-100:])
-        check("badjournal: logged", "the newest checkpoint's journal, which is damaged: read-only with the checkpoint before it" in lg
-              and f"checkpoint ver {min(v0, v1)} (mounting read-only)" in lg, lg[-400:])
+        check("badjournal: logged", driver.full_log_has(lg, "the newest checkpoint's journal, which is damaged: read-only with the checkpoint before it")
+              and driver.full_log_has(lg, f"checkpoint ver {min(v0, v1)} (mounting read-only)"), lg[-400:])
         w = run("echo x > /mnt/cp/new.txt 2>&1; echo WRC=$?; cat /mnt/cp/a.txt /mnt/cp/b.txt")
         check("badjournal: write refused", "WRC=" in w and "WRC=0" not in w, w[-120:])
         check("badjournal: earlier data readable", "alpha" in w and "beta" in w, w[-120:])
@@ -246,9 +246,9 @@ def main(argv):
     r = mount()
     lg = dmesg()
     alive = "ALIVE" in run("echo ALIVE")
-    check("bothbad: no panic, machine alive", alive and "panic" not in lg.lower(), r[-80:])
+    check("bothbad: no panic, machine alive", alive and not driver.full_log_has(lg.lower(), "panic"), r[-80:])
     check("bothbad: refused", "MOUNT_FAIL" in r and "MOUNT_OK" not in r, r[-80:])
-    check("bothbad: logged", "both checkpoint packs fail their checks" in lg, lg[-160:])
+    check("bothbad: logged", driver.full_log_has(lg, "both checkpoint packs fail their checks"), lg[-160:])
     driver.cmd_stop()
     check("bothbad: image untouched", hashlib.sha256(open(img, "rb").read()).hexdigest() == h0)
 
@@ -264,8 +264,8 @@ def main(argv):
     lg = dmesg()
     alive = "ALIVE" in run("echo ALIVE")
     check("legacy: refused", "MOUNT_FAIL" in r and "MOUNT_OK" not in r, r[-80:])
-    check("legacy: logged", "unsupported legacy LeandrOS f2fs format" in lg, lg[-160:])
-    check("legacy: no panic, machine alive", alive and "panic" not in lg.lower())
+    check("legacy: logged", driver.full_log_has(lg, "unsupported legacy LeandrOS f2fs format"), lg[-160:])
+    check("legacy: no panic, machine alive", alive and not driver.full_log_has(lg.lower(), "panic"))
     driver.cmd_stop()
     check("legacy: image untouched", hashlib.sha256(open(img, "rb").read()).hexdigest() == h0)
 

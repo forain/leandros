@@ -314,6 +314,7 @@ pub mod amd_smn;
 /// SoC temperature API (`thermal::soc_millicelsius`) and /proc hooks.
 pub mod thermal;
 /// Kernel seam of the thermal/hwmon framework (always built; the core registers into it).
+pub mod perm_table;
 pub mod thermal_shim;
 /// Kernel seam of the powercap (RAPL) provider: one `KPowercapOps` table, the sysfs `arch_powercap_*` hooks (x86_64).
 #[cfg(target_arch = "x86_64")] pub mod powercap_shim;

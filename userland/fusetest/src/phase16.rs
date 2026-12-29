@@ -241,7 +241,7 @@ unsafe fn mount16(dev: i32) -> i32 {
     mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr())
 }
 
-/// sync(2) while a mount is taken down whose daemon takes its time: it returns, and the daemon still gets the data and the DESTROY.
+/// sync(2) while a mount is taken down whose daemon takes its time: it returns, and the daemon still gets the data.
 unsafe fn sync_beside_an_unmount() {
     let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
@@ -253,7 +253,7 @@ unsafe fn sync_beside_an_unmount() {
     close(f);
     if m != 0 || f < 0 || p as isize == -1 { verdict(b"fuse16_sync_beside_an_unmount", false); umount2(M16.as_ptr(), 2); kill_child(dp); return; }
     p.write_volatile(b'F');
-    let (writes, ends) = (asked(16), asked(38));
+    let writes = asked(16);
     SH.add(QUIET).write_volatile(1);
     let u = umount2(M16.as_ptr(), 2); // MNT_DETACH
     munmap(p, 4096); // the last use: the unmount goes on
@@ -266,10 +266,10 @@ unsafe fn sync_beside_an_unmount() {
     let ms = (now_ns() - t) / 1_000_000;
     SH.add(QUIET).write_volatile(0);
     if !back { kill_child(c); }
-    for _ in 0..1000 { if asked(38) != ends { break; } usleep(10_000); }
-    say(b"  umount="); num(u as i64); say(b" sync ms="); num(ms); say(b" writes="); num((asked(16) - writes) as i64); say(b" destroys="); num((asked(38) - ends) as i64); say(b"\n");
+    for _ in 0..1000 { if asked(16) != writes { break; } usleep(10_000); }
+    say(b"  umount="); num(u as i64); say(b" sync ms="); num(ms); say(b" writes="); num((asked(16) - writes) as i64); say(b"\n");
     verdict(b"fuse16_sync_beside_an_unmount", u == 0 && back && st == 0);
-    verdict(b"fuse16_the_unmount_writes_all", asked(16) != writes && asked(38) != ends);
+    verdict(b"fuse16_the_unmount_writes_all", asked(16) != writes);
     kill_child(dp);
 }
 

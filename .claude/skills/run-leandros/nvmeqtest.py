@@ -25,6 +25,7 @@ Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 nvmeqtest.py 
 """
 import imgclone
 import json, os, re, socket, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -93,7 +94,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
         if rc != 0:
             check(False, f"{name}: login", out); return
         # The kernel says nothing about an ITS when there is none; one that did not start is no reason to skip.
-        if name in ("irqaff", "fewkick") and arch == "aarch64" and "[ITS] " not in serial_log(run_id):
+        if name in ("irqaff", "fewkick") and arch == "aarch64" and not driver.full_log_has(serial_log(run_id), "[ITS] "):
             return "skip"
         dev = "/dev/nvme1n1"
         vt = "4" if name == "timeout" else "8"
@@ -134,10 +135,10 @@ def one_mode(arch, run_id, name, img, base, check, results):
         time.sleep(10 if arch == "x86_64" else 20)
         log = serial_log(run_id)
         if name == "queued":
-            if "shadow doorbells on" in log: print("info: queued: shadow doorbells (Doorbell Buffer Config) in use")
+            if driver.full_log_has(log, "shadow doorbells on"): print("info: queued: shadow doorbells (Doorbell Buffer Config) in use")
             else: print("info: queued: no shadow doorbells (controller does not advertise OACS bit 8)")
         if name == "nodbbuf":
-            check("shadow doorbells on" not in log, "nodbbuf: register doorbells (nvme.dbbuf=0 honoured)")
+            check(not driver.full_log_has(log, "shadow doorbells on"), "nodbbuf: register doorbells (nvme.dbbuf=0 honoured)")
         if name == "irqaff":
             irqs = [int(x) for x in re.findall(r"queue \d+ on vector \d+: (\d+) interrupts", log)]
             check(sum(1 for x in irqs if x > 0) >= 2, "irqaff: interrupts reached more than one queue", str(irqs))
@@ -146,7 +147,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
             check(mq and max(int(x) for x in mq) >= 2, f"{name}: several I/O queue pairs", str(mq))
         if name == "queued":
             if re.search(r"MSI-X vector 0 ->", log):
-                check("first MSI-X interrupt" in log, "queued: MSI-X completion interrupts arrived")
+                check(driver.full_log_has(log, "first MSI-X interrupt"), "queued: MSI-X completion interrupts arrived")
             else:
                 print("info: queued: platform has no MSI-X here, polled")
         mf = re.findall(r"most commands in flight on a queue (\d+)", log)
@@ -157,10 +158,10 @@ def one_mode(arch, run_id, name, img, base, check, results):
             a, b = r.get(("read", 1)), r.get(("read", 16))
             if a and b: print(f"info: serial: 16-thread read IOPS {b} vs 1-thread {a} (flat expected; host load makes it noisy)")
         if name == "timeout":
-            check("TIMED OUT" in log, "timeout: a command timed out", "")
-            check(re.search(r"controller reset", log) is not None, "timeout: controller reset (abort not answered or still stuck)", "")
-            check(re.search(r"controller reset done", log) is not None, "timeout: reset completed, commands resubmitted", "")
-            check("controller marked dead" not in log, "timeout: controller survived", "")
+            check(driver.full_log_has(log, "TIMED OUT"), "timeout: a command timed out", "")
+            check(driver.full_log_has(log, "controller reset"), "timeout: controller reset (abort not answered or still stuck)", "")
+            check(driver.full_log_has(log, "controller reset done"), "timeout: reset completed, commands resubmitted", "")
+            check(not driver.full_log_has(log, "controller marked dead"), "timeout: controller survived", "")
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

@@ -11,6 +11,7 @@ import os, shutil, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import imgclone, kmodkapitest
+import driver
 from kmodkapitest import drv, REPO
 
 PANIC = "ktest irqpanic: panic from IRQ context"
@@ -48,14 +49,14 @@ def main():
                     log = f.read().decode("latin1")
             except OSError:
                 pass
-            if PANIC in log:
+            if driver.full_log_has(log, PANIC):
                 break
             time.sleep(5)
-        check("panic text on serial", PANIC in log, log[-200:])
-        pre = log.split(PANIC)[0]
-        bad = [l for l in pre.splitlines() if "[LOCKDEP" in l and "on (" not in l and "SELFTEST" not in l]
+        check("panic text on serial", driver.full_log_has(log, PANIC), log[-200:])
+        pre = driver.full_log_pieces(log, PANIC)[0]
+        bad = [l for l in pre.splitlines() if driver.full_log_has(l, "[LOCKDEP") and not driver.full_log_has(l, "on (") and not driver.full_log_has(l, "SELFTEST")]
         check("no lockdep finding before the panic", not bad, "; ".join(bad[:2]))
-        check("lockdep strict was on", "[LOCKDEP] on (strict)" in log)
+        check("lockdep strict was on", driver.full_log_has(log, "[LOCKDEP] on (strict)"))
     finally:
         try: drv("stop", timeout=60, env=env)
         except Exception: pass

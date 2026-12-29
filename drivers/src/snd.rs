@@ -55,6 +55,8 @@ const TX_MAX_INFLIGHT: u16 = (TX_MAX_INFLIGHT_BYTES / TX_BUF_BYTES) as u16;
 /// several periods of catch-up at once, ~46 ms): 16 KiB ≈ 93 ms. Must stay
 /// below TX_MAX_INFLIGHT so real data always has room on top.
 const TX_TOPUP_BYTES: usize = 16 * 1024;
+/// Sound that goes on this soon after the last is one sound with a gap, not a new one.
+const LATE_SOUND_US: u64 = 200_000;
 const TX_TOPUP_BUFS: u16 = (TX_TOPUP_BYTES / TX_BUF_BYTES) as u16;
 
 
@@ -133,6 +135,10 @@ pub struct VirtioSnd {
     last_freq: u32, last_channels: u8,
     dbg_first_completion: bool, dbg_ring_full: bool,
     dbg_min_level: u16,
+    /// Silent buffers `top_up_silence` queued since the last sound; whether that sound was more than zeros.
+    pad_run: u32, sounding: bool,
+    /// Times sound went on behind such silence within `LATE_SOUND_US`: an audible gap made on this side.
+    late_sounds: u32, last_sound_us: u64,
     /// Set from the suspend to the end of the resume, when `initialized` is false.
     asleep: Option<VirtioState>,
     /// The stream ran at the suspend, or was asked for since.
@@ -152,6 +158,7 @@ impl VirtioSnd {
             last_freq: 44100, last_channels: 2,
             dbg_first_completion: false, dbg_ring_full: false,
             dbg_min_level: 0xFFFF,
+            pad_run: 0, sounding: false, late_sounds: 0, last_sound_us: 0,
             asleep: None, resume_stream: false,
         }
     }
@@ -453,7 +460,8 @@ impl VirtioSnd {
         if !self.initialized || !self.stream_active { return; }
         let silence = [0u8; TX_BUF_BYTES];
         while self.tx_level() < TX_TOPUP_BUFS {
-            if self.send_pcm_data(&silence) == 0 { break; }
+            if self.queue_pcm(&silence) == 0 { break; }
+            self.pad_run = self.pad_run.saturating_add(1);
         }
     }
 
@@ -543,6 +551,30 @@ impl VirtioSnd {
 
     /// Non-blocking PCM transmission. Returns bytes actually queued.
     pub fn send_pcm_data(&mut self, data: &[u8]) -> usize {
+        let n = self.queue_pcm(data);
+        if n == 0 { return 0; }
+        let now = monotonic_us();
+        if self.pad_run != 0 && self.sounding && now.wrapping_sub(self.last_sound_us) < LATE_SOUND_US
+            && data[..n].iter().any(|&b| b != 0) {
+            self.late_sounds = self.late_sounds.wrapping_add(1);
+            // The first ones, then at powers of two: the audio session test counts these lines.
+            if self.late_sounds <= 32 || self.late_sounds.is_power_of_two() {
+                pci::serial_debug("[SND] sound behind silence: t_ms=");
+                pci::serial_debug_hex((now / 1000) as u32);
+                pci::serial_debug(" buffers=");
+                pci::serial_debug_hex(self.pad_run);
+                pci::serial_debug(" count=");
+                pci::serial_debug_hex(self.late_sounds);
+                pci::serial_debug("\n");
+            }
+        }
+        self.pad_run = 0;
+        self.sounding = data[n.saturating_sub(16)..n].iter().any(|&b| b != 0);
+        self.last_sound_us = now;
+        n
+    }
+
+    fn queue_pcm(&mut self, data: &[u8]) -> usize {
         if !self.initialized || !self.stream_active { return 0; }
         
         let dbg_first = !self.dbg_first_completion;

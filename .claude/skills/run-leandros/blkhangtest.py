@@ -11,6 +11,7 @@ used ring forever, IRQ-masked when the caller was a page fault.
 Usage: LEANDROS_RUN_ID=<lane> python3 blkhangtest.py [aarch64|x86_64]
 """
 import json, os, re, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -94,7 +95,7 @@ def main():
         def slowlines():
             try: txt = open(sfull, errors="replace").read()
             except OSError: return []
-            return [l for l in txt.splitlines() if "VIRTIO-BLK" in l and "slow request" in l and "still waiting" in l]
+            return [l for l in txt.splitlines() if driver.full_log_has(l, "VIRTIO-BLK") and driver.full_log_has(l, "slow request") and driver.full_log_has(l, "still waiting")]
         rc, out = drv("run", f"rm -f /tmp/dd.rc; (dd if={dev} of=/dev/null bs=4096 count=1 skip=3001 iflag=direct; echo $? > /tmp/dd.rc) >/tmp/dd.out 2>&1 </dev/null & sleep 2; echo STARTED", "30")
         if "STARTED" not in out:
             ok = False; print("FAIL: could not start background read\n" + out[-300:])
@@ -130,7 +131,7 @@ def main():
             print("read completed after the backend resumed")
         wd = []
         _, log = drv("log", timeout=30)
-        wd = [l for l in log.splitlines() if "[WDOG]" in l and "/bin/dd" in l]
+        wd = [l for l in log.splitlines() if driver.full_log_has(l, "[WDOG]") and driver.full_log_has(l, "/bin/dd")]
         if wd:
             ok = False; print("FAIL: dd spun IRQ-masked\n" + wd[-1])
     finally:

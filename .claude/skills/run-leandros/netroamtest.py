@@ -438,7 +438,7 @@ def main(argv):
             a = wait_addr("10.0.3.", 90)
             time.sleep(60)
             text = log_since(mark)
-            tries = len(re.findall(r"connecting to 'Flaky'", text))
+            tries = len(driver.full_log_pieces(text, "connecting to 'Flaky'")) - 1
             verdict("noflap", a is not None and tries == 1 and (wifi_addr() or "").startswith("10.0.3."),
                     f"Flaky attempts {tries}; wifi0 {a} -> {wifi_addr()}")
             # Three disconnects in a row: every time back on NetA, and Flaky
@@ -451,7 +451,7 @@ def main(argv):
                 m = wait_log(m0, r"connected to '([^']+)' in", 60)
                 ends.append(m.group(1) if m else None)
                 wait_addr("10.0.3.", 30)
-            tries = len(re.findall(r"connecting to 'Flaky'", log_since(mark)))
+            tries = len(driver.full_log_pieces(log_since(mark), "connecting to 'Flaky'")) - 1
             verdict("backoff", ends == ["NetA"] * 3 and tries <= 1, f"reconnected to {ends}; Flaky attempts {tries}")
 
         if only in (None, "sec"):

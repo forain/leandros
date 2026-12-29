@@ -1641,7 +1641,9 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
     while freed < want && budget > 0 {
         victims.clear();
         frames.clear();
-        let mut scanned = 0usize;
+        // Entries `emergency_reclaim` emptied: they are purged on the way, but are no page freed and nothing the budget knows
+        // of (CACHED counts frames). Each goes at the first look, so they cannot keep the loop here.
+        let (mut scanned, mut holes) = (0usize, 0usize);
         {
             let mut c = cache_lock();
             let c = &mut *c;
@@ -1668,10 +1670,10 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
                 let clean = fe.pages.len().saturating_sub(fe.ndirty as usize);
                 if fe.all_dirty() || (fe.mem && fe.ndirty != 0 && clean * 64 <= fe.pages.len()) { scanned += 1; hp = u64::MAX; }
                 for (&pg, p) in fe.pages.range_mut(hp..) {
-                    if scanned >= BATCH || victims.len() >= need { stopped = Some(pg); break; }
+                    if scanned >= BATCH || victims.len() - holes >= need { stopped = Some(pg); break; }
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
-                    if p.phys == 0 { victims.push((k, pg)); continue; }
+                    if p.phys == 0 { victims.push((k, pg)); holes += 1; continue; }
                     if p.flags & F_DIRTY != 0 || !may(p.phys) { continue; }
                     if crate::pageref::get(p.phys) > 1 {
                         if p.flags & F_MAPPED == 0 {
@@ -1697,7 +1699,7 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
                     Some(n) => { hk = n; hp = 0; }
                     None => { hk = 0; hp = 0; wraps += 1; if wraps > 1 { break; } }
                 }
-                if scanned >= BATCH || victims.len() >= need { break; }
+                if scanned >= BATCH || victims.len() - holes >= need { break; }
             }
             c.hand = (hk, hp);
             for &(k, pg) in victims.as_slice() {
@@ -1711,7 +1713,7 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
                 if fe.pages.is_empty() && fe.users == 0 { c.files.remove(&k); }
             }
         }
-        budget = budget.saturating_sub(scanned.max(1));
+        budget = budget.saturating_sub(scanned - holes);
         for &phys in frames.as_slice() { crate::buddy::free(phys, 0); }
         freed += frames.len();
         bump(&COUNTERS.evicted, frames.len());

@@ -14,6 +14,7 @@ Usage: LEANDROS_RUN_ID=<id> python3 f2fsatomictest.py [aarch64|x86_64]
 import hostpause
 import imgclone
 import os, re, shutil, subprocess, sys
+import driver
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -107,7 +108,7 @@ def main():
         # The kernel's ktest lines go straight to the UART (no console lock) and a "start"
         # line can be lost in boot-time output; a "N polls" line (every 30 s) proves the
         # thread ran, so that is the evidence, not the one-shot start line.
-        if "spinfw: start" not in log and not re.search(r"spinfw: \d+ polls", log):
+        if not driver.full_log_has(log, "spinfw: start") and not re.search(r"spinfw: \d+ polls", log):
             ok = False; print("FAIL: the spinfw knob never started")
     finally:
         drv("stop", timeout=60)

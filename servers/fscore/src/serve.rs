@@ -1376,8 +1376,9 @@ impl Serve {
             Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
             Ok(_) => Ok(None),
             Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
-            // A path that leads through more overlays than may follow each other: the file system has no fault.
-            Err(e) if e == ELOOP => Err(e),
+            // A path that leads through more overlays than may follow each other: the file system has no fault. ESTALE: the
+            // file is gone since its attributes were read, and the name is looked up again.
+            Err(e) if e == ELOOP || e == ESTALE => Err(e),
             Err(_) => Err(EIO),
         }
     }
@@ -1729,7 +1730,7 @@ impl Serve {
                 if hops >= 4 || host.links_used(rel) != 0 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
-                if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
+                if self.fs.readlink_gen(Ino(node.ino), node.v.gen, &mut t).is_err() { return None; }
                 if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
                 if asks && host.may_lead(&t) { return None; }
                 moved = true;
@@ -1821,10 +1822,11 @@ impl Serve {
         if e == ESTALE && self.stale_tries() > 0 { self.drop_inode(ino); }
         e
     }
-    /// The target of `ino`, which the walk has just found to be a link. ESTALE when it is none any more: the number went to a file
-    /// of another kind meanwhile, so the name is looked up again as for any inode that is gone.
-    fn link_target(&self, ino: u64, t: &mut Vec<u8>) -> R<()> {
-        match self.fs.readlink(Ino(ino), t) {
+    /// The target of `l`, which the walk has just found to be a link. ESTALE when it is not that link any more: the number went to
+    /// another file meanwhile, so the name is looked up again as for any inode that is gone.
+    fn link_target(&self, l: &Node, t: &mut Vec<u8>) -> R<()> {
+        let ino = l.ino;
+        match self.fs.readlink_gen(Ino(ino), l.v.gen, t) {
             Err(e) if e == EINVAL && self.stale_tries() > 0 && self.fs.getattr(Ino(ino)).map_or(true, |a| a.kind() != S_IFLNK) => {
                 self.drop_inode(ino);
                 Err(ESTALE)
@@ -1928,7 +1930,7 @@ impl Serve {
                 if comps.iter().all(|x| x.is_empty()) && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
                 if host.strict_links() {
                     let mut t = Vec::new();
-                    let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
+                    let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink_gen(Ino(node.ino), node.v.gen, &mut t).is_ok()
                         && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_own_link(&t));
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
@@ -1936,7 +1938,7 @@ impl Serve {
                 *links += 1;
                 if *links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
-                self.link_target(node.ino, &mut t)?;
+                self.link_target(&node, &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
                 moved = true;
                 if t[0] == b'/' {
@@ -2725,7 +2727,7 @@ impl Serve {
                     if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
                     if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
                     let mut t = Vec::new();
-                    match self.link_target(n.ino, &mut t) {
+                    match self.link_target(&n, &mut t) {
                         // Replaced since the walk: what has the name now is read.
                         Err(e) if e == ESTALE && self.retry(&again) => self.drop_inode(n.ino),
                         Err(e) => return er(e),
@@ -3039,7 +3041,7 @@ impl Serve {
                             let mut t = Vec::new();
                             // It appeared after the caller's links were resolved.
                             if host.strict_links() { return er(Errno(4100)); }
-                            match self.link_target(l.ino, &mut t) {
+                            match self.link_target(&l, &mut t) {
                                 Err(e) if e == ESTALE && self.retry(&again) => return self.open_x(host, msg, full, c, cx, budget - 1),
                                 Err(e) => return er(e),
                                 Ok(()) => {}

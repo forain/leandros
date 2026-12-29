@@ -56,6 +56,9 @@ impl Mnt {
         self.fs.remap().expect("the volume cannot share blocks").remap_range(s, so, d, doff, len, RemapFlags(RemapFlags::CLONE)).map_err(|e| e.0)
     }
     fn copy(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64) -> Result<u64, i32> { self.fs.copy_file_range(s, Fh(0), so, d, Fh(0), doff, len, &Cx::root()).map_err(|e| e.0) }
+    fn dedupe(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64) -> Result<u64, i32> {
+        self.fs.remap().expect("the volume cannot share blocks").remap_range(s, so, d, doff, len, RemapFlags(RemapFlags::DEDUPE)).map_err(|e| e.0)
+    }
     fn free(&self) -> u64 { self.fs.statfs().unwrap().bfree }
     fn read(&self, i: Ino) -> Vec<u8> {
         let size = self.size(i);
@@ -201,6 +204,25 @@ fn clone_some(m: &Mnt, files: &[Ino], models: &mut [Vec<u8>], k: usize, r: &mut 
     format!("clone {so}+{n} of f{s} to {doff}")
 }
 
+/// A dedupe of a random part of two of the files, mostly at the same place of both: done exactly when the parts are equal. The
+/// models do not change.
+fn dedupe_some(m: &Mnt, files: &[Ino], models: &[Vec<u8>], k: usize, r: &mut Rng) -> String {
+    let s = r.below(files.len() as u64) as usize;
+    let (ssize, dsize) = (models[s].len() as u64, models[k].len() as u64);
+    let so = r.below(ssize / 4096 + 1) * 4096;
+    let doff = if r.below(3) > 0 { so } else { r.below(dsize / 4096 + 1) * 4096 };
+    let mut n = ssize.saturating_sub(so).min(dsize.saturating_sub(doff));
+    if r.below(3) > 0 { n = n.min((1 + r.below(12)) * 4096); }
+    let whole = n.div_ceil(4096) * 4096;
+    if n == 0 || (s == k && so < doff + whole && doff < so + whole) { return String::from("nothing"); }
+    // a part of a block counts at the end of both only
+    let cmp = if so + n == ssize && doff + n == dsize { n } else { n / 4096 * 4096 };
+    let part = |k: usize, off: u64| &models[k][off as usize..(off + cmp) as usize];
+    let want = if part(s, so) == part(k, doff) { Ok(n) } else { Err(52) };
+    assert_eq!(m.dedupe(files[s], so, files[k], doff, n), want, "dedupe of {so}+{n} of file {s} and {doff} of file {k}");
+    format!("dedupe {so}+{n} of f{s} and {doff}: {want:?}")
+}
+
 /// Files that share blocks stay what each of them was made: every file is compared after every change of one.
 #[test]
 fn files_that_share_blocks() {
@@ -215,7 +237,8 @@ fn files_that_share_blocks() {
         for step in 0..env("XFS_DATA_STEPS", 400) {
             let k = r.below(4) as usize;
             let val = 1 + (step % 250) as u8;
-            let what = match r.below(6) {
+            let what = match r.below(8) {
+                6 | 7 => dedupe_some(&m, &files, &models, k, &mut r),
                 0 | 1 => clone_some(&m, &files, &mut models, k, &mut r),
                 2 if !models[k].is_empty() => {
                     let pg = r.below(models[k].len().div_ceil(4096) as u64);
@@ -302,6 +325,162 @@ fn a_clone_costs_nothing() {
     repair(dev, &img).unwrap();
     assert!(mount_dev(dev, img, false).is_err(), "mounted without the option");
     host::forget(dev);
+}
+
+/// A dedupe gives back what two equal files have twice, and only that. The rules are those of Linux.
+#[test]
+fn a_dedupe_gives_space_back() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    let (a, b, c) = (m.create("a"), m.create("b"), m.create("c"));
+    const MIB: usize = 1 << 20;
+    let end = 4 * MIB + 700;
+    let data: Vec<u8> = (0..end).map(|i| (i / 4096 % 251) as u8 + 1).collect();
+    let mut other = data.clone();
+    other[3 * MIB + 5] ^= 1;
+    for (i, d) in [(a, &data), (b, &data), (c, &other)] { assert_eq!(m.write(i, 0, d), Ok(end)); }
+    m.sync();
+    let free = m.free();
+    let all = end as u64;
+    assert_eq!(m.dedupe(a, 0, b, 0, all), Ok(all));
+    m.sync();
+    let got = m.free() - free;
+    assert!((1000..=1025).contains(&got), "{got} blocks came back, not 1025");
+    // again: nothing to do
+    assert_eq!(m.dedupe(a, 0, b, 0, all), Ok(all));
+    assert_eq!(m.dedupe(a, 0, c, 0, all), Err(52), "one bit differs");
+    assert_eq!(m.dedupe(a, 0, c, 0, 2 * MIB as u64), Ok(2 * MIB as u64));
+    // rules: whole blocks, inside both files, no overlap
+    let blk = 4096;
+    assert_eq!(m.dedupe(a, 1, b, 0, blk), Err(22), "source offset");
+    assert_eq!(m.dedupe(a, 0, b, 1, blk), Err(22), "destination offset");
+    assert_eq!(m.dedupe(a, 0, b, 0, all + 1), Err(22), "past the end");
+    assert_eq!(m.dedupe(a, 0, a, blk, 2 * blk), Err(22), "overlap");
+    assert_eq!(m.dedupe(a, 0, b, 0, 100), Ok(100), "a part of a block is left alone");
+    assert_eq!(m.dedupe(a, 0, b, all, 0), Ok(0));
+    // a write to one is none of the others
+    let mut changed = data.clone();
+    changed[MIB..MIB + 5000].fill(0xff);
+    assert_eq!(m.write(b, MIB as u64, &[0xff; 5000]), Ok(5000));
+    m.sync();
+    for i in [a, b, c] { m.cache.drop_clean(i.0); }
+    for (n, i, w) in [("a", a, &data), ("b", b, &changed), ("c", c, &other)] { same(n, &m.read(i), w); }
+    for i in [a, b, c] { m.close(i); }
+    m.end(&[("a".to_string(), data), ("b".to_string(), changed), ("c".to_string(), other)].into());
+}
+
+/// Blocks of one file moved along by a few: a dedupe with its own past, where old and new blocks lie next to each other.
+#[test]
+fn a_dedupe_inside_one_file() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    let i = m.create("same");
+    let data = vec![0x3cu8; 64 * 4096];
+    assert_eq!(m.write(i, 0, &data), Ok(data.len()));
+    m.sync();
+    let free = m.free();
+    // block 0 for all the others, in runs that become longer
+    let mut have = 1u64;
+    while have < 64 {
+        let n = have.min(64 - have) * 4096;
+        assert_eq!(m.dedupe(i, 0, i, have * 4096, n), Ok(n));
+        have *= 2;
+    }
+    m.sync();
+    assert!(m.free() - free >= 60, "{} blocks came back, not 63", m.free() - free);
+    m.cache.drop_clean(i.0);
+    same("same", &m.read(i), &data);
+    m.close(i);
+    m.end(&[("same".to_string(), data)].into());
+}
+
+/// Dedupes while mappings store to both files and write-back runs: a store lands in one file only, and none is lost.
+#[test]
+fn dedupes_under_a_mapping() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    const PAGES: u64 = 16;
+    let files = [m.create("x"), m.create("y")];
+    for i in files { m.write(i, 0, &vec![0x11u8; PAGES as usize * 4096]).unwrap(); }
+    let stop = AtomicBool::new(false);
+    let (shared, last) = (std::sync::atomic::AtomicU64::new(0), Mutex::new([[0x11u8; PAGES as usize]; 2]));
+    std::thread::scope(|s| {
+        let (m, stop, shared, last, files) = (&m, &stop, &shared, &last, &files);
+        for t in 0..2usize {
+            s.spawn(move || {
+                let mut r = Rng(0x7001 + 2 * t as u64);
+                while !stop.load(Ordering::Relaxed) {
+                    let (pg, v) = (r.below(PAGES), 0x11 + r.below(2) as u8);
+                    if m.cache.store_mapped(files[t].0, PAGES * 4096, pg, v) { last.lock().unwrap()[t][pg as usize] = v; }
+                    if r.below(8) == 0 { std::thread::sleep(std::time::Duration::from_micros(40)); }
+                }
+            });
+        }
+        s.spawn(move || while !stop.load(Ordering::Relaxed) { m.cache.write_back(None).unwrap(); });
+        let p = s.spawn(move || {
+            let mut r = Rng(0x8003);
+            for _ in 0..3000 {
+                let t = r.below(2) as usize;
+                let b = r.below(PAGES);
+                match m.dedupe(files[t], b * 4096, files[1 - t], b * 4096, 4096) {
+                    Ok(_) => { shared.fetch_add(1, Ordering::Relaxed); }
+                    Err(e) => assert_eq!(e, 52),
+                }
+            }
+        }).join();
+        stop.store(true, Ordering::Relaxed);
+        assert!(p.is_ok(), "a dedupe failed");
+    });
+    assert!(shared.load(Ordering::Relaxed) > 100, "hardly a block was shared");
+    m.sync();
+    let last = last.into_inner().unwrap();
+    let mut want = BTreeMap::new();
+    for (t, i) in files.iter().enumerate() {
+        m.cache.drop_clean(i.0);
+        let got = m.read(*i);
+        for pg in 0..PAGES as usize { assert_eq!(got[pg * 4096], last[t][pg], "file {t} page {pg}: a store was lost, or came from the other file"); }
+        want.insert(["x", "y"][t].to_string(), got);
+        m.close(*i);
+    }
+    m.end(&want);
+}
+
+/// Random single blocks written to a file that was cloned once, against one that was not: only the first write of a block copies it.
+#[test]
+fn random_writes_after_a_clone() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount_as(true) else { return };
+    let (a, b, plain) = (m.create("a"), m.create("b"), m.create("plain"));
+    const BLOCKS: u64 = 4096;
+    let data = vec![0x51u8; BLOCKS as usize * 4096];
+    for i in [a, plain] { assert_eq!(m.write(i, 0, &data), Ok(data.len())); }
+    m.sync();
+    assert_eq!(m.clone(a, 0, b, 0, 0), Ok(data.len() as u64));
+    let mut models = [data.clone(), data.clone(), data.clone()];
+    let mut run = |i: Ino, k: usize, round: u8| {
+        let mut r = Rng(0x9001 + round as u64);
+        let t = std::time::Instant::now();
+        for _ in 0..2 * BLOCKS {
+            let at = r.below(BLOCKS) * 4096;
+            m.write(i, at, &[0x60 + round; 4096]).unwrap();
+            models[k][at as usize..][..4096].fill(0x60 + round);
+        }
+        m.fsync(i).unwrap();
+        t.elapsed().as_micros() as u64 / (2 * BLOCKS)
+    };
+    for round in 0..3 {
+        let t: Vec<u64> = [plain, a, b].into_iter().enumerate().map(|(k, i)| run(i, k, round)).collect();
+        println!("round {round}: us per random 4 KiB write: not cloned {}, source {}, clone {}", t[0], t[1], t[2]);
+    }
+    for i in [a, b, plain] { m.cache.drop_clean(i.0); }
+    for (k, i) in [plain, a, b].into_iter().enumerate() { same(["plain", "a", "b"][k], &m.read(i), &models[k]); }
+    for i in [a, b, plain] { m.close(i); }
+    let [p, a, b] = models;
+    m.end(&[("plain".to_string(), p), ("a".to_string(), a), ("b".to_string(), b)].into());
 }
 
 /// Copies of shared blocks on a full disk: what does not fit is refused at the write, and what was accepted is written.
@@ -676,7 +855,8 @@ fn power_losses(m: Mnt, seed: u64, cuts: usize) -> Result<(), String> {
     for step in 0..80 {
         let k = r.below(FILES as u64) as usize;
         changes[k].push(host::events(m.dev));
-        if m.share && r.below(2) == 0 { clone_some(&m, &files, &mut models, k, &mut r); }
+        if m.share && r.below(4) == 0 { dedupe_some(&m, &files, &models, k, &mut r); }
+        else if m.share && r.below(2) == 0 { clone_some(&m, &files, &mut models, k, &mut r); }
         else { change(&m, files[k], &mut models[k], &mut r, (k * 32 + 1 + step % 31) as u8, 600_000); }
         match r.below(5) {
             0 | 1 => { m.fsync(files[k]).unwrap(); points[k].push(Point { at: host::events(m.dev), content: models[k].clone() }); }

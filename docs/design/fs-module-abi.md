@@ -222,7 +222,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   load; the built-in server creates it itself). rmmod is EAGAIN while any open file description of the device lives.
 * **mount**: `mount_module` (no block device); `fd=N` -> `kapi_fd_chrdev` -> the connection; `FuseFs` is the `Fs` the shim wraps. The type pin
   keeps the module while mounted. `umount` is EBUSY with open files (like the built-in), the kernel calls `Fs::shutdown` which FORGETs every node
-  and sends DESTROY (bounded 300 ms) before the connection is released. It first writes back what is dirty and waits for the daemon; `umount -f` calls the optional slot `umount_begin` before that, which aborts the connection. Mount flags `nosuid`/`noexec` now apply to every module mount.
+  before the connection is released (as on Linux only a `fuseblk` daemon gets DESTROY, others read ENODEV). It first writes back what is dirty and waits for the daemon; `umount -f` calls the optional slot `umount_begin` before that, which aborts the connection. Mount flags `nosuid`/`noexec` now apply to every module mount.
 * **Without `allow_other`** only the mounting uid/gid reaches the mount: `kapi_serve_set_owner(sb, uid, gid)` (called from `bind_kernel_serve`) arms
   `Serve::set_owner_only`, checked at `handle` entry for every request except close (an open descriptor keeps working, as in Linux).
 * **Page cache**: `FuseFs` runs `fscore::filemap::Fm` over `ModKStore`; its key space comes from `kapi_serve_sbid` (`Serve::sb_id`). The kernel's
@@ -234,7 +234,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   wait for a daemon) whose `pread`/`pwrite` go to `read_file`/`write_file` with the caller's credentials (set-id kill, O_APPEND through
   `append_write`), exactly what the built-in `FuseFast` did; other writable module types fall back to the message path.
 * **Mount namespaces**: `mount_fuse_ns` puts the module's mount on a hidden superblock root, as the built-in server's. When its last mount node goes it
-  is detached (`detach_remote_port`): open files keep it and the module, and DESTROY is waited for in a thread of its own.
+  is detached (`detach_remote_port`): open files keep it and the module, and the daemon is waited for in a thread of its own.
 * **FUSE_FALLOCATE** needs a handle but the `fallocate` slot has none: the module uses a writable open handle of the inode.
 * **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
   `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EAGAIN (open fd, mounted, open file at

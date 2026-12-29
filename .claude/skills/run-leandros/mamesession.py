@@ -15,9 +15,10 @@ its log and checks it:
                  root runs `vttest chvt 2` and starts MAME while the desktop
                  runs on VT1 (mame-vt-audio).
 
-With --wltrace the compositor logs its focus decisions and the protocol, and a
-run whose window never got the keyboard saves them from MAME's start on to
-focus-trace.txt and names the last ones in the result. Opt-in: it adds load.
+With --wltrace the compositor logs the protocol and its warnings, and a run whose
+window never got the keyboard saves the lines about it from MAME's start on to
+focus-trace.txt, names the last ones in the result and says at which step the
+keyboard was lost ("lost_at"). Opt-in: it adds load.
 
 Exit code != 0 when either fails. Output: $MAMESESSION_OUT
 (default /tmp/mamesession)/run-<tag>/{mame.log,analysis.json}.
@@ -56,7 +57,9 @@ os.makedirs(OUT, exist_ok=True)
 FOCUS = "[mame] key src=wayland enter focused=1"
 
 
-# --wltrace: what the compositor (cosmic_comp::shell::focus, smithay) and its protocol log say about the keyboard's focus.
+# --wltrace: what the compositor and its protocol log say about the keyboard's focus. The packaged compositor is built with tracing's
+# release_max_level_info: its own focus lines (trace, debug) are not in it, so the protocol and the warnings have to tell the story.
+# RUST_LOG still asks for them, for a compositor built without that limit.
 WLTRACE = "--wltrace" in A
 COMP_LOG = "/tmp/cosmic-comp-1000.log"
 COMP_WRAP = ("#!/bin/sh\n"
@@ -65,7 +68,7 @@ COMP_WRAP = ("#!/bin/sh\n"
 WRITE_WRAP = "printf %b '" + COMP_WRAP.replace("\n", "\\n") + "'"  # one line: it is typed at the serial shell
 # One pattern for grep -E in the guest and for re.
 GUEST_FILTER = ("Focus set|Focusing window|focus fixup|Restoring focus|popup grab|No client|set_keyboard_interactivity|get_keyboard|set_app_id"
-                "|wl_keyboard[#@][0-9]+[.](enter|leave)|(xdg|zwlr_layer)_[a-z0-9_]+[#@][0-9]+[.]destroy")
+                "|wl_keyboard[#@][0-9]+[.](enter|leave|keymap)|[Ff]ailed write keymap|sealed keymap|xdg_toplevel[#@][0-9]+[.]configure|(xdg|zwlr_layer)_[a-z0-9_]+[#@][0-9]+[.]destroy")
 FOCUS_LINE = re.compile(GUEST_FILTER)
 
 
@@ -79,6 +82,24 @@ def install_trace():
 def focus_trace(text):
     """The lines of a compositor log that say who has the keyboard; the keys themselves are left out."""
     return [l.strip()[:300] for l in text.splitlines() if FOCUS_LINE.search(l)]
+
+
+def lost_at(trace):
+    """Where the way of the keyboard to MAME's window ends, from the lines of focus_trace of a run without focus. The log has all
+    clients of the compositor and does not name them, so this is a pointer into focus-trace.txt and no proof."""
+    def has(pattern):
+        return any(re.search(pattern, l) for l in trace)
+    if has("[Ff]ailed write keymap|sealed keymap"):
+        return "keymap: the compositor could not hand it over and forgets that client's keyboard"
+    if not has("get_keyboard"):
+        return "get_keyboard: no client asked for a keyboard"
+    if not has(r"wl_keyboard[#@]\d+\.keymap"):
+        return "keymap: a keyboard was asked for, no keymap was sent"
+    if not has(r"xdg_toplevel[#@]\d+\.configure"):
+        return "configure: no window was configured"
+    if not has(r"wl_keyboard[#@]\d+\.enter"):
+        return "enter: the keyboard was set up, no window got it"
+    return "after enter: some window got the keyboard, MAME did not report it"
 
 
 def check(text):
@@ -150,7 +171,7 @@ def main():
     open(f"{OUT}/mame.log", "w").write(text)
     res = check(text)
     if trace is not None:
-        res["mame-wl-key"]["trace"] = trace[-8:]
+        res["mame-wl-key"].update(lost_at=lost_at(trace), trace=trace[-8:])
     res["mame-audio"] = {"pass": ds.AUDIO["desktop-mame"]["loud_seconds"] >= 3, **ds.AUDIO["desktop-mame"]}
     if "--vt" in A:
         vt = ds.sh("cat /proc/vtstat", 30)

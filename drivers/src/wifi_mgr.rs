@@ -1498,7 +1498,7 @@ fn connected<R: Radio>(mgr: &Mgr, r: &mut R, req: &Req, bssid: [u8; 6]) -> After
             mgr.log(&alloc::format!("link to '{}' lost: {} ({})", wf::ssid_display(&req.ssid), reason_name(f.reason), f.msg));
             // An AP that drops us right after accepting us would otherwise be
             // rejoined at once, over and over.
-            if now_ms() - since < FLAP_MS && !f.fw_assert { mgr.note_bss_flap(bssid); }
+            if now_ms() - since < FLAP_MS && !f.fw_assert && f.reason != reason::SUPERSEDED { mgr.note_bss_flap(bssid); }
             r.leave(false);
             {
                 let mut st = mgr.st.lock();

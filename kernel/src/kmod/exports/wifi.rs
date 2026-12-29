@@ -30,7 +30,7 @@ pub extern "C" fn kapi_wifi_register(_owner: KmodId, _ops: *const u8, _ctx: usiz
 #[no_mangle]
 pub extern "C" fn kapi_wifi_class_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
     if ops.is_null() || size < core::mem::size_of::<drivers::wifi_ops_abi::KWifiClassOps>() { return -22; }
-    let r = drivers::wifi_shim::wifi_class::register(unsafe { &*(ops as *const drivers::wifi_ops_abi::KWifiClassOps) });
+    let r = drivers::wifi_shim::wifi_class::register(crate::kmod::gate::owner(owner).0, unsafe { &*(ops as *const drivers::wifi_ops_abi::KWifiClassOps) });
     if r == 0 { crate::kmod::registry::note_registration(owner, RegKind::WIFI_STACK, 0); }
     r
 }

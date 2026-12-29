@@ -139,8 +139,8 @@ def main():
             d = f"/mnt/t{c}"
             o = driver.serial_run(f"mkdir -p {d} && mount -t f2fs LABEL=tail{b}{c} {d} && /bin/f2fstest tailinj {d} {site} {n} {op}",
                                   timeout=300 * driver.wait_scale(arch), arch=arch)["output"]
-            with open(driver.SERIAL_FULL_LOG, "rb") as f:
-                logged[c] = f.read().count(b"unmount: umount checkpoint failed") - sum(logged.values())
+            with open(driver.SERIAL_FULL_LOG, errors="replace") as f:
+                logged[c] = len(driver.full_log_pieces(f.read(), "unmount: umount checkpoint failed")) - 1 - sum(logged.values())
             m = re.search(r"TAILINJ op=(\w+) fired=(\d+)", o)
             res.append((c, m, o))
         why = driver.hard_kill()

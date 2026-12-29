@@ -107,7 +107,7 @@ def main(argv):
         run("echo SYNC", 10)
         lf = f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-serial-full.log"
         o = open(lf, errors="replace").read() if os.path.exists(lf) else ""
-        return "\n".join(l for l in o.splitlines() if "F2FS" in l)
+        return "\n".join(l for l in o.splitlines() if driver.full_log_has(l, "F2FS"))
 
     def check(name, cond, detail=""):
         print(f"{name}: {'PASS' if cond else 'FAIL'} {detail}", flush=True)
@@ -134,7 +134,7 @@ def main(argv):
     boot()
     check("remount", "MOUNT_OK" in mount())
     log = dmesg()
-    check("orphan reaped at mount", "orphan inodes reaped at mount: 1" in log,
+    check("orphan reaped at mount", driver.full_log_has(log, "orphan inodes reaped at mount: 1"),
           "\n".join(l for l in log.splitlines() if "orphan" in l)[-200:])
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("umount", "UMOUNT_OK" in r)
@@ -167,7 +167,7 @@ def main(argv):
     r = run("mount -o remount,rw /mnt/op && echo RW_OK; dd if=/dev/zero of=/mnt/op/after bs=4096 count=8 && sync && echo W_OK", 120)
     check("ro phase: remount rw + write", "RW_OK" in r and "W_OK" in r, r.strip()[-160:])
     log = dmesg()
-    check("ro phase: orphan reaped at remount", "orphan inodes reaped at remount: 1" in log,
+    check("ro phase: orphan reaped at remount", driver.full_log_has(log, "orphan inodes reaped at remount: 1"),
           "\n".join(l for l in log.splitlines() if "orphan" in l)[-200:])
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("ro phase: umount", "UMOUNT_OK" in r)
@@ -282,8 +282,8 @@ def main(argv):
     r = run("umount /mnt/op && echo UMOUNT_OK", 120)
     check("rsv: final umount", "UMOUNT_OK" in r)
     log = dmesg()
-    chk = [l for l in log.splitlines() if "reserved recount check" in l]
-    check("rsv: fast path agrees with the walk", chk and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
+    chk = [l for l in log.splitlines() if driver.full_log_has(l, "reserved recount check")]
+    check("rsv: fast path agrees with the walk", chk and all(driver.full_log_has(l, "check: ok") for l in chk), "\n".join(chk)[-300:])
     driver.cmd_stop()
     if saved_img is None:
         os.environ.pop("LEANDROS_DISK_IMAGE", None)
@@ -313,11 +313,11 @@ def main(argv):
     # which must not satisfy these checks). `n`: check lines expected from the test volume.
     def rsv_lines(mode, what, base, n=1, rf=False):
         log = dmesg().splitlines()[base:]
-        chk = [l for l in log if "reserved recount check" in l]
-        check(f"rsvcut {mode}: {what} check line ok", len(chk) >= n and all("check: ok" in l for l in chk), "\n".join(chk)[-300:])
-        check(f"rsvcut {mode}: no NAT walk", not any("recounted from the NAT" in l for l in log))
+        chk = [l for l in log if driver.full_log_has(l, "reserved recount check")]
+        check(f"rsvcut {mode}: {what} check line ok", len(chk) >= n and all(driver.full_log_has(l, "check: ok") for l in chk), "\n".join(chk)[-300:])
+        check(f"rsvcut {mode}: no NAT walk", not any(driver.full_log_has(l, "recounted from the NAT") for l in log))
         if rf:
-            check(f"rsvcut {mode}: fsync record rolled forward", any("fsync record(s)" in l for l in log), "\n".join(log)[-300:])
+            check(f"rsvcut {mode}: fsync record rolled forward", any(driver.full_log_has(l, "fsync record(s)") for l in log), "\n".join(log)[-300:])
 
     for mode, want in (("new", "SYNCED"), ("inplace", "SYNCED"), ("punch", "SYNCED"), ("multi", "SYNCED"),
                        ("orphan", "HELD")):
@@ -398,9 +398,9 @@ def main(argv):
             r = run("echo x > /mnt/op/after-count && sync && echo W_OK", 120)
             check(f"resvcount {how}: write", "W_OK" in r, r.strip()[-160:])
         log = dmesg().splitlines()[base:]
-        walks = sum("reservations recounted from the NAT" in l for l in log)
+        walks = sum(driver.full_log_has(l, "reservations recounted from the NAT") for l in log)
         if how == "linux":
-            check("resvcount linux: taken as Linux wrote it", walks == 0 and any("foreign checkpoint" in l for l in log), "\n".join(log)[-300:])
+            check("resvcount linux: taken as Linux wrote it", walks == 0 and any(driver.full_log_has(l, "foreign checkpoint") for l in log), "\n".join(log)[-300:])
             rsv_lines(how, "mount", base)
         else:
             check(f"resvcount {how}: recounted once", walks == 1, "\n".join(log)[-300:])
@@ -439,10 +439,10 @@ def main(argv):
     boot()
     check("resvcount bad sector: mount", "MOUNT_OK" in mount())
     log = dmesg()
-    check("resvcount bad sector: the walk hit it", "reservations could not be counted" in log, log[-300:])
+    check("resvcount bad sector: the walk hit it", driver.full_log_has(log, "reservations could not be counted"), log[-300:])
     r = run("echo x > /mnt/op/after-bad && sync && echo y >> /mnt/op/after-bad && sync && echo W_OK", 120)
     check("resvcount bad sector: still writable", "W_OK" in r, r.strip()[-160:])
-    check("resvcount bad sector: not stopped", not any("[F2FS]" in l and "read-only" in l for l in dmesg().splitlines()))
+    check("resvcount bad sector: not stopped", not any(driver.full_log_has(l, "[F2FS]") and driver.full_log_has(l, "read-only") for l in dmesg().splitlines()))
     check("resvcount bad sector: umount", "UMOUNT_OK" in run("umount /mnt/op && echo UMOUNT_OK", 120))
     driver.cmd_stop()
     os.environ["LEANDROS_QEMU_EXTRA"] = good_drive
@@ -450,7 +450,7 @@ def main(argv):
     boot()
     base = len(dmesg().splitlines())
     check("resvcount bad sector: mount on a good disk", "MOUNT_OK" in mount())
-    check("resvcount bad sector: counted now", any("recounted from the NAT" in l for l in dmesg().splitlines()[base:]))
+    check("resvcount bad sector: counted now", any(driver.full_log_has(l, "recounted from the NAT") for l in dmesg().splitlines()[base:]))
     r = run("cat /mnt/op/after-bad | wc -l; umount /mnt/op && echo UMOUNT_OK", 120)
     check("resvcount bad sector: both lines are there", "2" in r.split() and "UMOUNT_OK" in r, r.strip()[-160:])
     driver.cmd_stop()

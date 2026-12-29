@@ -186,17 +186,24 @@ pub mod out {
             Ok(())
         }
     }
-    pub struct Err2;
-    impl fmt::Write for Err2 {
-        fn write_str(&mut self, s: &str) -> fmt::Result { let _ = super::sys::write(2, s.as_bytes()); Ok(()) }
+    /// One line with one write(2): formatting straight to the descriptor writes piece by piece, and
+    /// the lines of two daemons on one console mix.
+    pub fn line(fd: i32, a: fmt::Arguments) {
+        let mut s = alloc::string::String::new();
+        let _ = fmt::Write::write_fmt(&mut s, a);
+        s.push('\n');
+        let mut b = s.as_bytes();
+        while !b.is_empty() {
+            match super::sys::write(fd, b) { Ok(n) if n > 0 => b = &b[n..], _ => return }
+        }
     }
 }
 #[macro_export]
 macro_rules! say { ($($t:tt)*) => {{ use core::fmt::Write; let _ = write!($crate::out::Out, $($t)*); }} }
 #[macro_export]
-macro_rules! sayln { ($($t:tt)*) => {{ use core::fmt::Write; let _ = writeln!($crate::out::Out, $($t)*); }} }
+macro_rules! sayln { ($($t:tt)*) => {{ $crate::out::line(1, format_args!($($t)*)); }} }
 #[macro_export]
-macro_rules! eprintln { ($($t:tt)*) => {{ use core::fmt::Write; let _ = writeln!($crate::out::Err2, $($t)*); }} }
+macro_rules! eprintln { ($($t:tt)*) => {{ $crate::out::line(2, format_args!($($t)*)); }} }
 
 pub mod client {
     //! Blocking client for btd. One `Bt` = one socket; channels opened or

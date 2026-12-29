@@ -405,9 +405,13 @@ pub fn unshare<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Res
 
 /// The first block of [off, off + len) that another mapping uses too.
 pub fn first_shared<D: LogDev>(xl: &XLog<D>, ino: u64, off: u64, len: u64) -> Result<Option<u64>> {
-    let (f0, _) = load_ro(xl, ino)?;
+    first_shared_in(xl, &load_ro(xl, ino)?.0, off, len)
+}
+
+/// `first_shared` for a fork that is loaded already.
+pub fn first_shared_in<D: LogDev>(xl: &XLog<D>, fk: &Fork, off: u64, len: u64) -> Result<Option<u64>> {
     let (mut at, end) = (off, off.saturating_add(len));
-    while let Some((p, refs)) = piece(xl, &f0, at, end)? {
+    while let Some((p, refs)) = piece(xl, fk, at, end)? {
         if refs > 1 {
             return Ok(Some(p.off));
         }
@@ -481,6 +485,19 @@ pub fn unshare_with<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64, b
     }
 }
 
+/// Both files have shared blocks from now on.
+fn set_flags<D: LogDev>(a: &mut Alloc<D>, src: u64, dst: u64) -> Result<()> {
+    for ino in [src, dst] {
+        let ip = a.xl.inode_mut(a.tp, ino)?;
+        let fl = be64(ip, 120);
+        if fl & DIFLAG2_REFLINK == 0 {
+            ip[120..128].copy_from_slice(&(fl | DIFLAG2_REFLINK).to_be_bytes());
+            a.xl.log_inode(a.tp, ino)?;
+        }
+    }
+    Ok(())
+}
+
 /// Map the block at `sfb` of `src`, and up to `n` in all, at `dfb` of `dst`, where nothing is mapped. Holes and
 /// unwritten blocks are skipped: they read as zeros in both. Returns the blocks done.
 pub fn clone_step<D: LogDev>(xl: &mut XLog<D>, src: u64, sfb: u64, dst: u64, dfb: u64, n: u64) -> Result<u64> {
@@ -506,14 +523,7 @@ pub fn clone_step<D: LogDev>(xl: &mut XLog<D>, src: u64, sfb: u64, dst: u64, dfb
     fk.insert(Ext { off: dfb, ..p })?;
     let mut a = Alloc::new(xl, &mut tp);
     lock_fork_ags(&mut a, dst, &fk, &[(dfb, p.len as u64)])?;
-    for ino in [src, dst] {
-        let ip = a.xl.inode_mut(a.tp, ino)?;
-        let fl = be64(ip, 120);
-        if fl & DIFLAG2_REFLINK == 0 {
-            ip[120..128].copy_from_slice(&(fl | DIFLAG2_REFLINK).to_be_bytes());
-            a.xl.log_inode(a.tp, ino)?;
-        }
-    }
+    set_flags(&mut a, src, dst)?;
     a.refc_set(ag, bno, p.len, refs, refs + 1)?;
     a.rmap_map(ag, bno, p.len, dst, rmap_pack(dfb, 0))?;
     store(&mut a, &mut d, dst, &mut fk, p.len as i64)?;
@@ -555,4 +565,50 @@ pub fn clone_piece<D: LogDev>(xl: &mut XLog<D>, src: u64, sfb: u64, dst: u64, df
         done += clone_step(xl, src, sfb + done, dst, dfb + done, n - done)?;
     }
     Ok(n)
+}
+
+/// The first blocks of [dfb, dfb + n) of `dst` hold the same data as those from `sfb` on in `src`: let `dst` use the blocks of `src`
+/// and give its own back. One transaction, so a crash or a refusal never changes what `dst` reads. What one of the two has not
+/// written, and a block that too many files share, stays as it is. Returns the blocks done, at least one.
+pub fn dedupe_piece<D: LogDev>(xl: &mut XLog<D>, src: u64, sfb: u64, dst: u64, dfb: u64, n: u64) -> Result<u64> {
+    let Some((p, refs)) = piece(xl, &load_ro(xl, src)?.0, sfb, sfb + n)? else { return Ok(n) };
+    if p.off > sfb {
+        return Ok(p.off - sfb);
+    }
+    let n = p.len as u64;
+    let Some((o, orefs)) = piece(xl, &load_ro(xl, dst)?.0, dfb, dfb + n)? else { return Ok(n) };
+    if o.off > dfb {
+        return Ok(o.off - dfb);
+    }
+    let n = n.min(o.len as u64);
+    if p.unw || o.unw || o.fsb == p.fsb || refs >= REFC_MAX {
+        return Ok(n);
+    }
+    // a file can have the blocks of the other one shifted: the old and the new ones of a transaction must not overlap
+    let len = n.min(o.fsb.abs_diff(p.fsb)) as u32;
+    let (old, new) = (Ext { len, ..o }, Ext { off: dfb, len, ..p });
+    let (ag, bno) = (xl.sb.fsb_agno(new.fsb), xl.sb.fsb_agbno(new.fsb));
+    let res = fork_res(xl, dst, RES + 32768, 6)?;
+    let blocks = crate::resv::data_unmap(xl, dst, 1)? + crate::resv::data_convert(xl, dst, 1)? + refc_blocks(xl, ag)? + refc_blocks(xl, xl.sb.fsb_agno(old.fsb))?;
+    let mut tp = xl.trans_alloc_blocks(res, blocks, Resv::Normal)?;
+    let mut d = Dfops::new();
+    let mut fk = load(xl, &mut tp, dst)?;
+    fk.reserve(3)?;
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_fork_ags_and(&mut a, dst, &fk, &[(dfb, len as u64)], Some(ag))?;
+    set_flags(&mut a, src, dst)?;
+    if orefs > 1 {
+        fk.cut(dfb, len as u64)?;
+        a.drop_shared(dst, &old, orefs)?;
+    } else {
+        unmap_range(&mut a, &mut d, dst, &mut fk, dfb, len as u64)?;
+    }
+    a.refc_set(ag, bno, len, refs, refs + 1)?;
+    a.rmap_map(ag, bno, len, dst, rmap_pack(dfb, 0))?;
+    fk.insert(new)?;
+    store(&mut a, &mut d, dst, &mut fk, 0)?;
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(len as u64)
 }

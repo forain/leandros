@@ -827,6 +827,8 @@ pub enum Down {
     /// The firmware supplicant failed (e.g. a group rekey).
     SupFailed { status: u32, reason: u32 },
     JoinFailed { status: u32, reason: u32 },
+    /// Left for a join of the control file ([`Brcmf::probe_join`]).
+    Probe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1141,6 +1143,8 @@ pub struct Brcmf<F: Fwil> {
     pub mac: [u8; 6],
     pub country: [u8; 2],
     connected: bool,
+    /// A link that ended outside the manager's view; the next `poll_link` reports it.
+    lost: Option<Down>,
     radio_on: bool,
     sync_id: u16,
     last: Option<JoinReq>,
@@ -1200,7 +1204,7 @@ impl<F: Fwil> Brcmf<F> {
     pub fn new(fw: F, env: Env) -> Self {
         let mut rx = Rx::new();
         rx.now_ms = Some(env.now_ms);
-        Brcmf { fw, rx, env, mac: [0; 6], country: *b"PT", connected: false, radio_on: false,
+        Brcmf { fw, rx, env, mac: [0; 6], country: *b"PT", connected: false, lost: None, radio_on: false,
                 sync_id: 0, last: None, stats: Stats::default(), opts: JoinOpts::default(), caps: None,
                 fail_cmd: alloc::string::String::new(), sup_used: "-", host: None, pmksa: Vec::new(), pmksa_used: None, sae_h2e: false,
                 last_bss: Vec::new(), rsn: RsnDiag::default() }
@@ -1847,6 +1851,7 @@ impl<F: Fwil> Brcmf<F> {
             self.rx.down = None;
         }
         self.connected = false;
+        self.lost = None;
         self.stats.joins += 1;
         let keyed = req.key != Key::Open;
         self.rx.begin_join(keyed);
@@ -1978,7 +1983,7 @@ impl<F: Fwil> Brcmf<F> {
                 Err(JoinFail::Handshake { msg2: msg2 || self.rx.sup_max >= status::FWSUP_WAIT_M3,
                                           reason: if reason != 0 { Some(reason as u16) } else { None } })
             }
-            (_, Some(Down::LinkLost { .. })) => {
+            (_, Some(Down::LinkLost { .. } | Down::Probe)) => {
                 if keyed { Err(JoinFail::Handshake { msg2, reason: None }) } else { Err(JoinFail::Timeout) }
             }
             (Wait::Aborted, None) => Err(JoinFail::Aborted),
@@ -1986,6 +1991,17 @@ impl<F: Fwil> Brcmf<F> {
                 if keyed && self.rx.link_seen { Err(JoinFail::Handshake { msg2, reason: None }) } else { Err(JoinFail::Timeout) }
             }
         }
+    }
+
+    /// A join outside the connection manager: leaves the network again when it worked. A link that
+    /// was up before is gone either way, which the next [`Self::poll_link`] reports, so that
+    /// the manager connects again.
+    pub fn probe_join(&mut self, req: JoinReq, obs: &mut dyn JoinObserver, timeout_ms: u64) -> Result<u32, JoinFail> {
+        let had_link = self.connected;
+        let r = self.join(req, obs, timeout_ms).map(|()| self.rate_kbps());
+        if r.is_ok() { let _ = self.disconnect(); }
+        if had_link { self.lost = Some(Down::Probe); }
+        r
     }
 
     /// Rejoin the last network (same SSID, BSSID, key).
@@ -2000,6 +2016,7 @@ impl<F: Fwil> Brcmf<F> {
     pub fn disconnect(&mut self) -> Result<(), FwError> {
         let was = self.connected;
         self.connected = false;
+        self.lost = None;
         self.host = None;
         self.rx.link_up = false;
         self.rx.down = None;
@@ -2010,6 +2027,10 @@ impl<F: Fwil> Brcmf<F> {
     pub fn poll_link(&mut self, budget_us: u32) -> Result<Option<Down>, FwError> {
         self.fw.poll(&mut self.rx, budget_us)?;
         self.host_eapol();
+        if let Some(d) = self.lost.take() {
+            self.rx.down = None;
+            return Ok(Some(d));
+        }
         if self.connected {
             if let Some(d) = self.rx.down.take() {
                 self.connected = false;
@@ -2236,6 +2257,12 @@ pub fn parse_ctl(text: &str) -> CtlCmd<'_> {
         "retry" => CtlCmd::Retry(words.collect()),
         other => CtlCmd::Other(other),
     }
+}
+
+/// The words of `retry` that `set` (key, value) does not take. Asked before the running driver
+/// is stopped: a refused `retry` must leave the link as it is.
+pub fn bad_knobs<'a>(words: &[&'a str], mut set: impl FnMut(&str, &str) -> bool) -> Vec<&'a str> {
+    words.iter().copied().filter(|w| !w.split_once('=').map_or(false, |(k, v)| set(k, v))).collect()
 }
 
 impl<F: Fwil> Brcmf<F> {

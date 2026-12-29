@@ -328,6 +328,51 @@ fn a_crash_never_changes_the_source() {
     println!("reflink crash matrix: {cases} crash images");
 }
 
+/// A dedupe never changes what either file reads: at every cut both have their data, and at the end they share their blocks.
+#[test]
+fn a_crash_in_a_dedupe_changes_nothing() {
+    let Some((p, f, sb)) = image() else { return };
+    let (mut xl, mut io, i) = fresh(&f, &sb, 2);
+    let bs = io.bs;
+    let d = tagged(0, 1, 0, 12 * bs);
+    io.write(&mut xl, i[0], 0, &d).unwrap();
+    // in pieces of its own
+    for b in [1, 0, 3, 2, 5, 4, 8, 7, 6, 11, 10, 9] {
+        io.write(&mut xl, i[1], (b * bs) as u64, &d[b * bs..(b + 1) * bs]).unwrap();
+    }
+    for k in 0..2 { io.fsync(&mut xl, i[k], false).unwrap(); }
+    let start = xl.dev.journal.len();
+    let mut at = 0;
+    while at < 12 {
+        at += dedupe_piece(&mut xl, i[0], at, i[1], at, 12 - at).unwrap();
+        xl.log_force().unwrap();
+        assert!(disk_content(&xl, i[1]).unwrap() == d, "after {at} blocks");
+    }
+    assert_eq!((shared(&xl, i[0]), shared(&xl, i[1])), (12, 12));
+    sound(&xl, "after the dedupe");
+    xl.unmount().unwrap();
+    let log = (sb.fsb_daddr(sb.logstart), sb.fsb_daddr(sb.logstart) + sb.logblocks as u64 * (sb.blocksize as u64 / 512));
+    let allow = xfs_log::rwgate::Allow { parent: false, reflink: true };
+    for k in start..=xl.dev.journal.len() {
+        for mode in 0..3u32 {
+            let what = format!("dedupe cut {k} mode {mode}");
+            let mut rng = Rng((k as u64 * 3 + mode as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut dev = SimDev::new(f.try_clone().unwrap());
+            dev.ov = crash_ov(&xl.dev.journal, k, mode, &mut rng, log, 8);
+            let mut x = match xfs_log::recover::plan_with(&dev, &Limits::default(), allow).unwrap_or_else(|e| panic!("{what}: {}", e.message())) {
+                Some(p) => p.run(dev).unwrap_or_else(|e| panic!("{what}: recovery: {e:?}")).0,
+                None => XLog::open(dev, sb.clone()).unwrap(),
+            };
+            for n in i.iter() { assert!(disk_content(&x, *n).unwrap() == d, "{what}: file {n} changed"); }
+            sound(&x, &what);
+            if k % 16 == 0 {
+                x.unmount().unwrap();
+                repair_clean(&x, &p, &format!("dedupe-cut{k}-{mode}"));
+            }
+        }
+    }
+}
+
 /// A full disk refuses the write to a shared block; both files keep their data.
 #[test]
 fn full_disk_refuses_the_copy() {

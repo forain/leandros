@@ -432,6 +432,17 @@ unsafe fn notify_inval_entry(fd: i32, parent: u64, name: &[u8], declared: u32) {
     send_notify(fd, 3, &p[..16 + name.len() + 1]);
 }
 
+/// Do the FORGETs balance the LOOKUPs? Written to `STAT_FILE` after each.
+unsafe fn books(refused: u32) {
+    let mut ok = true; let mut l = 0u32; let mut f = 0u32; let mut bad = 0u32;
+    for i in 2..32 { l += LN[i]; f += FN[i]; if LN[i] != FN[i] { ok = false; if bad == 0 { bad = i as u32; } } }
+    let mut t = [0u8; 120]; let mut o = 0;
+    o = kv(&mut t, o, b"bad=", bad); o = kv(&mut t, o, b"bl=", LN[bad as usize]); o = kv(&mut t, o, b"bf=", FN[bad as usize]);
+    o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget); o = kv(&mut t, o, b"refused=", refused);
+    let w = open(STAT_FILE.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if w >= 0 { write(w, t.as_ptr(), o); close(w); }
+}
+
 unsafe fn daemon2(fd: i32) -> ! {
     let mut refused = 0u32; // replies with an error number that is none: EINVAL, and the request waits for a proper one
     static mut REQ: [u8; 70000] = [0; 70000];
@@ -454,11 +465,13 @@ unsafe fn daemon2(fd: i32) -> ! {
             2 => { // FORGET
                 let k = u64at(body, 0) as u32;
                 if node < 32 { FN[node as usize] += k; C.fsum += k; }
+                books(refused);
                 continue;
             }
             42 => { // BATCH_FORGET
                 let cnt = u32at(body, 0) as usize; C.bforget += 1;
                 for i in 0..cnt { let id = u64at(body, 8 + i * 16); let k = u64at(body, 16 + i * 16) as u32; if id < 32 { FN[id as usize] += k; C.fsum += k; } }
+                books(refused);
                 continue;
             }
             1 => { // LOOKUP
@@ -558,15 +571,7 @@ unsafe fn daemon2(fd: i32) -> ! {
             }
             18 => { C.release += 1; }
             29 | 25 => {}
-            38 => { // DESTROY: do forgets balance lookups?
-                let mut ok = true; let mut l = 0u32; let mut f = 0u32; let mut bad = 0u32;
-                for i in 2..32 { l += LN[i]; f += FN[i]; if LN[i] != FN[i] { ok = false; if bad == 0 { bad = i as u32; } } }
-                let mut t = [0u8; 120]; let mut o = 0;
-                o = kv(&mut t, o, b"bad=", bad); o = kv(&mut t, o, b"bl=", LN[bad as usize]); o = kv(&mut t, o, b"bf=", FN[bad as usize]);
-                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget); o = kv(&mut t, o, b"refused=", refused);
-                let w = open(STAT_FILE.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
-                if w >= 0 { write(w, t.as_ptr(), o); close(w); }
-            }
+            38 => {}
             17 => { p64(&mut out[16..], 0, 100); p64(&mut out[16..], 8, 50); p64(&mut out[16..], 16, 50); p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
             _ => err = -38,
         }
@@ -746,11 +751,19 @@ unsafe fn phase2() {
     let mut sb = [0u8; 512];
     verdict(b"fuse2_evil_notify_ignored", w == 8 && slurp(b"/tmp/fusemnt2/b\0", &mut sb) == 4 && &sb[..4] == b"BBBB");
 
-    // umount sends FORGET for everything looked up (BATCH_FORGET), then DESTROY; the daemon balances the books.
+    // drop_caches sends FORGET for everything looked up (BATCH_FORGET), and the daemon balances the books. (An umount sends them, too,
+    // but as on Linux the end of the connection may come before the daemon has read them.)
+    let mut fb = [0u8; 128];
+    let mut n = 0;
+    for _ in 0..500 {
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        if d >= 0 { write(d, b"3".as_ptr(), 1); close(d); }
+        n = slurp(STAT_FILE, &mut fb);
+        if n > 0 && kvget(&fb[..n as usize], b"ok=") == 1 && kvget(&fb[..n as usize], b"batch=") >= 1 { break; }
+        usleep(10_000);
+    }
     let r = umount2(MNT2.as_ptr(), 0);
     verdict(b"fuse2_umount", r == 0);
-    let mut fb = [0u8; 128];
-    let n = slurp(STAT_FILE, &mut fb);
     if n > 0 { say(b"  "); say(&fb[..n as usize]); }
     verdict(b"fuse2_lookup_count_forget_balanced", n > 0 && kvget(&fb[..n as usize], b"ok=") == 1 && kvget(&fb[..n as usize], b"nl=") > 10);
     verdict(b"fuse2_batch_forget_used", n > 0 && kvget(&fb[..n as usize], b"batch=") >= 1);
