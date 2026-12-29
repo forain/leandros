@@ -15,6 +15,7 @@ pub mod rtc;
 pub mod smp;
 pub mod timer;
 pub mod tlbi;
+pub mod userroot;
 pub mod uart;
 
 #[no_mangle]
@@ -314,6 +315,9 @@ pub fn init(boot_info: &boot::BootInfo) {
                 else if mmu::has_pan() { "[MMU] PAN off (pan=off)\n" }
                 else { "[MMU] PAN off (no FEAT_PAN)\n" });
         }
+
+        // Before smp_init: the other CPUs follow this one.
+        userroot::init(boot_info.cmdline());
 
         // Bring up secondary CPUs last: page tables, GIC distributor and the
         // buddy allocator are all ready now.  The AP MPIDRs come from the

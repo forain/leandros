@@ -297,8 +297,9 @@ ret_to_user:
     // write (arch_set_page_table) flushes, so an unchanged root has nothing
     // stale. A64_RET_OPT (both off by default): bit 0 (a64.retflush=1)
     // restores the unconditional write + flush, bit 1 (sched.tickcyc=1) notes
-    // when the CPU left the kernel. x24 and w26 survive the call; every other
-    // register is loaded from the frame below.
+    // when the CPU left the kernel, bit 2 (a64.zeroroot=1) leaves TTBR0 alone
+    // for EL0 and EL1 frames alike, bit 3 checks it (test boots). x24 and w26
+    // survive the calls; every other register is loaded from the frame below.
     adrp x26, A64_RET_OPT
     ldrb w26, [x26, :lo12:A64_RET_OPT]
     cbnz w26, 3f
@@ -335,9 +336,21 @@ ret_to_user:
     tbz  w26, #1, 5f
     bl   a64_note_return
 5:
+    tbnz w26, #2, 6f
     tbz  w26, #0, 4b
     cbz  x24, 1b
     b    2b
+6:
+    tbz  w26, #3, 7f
+    mov  x0, x23
+    mov  x1, x24
+    bl   a64_check_return
+7:
+    tbz  w26, #0, 1b
+    tlbi vmalle1
+    dsb  nsh
+    isb
+    b    1b
 
 .globl ret_to_user_fork
 ret_to_user_fork:

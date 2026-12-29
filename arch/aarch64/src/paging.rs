@@ -440,28 +440,19 @@ pub unsafe extern "C" fn arch_get_kernel_root() -> usize {
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_set_page_table(root: usize) {
-    core::arch::asm!(
-        "msr ttbr0_el1, {r}",
-        "isb",
-        "tlbi vmalle1",
-        "dsb nsh",
-        "isb",
-        r = in(reg) root as u64,
-        options(nostack)
-    );
+    crate::userroot::load(root)
 }
 
-/// Detach this CPU from any task page table — no-op on AArch64.
+/// Detach this CPU from any task page table (`a64.zeroroot=1`); a no-op without the option.
 ///
-/// The kernel runs from TTBR1, which never changes; a stale TTBR0 is only
-/// walked if kernel code touches user VAs outside a task's own context,
-/// which legitimate paths (software walks via the HHDM, as
-/// `sched::copy_to_task` does for another process) never do.  Unlike x86-64 there is also no
-/// IPI handler that reloads the root behind our back — TLB maintenance is
-/// hardware-broadcast (`tlbi …is`).  Clearing TTBR0 here is therefore not
-/// needed.
+/// The kernel runs from TTBR1, which never changes. Without the option a
+/// stale TTBR0 stays: legitimate kernel code never touches user VAs outside a
+/// task's own context (`sched::copy_to_task` walks another process in software,
+/// via the HHDM), so only the speculative walker reads it, and the next user
+/// dispatch flushes what that one cached.
 #[no_mangle]
 pub unsafe extern "C" fn arch_load_kernel_page_table() {
+    crate::userroot::leave()
 }
 
 // ── arch_free_user_page_tables ───────────────────────────────────────────────

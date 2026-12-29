@@ -15,6 +15,10 @@ static A64_RET_OPT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 pub const RET_FLUSH: u8 = 1;
 /// `sched.tickcyc=1`: note the time of every return (`timer::a64_note_return`).
 pub const RET_NOTE: u8 = 2;
+/// `a64.zeroroot=1`: TTBR0 is dispatch's alone (`userroot`), no return writes it. With `RET_FLUSH` the TLB is still flushed.
+pub const RET_KEEP: u8 = 4;
+/// With `RET_KEEP`, in a test boot: check the root of every return to EL0 (`userroot::a64_check_return`).
+pub const RET_CHECK: u8 = 8;
 pub fn ret_opt(bit: u8) { A64_RET_OPT.fetch_or(bit, core::sync::atomic::Ordering::Relaxed); }
 
 /// 1 = `gic::stop_fiq_init` succeeded: the EL0 entries open the FIQ. Read by asm.

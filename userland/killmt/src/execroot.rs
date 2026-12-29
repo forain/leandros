@@ -4,8 +4,9 @@
 //! Each round forks a process that starts a peer with CLONE_VM, asks the kernel to stretch that window of its next execve
 //! (`exechold` of /proc/leandros_asfree: first on the CPU, then switched out and in) and execs. The peer exits inside the
 //! window, unless the kernel says that it is still on the old tables: then it keeps them allocated until the window is over,
-//! and the round is only counted. x86_64 must have left them each time. aarch64 is known to stay on them (its kernel does not
-//! run from the user root); there the test checks that the stay is noticed, which shows that the count works.
+//! and the round is only counted. x86_64 must have left them each time, and aarch64 with a64.zeroroot=1 or a64.asid=1. Without
+//! them aarch64 is known to stay on the old tables (its kernel does not run from the user root); there the test checks that
+//! the stay is noticed, which shows that the count works.
 
 use crate::{_exit, close, execve, fork, nanosleep, pipe, read, wait_bounded, Timespec};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -80,8 +81,14 @@ fn child(out: i32) -> ! {
     }
 }
 
+/// aarch64: the kernel leaves the old tables with one of these options.
+fn zero_root() -> Result<bool, String> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").map_err(|e| format!("/proc/cmdline: {}", e))?;
+    Ok(cmdline.split_ascii_whitespace().any(|o| o == "a64.zeroroot=1" || o == "a64.asid=1"))
+}
+
 pub fn run(rounds: usize) -> Result<String, String> {
-    let leaves = cfg!(target_arch = "x86_64");
+    let leaves = cfg!(target_arch = "x86_64") || zero_root()?;
     let first = counters()?;
     for round in 0..rounds {
         let before = counters()?;

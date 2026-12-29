@@ -99,6 +99,18 @@ Every broadcast invalidation, stage 2 included, goes through `arch/aarch64/src/t
 
 The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU can still turn it on before it counts as online. Elsewhere it costs one load and an untaken branch. The boot line is `[tlbi] repeat on|off: MIDR 0x…`; `a64.tlbirepeat=1|0` forces it. Test: `runtests.py aarch64 <tag> tlbirepeat` (`ktest=tlbirepeat`).
 
+### User roots between tasks
+
+`arch/aarch64/src/userroot.rs` is the one place that writes `TTBR0_EL1` for a user task, with every interrupt masked. By default `ret_to_user` writes the root, `TTBR0` keeps the last task's root while the kernel runs other things, and the full local flush at the next user dispatch removes what the CPU may have cached from it meanwhile.
+
+`a64.zeroroot=1` puts a permanent page of zeroes into `TTBR0` whenever a CPU leaves a user task:
+
+- at every switch back to the scheduler, always, before interrupts are let in and before anything that lets another CPU free the space;
+- in `execve`, before the task's slot names the new space, inside the same `RUN_QUEUE` hold; and in `exit()`, before the space is given up;
+- when a secondary CPU starts, with a full local flush.
+
+So no CPU can walk a table that another CPU frees. The scheduler loads the task's root at dispatch (`userroot::load`, with the full local flush), and `ret_to_user` writes nothing. With `ksync.atomic_sleep=strict` a return to EL0 on another root than the task's panics. The boot line `[MMU] user root: …` names the mode. Test: `runtests.py aarch64 <tag> userroot`, which also runs the checks with the option off as the control.
+
 ### PSCI and secondary CPUs
 
 Secondary CPUs are enumerated from the ACPI MADT GICC entries, else the device tree's `/cpus/cpu@*` (`device_type = "cpu"`, status okay), else the legacy guess of Aff0 1..7, and started **one at a time** with PSCI `CPU_ON` (`0xC400_0003`). PSCI delivers an AP with the MMU off at the stub's physical address, so the stub drops EL2→EL1 if needed, programs MAIR/TCR/TTBR0/TTBR1/SCTLR from the BSP's values (`AP_BOOT_PARAMS`, cleaned to the point of coherency first — QEMU does not care, real cores do), enables the MMU through a dedicated identity-mapped TTBR0 root, and jumps to its virtual continuation. Each AP gets a 64 KiB boot stack, initialises its banked GIC state and local timer, and parks until the scheduler opens. A failed `CPU_ON` (including `ALREADY_ON`, since that CPU never ran our stub) gives its index back.
@@ -125,7 +137,7 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 
 - **ITS.** The ITS driver follows Linux's table setup: 64 KiB BASER pages are tried first, the Device table is two-level (indirect) with L2 pages allocated on demand, the command queue is 64 KiB and the collection table flat; `GICD_TYPER.num_LPIs` is honoured and the ITS is picked by its IORT group id. A boot-time interrupt self-test gates the ITS: a dead ITS makes drivers fall back to polling instead of waiting for an interrupt that never comes. Diagnostics are on request only: `its.sweep=1` (DeviceID sweep), `its.lab=1`, `its.diag2=1` (staged experiment), `gic.its.force=1` (use the ITS despite a failed self-test). The Graviton findings are in [../hardware/aws-ec2.md](../hardware/aws-ec2.md).
 - **Stop FIQ** (`stop.fiq=1`, off by default): the stop of the other CPUs is SGI 1, which a CPU with interrupts masked does not take. On a GICv3 whose Group 0 belongs to the kernel, SGI 3 is a Group 0 interrupt and arrives as FIQ, which `daifset #2` does not mask. It goes only to the CPUs that did not answer SGI 1 (half a second is the longest wait for them, and a kexec stops CPU 0 the same way when another CPU makes the call) and it never returns, so it may land anywhere. The boot line is `[GIC] stop FIQ on`, or `off:` with the reason.
-- **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root; `a64.retflush=1` restores the always-flush path.
+- **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root; `a64.retflush=1` restores the always-flush path. With `a64.zeroroot=1` it never writes `TTBR0`; `a64.retflush=1` then only flushes.
 
 ## Design decisions
 
