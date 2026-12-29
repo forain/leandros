@@ -714,7 +714,7 @@ fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool, first: 
 
 /// Upper bound on mounts per namespace (Linux `fs.mount-max` is 100000). With `vfs.mnttree=1` the mounts of the whole system are in
 /// one tree, so it has room for more. (Not for any number: a walk looks at every mount, under the lock.)
-fn mnt_max() -> usize { if prop::on() { 4096 } else { 1024 } }
+pub fn mnt_max() -> usize { if prop::on() { 4096 } else { 1024 } }
 
 /// Like [`walk`] but returns the final mount's index and how many bytes of
 /// `path` the walk consumed up to and including that mount's mountpoint.
@@ -1708,6 +1708,12 @@ pub fn shown_by(ns: NsId, target: &[u8]) -> Option<(SbId, Vec<u8>, &'static str)
     let (i, off) = walk_idx(t, target)?;
     (off == target.len() || target == b"/").then(|| (t[i].sb, t[i].root.to_vec(), t[i].fstype)) // bounded: PATH_MAX
 }
+/// Is what the mount at exactly `target` shows of the type `fstype`, and of the superblock `sb`?
+pub fn shows(ns: NsId, target: &[u8], fstype: &str, sb: SbId) -> bool {
+    let g = NS.lock();
+    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return false };
+    walk_idx(t, target).is_some_and(|(i, off)| off == target.len() && t[i].fstype == fstype && t[i].sb == sb)
+}
 /// Where the tree of `ns` shows the whole volume with the backing root `root`: the first such mount that no other one covers.
 pub fn volume_name(ns: NsId, root: &[u8]) -> Option<Vec<u8>> {
     let g = NS.lock();
@@ -2644,6 +2650,11 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     drop(t);
     if let Some(on) = on { crate::note_cover_ns0(&on); }
     Ok(())
+}
+
+/// Does the alias at exactly `mountpoint` show `source` as a mount of the type `fstype`?
+pub fn shows(mountpoint: &[u8], source: &[u8], fstype: &str) -> bool {
+    ACTIVE.load(Ordering::Acquire) != 0 && ALIASES.lock().iter().any(|a| a.mountpoint == mountpoint && a.source == source && a.fstype == fstype)
 }
 
 /// The superblock id when `p` names a devpts instance, or names or lies below the queues of an IPC namespace.

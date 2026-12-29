@@ -5001,6 +5001,8 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
     let rem = path.strip_prefix(b"/proc/")?;
     if PROC_SYS_GEN.iter().any(|g| g.as_bytes() == rem) { return Some(SysK::Gen); }
     if !rem.starts_with(b"sys/") { return None; }
+    // What `mnt::mnt_max` allows in the reader's mount namespace. (RAMFS has the number of the initial one without a tree.)
+    if path == b"/proc/sys/fs/mount-max" && sched::current_mntns() != 0 { return Some(SysK::Fixed(if mnt::mnt_max() == 4096 { b"4096\n" } else { b"1024\n" })); }
     RAMFS.iter().find(|e| e.path == path).map(|e| SysK::Fixed(e.data))
 }
 /// Every /proc/sys file as a path relative to /proc (`sys/...`) and whether it can be written, for building the tree. Not in it:
@@ -25094,6 +25096,12 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some((ns, dir)) = mqueue::dir(strip_trailing_slash(path)) {
         let (mode, u, g) = mqueue::dir_stat(ns);
         write_stat_owned(stat_ptr, mode, 0, path_ino(dir, 3), u, g);
+        return ok_reply();
+    }
+    // The directory of a devpts instance, which the file system of /dev does not have: mount(2) asks for it when something is to go
+    // on top of a devpts.
+    if let Some(dir) = devpts::backing_static(strip_trailing_slash(path)) {
+        write_stat_owned(stat_ptr, 0o040755, 0, path_ino(dir, 3), 0, 0);
         return ok_reply();
     }
     if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(path)) {

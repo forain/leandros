@@ -3,7 +3,7 @@
 //! Each case goes well past the old desktop-sized limit and cleans up after
 //! itself:
 //!
-//!   limits   -- threads-max 32768, pid_max 4194304, fs/mount-max 100000
+//!   limits   -- threads-max 32768, pid_max 4194304, fs/mount-max as the mount code has it
 //!   threads  -- 5000 parked threads at once (old MAX_TASKS: 4096)
 //!   procs    -- 3000 sleeping processes at once (old MAX_PROCESSES: 2048)
 //!   loops    -- 32 loop devices bound at once through loop-control
@@ -75,7 +75,7 @@ fn rd(p: &str) -> Option<u64> { std::fs::read_to_string(p).ok()?.trim().parse().
 fn case_limits() -> u32 {
     let (t, p, m) = (rd("/proc/sys/kernel/threads-max"), rd("/proc/sys/kernel/pid_max"), rd("/proc/sys/fs/mount-max"));
     match (t, p, m) {
-        (Some(t), Some(p), Some(m)) if t >= 32768 && p >= 4194304 && m >= 100000 =>
+        (Some(t), Some(p), Some(m)) if t >= 32768 && p >= 4194304 && [1024, 4096, 100000].contains(&m) =>
             pass("limits", format!("threads-max={t} pid_max={p} mount-max={m}")),
         _ => fail("limits", format!("threads-max={t:?} pid_max={p:?} mount-max={m:?}")),
     }

@@ -429,6 +429,21 @@ fn copied_with_below(t: &mut T) {
         t.check(&name, ok && r == 0 && after && e == (16, 0, 0, 0, 0), (ok, r, after, e));
         um_all();
     } }
+    let r = in_child(|| if own() { twice(&m) } else { 100 });
+    t.check("mo_ns_twice", r == 0, r);
+    // The number is the one that counts, up to the few mounts that no list shows.
+    let r = in_child(|| {
+        if !own() || mnt2("t", &m, "tmpfs", 0) != 0 { return 100; }
+        let had = fs::read_to_string("/proc/self/mountinfo").map_or(0, |s| s.lines().count());
+        let Some(max) = fs::read_to_string("/proc/sys/fs/mount-max").ok().and_then(|s| s.trim().parse::<usize>().ok()) else { return 101 };
+        for n in had..=max {
+            let at = format!("{m}/{n}");
+            if fs::create_dir(&at).is_err() { return 102; }
+            match mnt2("t", &at, "tmpfs", 0) { 0 => {} 28 if n + 16 > max => return 0, e => { println!("mount {n} of {max}: {e}"); return 103; } }
+        }
+        104
+    });
+    t.check("mo_ns_mount_max", r == 0, r);
     // devtmpfs is the same one everywhere; a user namespace may not mount it, nor a disk.
     let r = in_child(|| {
         if !own() { return 100; }
@@ -444,6 +459,35 @@ fn copied_with_below(t: &mut T) {
         if e.iter().all(|&e| e == 1 || e == 19) && e[0] == 1 { 0 } else { println!("{e:?}"); 101 }
     });
     if r == 100 { println!("mo_ns_user_refused: SKIP"); } else { t.check("mo_ns_user_refused", r == 0, r); }
+}
+/// mount(2) of a file system on the place that shows it already: EBUSY when every mount shows the same one, and a further mount when each
+/// is a new one. move_mount(2) does not ask.
+fn twice(m: &str) -> i32 {
+    for (n, ty) in ["sysfs", "devtmpfs", "mqueue", "cgroup2"].iter().enumerate() {
+        let e = (mnt2("x", m, ty, 0), mnt2("x", m, ty, 0), mnt2("x", m, ty, 8), um_err(m));
+        // With another file system on it the place is free for it again.
+        let f = (mnt2("x", m, ty, 0), mnt2("x", m, "tmpfs", 0), mnt2("x", m, ty, 0));
+        while um_err(m) == 0 {}
+        if e != (0, 16, 16, 0) || f != (0, 0, 0) { println!("{ty}: {e:?} {f:?}"); return 1 + n as i32; }
+    }
+    for (n, ty) in ["proc", "devpts", "tmpfs"].iter().enumerate() {
+        let e = (mnt2("x", m, ty, 0), mnt2("x", m, ty, 0));
+        while um_err(m) == 0 {}
+        if e != (0, 0) { println!("{ty}: {e:?}"); return 11 + n as i32; }
+    }
+    if mnt2("x", m, "sysfs", 0) != 0 { return 21; }
+    let r = unsafe {
+        let c = syscall(430, c"sysfs".as_ptr(), 0 as c_long); // fsopen
+        let made = syscall(431, c, 6 as c_long, 0 as c_long, 0 as c_long, 0 as c_long); // fsconfig FSCONFIG_CMD_CREATE
+        let f = syscall(432, c, 0 as c_long, 0 as c_long); // fsmount
+        let at = cs(m);
+        let r = syscall(429, f, c"".as_ptr(), -100 as c_long, at.as_ptr(), 4 as c_long); // move_mount MOVE_MOUNT_F_EMPTY_PATH
+        close(f as c_int);
+        close(c as c_int);
+        (made, r)
+    };
+    while um_err(m) == 0 {}
+    if r == (0, 0) { 0 } else { println!("move_mount: {r:?}"); 22 }
 }
 /// The volume in a mount namespace of its own: seen there only, and free again when the namespace ends.
 fn volume_private(t: &mut T, src: &str, dir: &str, ty: &str) {
@@ -2875,6 +2919,8 @@ fn main() {
     for n in ["a", "b", "c", "l", "u", "w", "m"] { fs::create_dir_all(d(n)).unwrap(); }
     let mut t = T { fails: 0 };
     options(&mut t);
+    let r = twice(&d("m"));
+    t.check("mo_twice", r == 0, r);
     binds(&mut t);
     nested(&mut t);
     own_ro(&mut t);

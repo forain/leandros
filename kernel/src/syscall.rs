@@ -13608,6 +13608,9 @@ fn do_mount(
         let src = queues.as_ref().map_or(src, |r| r.path().to_vec()); // bounded: PATH_MAX
         // A plain bind mount of a directory shows no other mount, whenever that is made (`vfs.bindid=1`).
         let src = if flags & MS_BIND != 0 && flags & 0x4000 == 0 && tdir && mp != &src[..] { vfs::bind_way(&src).unwrap_or(src) } else { src };
+        // A tree of the VFS is always there, except the one of cgroup2.
+        let there = || if mp == &src[..] { fstype != "cgroup2" || vfs::cgroupfs::mounted() } else { vfs::alias::shows(mp, &src, fstype) };
+        if flags & MS_BIND == 0 && one_for_all(fstype, target_m) && there() { return -16; } // EBUSY
         // MS_BIND copies the source mount's flags (flags in the same call are
         // ignored, as on Linux); a fresh mount takes the ones asked for.
         let new_fl = if flags & MS_BIND != 0 { bind_fl } else { ns0_mnt_flags(flags) };
@@ -15580,6 +15583,8 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         let Ok(name) = core::str::from_utf8(&fstype) else { return -22 };
         return mount_fuse_ns(mns, &tns, source_m, name, flags, data_m, ex, mflags0);
     }
+    // EBUSY, if that is what is mounted there. (Asked after the rights.)
+    let there = |fs: &str, sb: u32| one_for_all(fs, target_m) && vfs::mnt::shows(mns, &tns, fs, sb);
     match &fstype[..] {
         // As in `mount_tmpfs`: a line of /etc/fstab for /tmp gives the tree there its flags, its contents stay. (Not in a container.)
         b"tmpfs" if mns == sched::ns::first_mntns() && builtin_tmpfs_in(mns, &tns) => {
@@ -15591,12 +15596,14 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
             let fs: &'static str = if &fstype[..] == b"proc" { "proc" } else { "sysfs" };
             if !may_reveal(mns, fs, mflags0) { return -1; } // EPERM
             let root: &[u8] = if fs == "proc" { b"/proc" } else { b"/sys" };
+            if there(fs, 0) { return -16; }
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) { Ok(_) => 0, Err(e) => e as isize };
         }
         b"mqueue" | b"cgroup2" => {
             if !may_show_ns(ty.def().entry.name) { return -1; } // EPERM
             let queues = if &fstype[..] == b"mqueue" { match vfs::mqueue::Root::of(current_pid()) { Ok(r) => Some(r), Err(e) => return e as isize } } else { None };
             let (fs, root, sb): (&'static str, &[u8], u32) = match &queues { Some(r) => ("mqueue", r.path(), r.id()), None => ("cgroup2", b"/sys/fs/cgroup", 0) };
+            if there(fs, sb) { return -16; }
             return match vfs::mnt::add_mount(mns, &tns, root, sb, fs, fs.as_bytes(), mflags0) {
                 Ok(_) => { if fs == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
                 Err(e) => e as isize,
@@ -15615,6 +15622,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
             if crate::fstype::get_or_load("overlay").is_none() { return -19; } // ENODEV
             return mount_overlay_ns(mns, &tns, source_m, flags, data_m, mflags0);
         }
+        b"devtmpfs" if sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && there("devtmpfs", 0) => return -16,
         _ => return mount_served_ns(mns, &tns, &ty, source_m, &fstype, flags, data_m, ex, mflags0),
     }
     // `vfs.mnttree=1`: read-only is the file system's, the other flags are those of this mount, and a bind of it may have others. But
@@ -15628,6 +15636,18 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e } }
+}
+
+/// A type of which every mount(2) shows the same file system: a second one on the same place is EBUSY, as in Linux `do_add_mount`. Not the
+/// others: each mount of proc, devpts or tmpfs is a new one. Not for move_mount(2) (`target` is then the kernel's), which has no such rule.
+/// On Linux a sysfs belongs to the network namespace that mounted it. Here one tree shows every reader its own, so a task in a network
+/// namespace of its own may always mount it.
+fn one_for_all(fstype: &str, target: MStr) -> bool {
+    matches!(target, MStr::User(_)) && match fstype {
+        "devtmpfs" | "cgroup2" | "mqueue" => true,
+        "sysfs" => sched::ns::netns_of(current_pid()) == 0,
+        _ => false,
+    }
 }
 
 /// mount(2) in a mount namespace of its own of the types that are for the administrator of the machine alone: those on a disk, NFS
