@@ -4831,6 +4831,28 @@ fn t_pctrunc() -> T {
     } else { for f in more { mm::buddy::free(f, 0); } }
     pc::truncate(key, P as u64);
     t.check(present(1) == 0 && present(0) == 1, "a truncate over several chunks leaves nothing behind it");
+    // Entries that `emergency_reclaim` emptied are not what a short look for room is spent on: one that begins in front of them
+    // finds the page behind them. The file counts as deleted, so its pages go at the first look.
+    let one = |pg: usize| match (pc::begin_fill(key, pg as u64, 1), mm::buddy::alloc(0)) {
+        (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, pg as u64, &[f], P) == 1,
+        (f, m) => { if let Some((tok, n)) = f { pc::abort_fill(key, tok, pg as u64, n); } if let Some(m) = m { mm::buddy::free(m, 0); } false }
+    };
+    let mut reached = false;
+    for _ in 0..3 { // others make room, too, and may move the place where the next look begins
+        pc::drop_file(key);
+        pc::set_size(key, (N * P) as u64);
+        pc::set_orphan(key);
+        let filled = (0..N).filter(|&pg| one(pg)).count();
+        for _ in 0..100 { if present(0) == 0 { break; } pc::emergency_reclaim(usize::MAX); }
+        if filled != N || present(0) != 0 || !one(0) || !one(N - 1) { continue; }
+        for _ in 0..100_000 { if pc::pin_page(key, 0).map(|f| pc::unpin(&[f])).is_none() { break; } pc::reclaim_scan(1, 1); }
+        pc::reclaim_scan(1, 1);
+        if present(0) == 0 { reached = true; break; }
+    }
+    t.check(reached, "a short look for room gets past emptied entries");
+    pc::drop_file(key);
+    pc::set_size(key, P as u64);
+    t.check(one(0), "a page to make room of");
     // A page that a fault waits for (`pc::hold`): what makes room leaves it, a truncate does not.
     let fill1 = || match (pc::begin_fill(key, 0, 1), mm::buddy::alloc(0)) {
         (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, 0, &[f], P) == 1,
