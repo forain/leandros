@@ -180,6 +180,9 @@ pub struct SchedSlot {
     pub land: core::sync::atomic::AtomicBool,
     /// The task's `landlock::Watch`, on its kernel stack; 0: none. Written and read by the task alone.
     pub land_watch: AtomicUsize,
+    /// What the VFS wants to know again when the open it handed to a file system asks back (`crate::open_note_swap`); 0: nothing.
+    /// Written and read by the task alone.
+    pub open_note: AtomicUsize,
     /// Listener wake mailbox (lane percpu4): the wakes a parked epoll/poll
     /// listener had received when it was made Ready, moved out of
     /// `Task::listen.ring` by `Task::set_state` (Blocked -> Ready of a
@@ -612,6 +615,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.kill_woken.store(false, Ordering::Relaxed);
     s.land.store(t.landlock.is_some(), Ordering::Relaxed);
     s.land_watch.store(0, Ordering::Relaxed);
+    s.open_note.store(0, Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     let (rt, rr) = t.sched.slot();

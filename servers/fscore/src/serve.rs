@@ -407,11 +407,20 @@ pub enum EndErr { Used, Flush }
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
     /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
     afterwards: either that one sees the file, or the opener the change. */ AtomicU32,
-    /** The opens that wait for an answer and have no file yet (`Pin`). */ Arc<AtomicUsize>);
+    /** The opens that wait and have no file yet (`Pin`). */ Arc<Pins>);
+/// The count of the [`Pin`]s of a mount, which may outlive its `Serve`. `turn` is held to add one, and to change the state from `TAKES`:
+/// of an open and an unmount that come together exactly one is told to give way.
+#[derive(Default)]
+struct Pins { n: AtomicUsize, turn: Mutex<()>, /** For the release hook; 0: not mounted yet. */ port: AtomicU32 }
 /// An open in progress ([`Serve::hold_open`]): the mount is in use, as with a file open. Dropped under any lock, by any task.
-pub struct Pin(Arc<AtomicUsize>);
+pub struct Pin(Arc<Pins>);
 impl Drop for Pin {
-    fn drop(&mut self) { if self.0.fetch_sub(1, SeqCst) == 1 { crate::detach::kick(); } }
+    /// The last one tells the release hook, as the close of a file does: the call that ends finishes a detached mount.
+    fn drop(&mut self) {
+        // (Read before: the mount may end with the count.)
+        let port = self.0.port.load(Relaxed);
+        if self.0.n.fetch_sub(1, SeqCst) == 1 { if port != 0 { release_hook(port); } else { crate::detach::kick(); } }
+    }
 }
 const TAKES: u32 = 0;
 /// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
@@ -451,7 +460,7 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>, pins: Arc<AtomicUsize>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES), pins) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>, pins: Arc<Pins>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES), pins) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
@@ -504,25 +513,25 @@ impl Files {
     fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock_keyed(&FT).iter().flatten().any(|o| f(o))) }
     /// No file goes in any more, if none is in.
     fn end(&self) -> bool {
-        if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
+        if self.leave(ENDING).is_err() { return false; }
         // An insert that saw `TAKES` had its shard locked: its file is seen here.
-        let none = self.3.load(SeqCst) == 0 && !self.any(|_| true);
+        let none = self.3.n.load(SeqCst) == 0 && !self.any(|_| true);
         if !none { self.take_again(); }
         none
     }
-    /// Counted first, then the state is read: whoever changes that looks at the count afterwards, as for a file.
+    /// The state from `TAKES` to `to`. Err: the state it has. Who has a pin by then is in the count.
+    fn leave(&self, to: u32) -> Result<u32, u32> {
+        let _t = self.3.turn.lock();
+        self.2.compare_exchange(TAKES, to, SeqCst, SeqCst)
+    }
+    /// EAGAIN: an unmount is being tried.
     fn pin(&self) -> Result<Option<Pin>, Errno> {
-        loop {
-            self.3.fetch_add(1, SeqCst);
-            let p = Pin(self.3.clone());
-            match self.2.load(SeqCst) {
-                TAKES => return Ok(Some(p)),
-                GONE => return Ok(None),
-                SHUT | DOWN => return Err(Errno(-VFS_ESHUT)),
-                _ => {}
-            }
-            drop(p);
-            if !moment() { return Err(Errno(4)); }
+        let _t = self.3.turn.lock();
+        match self.2.load(SeqCst) {
+            TAKES => { self.3.n.fetch_add(1, SeqCst); Ok(Some(Pin(self.3.clone()))) }
+            GONE => Ok(None),
+            SHUT | DOWN => Err(Errno(-VFS_ESHUT)),
+            _ => Err(EAGAIN),
         }
     }
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
@@ -565,13 +574,13 @@ impl NameLock {
 type FarNames = Mutex<Vec<(u64, u32, u64)>>;
 /// Wait a moment for another thread; false: the caller was killed.
 #[cfg(feature = "kstore")]
-fn moment() -> bool {
+pub fn moment() -> bool {
     if sched::signal::fatal_signal_pending() { return false; }
     sched::kthread::msleep(1);
     true
 }
 #[cfg(not(feature = "kstore"))]
-fn moment() -> bool { core::hint::spin_loop(); true }
+pub fn moment() -> bool { core::hint::spin_loop(); true }
 /// The locks of up to two directories, see [`Serve::hold_names`].
 struct NameHold<'a> { near: [Option<&'a NameLock>; 2], far: Option<(&'a FarNames, u32)> }
 impl Drop for NameHold<'_> {
@@ -926,7 +935,7 @@ pub struct Room {
     pgen: Gens,
     made: Gens,
     paths: Box<[AtomicU32; NPATHS]>,
-    pins: Arc<AtomicUsize>,
+    pins: Arc<Pins>,
     nocap: NoCap,
     lc: LcTab,
     dc: DTab,
@@ -945,7 +954,7 @@ impl Room {
             pgen: Split::new(|| AtomicU64::new(1))?,
             made: Split::new(|| AtomicU64::new(0))?,
             paths: block(&|| AtomicU32::new(0))?,
-            pins: crate::room::arc(AtomicUsize::new(0)).ok()?,
+            pins: crate::room::arc(Pins::default()).ok()?,
             nocap: NoCap::new()?,
             lc: Split::new(|| LcPart { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_PN]) })?,
             dc: Split::new(|| Mutex::new(Bucket::new()))?,
@@ -2251,16 +2260,22 @@ impl Serve {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
     /// The open files, and the opens in progress that have a [`Pin`].
-    pub fn open_files(&self) -> usize { self.files.3.load(SeqCst) + self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    pub fn open_files(&self) -> usize { self.files.3.n.load(SeqCst) + self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// For an open that is going to wait for somebody's answer: until this is dropped the mount is busy, and one that is detached
     /// lives on. None: it goes with files open, no use to hold it. `VFS_ESHUT`: it ends, look the path up again. EINTR: killed
     /// while it waited for an unmount to end. No lock may be held.
-    pub fn hold_open(&self) -> Result<Option<Pin>, i32> { self.files.pin().map_err(|e| -e.0) }
+    pub fn hold_open(&self) -> Result<Option<Pin>, i32> {
+        loop {
+            match self.hold_open_now() { Err(e) if e == -EAGAIN.0 => if !moment() { return Err(-4); }, r => return r }
+        }
+    }
+    /// [`Serve::hold_open`] that never waits, for a caller with a lock: -EAGAIN while an unmount is being tried ([`moment`], then again).
+    pub fn hold_open_now(&self) -> Result<Option<Pin>, i32> { self.files.pin().map_err(|e| -e.0) }
     /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
     /// open, or `used` finds another user.
     #[must_use]
     pub fn shut_unless(&self, used: impl FnOnce() -> bool) -> bool {
-        if self.files.2.compare_exchange(TAKES, SHUT, SeqCst, SeqCst) == Err(ENDING) { return false; }
+        if self.files.leave(SHUT) == Err(ENDING) { return false; }
         let free = self.open_files() == 0 && !used();
         if !free { let _ = self.files.2.compare_exchange(SHUT, TAKES, SeqCst, SeqCst); }
         free
@@ -3459,6 +3474,7 @@ pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.write();
     // The replaced entry leaves the registry first; its Arc lives until the memo is purged.
     s.port.store(port, Relaxed);
+    s.files.3.port.store(port, Relaxed);
     let old = g.insert(port, s);
     drop(g);
     crate::vfast::bump();

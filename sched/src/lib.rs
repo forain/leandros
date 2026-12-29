@@ -6059,6 +6059,10 @@ impl TaskKept {
     pub fn forget(self) { core::mem::forget(self) }
 }
 impl Drop for TaskKept { fn drop(&mut self) { (self.undo)(self.a, self.b) } }
+/// The running thread's note about the open it is in: an address on its stack, 0 when there is none. Takes no lock.
+pub fn open_note() -> usize { with_current_slot(|s| s.open_note.load(Ordering::Relaxed)).unwrap_or(0) }
+/// Another note; the one before comes back, to be put there again. (A thread that is killed takes its note with it.)
+pub fn open_note_swap(p: usize) -> usize { with_current_slot(|s| s.open_note.swap(p, Ordering::Relaxed)).unwrap_or(0) }
 /// Put `k` into the running thread's scheduler slot; what was there comes back. Takes no lock.
 pub fn task_kept_swap(k: Option<TaskKept>) -> Option<TaskKept> {
     let fl = ksync::irq_save();

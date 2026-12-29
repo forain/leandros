@@ -14,6 +14,10 @@ const LEN: usize = 64 * 1024;
 
 #[cfg(target_arch = "aarch64")] const NR_WAITID: usize = 95;
 #[cfg(target_arch = "aarch64")] const NR_READLINKAT: usize = 78;
+#[cfg(target_arch = "aarch64")] const NR_MKNODAT: usize = 33;
+#[cfg(target_arch = "aarch64")] const NR_KILL: usize = 129;
+#[cfg(not(target_arch = "aarch64"))] const NR_KILL: usize = 62;
+#[cfg(not(target_arch = "aarch64"))] const NR_MKNODAT: usize = 259;
 #[cfg(not(target_arch = "aarch64"))] const NR_WAITID: usize = 247;
 #[cfg(not(target_arch = "aarch64"))] const NR_READLINKAT: usize = 267;
 
@@ -38,6 +42,25 @@ unsafe fn numbered(dir: *const u8, mut f: impl FnMut(&[u8])) {
         }
     }
     close(d);
+}
+
+/// Wait until `pid` sleeps (at most 10 s): the state in /proc/<pid>/stat.
+unsafe fn sleeps(pid: i32) -> bool {
+    let mut p = [0u8; 40];
+    let (mut d, mut n, mut l) = ([0u8; 10], pid as u32, 0);
+    while n != 0 { d[l] = b'0' + (n % 10) as u8; n /= 10; l += 1; }
+    d[..l].reverse();
+    let mut at = 0;
+    for part in [&b"/proc/"[..], &d[..l], b"/stat"] { p[at..at + part.len()].copy_from_slice(part); at += part.len(); }
+    for _ in 0..10_000 {
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        let mut b = [0u8; 256];
+        let n = read(fd, b.as_mut_ptr(), b.len()).max(0) as usize;
+        close(fd);
+        if let Some(i) = b[..n].iter().rposition(|&c| c == b')') { if b.get(i + 2) == Some(&b'S') { return true; } }
+        usleep(1000);
+    }
+    false
 }
 
 /// Print `/proc/<pid>/<what>` when that link points into `mnt`.
@@ -117,6 +140,19 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     if chdir(mp.as_ptr()) != 0 { out(b"FAIL umountbusy chdir\n"); return 1; }
     if umount2(mp.as_ptr(), 0) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: cwd not EBUSY\n"); return 1; }
     chdir(b"/\0".as_ptr());
+    // An open that waits for the other end of a FIFO there, until it is killed (4 needs the mount free again).
+    let mut fb = [0u8; 256];
+    let ff = path(&mut fb, mnt, b"ub_fifo", None);
+    unlink(ff);
+    if syscall::syscall4(NR_MKNODAT, -100isize as usize, ff as usize, 0o010_644, 0) != 0 { out(b"FAIL umountbusy mkfifo\n"); return 1; }
+    let kid = fork();
+    if kid == 0 { open(ff, O_RDONLY, 0); exit(0); }
+    let waits = kid > 0 && sleeps(kid);
+    let r = umount2(mp.as_ptr(), 0);
+    let e = errno();
+    if kid > 0 { syscall::syscall4(NR_KILL, kid as usize, 9, 0, 0); wait4(kid, core::ptr::null_mut(), 0, core::ptr::null_mut()); }
+    if !waits || r != -1 || e != EBUSY { out(b"FAIL umountbusy: open of a FIFO not EBUSY\n"); return 1; }
+    unlink(ff);
     // 4. everything closed, and a child that exited with its cwd inside is not reaped yet (an exited process holds no
     // cwd): umount succeeds, remount, read back.
     let kid = fork();

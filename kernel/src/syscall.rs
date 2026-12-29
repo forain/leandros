@@ -16375,8 +16375,13 @@ pub(crate) fn first_mount_busy(target: &str, port: u32) -> bool {
     // rest came through this one. Only an image in EXEC_FILES (no registry entry was to be had) knows its volume
     // alone: not counted. The further mounts first: a close in between then only hides a file.
     let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.device.as_bytes()));
-    let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
-    fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further)
+    let images = exec_files_on_port(port);
+    let sv = fscore::serve::get(port);
+    // (An open that just begins or ends its wait for an answer is in both numbers or in none.)
+    vfs::waits_counted(|| {
+        let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + images;
+        sv.as_ref().map_or(0, |s| s.open_files()) > others
+    }) || mmap_files_of_first_mount(port, &further)
 }
 
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root

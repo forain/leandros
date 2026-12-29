@@ -87,6 +87,7 @@ mod plock;
 mod tmpofd;
 mod walks;
 mod waitpin;
+pub use waitpin::counted as waits_counted;
 mod procmem;
 pub mod sysctl;
 pub mod cwdref;
@@ -9859,11 +9860,11 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
 }
 
 /// May the calling thread open the file with the real name `path`? 0, or -errno. The kernel's open of a program asks
-/// FAN_OPEN_EXEC_PERM first, as Linux.
-fn open_perm(path: &[u8], isdir: bool) -> i32 {
+/// FAN_OPEN_EXEC_PERM first, as Linux. `before`: as in `fan_perm`, for each of the two.
+fn open_perm(path: &[u8], isdir: bool, before: &mut dyn FnMut() -> i32) -> i32 {
     let p = tmpfs_path(path).unwrap_or_else(|| strip_trailing_slash(path));
-    if exec_regular_only() && !isdir { let r = inotify::fan_perm(p, inotify::FAN_OPEN_EXEC_PERM, false); if r != 0 { return r; } }
-    inotify::fan_perm(p, inotify::FAN_OPEN_PERM, isdir)
+    if exec_regular_only() && !isdir { let r = inotify::fan_perm(p, inotify::FAN_OPEN_EXEC_PERM, false, before); if r != 0 { return r; } }
+    inotify::fan_perm(p, inotify::FAN_OPEN_PERM, isdir, before)
 }
 
 /// The open file `fd` of the private table `key` is executed: FAN_OPEN_EXEC. (Its open has asked and told the rest.)
@@ -9878,7 +9879,7 @@ pub fn fan_exec_perm(path: &[u8]) -> i32 {
     let p = tmpfs_path(path).unwrap_or_else(|| strip_trailing_slash(path)).to_vec();
     if inotify_kind(&p) == Some(false) { inotify::fan_open_exec(&p); inotify::inode(&p, inotify::IN_OPEN); }
     if !inotify::perm_watched() { return 0; }
-    match inotify_kind(&p) { Some(false) => inotify::fan_perm(&p, inotify::FAN_OPEN_EXEC_PERM, false), _ => 0 }
+    match inotify_kind(&p) { Some(false) => inotify::fan_perm(&p, inotify::FAN_OPEN_EXEC_PERM, false, &mut || 0), _ => 0 }
 }
 
 /// Whether a permission group refused the read that `r` answers: its EAGAIN is final, there is nothing to wait for.
@@ -9889,7 +9890,7 @@ fn fan_access_gate(pid: u32, fd: usize, h: Held) -> i32 {
     if inotify_fd_ofd(pid, fd, h).is_none() { return 0; }
     let Some(p) = open_real_name(pid, fd, h) else { return 0 };
     let isdir = inotify_kind(&p) == Some(true);
-    inotify::fan_perm(&p, inotify::FAN_ACCESS_PERM, isdir)
+    inotify::fan_perm(&p, inotify::FAN_ACCESS_PERM, isdir, &mut || 0)
 }
 
 /// Run `dispatch_inner` and, when a watch exists anywhere, emit the events a
@@ -14889,6 +14890,9 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
     None
 }
 
+/// The open that a file system asks about (`Host::may_open`), on the stack of its thread (`sched::open_note`).
+struct AskNote<'a> { rm: *mut OpenMnt, port: u32, sv: &'a fscore::serve::Serve }
+
 /// One open(2) on the mount behind `port`: straight into an fscore mount when it allows (no message, no handle
 /// prologue), else the VFS_OPEN message. `raw` is the path exactly as the caller gave it, `fwd_ptr` the pointer a
 /// message would carry. Returns the reply's value (`file_id_raw`).
@@ -14906,12 +14910,15 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     // Read before the call: the mount may end meanwhile.
     let sv = if rm.ask { fscore::serve::get(port) } else { None };
     let asks = sv.is_some();
-    if let Some(sv) = sv {
-        let e = rm.hold(Some((port, &sv)));
-        if e != 0 { return e as i64; }
+    let reply = if let Some(sv) = &sv {
         proxy.data[24..32].copy_from_slice(&fscore::serve::OPEN_ASK.to_le_bytes());
-    }
-    let reply = call_port(port, proxy);
+        // For `may_open`, if somebody has to be asked: most opens hold nothing.
+        let ask = AskNote { rm, port, sv };
+        let was = sched::open_note_swap(&ask as *const AskNote as usize);
+        let reply = call_port(port, proxy);
+        sched::open_note_swap(was);
+        reply
+    } else { call_port(port, proxy) };
     *dev = DevNode::of_reply(&reply);
     let v = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
     // What it opened, or the node it found, is what it asked for.
@@ -15009,8 +15016,7 @@ fn ask_pool(rm: &mut OpenMnt, tmp: &mut Option<impl Sized>, serial: u64, path: &
     if !rm.ask { return None; }
     if rm.asked_pool == Some(serial) { rm.asked = true; return None; }
     *tmp = None;
-    let mut r = rm.hold(None);
-    if r == 0 { r = open_perm(path, isdir); }
+    let r = open_perm(path, isdir, &mut || rm.hold(None));
     if r != 0 { return Some(err_reply(r)); }
     rm.asked_pool = Some(serial);
     rm.pool_asks += 1;
@@ -15931,7 +15937,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // VFS makes up.
     let denied = if rm.ask && !rm.asked { rm.ask(path, || inotify_kind(path) == Some(true)) } else { 0 };
     if let Some(w) = fifo_pending {
-        if denied != 0 { fifo_wait_abort(w); return err_reply(denied); }
+        let r = if denied != 0 { denied } else { fifo_wait_hold(w, rm.record(kind, flags)) };
+        if r != 0 { fifo_wait_abort(w); return err_reply(r); }
         let mut m = val_reply(0);
         fifo_wait_encode(&mut m, w);
         return m;
@@ -21988,22 +21995,35 @@ fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
     m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
 }
 
+/// The open is going to wait: from here on it keeps the mount `rec` and the file system of the FIFO in use, as on Linux where the
+/// opener has the path. 0 or a negative error, also that the path has to be looked up again.
+fn fifo_wait_hold(w: FifoWait, rec: Option<MntRec>) -> i32 {
+    let port = pipe::lock(w.0).map_or(TMPFS_SB, |r| r.fifo_port);
+    let sv = if port == TMPFS_SB { None } else { match fscore::serve::get(port) { Some(sv) => Some(sv), None => return fscore::serve::VFS_ESHUT } };
+    waitpin::fifo(sv.as_ref().map(|sv| (port, &**sv)), rec)
+}
+
 /// A blocking FIFO open completed: install its descriptor now (EMFILE/ENFILE drop the end it registered).
 pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32> {
     let kind = VnodeKind::Pipe { ring: w.0, is_write: w.1, rdwr: false, wsnap: 0 };
     let mut tbls = TblSlot::new();
+    let mut held = None;
     let r = match get_or_create(pid, &mut tbls) {
         None => Err(-23),
         Some(tbl) => match tbl.alloc_fd() {
             None => Err(tbl.no_fd),
             Some(fd) => {
-                tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
+                // The description that held the mount goes on as the one of the descriptor.
+                held = waitpin::fifo_over();
+                let ofd = held.as_mut().and_then(|h| h.description()).unwrap_or_else(ofd::alloc);
+                tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd });
                 pipe::kept_done(); // the descriptor has the end now
                 Ok(fd)
             }
         },
     };
     drop(tbls);
+    drop(held);
     if r.is_err() { fifo_wait_abort(w); }
     r
 }
@@ -22022,6 +22042,7 @@ pub fn fifo_wait_abort(w: FifoWait) {
     sched::ksync::must_finish_begin();
     pipe::kept_done();
     pipe_drop_ref(w.0, w.1, false);
+    waitpin::fifo_abort();
     sched::ksync::must_finish_end();
 }
 
@@ -23001,8 +23022,7 @@ impl OpenMnt {
     /// May the file with the real name `path` be opened? Asks once. Called without a lock, before the open has an effect.
     fn ask(&mut self, path: &[u8], isdir: impl FnOnce() -> bool) -> i32 {
         if !self.ask || self.asked { return 0; }
-        let mut r = self.hold(None);
-        if r == 0 { r = open_perm(path, isdir()); }
+        let r = open_perm(path, isdir(), &mut || self.hold(None));
         if r == 0 { self.asked = true; }
         r
     }
@@ -23010,11 +23030,9 @@ impl OpenMnt {
     /// Before the wait for an answer, without a lock: the mount of the path is in use from here on, as on Linux where the opener is
     /// on it, and so is the file system behind `port`. 0 or a negative error.
     fn hold(&mut self, port: Option<(u32, &fscore::serve::Serve)>) -> i32 {
-        if let Err(e) = self.pins.port(port) { return e; }
         // The descriptor that is opened again keeps its mount.
-        if self.reopened.is_some() || self.pins.has_mount() { return 0; }
-        let Some(rec) = self.path_mount() else { return 0 };
-        self.pins.mount(rec)
+        let rec = if self.reopened.is_some() || self.pins.has_mount() { None } else { self.path_mount() };
+        self.pins.hold(port, rec)
     }
     /// The mount the path lies in, for `hold`: as `mount_of`, before there is a file.
     fn path_mount(&self) -> Option<MntRec> {
@@ -25731,7 +25749,14 @@ pub struct FscoreHost;
 pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
-    fn may_open(&self, path: &[u8], isdir: bool) -> i64 { open_perm(path, isdir) as i64 }
+    fn may_open(&self, path: &[u8], isdir: bool) -> i64 {
+        open_perm(path, isdir, &mut || {
+            let p = sched::open_note() as *const AskNote;
+            if p.is_null() { return 0; }
+            // SAFETY: this thread's own, from `mount_open`, which takes it away before the object goes and uses `rm` only then.
+            unsafe { (*(*p).rm).hold(Some(((*p).port, (*p).sv))) }
+        }) as i64
+    }
     fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
     fn file_locks(&self, port: u32, ino: u64, posix: bool, flock: bool, out: &mut Vec<(u64, u64, bool)>) -> bool {
         let of = |l: &plock::Lock| l.by.key == LockKey::Ino(port, ino) && if l.by.flock { flock } else { posix };

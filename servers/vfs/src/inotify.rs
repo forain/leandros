@@ -1204,7 +1204,8 @@ fn pkey(inst: u32) -> u64 { sched::poll_key(sched::poll_class::INOTIFY, inst | 0
 /// refuses at once with EPERM, as on Linux. The group's own thread group
 /// never waits on it (Linux gives the listener's event fds FMODE_NONOTIFY;
 /// here the whole listener process is exempt, which can never deadlock).
-pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
+/// `before` runs once, without a lock, when there is somebody to ask and before anybody is: its error ends the call.
+pub fn fan_perm(path: &[u8], mask: u32, isdir: bool, before: &mut dyn FnMut() -> i32) -> i32 {
     if !perm_watched() { return 0; }
     let pid = sched::tgid_of(sched::current_pid()) as u32;
     let (root, dev) = crate::fan_mount_of(path);
@@ -1227,6 +1228,9 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
             if hit { ask.push(inst); }
         }
     });
+    if ask.iter().next().is_none() { return 0; }
+    let r = before();
+    if r != 0 { return r; }
     let mut waits: Vec<(u32, u32, Arc<AtomicI32>)> = Vec::with_capacity(ask.iter().count()); // bounded: the groups
     for inst in ask {
         match perm_queue(inst, path, (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, pid) {
