@@ -184,9 +184,12 @@ extern "C" fn c_hwmon_unregister(_c: usize, owner: u32, id: u32) -> i32 {
 extern "C" fn c_update(_c: usize, id: u32) { if let Some(z) = REG.lock().zone_mut(id) { z.cache.valid = false; } }
 
 extern "C" fn c_trips_changed(_c: usize, id: u32) {
-    let ops = match REG.lock().zone(id) { Some(z) => z.ops, None => return };
+    // An unregister waits until the provider's callback is through, and may give the id to another zone meanwhile.
+    let (ops, guard) = match REG.lock().zone(id) { Some(z) => (z.ops, enter(&z.inflight)), None => return };
+    let infl = guard.0.clone();
     let t = load_trips(&ops);
-    if let Some(z) = REG.lock().zone_mut(id) { z.trips = t; }
+    drop(guard);
+    if let Some(z) = REG.lock().zone_mut(id) { if Arc::ptr_eq(&z.inflight, &infl) { z.trips = t; } }
 }
 
 // ---- reading ---------------------------------------------------------------------------------------

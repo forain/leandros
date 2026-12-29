@@ -112,6 +112,7 @@ Options:
                              a64root0 fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=0 (aarch64: a return to user space writes the user root if its frame names another; 1 is the default)
                              a64asid  the same with a64.asid=1 (aarch64: user pages not global, dispatch flushes one ASID)
                              userroot host:userroottest.py 0, 1 and asid, a64root0, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
+                             kmodload host:kmodloadtest.py alone (ktest=kmodload: the module loader: sections, W^X, threads, refused images, failed init; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -694,6 +695,7 @@ ALONENEW = [
                 "host:cadtest.py",
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
+                "host:kmodloadtest.py",
                 "host:kstackracetest.py",
                 "host:vmatabletest.py",
                 "host:tlbparktest.py",
@@ -1683,6 +1685,7 @@ SUITES = {
     "stackoverflow": ["host:stackoverflowtest.py"],
     "vheap": ["host:vheaptest.py"],  # lane memfrag: ktest=vheap, heap blocks made of scattered pages (mm::vheap). Opt-in.
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
+    "kmodload": ["host:kmodloadtest.py"],  # ktest=kmodload, the module loader. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "gpulock": ["host:gpulocktest.py"],  # ktest=gpulock, a console print under the virtio-gpu lock, also from another module. Opt-in.

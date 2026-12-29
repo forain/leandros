@@ -8,6 +8,9 @@ use kmod_abi::thermal::{KHwmonOps, KThermalClassOps, KTzOps};
 
 const CHIP_BIT: u64 = 1 << 32;
 
+/// The provider's module generation: the running one, as the registry records it, not just the claimed one.
+fn gen_of(claimed: KmodId) -> u32 { crate::kmod::gate::owner(claimed).0 as u32 }
+
 /// The thermal core module hands over its `KThermalClassOps` (permanent: no `exit`). -22 short table, -17 taken.
 #[no_mangle]
 pub extern "C" fn kapi_thermal_class_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
@@ -21,14 +24,14 @@ pub extern "C" fn kapi_thermal_class_register(owner: KmodId, ops: *const u8, siz
 #[no_mangle]
 pub extern "C" fn kapi_thermal_zone_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
     if ops.is_null() || size < core::mem::size_of::<KTzOps>() { return -22; }
-    let r = shim::zone_register(owner.0 as u32, unsafe { &*(ops as *const KTzOps) });
+    let r = shim::zone_register(gen_of(owner), unsafe { &*(ops as *const KTzOps) });
     if r >= 0 { crate::kmod::registry::note_registration(owner, RegKind::THERMAL, r as u64); }
     r
 }
 
 #[no_mangle]
 pub extern "C" fn kapi_thermal_zone_unregister(owner: KmodId, id: u32) -> i32 {
-    let r = shim::zone_unregister(owner.0 as u32, id);
+    let r = shim::zone_unregister(gen_of(owner), id);
     if r == 0 { crate::kmod::registry::drop_registration(owner, RegKind::THERMAL, id as u64); }
     r
 }
@@ -36,14 +39,14 @@ pub extern "C" fn kapi_thermal_zone_unregister(owner: KmodId, id: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn kapi_hwmon_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
     if ops.is_null() || size < core::mem::size_of::<KHwmonOps>() { return -22; }
-    let r = shim::hwmon_register(owner.0 as u32, unsafe { &*(ops as *const KHwmonOps) });
+    let r = shim::hwmon_register(gen_of(owner), unsafe { &*(ops as *const KHwmonOps) });
     if r >= 0 { crate::kmod::registry::note_registration(owner, RegKind::THERMAL, CHIP_BIT | r as u64); }
     r
 }
 
 #[no_mangle]
 pub extern "C" fn kapi_hwmon_unregister(owner: KmodId, id: u32) -> i32 {
-    let r = shim::hwmon_unregister(owner.0 as u32, id);
+    let r = shim::hwmon_unregister(gen_of(owner), id);
     if r == 0 { crate::kmod::registry::drop_registration(owner, RegKind::THERMAL, CHIP_BIT | id as u64); }
     r
 }

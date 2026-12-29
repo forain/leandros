@@ -3129,6 +3129,7 @@ fn t_kmodkapi() -> T {
     kmodkapi_l6a(&mut t);
     kmodkapi_l7a(&mut t);
     kmodkapi_w2(&mut t);
+    kmodkapi_thermal(&mut t);
     kmodkapi_k2a(&mut t);
     kmodkapi_kms_abi(&mut t);
     kmodkapi_k2b(&mut t);
@@ -3223,6 +3224,74 @@ static KT_CAM_OPS: kmod_abi::KCameraOps = kmod_abi::KCameraOps {
 extern "C" fn kt_pm_w2(_: usize, _: *mut u8, _: usize) -> i32 { 0 }
 
 /// kmodW2 W2-1: failed-init cleanup for every callback kind, virt_to_phys, pm2 ordering.
+static W2_KTH: AtomicU32 = AtomicU32::new(0);
+/// Runs until its module is told to stop (at most 20 s): 1 = running, 2 = told to stop, 3 = gave up.
+extern "C" fn w2_kthread(_: *mut u8) {
+    W2_KTH.store(1, Ordering::SeqCst);
+    let end = now() + 20_000_000_000;
+    while now() < end {
+        if crate::kmod::exports::kapi_kthread_should_stop() { W2_KTH.store(2, Ordering::SeqCst); return; }
+        kthread::msleep(1);
+    }
+    W2_KTH.store(3, Ordering::SeqCst);
+}
+
+/// The generation each thermal callback ran under (0xffff = not called): temp, trips, attrs, read, label.
+static TH_GEN: [AtomicU32; 5] = [const { AtomicU32::new(0xffff) }; 5];
+fn th_note(i: usize) { TH_GEN[i].store(sched::kmodgen::get() as u32, Ordering::SeqCst); }
+extern "C" fn th_temp(ctx: usize, out: *mut i32) -> i32 { th_note(0); unsafe { *out = ctx as i32 }; 0 }
+extern "C" fn th_trips(_: usize, _: *mut kmod_abi::thermal::KTrip, _: u32) -> i32 { th_note(1); 0 }
+extern "C" fn th_attrs(_: usize, _: u32) -> u32 { th_note(2); kmod_abi::thermal::HW_INPUT | kmod_abi::thermal::HW_LABEL }
+extern "C" fn th_read(ctx: usize, _: u32, _: u32, out: *mut i64) -> i32 { th_note(3); unsafe { *out = ctx as i64 }; 0 }
+extern "C" fn th_label(_: usize, _: u32, buf: *mut u8, cap: usize) -> usize {
+    th_note(4);
+    let s = &b"ktest"[..cap.min(5)];
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len()) };
+    s.len()
+}
+
+/// The callbacks of a thermal provider run under the provider's generation, whoever reads the file.
+fn kmodkapi_thermal(t: &mut T) {
+    use crate::kmod::{exports, registry};
+    use drivers::thermal_shim as shim;
+    use kmod_abi::{thermal::*, KmodId};
+    if !shim::present() { say!("kmodkapi: thermal: no core in this kernel, not tested"); return; }
+    let (owner, reader) = (KmodId(60013), 60014u16);
+    let _g = crate::kmod::gate::create(owner);
+    let mut z = KTzOps { size: core::mem::size_of::<KTzOps>() as u32, ctx: 41_000, type_name: [0; 20], flags: TZ_NO_HWMON,
+        poll_ms: 0, get_temp: th_temp, get_trips: th_trips };
+    z.type_name[..8].copy_from_slice(b"ktest-tz");
+    let mut h = KHwmonOps { size: core::mem::size_of::<KHwmonOps>() as u32, ctx: 42_000, name: [0; 20], parent: 0, parent_id: [0; 24],
+        nchan: 1, attrs: th_attrs, read: th_read, label: th_label };
+    h.name[..7].copy_from_slice(b"ktesthw");
+    let zid = exports::kapi_thermal_zone_register(owner, &z as *const KTzOps as *const u8, core::mem::size_of::<KTzOps>());
+    let hid = exports::kapi_hwmon_register(owner, &h as *const KHwmonOps as *const u8, core::mem::size_of::<KHwmonOps>());
+    t.check(zid >= 0 && hid >= 0, "thermal: zone and chip registered");
+    if zid >= 0 && hid >= 0 {
+        t.check(TH_GEN[1].load(Ordering::SeqCst) == owner.0 as u32, "thermal: get_trips at the registration runs as the provider");
+        TH_GEN[1].store(0xffff, Ordering::SeqCst);
+        let read = |kind: u32, id: i32, name: &str| {
+            let mut b = [0u8; 64];
+            let _in = sched::kmodgen::Entered::enter(reader);
+            let r = shim::show(kind, id as u32, name, &mut b);
+            let back = sched::kmodgen::get() == reader;
+            (r.map(|n| alloc::string::String::from(alloc::string::String::from_utf8_lossy(&b[..n]).trim())), back)
+        };
+        let (temp, b0) = read(KIND_ZONE, zid, "temp");
+        let (input, b1) = read(KIND_HWMON, hid, "temp1_input");
+        let (label, b2) = read(KIND_HWMON, hid, "temp1_label");
+        t.check(temp.as_deref() == Ok("41000") && input.as_deref() == Ok("42000") && label.as_deref() == Ok("ktest"), "thermal: the files show the provider's values");
+        t.check(b0 && b1 && b2, "thermal: the reader's generation is back after each call");
+        exports::kapi_thermal_trips_changed(zid as u32);
+        let g: Vec<u32> = TH_GEN.iter().map(|g| g.load(Ordering::SeqCst)).collect();
+        t.check(g.iter().all(|g| *g == owner.0 as u32), &format!("thermal: every callback ran as the provider {} (got {:?})", owner.0, g));
+    }
+    t.check(registry::release_all(owner) && registry::reg_count(owner) == 0, "thermal: failed init releases zone and chip");
+    let mut b = [0u8; 16];
+    t.check(zid < 0 || shim::show(KIND_ZONE, zid as u32, "type", &mut b).is_err(), "thermal: the zone is gone");
+    crate::kmod::gate::remove(owner);
+}
+
 fn kmodkapi_w2(t: &mut T) {
     use crate::kmod::{exports, registry};
     use kmod_abi::{pm_phase, sys, KPmOps, KmodId, RegKind};
@@ -3263,9 +3332,9 @@ fn kmodkapi_w2(t: &mut T) {
         t.check(vreg(owner, &KT_CAM_OPS, 0x7e58) == 0, "w2: v4l2_register ok");
         t.check(registry::release_all(owner) && crate::syscall::v4l2::camera_count() == n0, "w2: failed init releases the camera");
 
-        // Kinds with no unregister path keep the slot mapped (leak-safe), and the record stays: a kthread, and an
-        // irq whose handle the owner does not hold. hwrng (hwrng_release, 8d037f78f) and usb_class (torn down by
-        // pre_exit) have a release path since the kmod lower lane, so their records are dropped.
+        // What cannot be taken back keeps the slot mapped (leak-safe), and the record stays: an irq whose handle the owner
+        // does not hold. A kthread that has left the module's code, hwrng (hwrng_release, 8d037f78f) and usb_class (torn
+        // down by pre_exit) are released, so their records are dropped.
         for k in [RegKind::IRQ, RegKind::HWRNG, RegKind::KTHREAD, RegKind::USB_CLASS] {
             registry::note_registration(owner, k, 1);
         }
@@ -3275,9 +3344,24 @@ fn kmodkapi_w2(t: &mut T) {
             RegKind::IRQ => irq_left = true, RegKind::KTHREAD => kth_left = true,
             RegKind::HWRNG => hw_left = true, RegKind::USB_CLASS => usb_left = true, _ => {}
         });
-        t.check(!all_gone && registry::reg_count(owner) == 2 && irq_left && kth_left, "w2: irq/kthread stay recorded");
-        t.check(!hw_left && !usb_left, "w2: hwrng/usb_class records released");
+        t.check(!all_gone && registry::reg_count(owner) == 1 && irq_left, "w2: irq stays recorded");
+        t.check(!hw_left && !usb_left && !kth_left, "w2: hwrng/usb_class/kthread records released");
         registry::remove(owner);
+
+        // A failed init whose thread runs: it is told to stop, waited for, and its record goes.
+        let kowner = KmodId(60012);
+        let _g3 = crate::kmod::gate::create(kowner);
+        let spawn: sys::KthreadSpawnFn = core::mem::transmute(exports::lookup("kapi_kthread_spawn").unwrap());
+        W2_KTH.store(0, Ordering::SeqCst);
+        let nm = b"ktest-w2-kth";
+        t.check(spawn(nm.as_ptr(), nm.len(), w2_kthread, core::ptr::null_mut(), kowner) > 0, "w2: kthread_spawn ok");
+        let end = now() + 5_000_000_000;
+        while W2_KTH.load(Ordering::SeqCst) == 0 && now() < end { kthread::msleep(1); }
+        t.check(W2_KTH.load(Ordering::SeqCst) == 1 && registry::reg_count(kowner) == 1, "w2: kthread runs and is recorded");
+        t.check(registry::release_all(kowner), "w2: failed init releases a running kthread");
+        t.check(W2_KTH.load(Ordering::SeqCst) == 2 && registry::reg_count(kowner) == 0, "w2: the kthread has ended, record gone");
+        registry::remove(kowner);
+        crate::kmod::gate::remove(kowner);
 
         // virt_to_phys: HHDM yes, module window and kernel statics no.
         static PROBE: u8 = 0;

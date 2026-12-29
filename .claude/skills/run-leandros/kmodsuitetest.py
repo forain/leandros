@@ -12,6 +12,7 @@ images of the tree under test are never touched. Then, in a QEMU guest with an e
               Pi 4 registers are RAM) and in a second boot with 1 GiB (they are nothing): ENODEV and no access
   iwlwifi / brcmf / ena / r8169 / nvidia   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
               (nvidia: x86_64 with libnvrm.a only, CONFIG_NVIDIA=m; ENODEV without a GPU; "skipped" line otherwise)
+  thermal / thermal_sim   provider unloaded and loaded again while a reader has its files open; the core stays
   modprobe helper   a boot of its own with kmod.helper=1: the kernel's own loading obeys /etc/modprobe.d
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: kmodsuitetest.py [arch]   (default $LEANDROS_TEST_ARCH)
@@ -91,7 +92,7 @@ def build():
     for stale in glob.glob(os.path.join(VAR, "target", f"final-{arch}", "kernel*")):
         os.unlink(stale)
     with open(os.path.join(VAR, ".config"), "w") as f:
-        f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\n" + ("CONFIG_NVIDIA=m\n" if NVIDIA_MOD else ""))
+        f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\nCONFIG_THERMAL=m\nCONFIG_THERMAL_SIM=m\n" + ("CONFIG_NVIDIA=m\n" if NVIDIA_MOD else ""))
     env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA=" ".join(("hellofs",) + (PI_MODS if arch == "aarch64" else ())), KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
     env.pop("KMOD_TEST", None)
     with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
@@ -360,6 +361,22 @@ def main():
               re.search(r"DM_RC=0", o) is not None and "DU_RC=0" in o and re.search(r"DB_RC=[1-9]", o) is not None
               and re.search(r"^nvme .*Live", o, re.M) is not None, o.strip()[-300:])
         check("nvme rmmod works once that mount is finished", "DG_OK" in o and "DL_RC=0" in o, o.strip()[-200:])
+        # ---- thermal core as a module, and a provider that comes and goes under it
+        TZ, HM = "/sys/class/thermal", "/sys/class/hwmon"
+        fz = f"Z=; for z in {TZ}/thermal_zone*; do [ \"$(cat $z/type 2>/dev/null)\" = thermal-sim ] && Z=$z; done; "
+        fh = f"H=; for h in {HM}/hwmon*; do [ \"$(cat $h/name 2>/dev/null)\" = simtemp ] && H=$h; done; "
+        o = run("kmodctl load thermal; kmodctl load thermal_sim; echo TL_RC=$?; " + fz + fh +
+                "echo TT=$(cat $Z/temp) TC=$(cat $Z/trip_point_0_temp) HI=$(cat $H/temp2_input) HL=$(cat $H/temp1_label); echo TH1_END")
+        check("thermal_sim loaded: zone and chip readable", "TL_RC=0" in o and re.search(r"TT=4\d{4} TC=95000 HI=45000 HL=Sim A", o) is not None, o.strip()[-300:])
+        o = run(fz + fh + "exec 3<$Z/temp 4<$H/temp1_input; kmodctl rmmod thermal_sim; echo TR_RC=$?; echo OLD=[$(cat <&3 2>/dev/null)$(cat <&4 2>/dev/null)]; "
+                + fz + fh + "echo LEFT=[$Z$H]; exec 3<&- 4<&-; echo TH2_END")
+        check("thermal_sim unloaded: zone and chip gone, open files answer no value", "TR_RC=0" in o and "OLD=[]" in o and "LEFT=[]" in o, o.strip()[-300:])
+        o = run("rm -f /tmp/thstop /tmp/thgot; (while [ ! -f /tmp/thstop ]; do cat " + f"{TZ}/thermal_zone*/temp {HM}/hwmon*/temp1_input {HM}/hwmon*/temp1_label"
+                + " 2>/dev/null; done | grep -c 'Sim A' > /tmp/thgot) & n=0; for i in $(seq 1 20); do kmodctl load thermal_sim >/dev/null 2>&1 || echo LOADFAIL$i; "
+                "sleep 0.1; kmodctl rmmod thermal_sim >/dev/null 2>&1 && n=$((n+1)); done; touch /tmp/thstop; wait; echo TH_CYCLES=$n READS=$(cat /tmp/thgot); echo TH3_END", 180)
+        check("thermal_sim: 20 x (load, rmmod) under a reader", re.search(r"TH_CYCLES=20 READS=[1-9]", o) is not None, o.strip()[-300:])
+        o = run("kmodctl rmmod thermal; echo TK_RC=$?; grep '^thermal ' /proc/modules; echo TH4_END")
+        check("the thermal core stays loaded", re.search(r"TK_RC=[1-9]", o) is not None and re.search(r"^thermal .*Live", o, re.M) is not None, o.strip()[-200:])
         # ---- hardware-less modules: load-only smoke
         if arch == "x86_64" and not NVIDIA_MOD:
             print("  skipped nvidia smoke: libnvrm.a not found (build ports/openrm or set NVRM_LIB_DIR); not a failure", flush=True)
