@@ -30,7 +30,7 @@ static ZERO_ROOT: Page = Page([0; 512]);
 /// Physical address of [`ZERO_ROOT`]; 0 only before [`init`].
 static ZERO_PA: AtomicU64 = AtomicU64::new(0);
 /// `a64.zeroroot` when the command line does not say.
-const DEFAULT: bool = false;
+const DEFAULT: bool = true;
 /// `a64.zeroroot=1`, or `a64.asid=1`, which includes it.
 static ALONE: AtomicBool = AtomicBool::new(false);
 /// The ASID of all user spaces, so far. ASID 0 is the zero root's.

@@ -217,7 +217,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `stop.fiq=` | `0` | `1` also stops CPUs that keep interrupts masked (panic, reboot, power-off, kexec), with an FIQ; GICv3, kernel at EL1 | [arch-aarch64](arch-aarch64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
 | `a64.tlbirepeat=` | auto | `1`/`0` forces the second TLBI + DSB of some cores' errata on/off | [arch-aarch64](arch-aarch64.md#tlb-maintenance) |
-| `a64.zeroroot=` | `0` | `1`: no return to user space writes `TTBR0`, only dispatch and `execve` do; `0`: a return does if its frame names another root | [arch-aarch64](arch-aarch64.md#user-roots-between-tasks) |
+| `a64.zeroroot=` | `1` | `1`: no return to user space writes `TTBR0`, only dispatch and `execve` do; `0`: a return does if its frame names another root | [arch-aarch64](arch-aarch64.md#user-roots-between-tasks) |
 | `a64.asid=` | `0` | `1` marks user pages non-global and flushes one ASID per dispatch instead of the TLB; includes `a64.zeroroot=1` | [arch-aarch64](arch-aarch64.md#user-asid) |
 | `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |
 | `vdso.tsc=` | auto | `0`/`1` force the vDSO user-mode clock off/on | [time](time.md) |
