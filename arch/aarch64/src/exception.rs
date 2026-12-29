@@ -15,7 +15,8 @@ static A64_RET_OPT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 pub const RET_FLUSH: u8 = 1;
 /// `sched.tickcyc=1`: note the time of every return (`timer::a64_note_return`).
 pub const RET_NOTE: u8 = 2;
-/// `a64.zeroroot=1`: TTBR0 is dispatch's alone (`userroot`), no return writes it. With `RET_FLUSH` the TLB is still flushed.
+/// `a64.zeroroot=1`: TTBR0 is dispatch's alone (`userroot`), no return writes it. Without it a return to EL0 does if the frame
+/// names another root; a return to EL1 never. With `RET_FLUSH` the TLB is still flushed.
 pub const RET_KEEP: u8 = 4;
 /// With `RET_KEEP`, in a test boot: check the root of every return to EL0 (`userroot::a64_check_return`).
 pub const RET_CHECK: u8 = 8;
@@ -60,7 +61,7 @@ static EL1_SYNC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 /// (`arch_aarch64::init`): while set, an EL1 synchronous exception is
 /// reported and halts instead of reaching the scheduler's fault paths.
 const EARLY: u8 = 1;
-/// Test boots with `a64.zeroroot=1`: a serviced fault on the zero root panics.
+/// Test boots: a serviced fault on the zero root panics.
 const CHECK_ROOT: u8 = 2;
 /// Boot CPU, before the others start.
 pub(crate) fn check_user_root() { EL1_SYNC.fetch_or(CHECK_ROOT, core::sync::atomic::Ordering::Relaxed); }

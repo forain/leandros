@@ -519,9 +519,7 @@ unsafe fn switch_away() { unsafe {
     let ctx = CURRENT_CTX[id];
     if !ctx.is_null() {
         // The page table is left alone, as on every other blocking path: the
-        // scheduler detaches from it (on aarch64 with a64.zeroroot=1; without it
-        // a stale TTBR0 is harmless until the next user dispatch loads it and
-        // flushes the TLB, see `reap_close_space`). Loading 0 here cost a second full flush.
+        // scheduler detaches from it (see `reap_close_space`). Loading 0 here cost a second full flush.
         let kg = crate::kmodgen::switch_out();
         context::cpu_switch_to_sched(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
         crate::kmodgen::switch_in(kg);

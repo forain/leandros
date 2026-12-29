@@ -371,10 +371,9 @@ fn t_tlbirepeat() -> T {
 fn t_tlbirepeat() -> T { let mut t = T::new("tlbirepeat"); t.skip("aarch64 only"); t }
 
 // ── userroot ─────────────────────────────────────────────────────────────────
-/// `ktest=userroot`: which user page tables a CPU walks (`arch_aarch64::userroot`). With `a64.zeroroot=1` a CPU that left a
-/// task finds nothing at a user address, whatever others do with the tables; with 0 it still sees their changes, which shows
-/// that the check can fail. In both, loading a root forgets what the CPU cached of the tables before. With `a64.asid=1` every
-/// user leaf has nG, and only then; a kernel leaf never. If a CPU refuses that, the fallback is checked and a line says SKIP.
+/// `ktest=userroot`: which user page tables a CPU walks (`arch_aarch64::userroot`). A CPU that left a task finds
+/// nothing at a user address, whatever others do with the tables and whatever the options. Loading a root forgets what the
+/// CPU cached of the tables before. With `a64.asid=1` every user leaf has nG, and only then; a kernel leaf never. If a CPU refuses that, the fallback is checked and a line says SKIP.
 ///
 /// QEMU's own emulation (TCG) empties the whole TLB whenever the ASID in TTBR0 changes, and at every `tlbi aside1`. There the
 /// 2000 loads pass with a missing or wrong flush by ASID too; only a CPU's own TLB (KVM, HVF, a board) can fail them.
@@ -417,13 +416,14 @@ fn t_userroot() -> T {
     }
 
     let mut t = T::new("userroot");
-    let asked = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.zeroroot") == Some("1") || opt(c, "a64.asid") == Some("1"));
-    let on = userroot::on();
     let wants = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.asid") == Some("1"));
     let mode = userroot::mode();
     if wants && mode == userroot::ASID_REFUSED { say!("userroot: SKIP the part with a64.asid=1: a CPU refuses it, see [MMU] above"); }
     else { t.check((mode == userroot::ASID) == wants, &format!("the kernel is in mode {}", mode)); }
-    t.check(on == asked, &format!("the zero root is {}", if on { "on" } else { "off" }));
+    // Without the option on the command line either value is right.
+    if let (false, Some(v @ ("0" | "1"))) = (wants, crate::boot_cmdline().and_then(|c| opt(c, "a64.zeroroot"))) {
+        t.check(userroot::alone() == (v == "1"), &format!("a64.zeroroot={}, returns to user space {} write the root", v, if userroot::alone() { "never" } else { "may" }));
+    }
 
     // Every CPU, the later started ones too: a kernel thread after whatever ran there.
     for cpu in 0..sched::active_cpu_count() {
@@ -431,11 +431,11 @@ fn t_userroot() -> T {
         let s = seen.clone();
         let th = kthread::spawn("ktest-root", move || {
             if !move_to(cpu) { return; }
-            for _ in 0..20 { if userroot::detached() == on { s.fetch_add(1, Ordering::AcqRel); } kthread::msleep(2); }
+            for _ in 0..20 { if userroot::detached() { s.fetch_add(1, Ordering::AcqRel); } kthread::msleep(2); }
         });
         let ended = th.map_or(false, |th| th.join_timeout(5 * SECOND));
         let n = seen.load(Ordering::Acquire);
-        t.check(ended && n == 20, &format!("CPU {}: {} of 20 looks from a kernel thread {} the zero root", cpu, n, if on { "on" } else { "not on" }));
+        t.check(ended && n == 20, &format!("CPU {}: {} of 20 looks from a kernel thread on the zero root", cpu, n));
     }
 
     let root = unsafe { arch_alloc_page_table_root() };
@@ -469,12 +469,11 @@ fn t_userroot() -> T {
             step.store(2, Ordering::Release);
             changed = wait_for(&step, 3);
             left = walk();
-            if !on { unsafe { arch_set_page_table(0); } }
         }
         let ended = th.map_or(false, |th| th.join_timeout(5 * SECOND));
         t.check(there && changed && ended, "a CPU changes tables that another one has left");
         t.check(on_a == Some(fa), &format!("the loaded tables are walked ({:x?})", on_a));
-        t.check(left == if on { None } else { Some(fb) }, &format!("after leaving them: {:x?} ({})", left, if on { "nothing is there" } else { "the change is seen" }));
+        t.check(left.is_none(), &format!("after leaving them nothing is there ({:x?})", left));
         if !ended { core::mem::forget(space); return t; } // it may still use the tables
     }
 
@@ -493,7 +492,6 @@ fn t_userroot() -> T {
             leaf.write_volatile(0);
             core::arch::asm!("dsb ishst", "isb", options(nostack));
         }
-        if !on { arch_set_page_table(0); }
         paging::tlb_flush_range(root, VA, 1);
     }
     t.check(wrong == 0, &format!("2000 loads after a change of the tables: {} stale reads", wrong));
@@ -529,7 +527,6 @@ fn t_userroot() -> T {
         arch_set_page_table(root);
         core::arch::asm!("mrs {}, tcr_el1", "mrs {}, ttbr0_el1", out(reg) tcr, out(reg) ttbr0, options(nomem, nostack));
         arch_load_kernel_page_table();
-        if !on { arch_set_page_table(0); }
     }
     t.check(ttbr0 & 0x0000_FFFF_FFFF_F000 == root as u64 && ttbr0 >> 48 == userroot::by_asid() as u64 && ttbr0 & 1 == 0, &format!("TTBR0 of a loaded root {:x}", ttbr0));
     t.check(!ng || tcr & (1 << 22 | 1 << 36) == 0, &format!("TCR.A1 and TCR.AS ({:x})", tcr));

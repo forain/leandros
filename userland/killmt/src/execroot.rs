@@ -4,11 +4,9 @@
 //! Each round forks a process that starts a peer with CLONE_VM, asks the kernel to stretch that window of its next execve
 //! (`exechold` of /proc/leandros_asfree: first on the CPU, then switched out and in) and execs. The peer exits inside the
 //! window, unless the kernel says that it is still on the old tables: then it keeps them allocated until the window is over,
-//! and the round is only counted. x86_64 must have left them each time, and aarch64 with a64.zeroroot=1 or a64.asid=1. Without
-//! them aarch64 is known to stay on the old tables (its kernel does not run from the user root); there the test checks that
-//! the stay is noticed, which shows that the count works.
+//! and the round is only counted. Every such round is a failure, on both architectures and whatever the options.
 //!
-//! What to expect goes by the mode the kernel is in (`user_root`), which must be the one the command line asks for. Only a
+//! aarch64: the mode the kernel is in (`user_root`) must be the one the command line asks for, if it does. Only a
 //! CPU that cannot do a64.asid=1 may refuse it: the zero root is checked all the same, and the result says SKIP.
 
 use crate::{_exit, close, execve, fork, nanosleep, pipe, read, wait_bounded, Timespec};
@@ -84,19 +82,19 @@ fn child(out: i32) -> ! {
     }
 }
 
-/// The mode the aarch64 kernel is in (`user_root`), which must be the one its command line asks for.
+/// The mode the aarch64 kernel is in (`user_root`), which must be the one its command line asks for; without an option 0 or 1.
 fn user_root() -> Result<u64, String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").map_err(|e| format!("/proc/cmdline: {}", e))?;
     let has = |o: &str| cmdline.split_ascii_whitespace().any(|t| t == o);
     let mode = field(&std::fs::read(CTL).map_err(|e| format!("{}: {}", CTL, e))?, b"user_root").ok_or(format!("{} has no user_root", CTL))?;
-    let good = if has("a64.asid=1") { mode == 2 || mode == 3 } else { mode == has("a64.zeroroot=1") as u64 };
+    let good = if has("a64.asid=1") { mode == 2 || mode == 3 } else if has("a64.zeroroot=1") { mode == 1 } else if has("a64.zeroroot=0") { mode == 0 } else { mode <= 1 };
     if good { Ok(mode) } else { Err(format!("the kernel is in user_root mode {}, not in the one its command line asks for", mode)) }
 }
 
 /// The verdict: `PASS (what)`, or `SKIP (why; what)` if the ASID part could not run.
 pub fn run(rounds: usize) -> Result<String, String> {
     let mode = if cfg!(target_arch = "x86_64") { None } else { Some(user_root()?) };
-    let (leaves, refused) = (mode != Some(0), mode == Some(3));
+    let refused = mode == Some(3);
     let first = counters()?;
     for round in 0..rounds {
         let before = counters()?;
@@ -118,9 +116,8 @@ pub fn run(rounds: usize) -> Result<String, String> {
     }
     let now = counters()?;
     let (live, freed) = (now[1] - first[1], now[2] - first[2]);
-    let how = match mode { None => "", Some(0) => ", root kept", Some(2) => ", zero root and flush by ASID", Some(_) => ", zero root" };
+    let how = match mode { None => "", Some(2) => ", flush by ASID", Some(0) => ", a return may write the root", Some(_) => ", no return writes the root" };
     let what = format!("{} windows, {} on the old tables, old space freed in {}{}", rounds, live, freed, how);
-    let good = if leaves { live == 0 && freed > 0 } else { live > 0 };
-    if !good { return Err(what); }
+    if live != 0 || freed == 0 { return Err(what); }
     Ok(if refused { format!("SKIP (a CPU here refuses a64.asid=1, see [MMU] in the boot log; checked without it: {})", what) } else { format!("PASS ({})", what) })
 }

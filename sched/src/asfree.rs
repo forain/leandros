@@ -385,7 +385,8 @@ pub fn render(s: &mut alloc::string::String) {
     let _ = writeln!(s, "forks_rezapped {}", crate::aswalk::FORKS_REDONE[1].load(Ordering::Relaxed));
     #[cfg(target_arch = "aarch64")]
     {
-        // The mode in use (`arch_aarch64::userroot::mode`): 0 root kept, 1 zero root, 2 and flush by ASID, 3 that was refused by a CPU.
+        // The mode in use (`arch_aarch64::userroot::mode`): 0 zero root between tasks, 1 and no return
+        // to user space writes the root, 2 and flush by ASID, 3 that was refused by a CPU.
         extern "C" { fn arch_user_root_mode() -> u8; }
         let _ = writeln!(s, "user_root {}", unsafe { arch_user_root_mode() });
     }

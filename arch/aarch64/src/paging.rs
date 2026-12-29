@@ -446,13 +446,13 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
     crate::userroot::load(root)
 }
 
-/// Detach this CPU from any task page table (`a64.zeroroot=1`); a no-op without the option.
+/// Detach this CPU from any task page table: TTBR0 gets the permanent zero root
+/// (`userroot`), whatever the options.
 ///
-/// The kernel runs from TTBR1, which never changes. Without the option a
-/// stale TTBR0 stays: legitimate kernel code never touches user VAs outside a
-/// task's own context (`sched::copy_to_task` walks another process in software,
-/// via the HHDM), so only the speculative walker reads it, and the next user
-/// dispatch flushes what that one cached.
+/// The kernel runs from TTBR1, which never changes, and never touches user VAs
+/// outside a task's own context (`sched::copy_to_task` walks another process in
+/// software, via the HHDM). But the hardware may walk TTBR0 at any time, so the
+/// old root must be out of it before its tables can be freed.
 #[no_mangle]
 pub unsafe extern "C" fn arch_load_kernel_page_table() {
     crate::userroot::leave()
@@ -471,6 +471,11 @@ pub unsafe extern "C" fn arch_load_kernel_page_table() {
 /// is a separate root and is never reachable from here. Block descriptors
 /// (bit 1 clear) are leaves and are skipped; leaf page frames belong to the
 /// VMA layer and are not touched.
+///
+/// No flush here: the caller (`AddressSpace::release_contents`) has done
+/// `tlbi vmalle1is` after the last CPU left the root, which also drops cached
+/// table entries. Nobody has the root loaded since, so nothing is cached again
+/// while the tables go one by one.
 #[no_mangle]
 pub unsafe extern "C" fn arch_free_user_page_tables(pgd_phys: usize) -> usize {
     const ADDR: u64 = 0x0000_FFFF_FFFF_F000;

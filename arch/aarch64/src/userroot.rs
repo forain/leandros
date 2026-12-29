@@ -1,12 +1,17 @@
 //! Which user page tables this CPU walks (`TTBR0_EL1`).
 //!
-//! `a64.zeroroot=0` (the default): a CPU keeps the root of the last user task until the next user dispatch, which writes
-//! the new one and flushes the whole local TLB; `ret_to_user` writes and flushes too if the frame names another root.
+//! A CPU that leaves a user task walks [`ZERO_ROOT`], a page that is zero for ever, before anybody can free the task's tables
+//! (dispatch loop, exec, exit). So the hardware never walks a freed table, not even speculatively: such a walk could leave any
+//! entry behind. While tasks run, `TTBR0_EL1` is loaded here, with interrupts masked. The boot code, the start of a CPU and
+//! kexec write roots of their own.
 //!
-//! `a64.zeroroot=1`: a CPU that leaves a user task walks [`ZERO_ROOT`], a page that is zero for ever, before anybody can
-//! free the task's tables (dispatch loop, exec, exit). So the hardware never walks a freed table, not even speculatively:
-//! such a walk could leave any entry behind. While tasks run, `TTBR0_EL1` is then written only here, with interrupts masked;
-//! `ret_to_user` leaves it alone. In both modes the boot code, the start of a CPU and kexec write roots of their own.
+//! What the TLB still holds of the tables after that, table entries included, goes with the broadcast flush at the start of a
+//! teardown (`AddressSpace::release_contents`), when no CPU is on them any more and none can cache them again.
+//!
+//! `a64.zeroroot=0`: `ret_to_user` still compares the root of a frame that goes to EL0 with the one in use,
+//! and writes and flushes if they differ. A return to EL1 never writes it: the frame may name tables that are gone.
+//!
+//! `a64.zeroroot=1`: no return writes `TTBR0_EL1`. Which of the two holds without the option: [`DEFAULT`].
 //!
 //! `a64.asid=1` (includes the above): user leaves are not global (nG) and user spaces run under [`SHARED_ASID`], the zero
 //! root under ASID 0. A dispatch flushes that one ASID and the kernel's entries stay. The zero root is what makes this safe: an
@@ -22,8 +27,12 @@ const ROOT: u64 = 0x0000_FFFF_FFFF_F000;
 struct Page([u64; 512]);
 /// Nothing is ever mapped here.
 static ZERO_ROOT: Page = Page([0; 512]);
-/// Physical address of [`ZERO_ROOT`]; 0 = `a64.zeroroot=0`.
+/// Physical address of [`ZERO_ROOT`]; 0 only before [`init`].
 static ZERO_PA: AtomicU64 = AtomicU64::new(0);
+/// `a64.zeroroot` when the command line does not say.
+const DEFAULT: bool = false;
+/// `a64.zeroroot=1`, or `a64.asid=1`, which includes it.
+static ALONE: AtomicBool = AtomicBool::new(false);
 /// The ASID of all user spaces, so far. ASID 0 is the zero root's.
 const SHARED_ASID: u64 = 1;
 /// `a64.asid=1`: user leaves carry nG. Fixed before the first user space is made, and never taken back: a space with both
@@ -42,9 +51,8 @@ fn live() -> u64 {
     r
 }
 
-/// The zero root is in use.
-#[inline(always)]
-pub fn on() -> bool { ZERO_PA.load(Relaxed) != 0 }
+/// Only this file writes the root while tasks run, `ret_to_user` does not (`a64.zeroroot=1`).
+pub fn alone() -> bool { ALONE.load(Relaxed) }
 
 /// User leaves are made with nG (`a64.asid=1` on a core that can).
 #[inline(always)]
@@ -58,18 +66,18 @@ pub fn leaf_ng(va: usize) -> bool { ng() && va & (1 << 55) == 0 }
 #[inline(always)]
 pub fn by_asid() -> bool { BY_ASID.load(Relaxed) }
 
-/// [`mode`]: a CPU keeps the root of the last user task.
-pub const KEPT: u8 = 0;
-/// [`mode`]: zero root, full local flush at dispatch.
+/// [`mode`]: zero root between tasks, and `ret_to_user` may load the root of a frame that goes to EL0.
+pub const RETURNS: u8 = 0;
+/// [`mode`]: zero root, no return writes the root, full local flush at dispatch.
 pub const ZERO: u8 = 1;
-/// [`mode`]: zero root, flush by ASID at dispatch.
+/// [`mode`]: as [`ZERO`], but flush by ASID at dispatch.
 pub const ASID: u8 = 2;
 /// [`mode`]: as [`ZERO`], because a CPU refused `a64.asid=1`.
 pub const ASID_REFUSED: u8 = 3;
 
 /// What this kernel does, whatever the command line asked for. `user_root` in `/proc/leandros_asfree`.
 pub fn mode() -> u8 {
-    if !on() { KEPT } else if by_asid() { ASID } else if REFUSED.load(Relaxed) { ASID_REFUSED } else { ZERO }
+    if !alone() { RETURNS } else if by_asid() { ASID } else if REFUSED.load(Relaxed) { ASID_REFUSED } else { ZERO }
 }
 
 #[no_mangle]
@@ -86,9 +94,9 @@ fn no_asid() -> Option<&'static str> {
 }
 
 /// This CPU walks the zero root.
-pub fn detached() -> bool { on() && live() & ROOT == ZERO_PA.load(Relaxed) }
+pub fn detached() -> bool { live() & ROOT == ZERO_PA.load(Relaxed) }
 
-/// Boot CPU, before the others start and before the first user root: read the option and leave the loader's root.
+/// Boot CPU, before the others start and before the first user root: read the options and leave the loader's root.
 pub fn init(cmdline: Option<&str>) {
     let has = |o: &str| cmdline.map_or(false, |c| c.split_ascii_whitespace().any(|t| t == o));
     let p = crate::uart::serial_print_str;
@@ -97,35 +105,37 @@ pub fn init(cmdline: Option<&str>) {
         if v.map_or(false, |v| v != "0" && v != "1") { p("[MMU] unknown value ignored (0 or 1): "); p(t); p("\n"); }
     }
     let asid = has("a64.asid=1");
-    if asid || has("a64.zeroroot=1") {
-        if let Some(pa) = unsafe { crate::smp::kvirt_to_phys(core::ptr::addr_of!(ZERO_ROOT) as usize) } {
-            ZERO_PA.store(pa as u64, Relaxed);
-            crate::exception::ret_opt(crate::exception::RET_KEEP);
-            // Test boots check every load and every return to user space.
-            if has("ksync.atomic_sleep=strict") {
-                CHECK.store(true, Relaxed);
-                crate::exception::ret_opt(crate::exception::RET_CHECK);
-                crate::exception::check_user_root();
+    let Some(pa) = (unsafe { crate::smp::kvirt_to_phys(core::ptr::addr_of!(ZERO_ROOT) as usize) }) else {
+        panic!("the zero root has no physical address");
+    };
+    ZERO_PA.store(pa as u64, Relaxed);
+    // Test boots check every load, and every return to user space that writes no root.
+    let strict = has("ksync.atomic_sleep=strict");
+    if strict {
+        CHECK.store(true, Relaxed);
+        crate::exception::check_user_root();
+    }
+    if asid || has("a64.zeroroot=1") || DEFAULT && !has("a64.zeroroot=0") {
+        ALONE.store(true, Relaxed);
+        crate::exception::ret_opt(crate::exception::RET_KEEP | if strict { crate::exception::RET_CHECK } else { 0 });
+    }
+    if asid {
+        match no_asid() {
+            None => {
+                // The ASID comes from TTBR0 (A1 = 0) and has 8 bits (AS = 0). The other CPUs start with a copy of this
+                // register; `init_cpu` flushes what was cached under the old value.
+                unsafe { asm!("mrs {t}, tcr_el1", "bic {t}, {t}, #(1 << 22)", "bic {t}, {t}, #(1 << 36)", "msr tcr_el1, {t}", "isb",
+                              t = out(reg) _, options(nostack, preserves_flags)); }
+                NG.store(true, Relaxed);
+                BY_ASID.store(true, Relaxed);
             }
-            if asid {
-                match no_asid() {
-                    None => {
-                        // The ASID comes from TTBR0 (A1 = 0) and has 8 bits (AS = 0). The other CPUs start with a copy of this
-                        // register; `init_cpu` flushes what was cached under the old value.
-                        unsafe { asm!("mrs {t}, tcr_el1", "bic {t}, {t}, #(1 << 22)", "bic {t}, {t}, #(1 << 36)", "msr tcr_el1, {t}", "isb",
-                                      t = out(reg) _, options(nostack, preserves_flags)); }
-                        NG.store(true, Relaxed);
-                        BY_ASID.store(true, Relaxed);
-                    }
-                    Some(why) => { REFUSED.store(true, Relaxed); p("[MMU] a64.asid=1 refused on this core: "); p(why); p("\n"); }
-                }
-            }
-            unsafe { init_cpu(); }
+            Some(why) => { REFUSED.store(true, Relaxed); p("[MMU] a64.asid=1 refused on this core: "); p(why); p("\n"); }
         }
     }
+    unsafe { init_cpu(); }
     p(if by_asid() { "[MMU] user root: zero root between tasks, flush by ASID at dispatch (a64.asid=1)\n" }
-        else if on() { "[MMU] user root: zero root between tasks, full local flush at dispatch (a64.zeroroot=1)\n" }
-        else { "[MMU] user root: kept until the next task, full local flush at dispatch (a64.zeroroot=0)\n" });
+        else if alone() { "[MMU] user root: zero root between tasks, full local flush at dispatch (a64.zeroroot=1)\n" }
+        else { "[MMU] user root: zero root between tasks, full local flush at dispatch, checked at each return (a64.zeroroot=0)\n" });
 }
 
 /// Every CPU, before it takes an interrupt or runs a task: leave the root it started with, and what that one put in the TLB.
@@ -133,7 +143,6 @@ pub fn init(cmdline: Option<&str>) {
 /// # Safety
 /// Nothing on this CPU uses the lower half of the address space.
 pub unsafe fn init_cpu() {
-    if !on() { return; }
     if by_asid() {
         if let Some(why) = no_asid() {
             REFUSED.store(true, Relaxed);
@@ -147,7 +156,7 @@ pub unsafe fn init_cpu() {
 }
 
 /// Walk no user table from here on. Before the tables of the task that ran can be freed: under the hold or claim that keeps
-/// them. Does nothing with `a64.zeroroot=0`.
+/// them. No flush: see the top of this file.
 ///
 /// # Safety
 /// The caller needs no user mapping afterwards.
@@ -178,10 +187,6 @@ unsafe fn enter(root: usize, asid: u64) {
 #[inline]
 pub unsafe fn load(root: usize) {
     let zero = ZERO_PA.load(Relaxed);
-    if zero == 0 {
-        asm!("msr ttbr0_el1, {r}", "isb", "tlbi vmalle1", "dsb nsh", "isb", r = in(reg) root as u64, options(nostack));
-        return;
-    }
     // Exec and exit come here with interrupts on: a switch in the middle would load a root of its own.
     let daif: u64;
     asm!("mrs {}, daif", "msr daifset, #0xf", out(reg) daif, options(nostack, preserves_flags));

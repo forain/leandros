@@ -101,15 +101,17 @@ The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU 
 
 ### User roots between tasks
 
-`userroot::load` (`arch/aarch64/src/userroot.rs`) writes a user task's root to `TTBR0_EL1`. By default it writes and flushes without masking interrupts, `ret_to_user` writes and flushes as well if the frame names another root, `TTBR0` keeps the last task's root while the kernel runs other things, and the full local flush at the next user dispatch removes what the CPU may have cached from it meanwhile.
-
-`a64.zeroroot=1` puts a permanent page of zeroes into `TTBR0` whenever a CPU leaves a user task:
+The kernel runs from `TTBR1_EL1`, but the hardware may walk `TTBR0_EL1` at any time on its own. So whenever a CPU leaves a user task, `userroot::leave` (`arch/aarch64/src/userroot.rs`) puts a permanent page of zeroes into `TTBR0`, whatever the options:
 
 - at every switch back to the scheduler, always, before interrupts are let in and before anything that lets another CPU free the space;
 - in `execve`, before the task's slot names the new space, inside the same `RUN_QUEUE` hold; and in `exit()`, before the space is given up;
 - when a secondary CPU starts, with a full local flush.
 
-So no CPU can walk a table that another CPU frees. The scheduler loads the task's root at dispatch (`userroot::load`, now with every interrupt masked and the full local flush), and `ret_to_user` writes nothing. Boot, CPU start and kexec write roots of their own in both modes. With `ksync.atomic_sleep=strict` two things panic: a return to EL0 on another root than the task's, and a kernel access to a user address on the zero root (its page would be brought in and the access fault again, for ever). The boot line `[MMU] user root: …` names the mode, and `user_root` in `/proc/leandros_asfree` gives the one in use: 0 root kept, 1 zero root, 2 zero root and flush by ASID, 3 the same as 1 because a CPU refused `a64.asid=1`. An option value other than 0 or 1 is logged and ignored. Test: `runtests.py aarch64 <tag> userroot`, which also runs the checks with the option off as the control.
+So no CPU can walk a table that another CPU frees. Leaving is one `msr` and `isb`, no flush. What the CPUs cached before, table entries included, goes with the `tlbi vmalle1is` at the start of a teardown (`AddressSpace::release_contents`), when the last CPU has left and none can cache it again. The scheduler loads the task's root at dispatch (`userroot::load`, with every interrupt masked and a full local flush). `ret_to_user` never writes `TTBR0` on a return to EL1: the frame may name tables that are gone, and dispatch and `execve` load the right root themselves. Boot, CPU start and kexec write roots of their own.
+
+`a64.zeroroot` only decides about returns to EL0. With `0`, `ret_to_user` compares the frame's root with `TTBR0` and writes and flushes if they differ. With `1` it leaves `TTBR0` alone.
+
+With `ksync.atomic_sleep=strict` these panic: a user root loaded over another one that nobody left, a kernel access to a user address on the zero root (its page would be brought in and the access fault again, for ever), and with `a64.zeroroot=1` a return to EL0 on another root than the task's. The boot line `[MMU] user root: …` names the mode, and `user_root` in `/proc/leandros_asfree` gives the one in use: 0 and 1 for the values of `a64.zeroroot`, 2 flush by ASID, 3 the same as 1 because a CPU refused `a64.asid=1`. An option value other than 0 or 1 is logged and ignored. Test: `runtests.py aarch64 <tag> userroot` (all modes) and `killmt 5 exec_root`.
 
 ### User ASID
 
@@ -150,7 +152,7 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 
 - **ITS.** The ITS driver follows Linux's table setup: 64 KiB BASER pages are tried first, the Device table is two-level (indirect) with L2 pages allocated on demand, the command queue is 64 KiB and the collection table flat; `GICD_TYPER.num_LPIs` is honoured and the ITS is picked by its IORT group id. A boot-time interrupt self-test gates the ITS: a dead ITS makes drivers fall back to polling instead of waiting for an interrupt that never comes. Diagnostics are on request only: `its.sweep=1` (DeviceID sweep), `its.lab=1`, `its.diag2=1` (staged experiment), `gic.its.force=1` (use the ITS despite a failed self-test). The Graviton findings are in [../hardware/aws-ec2.md](../hardware/aws-ec2.md).
 - **Stop FIQ** (`stop.fiq=1`, off by default): the stop of the other CPUs is SGI 1, which a CPU with interrupts masked does not take. On a GICv3 whose Group 0 belongs to the kernel, SGI 3 is a Group 0 interrupt and arrives as FIQ, which `daifset #2` does not mask. It goes only to the CPUs that did not answer SGI 1 (half a second is the longest wait for them, and a kexec stops CPU 0 the same way when another CPU makes the call) and it never returns, so it may land anywhere. The boot line is `[GIC] stop FIQ on`, or `off:` with the reason.
-- **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root; `a64.retflush=1` restores the always-flush path. With `a64.zeroroot=1` it never writes `TTBR0`; `a64.retflush=1` then only flushes.
+- **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root, and on every return to EL1; `a64.retflush=1` restores the always-flush path (EL1: flush only). With `a64.zeroroot=1` it never writes `TTBR0`; `a64.retflush=1` then only flushes.
 
 ## Design decisions
 

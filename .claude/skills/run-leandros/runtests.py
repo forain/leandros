@@ -109,7 +109,7 @@ Options:
                              tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
                              execroot /bin/killmt 5 exec_root (page tables a CPU has loaded while execve changes the address space)
-                             a64zeroroot fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=1 (aarch64: an all-zero user root between tasks)
+                             a64zeroroot fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=1 (aarch64: no return to user space writes the user root)
                              a64asid  the same with a64.asid=1 (aarch64: user pages not global, dispatch flushes one ASID)
                              userroot host:userroottest.py 0, 1 and asid, a64zeroroot, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
@@ -1688,7 +1688,7 @@ SUITES = {
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "tlbirepeat": ["host:tlbirepeattest.py"],  # ktest=tlbirepeat (aarch64), the errata workaround of arch/aarch64/src/tlbi.rs forced on. Opt-in.
     "execroot": ["/bin/killmt 5 exec_root"],  # an execve between two address spaces while the last sharer of the old one exits
-    # aarch64: a64.zeroroot=1 or a64.asid=1 (set below), and the same things checked with the option off, which is the control.
+    # aarch64: a64.zeroroot=1 or a64.asid=1 (set below); userroot also checks a64.zeroroot=0.
     "a64zeroroot": A64_ROOT_CMDS,
     "a64asid": A64_ROOT_CMDS,
     "userroot": ["host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "host:suitea64.py a64zeroroot", "host:suitea64.py a64asid",
