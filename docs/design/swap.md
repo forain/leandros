@@ -150,7 +150,7 @@ Today the page cache reclaims below RAM/8 up to RAM/6 (`mm/src/pagecache.rs:310`
 | `high` | RAM/6 | `swapd` stops |
 | `low` | RAM/8 | `swapd` starts: page cache, shrinkers and anonymous pages, in balance |
 | `hard_floor` | RAM/12 | Cache fills bypass the cache, as today |
-| `guard` | 1.5 × reserve | init's guard acts even without the signal below; judged on `MemAvailable` |
+| `guard` | 1.5 × reserve | Shown only; the guard itself rests while swap is active (decision 3) |
 | reserve | RAM/32, 8 to 256 MiB | User allocations stop here; the OOM hook runs (section 10), as today |
 
 **One reclaimer.** Today reclaim runs from several places: reads of `/proc/meminfo` (`servers/vfs/src/lib.rs:13666`), f2fs (`servers/f2fs/src/lib.rs:3635`), kernel modules (`kernel/src/kmod/exports/fsk.rs:123`) and cache fills. While swap is active these calls only wake `swapd`, which calls the same reclaim functions itself. **Fallback:** if `swapd` has not reported progress for 1 s (it may wait for a hung disk), they reclaim the cache themselves as with swap off. Emergency reclaim is not changed.
@@ -163,7 +163,7 @@ Today the page cache reclaims below RAM/8 up to RAM/6 (`mm/src/pagecache.rs:310`
 - a full round of the hand met less than its want, or
 - no slot is free, or the area takes no pages because of errors.
 
-**init's guard.** `/proc/leandros_swap` shows whether swap is active, `behind` and the `guard` mark. While swap is active, the guard kills only after 1 s of `behind`, or below the `guard` mark. A kill by the kernel counts as its own for the 2 s of grace, so there are never two victims for one shortage. Without the file, or with swap inactive, it behaves as today.
+**init's guard.** `/proc/leandros_swap` shows whether swap is active, `behind` and the `guard` mark. While swap is active, the guard kills nothing, with or without a graphical login: being slow is no reason to end a program (decision 3). Only the kernel's judge (section 10) ends one, when memory really runs out. `behind` is shown and logged, and does not lead to a kill. Without the file, or with swap inactive, it behaves as today.
 
 ## 7. Finding and ageing pages
 
@@ -299,7 +299,7 @@ All callers of `prefault_user`, `prefault_user_ro` and `prefault_current_range`.
 **One wait policy.** `sched/src/oom.rs` already has a machine for "somebody is writing pages out, wait before killing" (`wb::first`: ask, poll, end; 2 s without progress, 30 s at most, 4 s for kernel allocations and groups). `swapd` becomes a second source of progress in it and brings no waits of its own:
 
 - *Ask* wakes `swapd` beside the flushers. *Poll* reads pages freed by either. Progress is the same number for both.
-- `useful()` (`:324`) says "do not wait" when there are no dirty cache pages. It gets a second term: swap is active, takes pages, has free slots, is not `behind`, and the caller is not `swapd`. When `behind` is set the judge goes on to `pick` at once.
+- `useful()` (`:324`) says "do not wait" when there are no dirty cache pages. It gets a second term: swap is active, takes pages, has free slots, and the caller is not `swapd`. As long as pages become free the judge waits, however slow that is; it goes on to `pick` when no slot is free, the area takes no pages because of errors, or the limits above pass without progress. `behind` alone is not enough (decision 3).
 - **Nobody sleeps while `PICKING` is held.** `step` returns "wait" and `on_fault_oom` yields after it, as today. A holder of a sleeping lock that others wait for (`current_klocks_awaited`) waits one round only.
 - `pick` scores rss + swap; killing also frees slots.
 
@@ -424,14 +424,19 @@ Step 3 comes before the disk on purpose: the hard part is that anonymous memory 
 
 ## 16. Decisions for the user
 
-1. **Should swapped memory be encrypted on the disk?** Without it, somebody who gets the disk can read what was swapped out. With it, swapping costs CPU time, on the Pi 4 much of it. Proposal: plain first, as Linux does; encryption later as an option.
+Decided on 29 December 2026:
+
+1. **Encryption:** plain first, with a clear note in the settings; encryption follows as an option.
+3. **Slow or kill:** stay slow, as Linux does, on desktops too. A program is ended only when memory really runs out.
+4. **The memory guard steps back** while swap is active; this follows from 3.
+7. **Linux's swap partition in dual boot:** only when the user chooses it.
+8. **The installer** sets the partition up by itself: 4 GiB, at most the size of RAM; the size of RAM if hibernation is wanted.
+
+Open:
+
 2. **May swap turn itself on** when a swap partition is set up in fstab? Proposal: yes, but only after the 24 h trial has passed; off until then.
-3. **Slow or kill?** When programs use far more memory than there is, swapping makes the whole machine crawl. Proposal: with a graphical login, end the largest program after about 10 s of that; on a server without one, stay slow and kill only when memory really runs out. Linux waits much longer.
-4. **May the memory guard step back?** Today init ends the largest program when less than a tenth of memory is available. With swap on it would do so only when swap cannot keep up, or at about half of that. Proposal: yes, otherwise swap would never start on a desktop.
 5. **One swap partition only at first?** Proposal: yes. Several partitions with priorities come later, and hibernation needs a single one anyway.
 6. **Swap on SD cards (Pi)?** It wears the card and is slow, and the driver lacks a safe write path. Proposal: refused for now; later by hand only, never set up by the installer. Compressed swap in memory would fit the Pi better, as a later project.
-7. **Use Linux's swap partition in dual boot?** The format is the same, and an image of either system is recognised and left alone. Proposal: only when the user chooses it.
-8. **How large should the installer make the partition?** Proposal: 4 GiB, at most the size of RAM; if hibernation is wanted, the size of RAM.
 9. **Memory of virtual machines stays in RAM**, because it is pinned. Making it swappable would be a project of its own. Proposal: accept.
 
 ## 17. Weakest points
