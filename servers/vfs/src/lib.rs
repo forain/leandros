@@ -238,7 +238,7 @@ pub fn call_port(port_id: u32, mut msg: Message) -> Message {
                 }
                 // A zeroed Message::empty() decodes as val_reply(0) — a
                 // phantom success (e.g. an empty file) rather than a visible
-                // error. Callers like handle_open's MountedFile path only
+                // error. Callers like handle_open_m's MountedFile path only
                 // check `< 0`, so this must be a real negative errno.
                 None    => { report_no_reply_port(); return err_reply(-12); } // ENOMEM
             }
@@ -7672,7 +7672,7 @@ static RAMFS_DIRS: &[&[u8]] = &[
     // The pts directory. Its contents are synthesised from the live pty pool
     // (see the getdents pass below); it is listed here so that `open`, `stat`
     // and `getdents64` agree it is a directory — `/dev/pts/N` resolution in
-    // `handle_open` does not depend on it, but ttyname()'s readlink+stat
+    // `handle_open_m` does not depend on it, but ttyname()'s readlink+stat
     // cross-check and `ls /dev/pts` do.
     b"/dev/pts",
     // Backing directories of devpts mounts (see devpts.rs).
@@ -9588,7 +9588,7 @@ fn own_tree_link(b: &[u8], floor: &[u8]) -> Result<Option<Vec<u8>>, i32> {
 fn ns0_mount_of(mut n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
     if !mnt::ns0::any() { return Ok((n, None)); }
     let mut p = normalize_abs_floor(&n, 1);
-    // As `handle_open` does.
+    // As `handle_open_m` does.
     for _ in 0..40 {
         let Some(rest) = proc_pid_root_rest(&p).map(|r| if r.is_empty() { b"/".to_vec() } else { r.to_vec() }) else { break };
         p = rest;
@@ -10910,7 +10910,7 @@ fn strip_trailing_slash(p: &[u8]) -> &[u8] {
 /// Why the ordering matters: `userland/init` pivot_roots onto F2FS, and
 /// `handle_pivot_root` rewrites that mount's prefix to "/". From that moment
 /// `find_mount_port()` matches *every* absolute path — `/tmp/...` included.
-/// `handle_open` and `handle_stat` were immune because they funnel through
+/// `handle_open_m` and `handle_stat` were immune because they funnel through
 /// `should_lookup_ramfs()` first, but mkdir/rmdir/unlink/rename/chmod/chown
 /// asked the mount table first and shipped tmpfs paths off to F2FS. That is
 /// why `mv`/`rm` inside /tmp answered ENOENT while `cp` and `ls` worked, and
@@ -14478,7 +14478,7 @@ fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// (bottom), jobtest's state probe and init's memory-pressure guard read —
 /// and what a `/proc/<pid>` directory lists. `/proc/<pid>/fd` is served too
 /// (`proc_pid_fd_dir`); the rest of `/proc/<pid>/` is still `/proc/self/`-only.
-/// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
+/// Synthesized at open (see handle_open_m) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd", b"/proc/leandros_mnttree",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
@@ -14491,7 +14491,7 @@ const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/klog_prev", b"/proc/sysstat", b"/pro
                                     b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
                                     b"/proc/v3d_headless", b"/proc/v3d_headless_fb", b"/proc/mntselftest", b"/proc/sys/fs/ovl_selftest"];
 
-/// The regular files `handle_open` generates through `gen_proc_system` (and
+/// The regular files `handle_open_m` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
 const PROC_SYSTEM_FILES: &[&[u8]] = &[b"/proc/meminfo", b"/proc/uptime", b"/proc/cmdline", b"/proc/nvrm_state",
@@ -14503,7 +14503,7 @@ const PROC_PID_FILES: &[&[u8]] = &[b"stat", b"status", b"statm", b"cmdline", b"c
                                    b"mountinfo", b"mounts", b"wchan", b"syscall"];
 
 /// `/proc/<pid|self>/root` or `/proc/<pid|self>/root/<rest>` → `rest`
-/// (empty for the root itself) when the process is alive. See handle_open.
+/// (empty for the root itself) when the process is alive. See handle_open_m.
 fn proc_pid_root_rest(path: &[u8]) -> Option<&[u8]> {
     let (alive, tail) = proc_pid_root_split(path)?;
     if alive { Some(tail) } else { None }
@@ -21923,7 +21923,7 @@ pub fn create_boot_chardev(name: &str, _mode: u16, major: u32, minor: u32) -> i3
 /// lives in the VFS, not in the filesystem.
 
 /// Finish an open of an on-disk device node: find the driver that owns
-/// `rdev` and re-enter `handle_open` on its /dev name. Unknown numbers (and
+/// `rdev` and re-enter `handle_open_m` on its /dev name. Unknown numbers (and
 /// the whiteout 0:0) are ENXIO, as on Linux.
 /// Device identity `(is_block, major, minor)` of a canonical open path, for
 /// the device-cgroup check: fixed char nodes, VTs, pts, dynamic devices
@@ -22195,7 +22195,7 @@ fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32,
     Ok(fd)
 }
 
-/// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
+/// Install a freshly opened device in the caller's fd table (the tail of `handle_open_m` for
 /// a node that reached its driver through `devnode_open`).
 fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt, desc: u32) -> Message {
     if let Some((ns, mnt, mfl)) = on.record(kind, flags) { ofd::set_mnt(desc, ns, mnt, mfl); }
@@ -25324,7 +25324,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         };
     }
 
-    // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open).
+    // `/proc/<pid>/root[/...]` stats what it names under "/" (see handle_open_m).
     if let Some(rest) = proc_pid_root_rest(path) {
         let mut buf = match try_zeroed(HOST_PATH_MAX) { Some(b) => b, None => return err_reply(-12) };
         buf[0] = b'/';
@@ -25370,7 +25370,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         write_task_times(stat_ptr, owner);
         return ok_reply();
     }
-    // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
+    // LeandrOS's diagnostic /proc files exist only in handle_open_m's chain;
     // without this, stat and access(2) said ENOENT while open worked.
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
@@ -25556,7 +25556,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
                 write_stat_times(stat_ptr, at, mt, ct);
                 return ok_reply();
             }
-            // Not in the pool: the name does not exist. `handle_open` already
+            // Not in the pool: the name does not exist. `handle_open_m` already
             // answers ENOENT here; stat used to fall through to the mount
             // table, and since init pivot_roots F2FS onto "/" that shipped
             // every missed /tmp, /dev/shm and /run/user lookup to the F2FS
@@ -26045,7 +26045,7 @@ pub mod op {
 
     /// `open(2)` of the existing regular file or directory `path` (normalised absolute host path, already through the
     /// ns-0 alias translation) as `VFS_OPEN` answers it, without the `Message`: the same special-branch gates as `stat`,
-    /// then `Serve::open_direct` and the descriptor install of `handle_open`'s tail. `mnt`: `(mount id, 0)` of the ns-0
+    /// then `Serve::open_direct` and the descriptor install of `handle_open_m`'s tail. `mnt`: `(mount id, 0)` of the ns-0
     /// alias mount the path lies in (what `KPath::from_ns` records in the callctx; `OpenMnt::record`).
     /// Everything that is not a plain successful open of a served mount returns `Slow` before any side effect, so the
     /// general path re-derives the errno, FIFOs, device nodes, links and every refusal.
@@ -26125,7 +26125,7 @@ pub mod op {
                 OpenRes::Done(fd as isize)
             }
             Err(e) => {
-                // Nothing names the open-file slot: release it, as `handle_open`'s failure arm does.
+                // Nothing names the open-file slot: release it, as `handle_open_m`'s failure arm does.
                 tmp_fdref_dec(&kind);
                 ofd::put(ofd_id);
                 let mut proxy = Message::empty();

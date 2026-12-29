@@ -1869,7 +1869,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 # Guest commands that take longer than the base limit on a slow host: command text -> seconds before the factor of the machine.
 # fpostest: 70 s on a desktop, 270 to 290 s on a Pi that shares its 4 cores with two more guests, base limit 300 s.
-GUEST_TIMEOUTS = {"/bin/fpostest": 900}
+GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900}  # umountbusy: waits of up to 60 s on a loaded machine
 
 
 def guest_timeout(c, timeout, scale):

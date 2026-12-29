@@ -25468,7 +25468,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             // every fd-side operation keys off VnodeKind::TmpFile { idx } —
             // handle_ftruncate, vmo_acquire_frames (via tmpfile_owner_of),
             // read/write/lseek/fstat/fchmod/fchown, F_ADD_SEALS/F_GET_SEALS and
-            // the f*xattr family. The only by-name site is handle_open, and
+            // the f*xattr family. The only by-name site is handle_open_m, and
             // nothing ever reopens a memfd by name (tmp_find skips `ephemeral`,
             // which is precisely the invisibility Linux gives a memfd). What
             // that comment was really seeing was the ENOMEM from
