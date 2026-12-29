@@ -1006,7 +1006,7 @@ fn prefault_user_ro(ptr: usize, len: usize) {
 // ── VFS call helper ───────────────────────────────────────────────────────────
 
 /// Build a VFS message with up to 7 u64 arguments packed into data[].
-fn make_vfs_msg(tag: u64, args: &[u64]) -> Message {
+pub(crate) fn make_vfs_msg(tag: u64, args: &[u64]) -> Message {
     let mut m = Message::empty();
     m.tag = tag;
     for (i, &a) in args.iter().enumerate().take(7) {
@@ -16522,6 +16522,7 @@ fn sys_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> isize {
     let reply = vfs::handle(&msg, pid);
     let val = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
     if val == 0 && vfs::mnt::first_tree_wanted() && sched::tgid_of(pid) == sched::init_pid() { enter_first_tree(); }
+    if val == 0 && sched::tgid_of(pid) == sched::init_pid() { crate::kmod::helper::root_ready(); }
     val as isize
 }
 

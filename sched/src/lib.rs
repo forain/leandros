@@ -40,6 +40,7 @@ pub mod fsctx;
 pub mod held;
 pub mod killunwind;
 pub mod coredump;
+pub mod helper;
 pub mod ns;
 pub mod cgcpu;
 pub mod cgweight;
@@ -4766,6 +4767,8 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     let dumpable = !secure;
     for_each_thread_mut(&mut rq, tgid, |t| { if t.dumpable != dumpable { changed = true; } t.dumpable = dumpable; });
     if changed { cred::bump_gen(); }
+    drop(rq);
+    helper::note_exec(tgid);
 }
 
 /// See `Task::exec_id`.

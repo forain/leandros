@@ -4962,7 +4962,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, CorePattern, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Dmesg, Overcommit, Panic, TcpCc, Def(&'static sysctl::Def), Ipc(usize), Uts(bool), Cad, Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, CorePattern, Modprobe, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Dmesg, Overcommit, Panic, TcpCc, Def(&'static sysctl::Def), Ipc(usize), Uts(bool), Cad, Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
     fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) | SysK::Def(sysctl::Def { ro: true, .. }) | SysK::Inot(inotify::AIO_NOW)) }
@@ -4982,6 +4982,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
         b"/proc/sys/kernel/core_pattern" => return Some(SysK::CorePattern),
+        b"/proc/sys/kernel/modprobe" => return Some(SysK::Modprobe),
         b"/proc/sys/kernel/dmesg_restrict" => return Some(SysK::Dmesg),
         b"/proc/sys/kernel/panic" => return Some(SysK::Panic),
         b"/proc/sys/vm/overcommit_memory" => return Some(SysK::Overcommit),
@@ -5017,6 +5018,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
     v.push(alloc::string::String::from("sys/kernel/core_pattern"));
+    v.push(alloc::string::String::from("sys/kernel/modprobe"));
     v.push(alloc::string::String::from("sys/kernel/dmesg_restrict"));
     for f in ["sys/kernel/panic", "sys/vm/overcommit_memory", "sys/net/ipv4/tcp_congestion_control"] { v.push(alloc::string::String::from(f)); }
     for d in sysctl::DEFS { v.push(alloc::format!("sys/{}", d.path)); }
@@ -5104,6 +5106,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(ns, c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::Modprobe => { let (p, n) = sched::helper::modprobe_path(); out.extend_from_slice(&p[..n]); out.push(b'\n'); }
         SysK::CorePattern => { let (p, n) = sched::coredump::pattern(); out.extend_from_slice(&p[..n]); out.push(b'\n'); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
@@ -5155,6 +5158,8 @@ fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
         SysK::Def(d) if d.path.starts_with("net/") => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
         SysK::Prot(_) => sched::host_root_of(pid),
+        // Names a program that the kernel runs as root: root itself, and with the right to load modules.
+        SysK::Modprobe => sched::host_root_of(pid) && sched::caps::pid_capable_in(pid, 0, 16),
         // As the owner of the namespace's objects may (Linux `ipc_permissions`).
         SysK::Ipc(_) => sysvipc::ctl::may_write(pid, ns),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
@@ -5238,6 +5243,10 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
             Ok(count)
         }
         SysK::Ipc(k) => sysvipc::ctl::store(ns, k, &data[..count.min(127)]).map(|_| count),
+        SysK::Modprobe => {
+            let r = sched::helper::set_modprobe_path(&data[..count.min(sched::helper::PATH_MAX)]);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
         SysK::CorePattern => {
             let r = sched::coredump::set_pattern(&data[..count.min(sched::coredump::PATTERN_MAX)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
@@ -7787,6 +7796,14 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         slot.fds.set(fd, FdEntry { kind: VnodeKind::DevNull, flags: O_RDWR, in_use: true, ofd: ofd::alloc() });
     }
     Some(port_id)
+}
+
+/// A program that the kernel starts for itself: descriptors 0 to 2 are /dev/null, as for init.
+pub fn register_helper(pid: u32) {
+    let mut tbls = TblSlot::new();
+    if let Some(slot) = get_or_create(pid, &mut tbls) {
+        for fd in 0..3 { slot.fds.set(fd, FdEntry { kind: VnodeKind::DevNull, flags: O_RDWR, in_use: true, ofd: ofd::alloc() }); }
+    }
 }
 
 pub fn server_port() -> u32 { *SERVER_PORT.lock() }

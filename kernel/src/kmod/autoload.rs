@@ -2,11 +2,12 @@
 //! initrd lookup `lib/modules/<build-id>/<name>.kmod`.
 
 use alloc::string::String;
+use super::helper::{self, Answer};
 use super::load::{load_image, KmodErr, Source};
 use alloc::vec::Vec;
 use kmod_abi::{KmodId, BUS_USB};
 
-fn log(s: &str) { drivers::pci::serial_debug(s); }
+pub(super) fn log(s: &str) { drivers::pci::serial_debug(s); }
 
 pub(super) fn cmdline() -> &'static str { crate::boot_cmdline().unwrap_or("") }
 
@@ -204,6 +205,7 @@ fn autoload_aliases() {
 pub fn usb_hook(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
     if super::disabled() || opt("kmod") == Some("0") { return; }
+    if let Answer::Asked(_) = helper::usb(vid, pid, class, sub, proto) { return; }
     let intf = (class as u32) << 16 | (sub as u32) << 8 | proto as u32;
     // Every matching alias in order, specific ones first; a module that is blacklisted or fails to load
     // hands the interface to the next one (the catch-all usbfs comes last).
@@ -250,6 +252,7 @@ fn plat_selftest() {
 pub fn fs_hook(fstype: &str) -> bool {
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !kmod_abi::alias::valid_fstype(fstype) { return false; }
+    if let Answer::Asked(r) = helper::fs(fstype) { return r; }
     let Some(Some(name)) = with_aliases(|al| match_fs(al, fstype).map(String::from)) else { return false };
     // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type.
     if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
@@ -277,6 +280,7 @@ fn make_devnodes() {
 pub fn char_hook(major: u32, minor: u32) -> bool {
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if major > 0xffff || minor > 0xffff { return false; }
+    if let Answer::Asked(r) = helper::char_dev(major, minor) { return r; }
     let Some(Some(name)) = with_aliases(|al| match_char(al, major as u16, minor as u16).map(String::from)) else { return false };
     match load_by_name(&name, Source::Initrd) {
         Ok(_) => { log(&alloc::format!("[kmod] char {}:{} -> {}\n", major, minor, name)); true }

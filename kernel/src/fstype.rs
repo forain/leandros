@@ -131,7 +131,8 @@ pub fn get_or_load(name: &str) -> Option<TypeRef> {
     let base = base_name(name);
     // A concurrent rmmod can drop the module between our load and the pin (the type is unpinned until `get`
     // succeeds): reload a few times instead of failing with ENODEV while the module is autoloadable.
-    for _ in 0..8 {
+    // modprobe can also succeed without the type (a blacklisted alias, an `install` line): it is asked once.
+    for _ in 0..if crate::kmod::helper::on() { 1 } else { 8 } {
         if !crate::kmod::autoload::fs_hook(base) { return None; }
         if let Some(t) = get(name) { return Some(t); }
     }
