@@ -8,6 +8,8 @@ use alloc::{string::String, vec::Vec};
 pub fn fs_alias(fstype: &str) -> String { alloc::format!("fs-{fstype}") }
 /// An open of a character device number that nothing claims.
 pub fn char_alias(major: u32, minor: u32) -> String { alloc::format!("char-major-{major}-{minor}") }
+/// A device-tree device that nothing claims. The kernel knows neither its node's name nor its type here.
+pub fn of_alias(compat: &str) -> String { alloc::format!("of:N*T*C{compat}") }
 /// An interface without a driver. The enumerator knows neither the device's release and class nor the interface number: 0.
 pub fn usb_alias(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) -> String {
     alloc::format!("usb:v{vid:04X}p{pid:04X}d0000dc00dsc00dp00ic{class:02X}isc{sub:02X}ip{proto:02X}in00")
@@ -96,6 +98,7 @@ mod tests {
     #[test] fn aliases_as_linux_writes_them() {
         assert_eq!(fs_alias("vfat"), "fs-vfat");
         assert_eq!(char_alias(10, 230), "char-major-10-230");
+        assert_eq!(of_alias("brcm,bcm4329-fmac"), "of:N*T*Cbrcm,bcm4329-fmac");
         assert_eq!(usb_alias(0x46d, 0x82d, 0xe, 2, 0), "usb:v046Dp082Dd0000dc00dsc00dp00ic0Eisc02ip00in00");
     }
 

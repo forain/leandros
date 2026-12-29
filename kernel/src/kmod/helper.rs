@@ -27,7 +27,7 @@ pub fn root_ready() {
 pub fn on() -> bool { READY.load(Ordering::Acquire) }
 
 pub enum Answer {
-    /// There is no helper (yet), or no such program: the kernel looks for the module itself. Never for a program that is
+    /// There is no helper (yet), or its program file does not exist: the kernel looks for the module itself. Never for a program that is
     /// there and did not run, so that no `blacklist` or `install` line is passed by.
     Direct,
     /// modprobe has answered; true: it says that it has done what was asked.
@@ -36,51 +36,90 @@ pub enum Answer {
 
 pub fn fs(fstype: &str) -> Answer { request(|| abi::fs_alias(fstype)) }
 pub fn char_dev(major: u32, minor: u32) -> Answer { request(|| abi::char_alias(major, minor)) }
-pub fn usb(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) -> Answer {
-    request(|| abi::usb_alias(vid, pid, class, sub, proto))
+pub fn of(compat: &str) -> Answer { request(|| abi::of_alias(compat)) }
+/// Err: no answer in time. The helper still runs, and [`Request::answer`] waits for it.
+pub fn usb(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) -> Result<Answer, Request> {
+    let r = match begin(|| abi::usb_alias(vid, pid, class, sub, proto)) { Ok(r) => r, Err(a) => return Ok(a) };
+    match sched::helper::wait(&r.slot, r.deadline) {
+        End::Left => { log(&alloc::format!("[kmod] {}: no answer from {} yet, still waiting\n", r.alias, r.path())); Err(r) }
+        end => Ok(r.finish(end)),
+    }
+}
+
+/// A helper that was started. Dropping it leaves the helper to itself.
+pub struct Request {
+    slot: sched::helper::Slot,
+    alias: String,
+    path: ([u8; sched::helper::PATH_MAX], usize),
+    deadline: u64,
+    /// Only a kill ends the waits for a request: a stopped task, or one removed where it sleeps, would keep its place among
+    /// the requests. The last field: it goes after `slot`.
+    _stay: sched::ksync::MustFinish,
+}
+
+impl Request {
+    fn path(&self) -> &str { core::str::from_utf8(&self.path.0[..self.path.1]).unwrap_or("") }
+
+    /// Wait until the helper has ended, however long that takes.
+    pub fn answer(self) -> Answer {
+        let end = sched::helper::wait(&self.slot, u64::MAX);
+        self.finish(end)
+    }
+
+    fn finish(self, end: End) -> Answer {
+        let (alias, path) = (&self.alias, self.path());
+        match end {
+            End::Exited(0) => Answer::Asked(true),
+            End::Exited(_) => Answer::Asked(false), // modprobe -q: an alias that nobody has is no message
+            End::NoProgram => {
+                log(&alloc::format!("[kmod] {alias}: {path} cannot be executed (no such file), loading directly\n"));
+                Answer::Direct
+            }
+            End::NotRun(errno, sig) => {
+                log(&alloc::format!("[kmod] {alias}: not loaded: {path} did not run (error {errno}, signal {sig})\n"));
+                Answer::Asked(false)
+            }
+            End::Killed(s) => { log(&alloc::format!("[kmod] {alias}: {path} ended by signal {s}\n")); Answer::Asked(false) }
+            End::Left => { log(&alloc::format!("[kmod] {alias}: no answer from {path}\n")); Answer::Asked(false) }
+        }
+    }
 }
 
 fn request(alias: impl FnOnce() -> String) -> Answer {
-    if !on() { return Answer::Direct; }
+    match begin(alias) {
+        Ok(r) => { let end = sched::helper::wait(&r.slot, r.deadline); r.finish(end) }
+        Err(a) => a,
+    }
+}
+
+/// Start a helper. Err: the answer without one.
+fn begin(alias: impl FnOnce() -> String) -> Result<Request, Answer> {
+    if !on() { return Err(Answer::Direct); }
     // No caller is known to be in such a place; nothing could be loaded there either.
-    if !sched::irqctx::might_sleep_lenient() { return Answer::Asked(false); }
-    let (path, n) = sched::helper::modprobe_path();
+    if !sched::irqctx::might_sleep_lenient() { return Err(Answer::Asked(false)); }
+    let (buf, n) = sched::helper::modprobe_path();
     // As on Linux: an empty path turns the loading off.
-    if n == 0 { return Answer::Asked(false); }
+    if n == 0 { return Err(Answer::Asked(false)); }
     let alias = alias();
-    let Ok(path) = core::str::from_utf8(&path[..n]) else {
+    let Ok(path) = core::str::from_utf8(&buf[..n]) else {
         log(&alloc::format!("[kmod] {alias}: not asked for: the path of the helper is not UTF-8\n"));
-        return Answer::Asked(false);
+        return Err(Answer::Asked(false));
     };
     let deadline = sched::ksync::deadline_after(WAIT_NS);
-    // Only a kill ends the waits below: a stopped task, or one removed where it sleeps, would keep its place among the requests.
     let _stay = sched::ksync::must_finish();
     let slot = match sched::helper::slot() {
         Ok(s) => s,
         Err(why) => {
             let why = match why { Refused::Busy => "too many requests", Refused::TooDeep => "a request inside requests of helpers" };
             log(&alloc::format!("[kmod] {alias}: not asked for: {why}\n"));
-            return Answer::Asked(false);
+            return Err(Answer::Asked(false));
         }
     };
     if !start(&slot, path, &alias) {
         log(&alloc::format!("[kmod] {alias}: not loaded: no helper could be started\n"));
-        return Answer::Asked(false);
+        return Err(Answer::Asked(false));
     }
-    match sched::helper::wait(&slot, deadline) {
-        End::Exited(0) => Answer::Asked(true),
-        End::Exited(_) => Answer::Asked(false), // modprobe -q: an alias that nobody has is no message
-        End::NoProgram => {
-            log(&alloc::format!("[kmod] {alias}: {path} cannot be executed (no such file), loading directly\n"));
-            Answer::Direct
-        }
-        End::NotRun(errno, sig) => {
-            log(&alloc::format!("[kmod] {alias}: not loaded: {path} did not run (error {errno}, signal {sig})\n"));
-            Answer::Asked(false)
-        }
-        End::Killed(s) => { log(&alloc::format!("[kmod] {alias}: {path} ended by signal {s}\n")); Answer::Asked(false) }
-        End::Left => { log(&alloc::format!("[kmod] {alias}: no answer from {path}\n")); Answer::Asked(false) }
-    }
+    Ok(Request { slot, alias, path: (buf, n), deadline, _stay })
 }
 
 /// Start a task that executes `path -q -- alias`.

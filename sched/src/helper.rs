@@ -26,13 +26,15 @@ struct Entry {
     used: bool,
     pid: Pid,
     depth: u8,
+    /// `execve` has opened its program: an error after that is not about a missing program.
+    found: bool,
     execed: bool,
     /// The requester still holds its `Slot`.
     held: bool,
     /// The helper's process has ended: exit code and terminating signal.
     end: Option<(i32, u32)>,
 }
-const FREE: Entry = Entry { used: false, pid: 0, depth: 0, execed: false, held: false, end: None };
+const FREE: Entry = Entry { used: false, pid: 0, depth: 0, found: false, execed: false, held: false, end: None };
 
 /// Lock order: RUN_QUEUE before TABLE. Nothing is waited for with either held.
 static TABLE: Mutex<[Entry; MAX]> = Mutex::new([FREE; MAX]);
@@ -65,7 +67,7 @@ pub enum Refused { Busy, TooDeep }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
-    /// There is no such program.
+    /// The program file does not exist. (A missing interpreter of one that does is `NotRun`.)
     NoProgram,
     /// The program is there, or may be, but did not get to run: the errno of `execve`, or 0 and a signal before it.
     NotRun(i32, u32),
@@ -115,8 +117,8 @@ pub fn slot() -> Result<Slot, Refused> {
 /// Start the program in `as_` as the helper of `slot`. `before(pid)` runs before the task can: it sets up what other parts
 /// of the kernel keep per process. Err(pid): it did not start, and `before` has run for `pid` if that is not 0.
 pub fn spawn(slot: &Slot, entry: usize, sp: usize, as_: mm::vmm::AddressSpace, before: impl FnOnce(Pid)) -> Result<Pid, Pid> {
-    let pid = crate::try_alloc_pid().ok_or(0u32)?;
     let stack = crate::alloc_kstack().ok_or(0u32)?;
+    let Some(pid) = crate::try_alloc_pid() else { crate::free_kstack(stack); return Err(0) };
     let mut task = Task::new_userspace(pid, entry, sp, stack, KERNEL_STACK_SIZE, as_.page_table_root);
     task.kernel_stack = stack;
     as_.owner_tgid.store(pid as usize, Ordering::Relaxed);
@@ -134,6 +136,14 @@ pub fn spawn(slot: &Slot, entry: usize, sp: usize, as_: mm::vmm::AddressSpace, b
     }
     crate::wake_up_an_idle_cpu();
     Ok(pid)
+}
+
+/// `execve` of the current task has found the file it was asked for.
+#[inline]
+pub fn note_found() {
+    if LIVE.load(Ordering::Acquire) == 0 { return; }
+    let pid = crate::current_tgid();
+    if let Some(e) = TABLE.lock().iter_mut().find(|e| e.used && e.pid == pid) { e.found = true; }
 }
 
 /// The current task has executed a program (`exec_commit_ids`).
@@ -167,7 +177,7 @@ pub fn wait(slot: &Slot, deadline: u64) -> End {
     let e = TABLE.lock()[slot.0];
     match e.end {
         None => End::Left,
-        Some((code, 0)) if !e.execed => if code == ENOENT || code == ENOTDIR { End::NoProgram } else { End::NotRun(code, 0) },
+        Some((code, 0)) if !e.execed => if !e.found && (code == ENOENT || code == ENOTDIR) { End::NoProgram } else { End::NotRun(code, 0) },
         Some((_, sig)) if !e.execed => End::NotRun(0, sig),
         Some((code, 0)) => End::Exited(code),
         Some((_, sig)) => End::Killed(sig),

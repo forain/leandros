@@ -128,7 +128,7 @@ fn wants_specific(cfg: &[u8], vid: u16, pid: u16) -> Option<u8> {
     drivers().iter().filter(|d| !d.fallback).find_map(|d| find(d, cfg, vid, pid, 0)).map(|m| m.class)
 }
 
-fn try_drivers(drv: &[Driver], mut f: UsbFunction, m0: Match) -> Result<(), (UsbFunction, bool)> {
+fn try_drivers(drv: &[Driver], mut f: UsbFunction, m0: Match) -> Result<Driver, (UsbFunction, bool)> {
     let mut matched = false;
     let own = builtin_owned(&f.cfg);
     for d in drv {
@@ -136,7 +136,7 @@ fn try_drivers(drv: &[Driver], mut f: UsbFunction, m0: Match) -> Result<(), (Usb
         let Some(m) = find(d, &f.cfg, m0.vid, m0.pid, m0.bus) else { continue };
         matched = true;
         match (d.probe)(f, &m, d.ctx) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(*d),
             Err(back) => f = back,
         }
     }
@@ -169,12 +169,18 @@ static CHANGES: AtomicU32 = AtomicU32::new(0);
 /// Lock order: GONE, UNCLAIMED, then MODULES or ASKING. No probe runs under any of them.
 fn place(m0: Match, mut f: UsbFunction, mut only: Option<Driver>, mut seen: u32, keep: bool) -> Offer {
     let key = key_of(&f);
+    let hc = f.hc.clone();
     loop {
         let asking = ASKING.lock().iter().any(|a| a.0 == key);
         let mut drv = match only.take() { Some(d) => alloc::vec![d], None => drivers() };
         drv.retain(|d| !(asking && d.fallback));
         let (back, matched) = match try_drivers(&drv, f, m0) {
-            Ok(()) => return Offer::Claimed,
+            Ok(d) => {
+                // The device left while no list had it: `detach` may have told the drivers before this one owned the function.
+                let left = GONE.lock().contains(&key);
+                if let Some(h) = d.detach.filter(|_| left) { h(&hc, key.1, d.ctx); }
+                return Offer::Claimed;
+            }
             Err(e) => e,
         };
         let gone = GONE.lock();

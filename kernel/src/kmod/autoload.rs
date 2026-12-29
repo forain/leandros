@@ -208,7 +208,7 @@ pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !helper::on() {
-        for &i in ifs { usb_interface(vid, pid, i); }
+        for &i in ifs { usb_direct(vid, pid, i); }
         return false;
     }
     let mut own = Vec::new();
@@ -218,15 +218,28 @@ pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     }
     own.extend_from_slice(ifs);
     let asked = sched::kthread::spawn("usb-modprobe", move || {
-        for &i in &own { usb_interface(vid, pid, i); }
+        // A helper may run longer than the usual wait. The function is kept until all of them have ended: given back
+        // earlier it would be dropped, and the module that comes at last would find nothing.
+        let mut late = Vec::new();
+        for &i in &own { if let Some(r) = usb_interface(vid, pid, i) { late.push((i, r)); } } // bounded: interfaces of a device
+        for (i, r) in late { if let Answer::Direct = r.answer() { usb_direct(vid, pid, i); } }
         usb::class::request_done(ticket);
     }).is_some();
     if !asked { log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: no thread\n", vid, pid)); }
     asked
 }
 
-fn usb_interface(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
-    if let Answer::Asked(_) = helper::usb(vid, pid, class, sub, proto) { return; }
+/// Load what an interface needs. Some: modprobe was asked and has not answered yet.
+fn usb_interface(vid: u16, pid: u16, i: (u8, u8, u8)) -> Option<helper::Request> {
+    match helper::usb(vid, pid, i.0, i.1, i.2) {
+        Ok(Answer::Asked(_)) => None,
+        Ok(Answer::Direct) => { usb_direct(vid, pid, i); None }
+        Err(late) => Some(late),
+    }
+}
+
+/// Load the module for an interface without modprobe.
+fn usb_direct(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
     let intf = (class as u32) << 16 | (sub as u32) << 8 | proto as u32;
     // Every matching alias in order, specific ones first; a module that is blacklisted or fails to load
     // hands the interface to the next one (the catch-all usbfs comes last).
@@ -247,6 +260,7 @@ fn usb_interface(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
 /// Platform-registry hook: an announced device with this `compatible` found no built-in driver.
 pub fn of_hook(compat: &str) {
     if super::disabled() || opt("kmod") == Some("0") { return; }
+    if let Answer::Asked(_) = helper::of(compat) { return; }
     let Some(Some(name)) = with_aliases(|al| match_of(al, compat).map(String::from)) else { return };
     load_logged(&alloc::format!("of {}", compat), &name);
 }

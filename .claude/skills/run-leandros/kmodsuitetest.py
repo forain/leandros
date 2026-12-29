@@ -248,6 +248,12 @@ def main():
                 f"{mnt % 'hellofs'}; echo M_RC=$?; echo LISTED=$(grep -c '^hellofs ' /proc/modules); echo SAID=$(dmesg | grep -a -c '[k]h/noexec did not run'); "
                 f"echo /usr/sbin/modprobe > /proc/sys/kernel/modprobe; rm {conf}; echo H11_END")
         check("helper: a program that cannot run -> no direct loading", has(o, "LISTED=0", "SAID=1") and not has(o, "M_RC=0"), o.strip()[-300:])
+        # A script whose interpreter is missing: execve says ENOENT here, too, but the program is there.
+        o = run(f"echo 'blacklist hellofs' > {conf}; echo '#!/root/kh/no-such-interpreter' > /root/kh/nointerp; chmod 755 /root/kh/nointerp; "
+                f"echo /root/kh/nointerp > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo M_RC=$?; echo LISTED=$(grep -c '^hellofs ' /proc/modules); "
+                "echo SAID=$(dmesg | grep -a -c '[k]h/nointerp did not run (error 2'); "
+                f"echo /usr/sbin/modprobe > /proc/sys/kernel/modprobe; rm {conf}; echo H12_END")
+        check("helper: a program without its interpreter -> no direct loading", has(o, "LISTED=0", "SAID=1") and not has(o, "M_RC=0"), o.strip()[-300:])
         # No such program: the kernel loads directly, as without the option. An empty path: it loads nothing.
         o = run(f"echo 'blacklist hellofs' > {conf}; echo /usr/sbin/kh-no-modprobe > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; "
                 f"echo SAID=$(dmesg | grep -a -c '[k]h-no-modprobe cannot be executed'); rm {conf}; echo '' > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo E_RC=$?; "

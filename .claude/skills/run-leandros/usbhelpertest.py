@@ -4,7 +4,8 @@
 Needs a kernel with USB_STORAGE=m (fleet run --kcfg usbfsmod or usbfsy). Boots a private copy of the image with
 kmod.helper=1 and plugs a QEMU usb-storage stick into the running guest, with usbfs (the driver that takes anything)
 present. Checked: `install` and `blacklist` lines count; the hot-plug scan does not wait for modprobe (another device is
-there while an install line still sleeps) and the stick gets usb_storage afterwards; without a modprobe program the
+there while an install line still sleeps) and the stick gets usb_storage afterwards, also when that takes longer than the
+30 s of a request; the usbfs line of modules.alias takes interfaces of every class; without a modprobe program the
 kernel loads by itself; with one that is there and cannot run it loads nothing.
 
 Usage: LEANDROS_RUN_ID=<id> usbhelpertest.py [x86_64|aarch64]
@@ -124,6 +125,22 @@ def main():
         check("then the module is loaded", until(loaded, lambda v: v == 1) == 1)
         check("and gets the stick, not the catch-all driver", until(disks, lambda v: v == 1) == 1, sh("dmesg | grep -a -i 'usb\\|kmod' | tail -n 20")[-900:])
         unplug()
+
+        # Longer than the 30 s that a request waits: the stick is kept, and needs no replug.
+        sh("rm -f /root/uh/done; { echo 'sleep 36'; echo ': > /root/uh/done'; echo 'modprobe -i usb_storage'; } > /root/uh/slow.sh")
+        n = plug()
+        check("the stick is listed", until(seen, lambda v: v > n) > n)
+        late = "dmesg | grep -a -c '[n]o answer from /usr/sbin/modprobe yet'"
+        check("the request is late", until(late, lambda v: v >= 1, 60) >= 1 and num("ls /root/uh | grep -c '^done$'") == 0)
+        check("a late helper loads the module", until(loaded, lambda v: v == 1) == 1)
+        check("and the stick is bound without a replug", until(disks, lambda v: v == 1) == 1, sh("dmesg | grep -a -i 'usb\\|kmod' | tail -n 20")[-900:])
+        unplug()
+
+        if num("ls /lib/modules/*/usbfs.kmod /run/modules/*/usbfs.kmod 2>/dev/null | grep -c .") > 0:
+            alias = "usb:v1234p5678d0000dc00dsc00dp00ic%sisc%sip%sin00"
+            check("the catch-all alias takes every class", num(f"modprobe -R {alias % ('DC', '01', 'FF')} | grep -c '^usbfs$'") == 1)
+            o = sh(f"echo LAST=$(modprobe -R {alias % ('08', '06', '50')} | tail -n 1)")
+            check("and comes after the specific module", "LAST=usbfs" in o and num(f"modprobe -R {alias % ('08', '06', '50')} | grep -c '^usb_storage$'") == 1, o[-300:])
 
         sh(f"echo 'blacklist usb_storage' > {CONF}; echo /usr/sbin/uh-no-modprobe > /proc/sys/kernel/modprobe")
         plug()
