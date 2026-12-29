@@ -391,7 +391,9 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   measured. The gate of the folder decides alone (`Spec::gate_decides`: a process may always look into its own), and the text of a
   link comes from `vfs_server::proc_link_show` with the rights of the reader at that moment (`Spec::link_try`, which may refuse).
   With and without the option a link has the mode in which the descriptor is open and size 64, and who may not search the folder gets EACCES
-  for every name in it. Tests: proctest `fd_links`, `fd_rights`, `fd_list_changes`, `fd_other_mntns`.
+  for every name in it. Tests: proctest `fd_links`, `fd_rights`, `fd_list_changes`, `fd_other_mntns`. The last whole listing of `fd` and `fdinfo` (up to 60
+  descriptors) stays with the folder (`Kids::nums`). Every read asks for the open descriptors again; with the same numbers, and no node retired
+  in between, the entries are copied from there. Host test: fscore `number_listing`.
 * `ns` is on the tree with `procfs.ns=1` (`NsProv`), in the same way: folder, lstat, readlink. Any user finds the names (0511), its owner lists
   them, and the text needs the right to look into the process. Tests: proctest `ns_links`, `ns_rights`.
 * `exe` is on the tree with `procfs.exe=1`: lstat and readlink. Tests: proctest `exe_link`, `exe_rights`.

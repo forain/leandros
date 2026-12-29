@@ -258,6 +258,9 @@ pub trait DirProvider: Send + Sync {
 /// What [`Synth::list_numbers`] did: gave a batch and there may be more, gave the last one (or the reader is full), or nothing.
 enum Listed { More, End, Unknown }
 
+/// The last whole listing of a directory of numbers ([`DirProvider::numbers`]): the numbers, and their entries as `DirSink::blob` takes them.
+struct NumList { nums: Vec<usize>, recs: Vec<u8> }
+
 struct Kids {
     by_name: Map<Vec<u8>, u64>,
     by_seq: Map<u64, u64>,
@@ -267,9 +270,12 @@ struct Kids {
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
     listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
+    /// Given again while the provider names the same numbers. Dropped when one of the children is retired or becomes another kind of
+    /// file, so what it says of them holds as long as it is here.
+    nums: Option<Arc<NumList>>,
 }
 impl Kids {
-    fn new() -> Kids { Kids { by_name: map(), by_seq: map(), next_seq: 1, ndirs: 0, dyn_ids: map(), listing: None } }
+    fn new() -> Kids { Kids { by_name: map(), by_seq: map(), next_seq: 1, ndirs: 0, dyn_ids: map(), listing: None, nums: None } }
 }
 
 struct Node {
@@ -711,19 +717,21 @@ impl Synth {
     /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
     /// The entries of a complete listing in the form `ReadDirSink::blob` takes. None: no memory.
     fn listing_blob(acc: &[(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)]) -> Option<Vec<u8>> {
-        let rl = |name: &[u8]| (19 + name.len() + 1 + 7) & !7;
         let mut blob = Vec::new();
-        blob.try_reserve_exact(acc.iter().map(|e| rl(&e.0)).sum()).ok()?;
-        for (name, ino, kind, next) in acc {
-            let end = blob.len() + rl(name);
-            blob.extend_from_slice(&ino.to_le_bytes());
-            blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes());
-            blob.extend_from_slice(&(rl(name) as u16).to_le_bytes());
-            blob.push(*kind as u8);
-            blob.extend_from_slice(name);
-            blob.resize(end, 0);
-        }
+        blob.try_reserve_exact(acc.iter().map(|e| Self::rec_len(&e.0)).sum()).ok()?;
+        for (name, ino, kind, next) in acc { Self::rec_put(&mut blob, name, *ino, *kind, *next); }
         Some(blob)
+    }
+    fn rec_len(name: &[u8]) -> usize { (19 + name.len() + 1 + 7) & !7 }
+    /// One entry at the end of `blob`, which has room for it.
+    fn rec_put(blob: &mut Vec<u8>, name: &[u8], ino: u64, kind: DirKind, next: u64) {
+        let (len, end) = (Self::rec_len(name), blob.len() + Self::rec_len(name));
+        blob.extend_from_slice(&ino.to_le_bytes());
+        blob.extend_from_slice(&(DYN_COOKIE + next).to_le_bytes());
+        blob.extend_from_slice(&(len as u16).to_le_bytes());
+        blob.push(kind as u8);
+        blob.extend_from_slice(name);
+        blob.resize(end, 0);
     }
     fn dirkind_of(st: &St, ino: u64) -> R<DirKind> {
         let n = st.nodes.get(&ino).ok_or(ESTALE)?;
@@ -777,6 +785,10 @@ impl Synth {
                 n.dead = false;
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
                 n.spec = spec;
+                if !same {
+                    RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                    if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.nums = None; }
+                }
                 return Ok(ino);
             }
         }
@@ -793,11 +805,20 @@ impl Synth {
     }
 
     /// The next children of `dir` when they are called by numbers and the tree has them all: one lock for the batch, and nothing is built.
+    /// `old` is the listing kept from before and the [`RETIRE_EPOCH`], both read under one lock: with the same numbers now and no node retired
+    /// since, its entries are the ones that would be made here.
     #[inline(never)]
-    fn list_numbers(&self, dir: u64, p: &dyn DirProvider, cur: &mut u64, sink: &mut dyn DirSink) -> R<Listed> {
+    fn list_numbers(&self, dir: u64, p: &dyn DirProvider, cur: &mut u64, old: &(Option<Arc<NumList>>, u64), sink: &mut dyn DirSink) -> R<Listed> {
         let mut nums = [0usize; 64];
         let Some(n) = p.numbers(*cur, &mut nums) else { return Ok(Listed::Unknown) };
         if n == 0 { return Ok(Listed::End); }
+        let epoch = || RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire);
+        let whole = *cur == 0 && n < NUMBERS_FULL;
+        let kept = whole && old.0.as_ref().map_or(false, |l| l.nums[..] == nums[..n]) && old.1 == epoch();
+        if let (true, Some(l)) = (kept, &old.0) {
+            if sink.blob(&l.recs, DYN_COOKIE + nums[n - 1] as u64 + 1) { return Ok(Listed::End); }
+        }
+        let seen;
         let mut kids = [(0u64, DirKind::Unknown); 64];
         {
             let st = self.st.lock();
@@ -807,12 +828,32 @@ impl Synth {
                 if st.nodes.get(&i).map_or(true, |c| c.dead) { return Ok(Listed::Unknown); }
                 *kid = (i, Self::dirkind_of(&st, i)?);
             }
+            seen = epoch();
         }
         for (&x, &(i, kind)) in nums[..n].iter().zip(&kids) {
             *cur = x as u64 + 1;
             if !sink.push(num_text(x, &mut [0u8; 20]), Ino(i), kind, DYN_COOKIE + *cur, None) { return Ok(Listed::End); }
         }
+        if whole && !kept { self.keep_numbers(dir, &nums[..n], &kids[..n], seen); }
         Ok(if n < NUMBERS_FULL { Listed::End } else { Listed::More })
+    }
+
+    /// Keeps the whole listing `nums` of `dir`, whose nodes `kids` were read at [`RETIRE_EPOCH`] `seen`, for the next reader. Only a shortcut:
+    /// without memory, or when a node was retired meanwhile, there is none.
+    fn keep_numbers(&self, dir: u64, nums: &[usize], kids: &[(u64, DirKind)], seen: u64) {
+        let (mut l, mut b) = (NumList { nums: Vec::new(), recs: Vec::new() }, [0u8; 20]);
+        let len = nums.iter().map(|&x| Self::rec_len(num_text(x, &mut b))).sum();
+        if l.nums.try_reserve_exact(nums.len()).is_err() || l.recs.try_reserve_exact(len).is_err() { return; }
+        l.nums.extend_from_slice(nums);
+        for (&x, &(i, kind)) in nums.iter().zip(kids) { Self::rec_put(&mut l.recs, num_text(x, &mut b), i, kind, x as u64 + 1); }
+        let Ok(mut l) = room::arc(l).map(Some) else { return };
+        let mut st = self.st.lock();
+        if RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) == seen {
+            if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { core::mem::swap(&mut k.nums, &mut l); }
+        }
+        // The one that was there goes after the lock.
+        drop(st);
+        drop(l);
     }
 
     /// Is `n`, a child of `dir` that is no directory, as current at key `k` as `dir` is? (Then `DirProvider::lasting` decides.)
@@ -839,7 +880,10 @@ impl Synth {
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
     /// Ok(true): the node was found current without a rebuild and is a directory with no gate (an open of it needs nothing else).
-    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> {
+    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> { self.revalidate_to(ino, None) }
+
+    /// [`Synth::revalidate_ev`]; a link that no provider made (`self`), which is always current, leaves its target in `link`: one lock for both.
+    fn revalidate_to(&self, ino: u64, link: Option<&mut Option<LinkTarget>>) -> R<bool> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
         // Hit without any lock: stamped current at the key now in force (see `Stamp`).
         let key = match self.memo_key.get() { Some(f) => f(), None => None };
@@ -848,7 +892,10 @@ impl Synth {
         let (parent, name, p, otok, plain, is_dir, ouid, ogid, gated, pgated) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
-            if !n.dynamic { return Ok(false); }
+            if !n.dynamic {
+                if let (Some(l), Kind::Link(t)) = (link, &n.spec.kind) { *l = Some(t.clone()); }
+                return Ok(false);
+            }
             let plain = !n.dead && n.name.len() <= nb.len();
             let gated = n.spec.gate.is_some();
             let is_dir = matches!(n.spec.kind, Kind::Dir(_));
@@ -914,6 +961,8 @@ impl Synth {
     /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
     fn retire_dyn(st: &mut St, ino: u64) {
         RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let parent = st.nodes.get(&ino).map_or(0, |n| n.parent);
+        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { k.nums = None; }
         let mut todo = 0;
         st.chain(&mut todo, ino);
         while todo != 0 {
@@ -922,7 +971,7 @@ impl Synth {
                 todo = n.next.get();
                 stamp_reset(n);
                 if !n.dead { n.gen += 1; n.dead = true; n.opens = st.handles.slots.iter().filter(|e| e.1.as_ref().map_or(false, |h| h.ino == i)).count() as u32; }
-                if let Some(k) = n.kids.as_mut() { k.listing = None; }
+                if let Some(k) = n.kids.as_mut() { k.listing = None; k.nums = None; }
             }
             if let Some(k) = st.nodes.get(&i).and_then(|n| n.kids.as_ref()) { for &c in k.dyn_ids.values() { st.chain(&mut todo, c); } }
         }
@@ -1196,10 +1245,13 @@ impl InodeOps for Synth {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
         // One lock for the provider, the cached listing and whether the node has static children.
-        let (prov, lst, has_static) = {
+        let (prov, lst, nums, has_static) = {
             let st = self.st.lock();
             let n = st.nodes.get(&dir.0);
-            (Self::provider(&st, dir.0), n.and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()), n.and_then(|n| n.kids.as_ref()).map_or(false, |k| !k.by_seq.is_empty()))
+            let p = match n.map(|n| &n.spec.kind) { Some(Kind::Dir(Some(p))) => Some(p.clone()), _ => None };
+            let k = n.and_then(|n| n.kids.as_ref());
+            let nums = k.filter(|_| cookie <= DYN_COOKIE).and_then(|k| k.nums.clone());
+            (p, k.and_then(|k| k.listing.clone()), (nums, RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire)), k.map_or(false, |k| !k.by_seq.is_empty()))
         };
         let lkey = prov.as_ref().and_then(|p| p.listing_key());
         // A listing with attributes shows those of now, so it is not replayed where the provider gives them with the names.
@@ -1248,7 +1300,7 @@ impl InodeOps for Synth {
         loop {
             // (A pass that is remembered for the next reader takes the way below.)
             if !plus && !record {
-                match self.list_numbers(dir.0, &*p, &mut cur, sink)? { Listed::More => continue, Listed::End => return Ok(()), Listed::Unknown => {} }
+                match self.list_numbers(dir.0, &*p, &mut cur, &nums, sink)? { Listed::More => continue, Listed::End => return Ok(()), Listed::Unknown => {} }
             }
             batch.clear();
             {
@@ -1314,8 +1366,12 @@ impl InodeOps for Synth {
         match g { Some(g) => g(a, cx).map(|_| ()), None => Ok(()) }
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        self.revalidate(ino.0)?;
-        let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
+        let mut link = None;
+        self.revalidate_to(ino.0, Some(&mut link))?;
+        let t = match link {
+            Some(t) => t,
+            None => { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } }
+        };
         match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_pid_cx()),
             LinkTarget::Try(f, _) => return f(out, &self.caller_pid_cx()) }
         Ok(())

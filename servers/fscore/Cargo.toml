@@ -69,3 +69,6 @@ required-features = ["kernel"]
 [[test]]
 name = "forgotten_ino"
 required-features = ["kernel"]
+[[test]]
+name = "number_listing"
+required-features = ["kernel"]

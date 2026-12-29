@@ -177,7 +177,7 @@ servers/vfs/src/lib.rs translate_stat_owner_for_user cast=2 a kernel stat buffer
 servers/vfs/src/lib.rs vfast_stat copy=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
 servers/vfs/src/lib.rs vmo_copy_in copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 servers/vfs/src/lib.rs vmo_copy_out copy=1 validate_user_buf in the read and write calls; else a kernel buffer
-servers/vfs/src/lib.rs write_stat copy=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs write_stat_dev copy=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
 servers/vfs/src/lib.rs write_stat_full_blocks copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
 servers/vfs/src/lib.rs write_stat_full_rdev copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
 servers/vfs/src/lib.rs write_stat_times copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer

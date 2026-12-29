@@ -4386,10 +4386,8 @@ pub fn proc_claim(rem: &[u8]) -> bool {
 /// path, `proc_ino`): the synth tree gives its entries the same one, so `readdir` and `stat` agree.
 pub fn proc_pid_ino(vname: &[u8], tail: &[u8]) -> u64 {
     let (tok, digits) = proc_vname_split(vname);
-    let mut p = alloc::vec::Vec::with_capacity(6 + digits.len() + tail.len() + 8);
-    p.extend_from_slice(b"/proc/"); p.extend_from_slice(digits); p.extend_from_slice(tail);
-    if tok != 0 { p.extend_from_slice(&tok.to_le_bytes()); }
-    path_ino(&p, 7)
+    let tok = tok.to_le_bytes();
+    path_ino_of(&[b"/proc/", digits, tail, if tok == [0; 8] { &[] } else { &tok }], 7)
 }
 
 /// The synth tree keeps a process directory under the pid namespace that numbers it: the digits alone for the initial one, else the
@@ -4597,8 +4595,7 @@ pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, st
         }
         let (uid, gid) = proc_tid_owner(pid);
         let a = fscore::Attr { mode, nlink: 1, uid, gid, size: what.size() as u64, blksize: 4096, ..Default::default() };
-        fscore::serve::Host::write_stat(&FSCORE_HOST, stat_ptr as u64, proc_pid_ino(&vname, tail), &a);
-        fill_stat_dev(stat_ptr, DevSrc::Port(port), &[], None);
+        write_stat_dev(stat_ptr, proc_pid_ino(&vname, tail), &a, Some(mount_dev_by_port(port)));
         return Some(0);
     }
     let mut src = DevSrc::Keep;
@@ -24471,14 +24468,29 @@ fn proc_ino(path: &[u8]) -> u64 {
     path_ino(&buf, 7)
 }
 
-fn path_ino(path: &[u8], salt: u64) -> u64 {
+fn path_ino(path: &[u8], salt: u64) -> u64 { path_ino_of(&[path], salt) }
+/// [`path_ino`] of the pieces of a path.
+fn path_ino_of(path: &[&[u8]], salt: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
-    for &b in path {
+    for &b in path.iter().copied().flatten() {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     // Keep it nonzero — 0 reads as "no inode" to some callers.
     (h & 0x0000_ffff_ffff_ffff) | 1
+}
+
+/// The stat of a file with the attributes `a`, and `dev` as its `st_dev` (None: the caller fills it in later).
+#[inline]
+fn write_stat_dev(ptr: usize, ino: u64, a: &fscore::Attr, dev: Option<u64>) {
+    // One kernel-side image, one copy out (was four: struct, blocks, times).
+    let mut kb = build_stat_rdev(ptr, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
+    if let Some(d) = dev { kb[..8].copy_from_slice(&d.to_ne_bytes()); }
+    kb[64..72].copy_from_slice(&a.blocks.to_ne_bytes());
+    let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+    let (at, mt, ct) = (ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+    for (i, v) in [at.0, at.1, mt.0, mt.1, ct.0, ct.1].iter().enumerate() { kb[72 + i * 8..80 + i * 8].copy_from_slice(&v.to_ne_bytes()); }
+    unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
 }
 
 fn write_stat(stat_ptr: usize, mode: u32, size: u64, ino: u64) {
@@ -25917,15 +25929,7 @@ impl fscore::serve::Host for FscoreHost {
     fn put(&self, dst: u64, src: &[u8]) -> bool {
         src.is_empty() || unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) } == 0
     }
-    fn write_stat(&self, ptr: u64, ino: u64, a: &fscore::Attr) {
-        // One kernel-side image, one copy out (was four: struct, blocks, times).
-        let mut kb = build_stat_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
-        kb[64..72].copy_from_slice(&a.blocks.to_ne_bytes());
-        let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-        let (at, mt, ct) = (ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
-        for (i, v) in [at.0, at.1, mt.0, mt.1, ct.0, ct.1].iter().enumerate() { kb[72 + i * 8..80 + i * 8].copy_from_slice(&v.to_ne_bytes()); }
-        unsafe { sched::uaccess::copy_raw(ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
-    }
+    fn write_stat(&self, ptr: u64, ino: u64, a: &fscore::Attr) { write_stat_dev(ptr as usize, ino, a, None) }
     fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
         let mut v = try_zeroed(n)?;
         if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }

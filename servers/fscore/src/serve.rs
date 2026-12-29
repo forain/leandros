@@ -3328,13 +3328,19 @@ impl Serve {
             Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
         };
         if !dir { return erv(ENOTDIR); }
-        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool }
-        impl DirSink for Sink {
+        // `out` goes to the reader at the end, behind the `done` bytes that are there already.
+        struct Sink<'a> { host: &'a dyn Host, buf: u64, done: usize, out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool, fault: bool }
+        impl DirSink for Sink<'_> {
             // the smallest record (1-byte name) is 24 bytes
-            fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
+            fn room(&self) -> usize { self.cap.saturating_sub(self.done + self.out.len()) / 24 }
             // (ready records come from the kernel's own file systems, whose names need no check)
             fn blob(&mut self, recs: &[u8], last: u64) -> bool {
-                if self.out.len() + recs.len() > self.cap { return false; }
+                if self.done + self.out.len() + recs.len() > self.cap { return false; }
+                // With nothing before them they need no copy of their own. (The file systems call this without a lock.)
+                if self.out.is_empty() {
+                    if self.host.put(self.buf + self.done as u64, recs) { self.done += recs.len(); self.next = last; } else { self.fault = true; }
+                    return true;
+                }
                 if self.out.try_reserve_exact(recs.len()).is_err() { self.nomem = true; return false; }
                 self.out.extend_from_slice(recs); self.next = last; true
             }
@@ -3342,7 +3348,7 @@ impl Serve {
                 // Linux verify_dirent_name: what the medium calls a name is not one. The list ends before it.
                 if name.is_empty() || name.contains(&b'/') { self.bad = true; return false; }
                 let reclen = (19 + name.len() + 1 + 7) & !7;
-                if self.out.len() + reclen > self.cap { self.refused = true; return false; }
+                if self.done + self.out.len() + reclen > self.cap { self.refused = true; return false; }
                 // The first page at once; past it the listing ends early without memory and the reader comes back for the rest.
                 let more = if self.out.capacity() == 0 { self.cap.min(4096) } else { reclen };
                 if self.out.try_reserve(more).is_err() { self.nomem = true; return false; }
@@ -3357,14 +3363,16 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false };
+        let mut sink = Sink { host, buf, done: 0, out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false, fault: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
-        if sink.out.is_empty() && sink.nomem { return erv(ENOMEM); }
-        if sink.out.is_empty() && sink.bad { return erv(EIO); }
-        if sink.out.is_empty() && sink.refused { return erv(EINVAL); }
-        if !host.put(buf, &sink.out) { return erv(Errno(14)); }
+        let len = sink.done + sink.out.len();
+        if sink.fault { return erv(Errno(14)); }
+        if len == 0 && sink.nomem { return erv(ENOMEM); }
+        if len == 0 && sink.bad { return erv(EIO); }
+        if len == 0 && sink.refused { return erv(EINVAL); }
+        if !sink.out.is_empty() && !host.put(buf + sink.done as u64, &sink.out) { return erv(Errno(14)); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
-        sink.out.len() as i64
+        len as i64
     }
 
     fn xattr_read(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
