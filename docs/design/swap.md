@@ -427,17 +427,14 @@ Step 3 comes before the disk on purpose: the hard part is that anonymous memory 
 Decided on 29 December 2026:
 
 1. **Encryption:** plain first, with a clear note in the settings; encryption follows as an option.
+2. **Swap turns itself on** for a swap partition in fstab, but only once the 24 h trial has passed; off until then.
 3. **Slow or kill:** stay slow, as Linux does, on desktops too. A program is ended only when memory really runs out.
 4. **The memory guard steps back** while swap is active; this follows from 3.
+5. **One swap partition only** at first. Several with priorities come later.
+6. **No swap on SD cards** for now: wear, speed, and no safe write path in the driver. Later by hand only, never set up by the installer. Compressed swap in memory would be a later project.
 7. **Linux's swap partition in dual boot:** only when the user chooses it.
 8. **The installer** sets the partition up by itself: 4 GiB, at most the size of RAM; the size of RAM if hibernation is wanted.
-
-Open:
-
-2. **May swap turn itself on** when a swap partition is set up in fstab? Proposal: yes, but only after the 24 h trial has passed; off until then.
-5. **One swap partition only at first?** Proposal: yes. Several partitions with priorities come later, and hibernation needs a single one anyway.
-6. **Swap on SD cards (Pi)?** It wears the card and is slow, and the driver lacks a safe write path. Proposal: refused for now; later by hand only, never set up by the installer. Compressed swap in memory would fit the Pi better, as a later project.
-9. **Memory of virtual machines stays in RAM**, because it is pinned. Making it swappable would be a project of its own. Proposal: accept.
+9. **Memory of virtual machines stays in RAM.** Making it swappable would be a project of its own.
 
 ## 17. Weakest points
 
