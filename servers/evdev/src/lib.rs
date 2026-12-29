@@ -807,6 +807,7 @@ pub fn flush_pending_wake() {
     // CPU that drains input. A repeat has no input event of its own to wake
     // the session's reader, so it wakes here.
     let now_ns = unsafe { arch_monotonic_ns() };
+    uinput::console_tick(now_ns);
     if tty_server::vt::kbd_tick(now_ns) { VT_WAKE_PENDING.store(true, Relaxed); }
     // Swap BEFORE waking: an event pushed meanwhile re-arms its bit for the
     // next flush instead of being cleared by this one.
@@ -937,8 +938,8 @@ pub fn ascii_to_key(b: u8) -> Option<(u16, bool, bool)> {
 }
 
 fn push_serial_byte(b: u8) {
-    push_event_ex(DEV_KEYBOARD as u32, EV_KEY, b as u16, 2, false); // 2 = serial byte
-    push_event_ex(DEV_KEYBOARD as u32, EV_SYN, SYN_REPORT, 0, false);
+    push_event_ex(DEV_KEYBOARD as u32, EV_KEY, b as u16, 2, false, false); // 2 = serial byte
+    push_event_ex(DEV_KEYBOARD as u32, EV_SYN, SYN_REPORT, 0, false, false);
     let dev = SERIAL_KBD_DEV.load(core::sync::atomic::Ordering::Acquire);
     if dev == SERIAL_KBD_NONE { return; }
     let Some((code, shift, ctrl)) = ascii_to_key(b) else { return };
@@ -2214,20 +2215,36 @@ fn restamp(evs: &mut [input_event], clk: u32) {
 }
 
 pub fn push_event(dev_id: u32, type_: u16, code: u16, value: i32) {
-    push_event_ex(dev_id, type_, code, value, true);
+    push_event_ex(dev_id, type_, code, value, true, false);
 }
 
 /// [`push_event`] for the kernel's own keyboard consumers only: the text VTs
 /// and the console queue see the key, no userspace open of the node does.
-/// A USB keyboard with its own /dev/input/eventN feeds event0 this way, so
+/// A USB or uinput (Bluetooth) keyboard with its own /dev/input/eventN feeds event0 this way, so
 /// the console works with it while libinput, which opens the device's own
 /// node (the libudev stand-in enumerates and hotplugs every node), does not
 /// get each key twice.
 pub fn push_event_console(dev_id: u32, type_: u16, code: u16, value: i32) {
-    push_event_ex(dev_id, type_, code, value, false);
+    push_event_ex(dev_id, type_, code, value, false, false);
 }
 
-fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
+/// Is node `dev` held with `EVIOCGRAB` by an open of the VT on screen? The
+/// same question as in `EvdevState::broadcast`.
+fn grabbed(dev: u32) -> bool {
+    let front = tty_server::vt::active() as u32;
+    let f = unsafe { arch_interrupt_save() };
+    let r = {
+        let st = STATE.lock();
+        let d = &st.devs[dev as usize];
+        d.grabbed() && st.clients.iter()
+            .any(|c| c.dev_id == dev && client_matches(c, d.grab_open, d.grab_pid) && on_screen(c.vt, front))
+    };
+    unsafe { arch_interrupt_restore(f); }
+    r
+}
+
+/// `users`: opens of the node get the event too. `mute`: no console types it.
+fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool, mute: bool) {
     if dev_id as usize >= MAX_DEVICES { return; }
     if type_ == 3 && (code as usize) >= ABS_MT_SLOT { mt_track(dev_id as usize, code, value); }
 
@@ -2303,7 +2320,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // The console on screen, read once: every reader below decides on the same
     // one, so a key that arrives during a switch has one destination.
     let front = tty_server::vt::front();
-    let console_ok = serial_byte || front.keyboard_is_console();
+    let console_ok = serial_byte || (front.keyboard_is_console() && !mute);
 
     // Widen the serial exemption from the key to its whole FRAME — see
     // `LAST_KB_SERIAL`. Deliberately NOT folded into `console_ok`: the console

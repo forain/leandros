@@ -76,6 +76,105 @@ const CTX0: Ctx = Ctx {
     ring: [[0; EV_SZ]; RING], rhead: 0, rcount: 0, seq: 0,
 };
 
+/// The keys (KEY_* below 256, which is all a text console knows) that uinput
+/// devices hold down on the text consoles, and the one that repeats.
+///
+/// Taken before every other lock here and in the tty server, with interrupts
+/// off: the timer tick repeats a key ([`console_tick`]), and it must not press
+/// one again behind its release.
+struct Console {
+    held: [[u8; 32]; MAX_DEVICES],
+    /// The newest key down (0: none), its device and when it repeats next.
+    rep_code: u16,
+    rep_dev: u32,
+    rep_next: u64,
+}
+
+static CONSOLE: Mutex<Console> =
+    Mutex::new(Console { held: [[0; 32]; MAX_DEVICES], rep_code: 0, rep_dev: 0, rep_next: 0 });
+/// `Console::rep_code` is set: all that a tick without a held key looks at.
+static REPEATING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn with_console(f: impl FnOnce(&mut Console)) {
+    let fl = unsafe { arch_interrupt_save() };
+    f(&mut CONSOLE.lock());
+    unsafe { arch_interrupt_restore(fl); }
+}
+
+impl Console {
+    fn repeat(&mut self, dev: u32, code: u16, next: u64) {
+        (self.rep_dev, self.rep_code, self.rep_next) = (dev, code, next);
+        REPEATING.store(code != 0, core::sync::atomic::Ordering::Release);
+    }
+
+    fn release(&mut self, dev: u32, code: u16) {
+        if self.rep_dev == dev && self.rep_code == code { self.repeat(0, 0, 0); }
+        push_event_console(DEV_KEYBOARD as u32, EV_KEY, code, 0);
+    }
+}
+
+/// Modifiers, locks and Pause do not repeat.
+fn repeats(code: u16) -> bool {
+    !matches!(code, 29 | 42 | 54 | 56 | 58 | 69 | 70 | 97 | 100 | 119 | 125 | 126)
+}
+
+/// A key of uinput node `dev` for the text consoles, which it reaches as a USB
+/// keyboard's does: through the console side of event0, that no open of event0
+/// sees. While somebody holds the node with EVIOCGRAB the consoles type
+/// nothing, but the key combinations that leave a console still work.
+fn console_event(open_id: u32, dev: u32, code: u16, value: i32) {
+    // A repeat (2) would be read as a serial byte; the consoles' repeat is
+    // `console_tick`.
+    if code == 0 || code > 255 || !(0..=1).contains(&value) { return; }
+    let (byte, bit) = (code as usize / 8, 1u8 << (code % 8));
+    with_console(|con| {
+        // Only what the device said it has, and nothing once it is gone:
+        // `console_release` has let go of its keys then.
+        let has = with_ctxs(|cs| cs.iter().any(|c| c.in_use && c.created && c.open_id == open_id
+            && c.dev == dev && c.key[byte] & bit != 0));
+        let down = con.held[dev as usize][byte] & bit != 0;
+        if !has || down == (value != 0) { return; }
+        con.held[dev as usize][byte] ^= bit;
+        if down {
+            con.release(dev, code);
+        } else {
+            push_event_ex(DEV_KEYBOARD as u32, EV_KEY, code, 1, false, grabbed(dev));
+            let delay = tty_server::keyboard::repeat_params().0 as u64 * 1_000_000;
+            if repeats(code) { con.repeat(dev, code, unsafe { arch_monotonic_ns() } + delay); }
+            else { con.repeat(0, 0, 0); }
+        }
+        push_event_console(DEV_KEYBOARD as u32, EV_SYN, 0, 0);
+    });
+}
+
+/// Node `dev` goes away: let go of what it held.
+fn console_release(dev: u32) {
+    with_console(|con| {
+        let held = core::mem::replace(&mut con.held[dev as usize], [0; 32]);
+        for code in (1..=255u16).filter(|&c| held[c as usize / 8] & (1 << (c % 8)) != 0) {
+            con.release(dev, code);
+        }
+    });
+}
+
+/// From the input drain at the end of every tick: the held key again, as
+/// another press like a USB keyboard's. IRQ context, never waits.
+pub fn console_tick(now_ns: u64) {
+    if !REPEATING.load(core::sync::atomic::Ordering::Acquire) { return; }
+    let (delay, period) = tty_server::keyboard::repeat_params();
+    if delay == 0 || period == 0 { return; }
+    let fl = unsafe { arch_interrupt_save() };
+    if let Some(mut con) = CONSOLE.try_lock() {
+        if con.rep_code != 0 && now_ns >= con.rep_next {
+            push_event_ex(DEV_KEYBOARD as u32, EV_KEY, con.rep_code, 1, false, grabbed(con.rep_dev));
+            push_event_console(DEV_KEYBOARD as u32, EV_SYN, 0, 0);
+            let p = period as u64 * 1_000_000;
+            con.rep_next = (con.rep_next + p).max(now_ns + p / 2);
+        }
+    }
+    unsafe { arch_interrupt_restore(fl); }
+}
+
 static CTXS: Mutex<[Ctx; MAX_CTX]> = Mutex::new([CTX0; MAX_CTX]);
 
 /// Is `kind` one of the uinput-backed device kinds?
@@ -143,7 +242,7 @@ fn destroy_at(open_id: u32, only_node: bool) -> bool {
         Some(d)
     });
     match dev {
-        Some(Some(d)) => { unregister_input_device(d); true }
+        Some(Some(d)) => { console_release(d); unregister_input_device(d); true }
         Some(None) => true,
         None => false,
     }
@@ -261,6 +360,7 @@ fn do_write(msg: &Message, open_id: u32, pid: u32) -> Message {
                     x.absinfo[c as usize][0] = v;
                 });
             }
+            if t == EV_KEY { console_event(open_id, dev, c, v); }
             push_event(dev, t, c, v);
         }
         done += n;
