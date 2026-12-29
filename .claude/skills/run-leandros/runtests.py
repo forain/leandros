@@ -3347,6 +3347,8 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
+    if "forkscale" in suites and cmdline is None:
+        cmdline = "sched.prof=1"  # the test prints the steps of a fork and an exit per level
     if "s3guest" in suites and cmdline is None:
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)

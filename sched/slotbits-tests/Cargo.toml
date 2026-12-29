@@ -1,0 +1,13 @@
+# Host unit tests for the slot bitmaps of the task table (sched/src/slotbits.rs).
+#
+#   cd sched/slotbits-tests && cargo test --target x86_64-unknown-linux-gnu
+[package]
+name = "slotbits-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

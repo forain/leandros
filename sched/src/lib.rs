@@ -59,6 +59,7 @@ pub mod cpusplit;
 pub mod runqueue;
 pub mod rt;
 pub mod ring;
+mod slotbits;
 pub mod signal;
 pub mod random;
 pub mod rseq;

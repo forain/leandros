@@ -855,7 +855,7 @@ fn deadline_short_waiters() -> bool {
             let d: Vec<u64> = (0..sa.len()).map(|i| sb[i] - sa[i]).collect();
             let tper = if d[3] > 0 { d[4] / d[3] } else { 0 };
             let miss = d.get(6).copied().unwrap_or(0);
-            (p > 100 && tper <= 8 && miss == 0,
+            (p > 100 && miss == 0 && (tper <= 8 || !wakeidx_narrows()),
              format!("{} passes {} slots ({}/pass): due {} stale {} repush {} tfdpass {} tfdslots {} ({}/tfdpass) drop {} miss {}",
                      p, sl, if p > 0 { sl / p } else { 0 }, d[0], d[1], d[2], d[3], d[4], tper, d[5], miss))
         }
@@ -871,6 +871,16 @@ fn rq_row(tag: &str) -> Option<Vec<u64>> {
     let l = t.lines().find(|l| l.starts_with(tag))?;
     Some(l.split_whitespace().filter_map(|w| w.parse().ok()).collect())
 }
+
+/// Mode and miss count of the wake index, from /proc/wakestat.
+fn wakeidx() -> Option<(u64, u64)> {
+    let t = std::fs::read_to_string("/proc/wakestat").ok()?;
+    let mut w = t.lines().find(|l| l.starts_with("# wakeidx "))?.split_whitespace();
+    Some((w.by_ref().skip_while(|x| *x != "mode").nth(1)?.parse().ok()?, w.skip_while(|x| *x != "miss").nth(1)?.parse().ok()?))
+}
+/// Whether wake scans pass over what the index rules out: not with `sched.wakeidx=0`, nor with `=2`, which walks
+/// everything and counts what the index would have lost. The limits on slots per scan hold only when they do.
+fn wakeidx_narrows() -> bool { wakeidx().is_none_or(|w| w.0 == 1) }
 
 /// Lane playcost4 guard: a keyed poll wake (eventfd write/read) and an
 /// epoll_ctl widening must visit only the parkers that can hold the key, not
@@ -931,6 +941,7 @@ fn kwake_scan_indexed() -> bool {
     // masks, bloom collisions) add slots per wake. Measure that background
     // first with none of our own parkers, and assert only what the 32x16
     // parkers ADD on top of it.
+    let wi0 = wakeidx();
     let base = rates(&measure());
     let hs: Vec<_> = (0..T).map(|_| thread::spawn(move || unsafe {
         let ep = epoll_create1(0);
@@ -970,7 +981,7 @@ fn kwake_scan_indexed() -> bool {
     let (bkp, bwp) = (k0.max(k1), w0.max(w1));
     let (ok, detail) = match rates(&m) {
         Some((c, kp, d, f, wp, wc, wf)) => {
-            (every && c >= N && kp - bkp <= 2.0 && f == 0 && wp - bwp <= 2.0 && wf == 0,
+            (c >= N && if wakeidx_narrows() { every && kp - bkp <= 2.0 && f == 0 && wp - bwp <= 2.0 && wf == 0 } else { wakeidx().zip(wi0).is_some_and(|(a, b)| a.1 == b.1) },
              format!("{} keyed wakes, {:.2} slots/wake (background {:.2}; {} deref, {} unindexed); {} widens, {:.2} slots/widen (background {:.2}; {} unindexed; {:.2} of the instance that shares the most); {}x{} parked",
                      c, kp, bkp, d, f, wc, wp, bwp, wf, most_of_one.get(), T, K))
         }
