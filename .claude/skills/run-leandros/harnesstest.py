@@ -815,6 +815,23 @@ _rc, _out = _gate("aarch64", None)
 check("kvmgate_without_kvm_fails", _rc == 1 and "=== kvmgate: RC=1 [fail" in _out)
 
 
+def _renderer(devices, displays="egl-headless", nodes=("/dev/dri/renderD128",), rc=0):
+    """gpu_renderer_missing() for a QEMU and a host that look like this."""
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, rc, devices if "-device" in argv else displays, "")
+    with mock.patch.object(runtests.subprocess, "run", run), mock.patch.object(runtests.glob, "glob", lambda p: list(nodes)), \
+            mock.patch.object(runtests.sys, "platform", "linux"):
+        return runtests.gpu_renderer_missing("x86_64")
+
+
+_gl = 'name "virtio-vga-gl", bus PCI\n'
+check("a_host_with_a_renderer_runs_gpuprobe", _renderer(_gl) is None)
+check("no_renderer_is_told_with_its_reason",
+      "virtio-vga-gl" in _renderer('name "virtio-vga", bus PCI\n') and "egl-headless" in _renderer(_gl, "none")
+      and "render node" in _renderer(_gl, nodes=()))
+check("a_qemu_that_does_not_answer_is_no_proof", _renderer("", rc=1) is None)
+
+
 def _nowhere():
     own = runtests.own_boot()
     return [s for s in runtests.SUITES if not runtests.where(s, own)]

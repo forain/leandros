@@ -167,7 +167,7 @@ Options:
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke
-                             gpugl    /bin/gpuprobe gl (needs --gpu virgl|venus)
+                             gpugl    /bin/gpuprobe gl (boots with virgl where the host has a GPU renderer, else "not applicable")
                            no commands and no --suite = regress
   --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
   --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
@@ -1986,8 +1986,9 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
                    "host:sdcardtest.py": "the machine raspi4b",
                    **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
-# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
-# virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
+# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback). Without --gpu virgl|venus they run in a
+# guest with virgl where the host has a renderer, and are required there; where it has none (gpu_renderer_missing) they are
+# reported as skipped, "not applicable".
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
 # Commands of a kernel option that is off by default: (option, configs/<name>.config). Without it the image does not even have the
 # program (scripts/mkfs-f2fs-populated.py), and they are reported as skipped. With it they run, and a missing program is a failure.
@@ -3147,6 +3148,27 @@ def set_cmdline(img, cmdline):
 CARD_ALONE = re.compile(r"\b(venustest|drmsmoke|vttest|i915test|amdfaketest)\b")
 
 
+def gpu_renderer_missing(arch):
+    """Why this host has no GPU renderer for a virgl guest, or None: it has one, or that could not be told. In doubt the
+    guest runs, so that a broken renderer is a failure and never a skip."""
+    try:
+        exe = driver._qemu_bin(f"qemu-system-{arch}")
+        devs, disp = (subprocess.run([exe, o, "help"], capture_output=True, text=True, errors="replace", timeout=20)
+                      for o in ("-device", "-display"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if devs.returncode or disp.returncode:
+        return None
+    dev = "virtio-gpu-gl-pci" if arch == "aarch64" else "virtio-vga-gl"   # driver.py: what --virgl gives the guest
+    if f'"{dev}"' not in devs.stdout + devs.stderr:
+        return f"its QEMU has no {dev} device"
+    if "egl-headless" not in disp.stdout + disp.stderr:
+        return "its QEMU has no egl-headless display"
+    if sys.platform.startswith("linux") and not glob.glob("/dev/dri/renderD*"):
+        return "no DRM render node"
+    return None
+
+
 def needs_vdec_test(cmds):
     """Whether a command uses the nodes of the vdec-test decoder, which the kernel creates only with `vdec.test=1`."""
     return any(c.startswith("/bin/vdectest") or "/dev/video13" in c for c in cmds)
@@ -3453,6 +3475,13 @@ def main(argv, _claimed=False):
     # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).
     if any(c in ("/bin/smpwaketest", "/bin/cgtest cpu") for c in cmds) and "sched.tickcyc" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.tickcyc=1") if x)
+    no_renderer = gpu_renderer_missing(arch) if gpu == "none" and GPU_ONLY_CMDS & set(cmds) else None
+
+    def gpu_for(c):
+        return "virgl" if gpu == "none" and c in GPU_ONLY_CMDS and not no_renderer else gpu
+    # The greeter must not start a desktop on the card of a guest that was not asked to have one.
+    if any(gpu_for(c) != gpu for c in cmds) and "nvrm.desktop" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.
@@ -3514,10 +3543,11 @@ def main(argv, _claimed=False):
         if driver._qemu_pid() is not None:
             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
         booted = False
+        vm_gpu = gpu_for(cmds[0])   # the GPU of the VM that is up
         if cmds and all(self_boots(c) for c in cmds):
             booted = True  # every command boots its own VM: runtests boots none
         if not booted:
-            booted = boot_and_login(arch, mode, gpu, scale, run)
+            booted = boot_and_login(arch, mode, vm_gpu, scale, run)
         entry["boot"] = "ok" if booted else "failed"
         if not booted:
             all_ok = False
@@ -3543,7 +3573,7 @@ def main(argv, _claimed=False):
             state = {"vm": None, "was": None}
             for c in cmds:
                 def attempt(c, first=True):
-                    nonlocal after
+                    nonlocal after, vm_gpu
                     check_vm()
                     if driver._qemu_pid() is not None and lost_console() == "panic":   # after the last command had given its status
                         lost("panic")
@@ -3553,15 +3583,16 @@ def main(argv, _claimed=False):
                     except Exception:  # noqa: BLE001
                         snap = {"t": time.time(), "off": None}
                     try:
-                        if self_boots(c) and driver._qemu_pid() is not None:
+                        if driver._qemu_pid() is not None and (self_boots(c) or vm_gpu != gpu_for(c)):
                             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                        elif not self_boots(c) and driver._qemu_pid() is None:
-                            # an earlier self-booting script stopped our VM: boot it again
-                            if not boot_and_login(arch, mode, gpu, scale, run):
+                        if not self_boots(c) and driver._qemu_pid() is None:
+                            # an earlier self-booting script stopped our VM, or this command needs another GPU: boot (again)
+                            vm_gpu = gpu_for(c)
+                            if not boot_and_login(arch, mode, vm_gpu, scale, run):
                                 raise RuntimeError("reboot failed")
-                        if c in GPU_ONLY_CMDS and gpu == "none":
-                            r = {"rc": 0, "status": "skip", "secs": 0.0,
-                                 "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                        if c in GPU_ONLY_CMDS and gpu == "none" and no_renderer:
+                            why = f"not applicable: no GPU renderer on this host ({no_renderer})"
+                            r = {"rc": 0, "status": "skip", "secs": 0.0, "why": why, "output": f"SKIP {c}: {why}\n"}
                         elif not_built(c, arch):
                             r = {"rc": 0, "status": "skip", "secs": 0.0, "output": not_built(c, arch) + "\n"}
                         elif c.startswith("host:"):
@@ -3624,7 +3655,8 @@ def main(argv, _claimed=False):
                     if not self_boots(c) and not c.startswith(("host:", "rawline:")) and driver._qemu_pid() is not None:
                         try:  # a fresh boot: a failed guest command may have left the VM unusable
                             subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
-                            if not boot_and_login(arch, mode, gpu, scale, run):
+                            vm_gpu = gpu_for(c)
+                            if not boot_and_login(arch, mode, vm_gpu, scale, run):
                                 raise RuntimeError("reboot failed")
                         except Exception:  # noqa: BLE001
                             pass
@@ -3641,7 +3673,7 @@ def main(argv, _claimed=False):
                     fcount = "? rc-only"  # failed with no parsable FAIL line
                 else:
                     fcount = "0"
-                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}", flush=True)
+                print(f"=== {c}: RC={rc} [{r['status']}, {r['secs']}s] fails={fcount}{flake}" + (f" {r['why']}" if r.get("why") else ""), flush=True)
                 if not ok or fails:
                     evd = save_evidence(out, 0, c, r, snap, arch, not self_boots(c))
                     if evd:
