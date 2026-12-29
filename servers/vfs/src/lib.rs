@@ -9639,16 +9639,18 @@ fn file_real_name((port, fid): (u32, u32), path: &[u8], follow: bool, pid: u32) 
     r
 }
 
-/// The name to report for the directory entry `path` (the entry itself, not where it leads): the one without links, as in
-/// [`inotify_real_name`]. Only with a watch somewhere: it walks the path.
+/// The name to report for the directory entry `path` (the entry itself, not where it leads; it need not be there): the one without
+/// links, as in [`inotify_real_name`]. Only with a watch somewhere: it walks the way to the directory.
 fn inotify_entry_name(path: Vec<u8>, pid: u32) -> Vec<u8> {
-    if tmpfs_path(&path).is_some() { return path; }
+    // (In a mount namespace of its own the names have no links any more.)
+    if sched::current_mntns() != 0 || tmpfs_path(&path).is_some() { return path; }
+    let Some((dir, leaf)) = inotify_split(&path).filter(|(d, _)| *d != b"/") else { return path };
     let Some(sv) = find_mount_port(&path).and_then(fscore::serve::get) else { return path };
-    match sv.name_at(&FSCORE_HOST, &path, false, pid) {
-        Some((_, real)) if real != path && (inotify::on_name(&real) || !inotify::on_name(&path)) => real,
-        Some(_) => path,
-        None => { let _ = sched::link_redirect_take(); path }
-    }
+    let Some((_, mut real)) = sv.name_at(&FSCORE_HOST, dir, true, pid) else { let _ = sched::link_redirect_take(); return path };
+    if real == dir { return path; }
+    if real.last() != Some(&b'/') { real.push(b'/'); }
+    real.extend_from_slice(leaf);
+    if inotify::on_name(&real) || !inotify::on_name(&path) { real } else { path }
 }
 
 /// Does the printed name `p` of an open file of kind `kind` say that the file is unlinked? A name can end in the same words by itself:
@@ -9911,7 +9913,8 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             r
         }
         VFS_UNLINK | VFS_RMDIR => {
-            let path = inotify_arg(msg, 0);
+            // (Before the entry goes: its directory can go right after it.)
+            let path = inotify_arg(msg, 0).map(|p| inotify_entry_name(p, pid));
             let pre = match &path { Some(p) if msg.tag == VFS_UNLINK && may_watch(p) => inotify_ident(p), _ => None };
             let r = dispatch_inner(msg, pid, h);
             if let Some(p) = path {
@@ -9936,7 +9939,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             r
         }
         VFS_RENAME => {
-            let (old, new) = (inotify_arg(msg, 0), inotify_arg(msg, 1));
+            let [old, new] = [0, 1].map(|i| inotify_arg(msg, i).map(|p| inotify_entry_name(p, pid)));
             let looked = old.as_deref().map_or(false, |o| may_watch(o)) || new.as_deref().map_or(false, |n| may_watch(n));
             let src = if looked { old.as_deref().and_then(inotify_ident) } else { None };
             let dst = if looked { new.as_deref().and_then(inotify_ident) } else { None };

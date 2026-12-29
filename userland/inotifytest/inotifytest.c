@@ -1120,6 +1120,50 @@ static void t_link_linked_dir(void)
     if (system(cmd)) {}
 }
 
+/* A name that goes, or gets another one, through a linked directory: the directory that has it and the file itself report it. */
+static void t_remove_linked_dir(void)
+{
+    char a[128], b[128]; struct got g[8];
+    mkd("rl"); mkd("rl/d"); touch("rl/d/f"); mkd("rl/d/m");
+    path(a, "rl/cur"); int r = symlink("d", a);
+    int ifd = inotify_init1(IN_NONBLOCK), w1 = watch(ifd, "rl/d", IN_DELETE | IN_MOVE), w2 = watch(ifd, "rl/d/f", IN_DELETE_SELF);
+    path(a, "rl/cur/f"); r |= unlink(a);
+    path(a, "rl/cur/m"); r |= rmdir(a);
+    int n = drain(ifd, g, 8), del = 0, dir = 0, self = 0, ign = 0;
+    for (int i = 0; i < n; i++) {
+        del += g[i].wd == w1 && g[i].mask == IN_DELETE && !strcmp(g[i].name, "f");
+        dir += g[i].wd == w1 && g[i].mask == (IN_DELETE | IN_ISDIR) && !strcmp(g[i].name, "m");
+        self += g[i].wd == w2 && g[i].mask == IN_DELETE_SELF;
+        ign += g[i].wd == w2 && g[i].mask == IN_IGNORED;
+    }
+    int ok = r == 0 && n == 4 && del == 1 && dir == 1 && self == 1 && ign == 1;
+    if (!ok) printf("  remove_linked_dir%s: r=%d n=%d delete=%d dir=%d self=%d ignored=%d\n", tg, r, n, del, dir, self, ign);
+    report("t_remove_linked_dir", ok);
+
+    /* Through the link, from the link to the directory's own name, and over a file that is there. */
+    static const char *const way[3][2] = { { "rl/cur/a", "rl/cur/b" }, { "rl/cur/b", "rl/d/c" }, { "rl/d/c", "rl/cur/e" } };
+    touch("rl/d/a"); touch("rl/d/e");
+    int w3 = watch(ifd, "rl/d/a", IN_MOVE_SELF | IN_ATTRIB), bad = 0;
+    for (int i = 0; i < 3; i++) {
+        path(a, way[i][0]); path(b, way[i][1]); r = rename(a, b);
+        n = drain(ifd, g, 8);
+        int from = 0, to = 0, moved = 0;
+        for (int k = 0; k < n; k++) {
+            from += g[k].wd == w1 && g[k].mask == IN_MOVED_FROM && !strcmp(g[k].name, strrchr(a, '/') + 1);
+            to += g[k].wd == w1 && g[k].mask == IN_MOVED_TO && !strcmp(g[k].name, strrchr(b, '/') + 1);
+            moved += g[k].wd == w3 && g[k].mask == IN_MOVE_SELF;
+        }
+        if (r || n != 3 || from != 1 || to != 1 || moved != 1) { bad++; printf("  rename_linked_dir%s: %d: r=%d n=%d from=%d to=%d self=%d\n", tg, i, r, n, from, to, moved); }
+    }
+    /* The watch goes on under the new name. */
+    path(a, "rl/d/e"); r = chmod(a, 0600); n = drain(ifd, g, 8);
+    if (r || n != 1 || g[0].wd != w3 || g[0].mask != IN_ATTRIB) { bad++; printf("  rename_linked_dir%s: after: r=%d n=%d\n", tg, r, n); }
+    report("t_rename_linked_dir", !bad);
+    close(ifd); path(a, "rl");
+    char cmd[160]; snprintf(cmd, sizeof cmd, "rm -rf %s", a);
+    if (system(cmd)) {}
+}
+
 /* O_TRUNC on a device or FIFO changes nothing: no MODIFY; on a regular file there is one, also when it is empty. */
 static void t_trunc_special(void)
 {
@@ -3212,7 +3256,7 @@ static void l2_l3_cases(void)
     t_note_rename_race(); t_note_number_race();
     /* (The links of a tmpfs are resolved elsewhere.) */
     if (strcmp(tg, "@tmpfs")) t_open_link();
-    t_create_link(); t_link_linked_dir(); t_fanperm_link(); t_fanperm_which();
+    t_create_link(); t_link_linked_dir(); t_remove_linked_dir(); t_fanperm_link(); t_fanperm_which();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
