@@ -183,6 +183,8 @@ static LATE_COUNT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 /// What the arch timer said of the tick it is about to report (`tick_timer`): `due_ms`, `ran_ms` and `open_ms` of `LateTick`.
 static TICK_DUE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
 static TICK_RAN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
+// In a section of its own (`arch_aarch64::smp::KEY_TO_INDEX` says why).
+#[cfg_attr(target_os = "none", link_section = ".data.tick_open")]
 static TICK_OPEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
 
 /// A timer tick that came [`LATE_TICK_MS`] or more after the one before it.

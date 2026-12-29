@@ -394,11 +394,16 @@ pub fn check_alive() -> bool {
 // completed) ends in kernel code on this CPU, and the CPU has executed none since it entered that stretch. So the machine did not
 // run the CPU, or did not deliver the interrupt.
 
+// Each in a section of its own, like `smp::KEY_TO_INDEX`: merged with other statics they change how untouched code addresses those.
+#[link_section = ".bss.open_on"]
 static OPEN_ON: AtomicBool = AtomicBool::new(false);
 /// Counter value when the CPU last left the kernel or an interrupt (`ret_to_user`), and when it last halted. 0 = not yet.
+#[link_section = ".bss.ret_at"]
 static RET_AT: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
+#[link_section = ".bss.halt_at"]
 static HALT_AT: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
 /// The sum of such waits since the CPU's last tick, in counter ticks. Only the CPU itself uses its own.
+#[link_section = ".bss.open"]
 static OPEN: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
 
 pub fn open_enable() {
