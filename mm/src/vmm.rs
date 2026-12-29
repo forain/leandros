@@ -3023,7 +3023,8 @@ impl AddressSpace {
         match self.find(va) {
             Some(r) if write && r.lazy && r.cow && r.prot & PROT_WRITE != 0 => {
                 let phys = r.lazy_pages.get((va - r.start) / PAGE_SIZE).copied().unwrap_or(0);
-                phys == 0 || crate::pageref::sharers(phys) <= 1
+                // The last owner left keeps the read-only entry of the fork until its next write fault.
+                phys == 0 || (crate::pageref::sharers(phys) <= 1 && crate::paging::user_writable(self.page_table_root, va))
             }
             _ => true,
         }

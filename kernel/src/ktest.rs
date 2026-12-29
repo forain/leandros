@@ -5331,7 +5331,11 @@ fn t_kvmmem() -> T {
                 mm::vmm::unpin_user_page(p); mm::vmm::unpin_user_page(p);
             }
             as_.unmap_range(ro, 4096);
-            mm::pageref::unref_or_free(f, 0);
+            // The other owner is gone, as after a fork whose child took its copy: still read-only until the next write fault.
+            t.check(as_.map_private_vmo_frames(ro, &[f], flags), "map a frame without another owner privately");
+            t.check(as_.page_ready(ro, false) && !as_.page_ready(ro, true), "the last owner's read-only page is not ready to write");
+            t.check(as_.handle_user_page_fault(ro, true) && as_.page_ready(ro, true) && as_.virt_to_phys(ro) == Some(f), "a write fault makes it writable in place");
+            as_.unmap_range(ro, 4096);
         }
         Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
         None => t.check(false, "a frame for the failed copy"),

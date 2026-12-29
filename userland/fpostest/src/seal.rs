@@ -246,6 +246,20 @@ pub fn tid_words(o: &mut Out, dir: &str) {
             assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
             o.say(bad.is_empty(), &format!("tidwords writable, {what}"), how, if bad.is_empty() { "stored".into() } else { bad.join("; ") });
         }
+        // both words in one page: a child with a copy takes its own for its word, and the caller is then the last owner of a page
+        // that is still read-only
+        {
+            let p = map(-1, RW, PRIVATE | 0x20).unwrap();
+            let mut bad = Vec::new();
+            for _ in 0..3 {
+                unsafe { p.write_volatile(1); }
+                let c = unsafe { clone_exit(vm, PARENT_SETTID | CHILD_SETTID, p as usize + 64, p as usize + 128) };
+                if let Err(e) = reap(c) { bad.push(e); }
+                if word(unsafe { p.add(64) }) != c as u32 { bad.push(format!("ptid {} for child {c}", word(unsafe { p.add(64) }))); }
+            }
+            unsafe { munmap(p, 2 * PG); }
+            o.say(bad.is_empty(), "tidwords both in one page", how, if bad.is_empty() { "stored".into() } else { bad.join("; ") });
+        }
         // a page behind the end of the file takes no number; the other word gets its own all the same
         assert!(unsafe { ftruncate(f, PG as i64) } == 0, "ftruncate: errno {}", errno());
         for (what, first) in [("parent's", true), ("child's", false)] {
