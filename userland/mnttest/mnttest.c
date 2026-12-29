@@ -6190,6 +6190,31 @@ static void big_suite(void) {
     rmdir(BIG); rmdir(BIG_SRC);
 }
 
+/* The lowest free anonymous device number, as a tmpfs gets it now (-1: no mount), and the superblocks there are. */
+static int free_minor(int *sbs) {
+    const char *d = "/root/mt-minor.d";
+    int live;
+    *sbs = 0;
+    mkdir(d, 0755);
+    dev_t dev = tmpfs_dev_once(d);
+    rmdir(d);
+    ns_counts(&live, sbs);
+    return dev ? (int)minor(dev) : -1;
+}
+/* Every mount of the suites above is gone, and its number with it, however it went: umount, MNT_DETACH, the end of its
+ * namespace, a mount that failed. What the last ones held is given back by threads, so wait. More superblocks than before
+ * (another program's) may hold a number each. */
+static void minors_given_back(int first, int sbs0) {
+    int last = -1, sbs = 0, ok = 0;
+    for (int i = 0; i < 100 && !ok; i++) {
+        if (i) usleep(100000);
+        last = free_minor(&sbs);
+        ok = first >= 0 && last >= 0 && last <= first + (sbs > sbs0 ? sbs - sbs0 : 0);
+    }
+    printf("# lowest free minor %d before the suites, %d after; %d and %d superblocks\n", first, last, sbs0, sbs);
+    report("minors_given_back", ok);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "reapkill")) { reapkill_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "big")) { big_suite(); return fails ? 1 : 0; }
@@ -6208,6 +6233,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "race")) return race_loop(argc > 2 ? atoi(argv[2]) : 20);
     if (argc > 1 && !strcmp(argv[1], "child-ok")) return 42;
     if (argc > 1 && !strcmp(argv[1], "euid-chk")) return geteuid() == 1000 ? 42 : geteuid() == 0 ? 44 : 45;
+    int sbs0, first = free_minor(&sbs0);
     tree_state();
     newapi_enosys();
     kernel_selftest();
@@ -6247,6 +6273,7 @@ int main(int argc, char **argv) {
     nsrun_suite();
     mntpoll_suite();
     big_suite();
+    minors_given_back(first, sbs0);
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
 }
