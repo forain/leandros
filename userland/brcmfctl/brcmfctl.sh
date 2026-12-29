@@ -7,6 +7,8 @@
 #   brcmfctl status
 #   brcmfctl rxstat                 read the firmware's receive counters, signal and roaming thresholds (`fw_rx:` in
 #                                   /proc/net/nic; what the driver counts itself is in `group_rx:`)
+#   brcmfctl join [knob=val ...] [ssid=NAME]   one join outside the connection manager, which connects
+#                                   again afterwards; the knobs (pm=0|1|2, ...) stay for later joins
 #   brcmfctl join roam=auto|off|linux   the firmware's own roaming, kept for later joins
 #   brcmfctl dp off|rx|on [yield]  data-path bisection: off = associate but hold wifi0's carrier down,
 #                                   rx = carrier up, drop every transmit; yield = sleep 1 ms per pass
@@ -14,7 +16,7 @@
 #                                   default 8, max 64) as `[brcmf] rxdump` lines; works in every dp mode
 #   brcmfctl peek addr=0x...        16 bytes at a backplane address (word reads + one bulk read)
 #   brcmfctl poke addr=0x... val=0x...   one 32-bit backplane write
-# Knobs (each retry starts from the defaults): clk_ms dl_ht=0|1 post_ms ht_ms f2_ms
+# Knobs of retry (each starts from the defaults; with an unknown one the running link stays): clk_ms dl_ht=0|1 post_ms ht_ms f2_ms
 #   sr=auto|0|1 kso=0|1 wm=N f2wm=0|1 mesbusy=N force_ht=0|1 noclm=1
 #   wloff_ms wlon_ms lines=N fw=PATH nvram=PATH clm=PATH
 #   verify=0|1|2 (off, head/tail, whole image) win4b=0|1

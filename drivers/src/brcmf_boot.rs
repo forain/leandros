@@ -341,13 +341,8 @@ fn ctl_command(text: &str, parked: &mut Option<(SdioHost<Mmio>, Chip)>, tries: u
     match cmd {
         "retry" => {
             let mut o = Opts::default();
-            let mut bad = Vec::new();
-            for w in words {
-                match w.split_once('=') {
-                    Some((k, v)) if o.set(k, v) => {}
-                    _ => bad.push(w),
-                }
-            }
+            let words: Vec<&str> = words.collect();
+            let bad = crate::brcmf::cfg::bad_knobs(&words, |k, v| o.set(k, v));
             if !bad.is_empty() {
                 log(&format!("ctl: unknown knob(s) {:?}; retry not run", bad));
                 return None;
@@ -502,6 +497,10 @@ impl crate::brcmf::netdev::Ctl<Device> for BootCtl {
         Some(String::from_utf8_lossy(cur.as_deref().unwrap_or(&[])).into_owned())
     }
     fn diag(&mut self, dev: &mut Device, lines: usize) { dump_diag(&mut dev.bus, &mut dev.chip, lines); }
+    fn retry_refuses<'a>(&self, knobs: &[&'a str]) -> Vec<&'a str> {
+        let mut o = Opts::default();
+        crate::brcmf::cfg::bad_knobs(knobs, |k, v| o.set(k, v))
+    }
 }
 
 /// Runs wifi0 on this thread. Returns the `retry ...` text when the running
