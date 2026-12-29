@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 32] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat"];
+const EXTRA: [&str; 33] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat", "kvmgen"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -104,6 +104,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             #[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
+            "kvmgen" => t_kvmgen(),
             "mkwrite" => t_mkwrite(),
             "pctrunc" => t_pctrunc(),
             "lateflush" => t_lateflush(),
@@ -4963,6 +4964,59 @@ fn t_kvmmem_writeback(t: &mut T, a: &mut mm::vmm::AddressSpace, told: impl Fn() 
     pc::drop_file(key);
     fscore::fast::detach(port);
     ipc::port::close(port);
+}
+
+#[cfg(not(all(feature = "mod-kvm", not(feature = "drv-kvm"))))]
+fn t_kvmgen() -> T { let mut t = T::new("kvmgen"); t.skip("KVM is not a module in this kernel"); t }
+
+/// Stands for a loaded file system whose write-back ends in the KVM hook: the generation of no loaded module.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+const KVMGEN_FOREIGN: u16 = u16::MAX;
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_UNPINNED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_LOST: AtomicBool = AtomicBool::new(false);
+
+/// The range-invalidate hook of the kvm module, called from inside another module.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_hook(as_id: usize, va: usize, len: usize) {
+    let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+    let before = mm::pageref::pinned_total();
+    crate::kvm_slot::range_invalidate_tramp(as_id, va, len);
+    KVMGEN_UNPINNED.fetch_add(before.saturating_sub(mm::pageref::pinned_total()), Ordering::Relaxed);
+    if sched::kmodgen::get() != KVMGEN_FOREIGN { KVMGEN_LOST.store(true, Ordering::Relaxed); }
+}
+
+/// The kernel calls the kvm module from inside another module: the module's own calls back must not be refused, or pins of
+/// guest RAM leak and stale stage-2 translations stay. kvmgentest.py runs a guest and takes its RAM away meanwhile.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn t_kvmgen() -> T {
+    use crate::kvm_slot;
+    extern "C" { fn kapi_kvm_eventfd(owner: kmod_abi::KmodId, op: u32, slot: usize); }
+    let mut t = T::new("kvmgen");
+    let end = now() + 240_000_000_000;
+    while kvm_slot::owner().is_none() && now() < end { kthread::msleep(100); }
+    let Some(owner) = kvm_slot::owner() else { t.skip("the kvm module is not loaded (modules.load=kvm, a CPU that has it)"); return t };
+    t.check(owner != 0, "the module's generation is known");
+    let r0 = kvm_slot::refused();
+    t.check(r0 == 0, "no call of the module refused so far");
+    // That a refusal shows at all: operation 99 does nothing, let through or not.
+    {
+        let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+        unsafe { kapi_kvm_eventfd(kmod_abi::KmodId(owner), 99, 0) };
+    }
+    let r1 = kvm_slot::refused();
+    t.check(r1 == r0 + 1, "a call under a foreign generation is refused and counted");
+    mm::vmm::set_range_invalidate_hook(kvmgen_hook);
+    say!("kvmgen: ready");
+    let end = now() + 300_000_000_000;
+    while KVMGEN_UNPINNED.load(Ordering::Relaxed) == 0 && kvm_slot::refused() == r1 && now() < end { kthread::msleep(100); }
+    mm::vmm::set_range_invalidate_hook(kvm_slot::range_invalidate_tramp);
+    let (n, r) = (KVMGEN_UNPINNED.load(Ordering::Relaxed), kvm_slot::refused() - r1);
+    t.check(n > 0, &format!("guest RAM unpinned from inside another module ({} pages)", n));
+    t.check(r == 0, &format!("no unpin or TLB flush refused there ({} refused)", r));
+    t.check(!KVMGEN_LOST.load(Ordering::Relaxed), "the other module's generation is back after the call");
+    t
 }
 
 fn t_kvmmem() -> T {

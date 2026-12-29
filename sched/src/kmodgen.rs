@@ -31,3 +31,27 @@ pub(crate) fn switch_in(g: u16) { GEN[cpu()].store(g, Ordering::Relaxed); }
 static ENTERED: [core::sync::atomic::AtomicU32; MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CPUS];
 pub fn entered_depth() -> u32 { ENTERED[cpu()].load(Ordering::Relaxed) }
 pub fn set_entered_depth(d: u32) { ENTERED[cpu()].store(d, Ordering::Relaxed); }
+
+/// The thread runs code of the module generation `gen` while this lives; the values before it come back at the drop
+/// (nested ones in stack order). For every call from the kernel into a module: such a call can come from inside another
+/// module (a file system's write-back ends in a KVM hook, a line it prints in a flush of the display), and the kernel
+/// refuses the calls of the module it enters while the other one's generation stands.
+/// It counts no activation: `Gate::call` does, tables that are never withdrawn need none.
+#[must_use = "the generation goes back as soon as this is dropped"]
+pub struct Entered { gen: u16, depth: u32 }
+impl Entered {
+    #[inline]
+    pub fn enter(gen: u16) -> Self {
+        let prev = Entered { gen: get(), depth: entered_depth() };
+        set_entered_depth(crate::irqctx::irq_depth());
+        set(gen);
+        prev
+    }
+}
+impl Drop for Entered {
+    #[inline]
+    fn drop(&mut self) {
+        set(self.gen);
+        set_entered_depth(self.depth);
+    }
+}

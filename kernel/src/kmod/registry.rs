@@ -176,7 +176,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::NETDEV => { super::exports::netdev_unregister(handle); true }
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
         RegKind::HEVC => true, // permanent: the table is never withdrawn
-        RegKind::VIRTIO_GPU => true, // permanent: the ops table is never withdrawn
+        RegKind::VIRTIO_GPU => false, // permanent: the ops table is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
         RegKind::THERMAL => super::exports::thermal_release(handle),

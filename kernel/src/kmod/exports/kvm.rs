@@ -23,6 +23,8 @@ mod imp {
     use vfs_server as vfs;
 
     #[inline(always)] fn ok(owner: KmodId) -> bool { KVM_OWNER.is(owner) }
+    /// For calls without a result: the module cannot see a refusal, so it is counted.
+    #[inline(always)] fn ok_or_note(owner: KmodId) -> bool { let r = ok(owner); if !r { crate::kvm_slot::note_refused() } r }
     #[inline(always)] unsafe fn out<T>(p: *mut T, v: T) { if !p.is_null() { unsafe { p.write(v) } } }
 
     // ---- registration ----
@@ -47,7 +49,7 @@ mod imp {
         if !crate::kvm_slot::begin() { return -16; }
         let r = (t.init)();
         if r != 0 { crate::kvm_slot::abort(); return if r < 0 { r } else { -5 }; }
-        crate::kvm_slot::publish(t);
+        crate::kvm_slot::publish(gate::owner(owner).0, t);
         registry::note_registration(gate::owner(owner), RegKind::KVM, 0);
         0
     }
@@ -181,10 +183,10 @@ mod imp {
         if !ok(owner) { return false; }
         match mm::buddy::alloc(order) { Some(p) => { unsafe { out(pa, p) }; true } None => false }
     }
-    #[no_mangle] pub extern "C" fn kapi_kvm_buddy_free(owner: KmodId, pa: usize, order: usize) { if ok(owner) { mm::kva::free_frames(pa, order, mm::kva::buddy_free) } }
-    #[no_mangle] pub extern "C" fn kapi_kvm_pageref_inc(owner: KmodId, pa: usize) { if ok(owner) { mm::pageref::inc(pa) } }
-    #[no_mangle] pub extern "C" fn kapi_kvm_pageref_unref(owner: KmodId, pa: usize) { if ok(owner) { mm::pageref::unref_or_free(pa, 0); } }
-    #[no_mangle] pub extern "C" fn kapi_kvm_unpin_user_page(owner: KmodId, pa: usize) { if ok(owner) { mm::vmm::unpin_user_page(pa) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_buddy_free(owner: KmodId, pa: usize, order: usize) { if ok_or_note(owner) { mm::kva::free_frames(pa, order, mm::kva::buddy_free) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_pageref_inc(owner: KmodId, pa: usize) { if ok_or_note(owner) { mm::pageref::inc(pa) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_pageref_unref(owner: KmodId, pa: usize) { if ok_or_note(owner) { mm::pageref::unref_or_free(pa, 0); } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_unpin_user_page(owner: KmodId, pa: usize) { if ok_or_note(owner) { mm::vmm::unpin_user_page(pa) } }
 
     // ---- ipc / vfs ----
     /// A new kernel-handled port (the /dev/kvm port); -1 = not the module or none.
@@ -225,7 +227,7 @@ mod imp {
     }
     /// eventfd slot ops: 0 ref, 1 unref, 2 signal, 3 drain.
     #[no_mangle] pub extern "C" fn kapi_kvm_eventfd(owner: KmodId, op: u32, slot: usize) {
-        if !ok(owner) { return; }
+        if !ok_or_note(owner) { return; }
         let slot = vfs::SlotId::from_bits(slot as u64);
         match op { 0 => vfs::eventfd_slot_ref(slot), 1 => vfs::eventfd_slot_unref(slot), 2 => vfs::eventfd_slot_signal(slot), 3 => vfs::eventfd_slot_drain(slot), _ => {} }
     }
@@ -328,7 +330,7 @@ mod imp {
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_tlbi(owner: KmodId, op: u32, vttbr: u64, ipa: u64, len: u64) {
         use arch_aarch64::kvm::tlb;
-        if !ok(owner) { return; }
+        if !ok_or_note(owner) { return; }
         unsafe { match op { 0 => tlb::tlbi_all(), 1 => tlb::tlbi_ipa(vttbr, ipa), 2 => tlb::tlbi_range(vttbr, ipa, len), 3 => tlb::tlbi_vmid(vttbr), 4 => tlb::tlbi_local_vcpu(vttbr), _ => {} } }
     }
     /// `kvm::bhb::Mitigation` of this host into `o` (type-erased).

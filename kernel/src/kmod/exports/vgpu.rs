@@ -56,6 +56,8 @@ pub extern "C" fn kapi_vgpu_shared(_owner: KmodId) -> *const u8 { core::ptr::nul
 /// registered, or CONFIG_VIRTIO_GPU is not =m (a built-in driver owns the device; the module must not
 /// probe it). The module registers BEFORE it probes or resets the device; once the device is up it calls
 /// `kapi_vgpu_ready`. Task context.
+/// The table is never withdrawn, so the module's `init` must not fail after this call. If it does, the loader keeps the
+/// module's pages (`release_one` refuses VIRTIO_GPU): the module is Failed, its table still answers, and no retry is possible.
 #[cfg(feature = "mod-virtio-gpu")]
 #[no_mangle]
 pub extern "C" fn kapi_vgpu_register(owner: KmodId, ops: *const u8, size: usize) -> *const drivers::vgpu_abi::VgShared {
