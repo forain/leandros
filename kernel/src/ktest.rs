@@ -3677,7 +3677,7 @@ fn t_kmodload() -> T {
     t.check(mapped == base_pages + 3, &format!("the module maps its 3 pages and no more ({} -> {})", base_pages, mapped));
     let (c1, own, csz, abi, _cl) = exports::ping_state();
     t.check(c1 == c0 + 1, "init ran once (ping +1)");
-    t.check(own == id.0 && csz == 48 && abi == 1, "init got the right ctx (owner, size 48, abi 1)");
+    t.check(own == id.0 && csz as usize == core::mem::size_of::<kmod_abi::KmodCtx>() && abi == kmod_abi::KMOD_ABI_VERSION, "init got the right ctx (owner, size, ABI version)");
     let mut live = false;
     kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_ok" && m.id == id && m.state == kmod::State::Live { live = true; } });
     t.check(live, "registry: kt_ok Live");
@@ -3719,7 +3719,7 @@ fn t_kmodload() -> T {
     let hdr_init = kmod_abi::KmodHeader::from_bytes(unsafe { core::slice::from_raw_parts(slot_a as *const u8, 128) });
     let init_va = hdr_init.map_or(0, |h| h.init as usize);
     let f: extern "C" fn(*const kmod_abi::KmodCtx) -> i32 = unsafe { core::mem::transmute(init_va) };
-    let cx = kmod_abi::KmodCtx { ctx_size: 48, abi_version: 1, owner: id, _pad: 0, _pad2: 0,
+    let cx = kmod_abi::KmodCtx { ctx_size: core::mem::size_of::<kmod_abi::KmodCtx>() as u32, abi_version: kmod_abi::KMOD_ABI_VERSION, owner: id, _pad: 0, _pad2: 0,
         cmdline: core::ptr::null(), cmdline_len: 0, params: core::ptr::null(), params_len: 0 };
     t.check(f(&cx) == 42 + id.0 as i32, "init re-call returns 42 + owner");
     let ro = unsafe { core::slice::from_raw_parts((slot_a as usize + 128) as *const u8, rodata.len()) };
@@ -3760,7 +3760,7 @@ fn t_kmodload() -> T {
             let mut tries = 0;
             while unsafe { sched::cpu_id() } != 1 && tries < 200 { kthread::msleep(2); tries += 1; }
             XCPU.store(unsafe { sched::cpu_id() } as u32, Ordering::SeqCst);
-            let cx = kmod_abi::KmodCtx { ctx_size: 48, abi_version: 1, owner, _pad: 0, _pad2: 0,
+            let cx = kmod_abi::KmodCtx { ctx_size: core::mem::size_of::<kmod_abi::KmodCtx>() as u32, abi_version: kmod_abi::KMOD_ABI_VERSION, owner, _pad: 0, _pad2: 0,
                 cmdline: core::ptr::null(), cmdline_len: 0, params: core::ptr::null(), params_len: 0 };
             let r = f(&cx);
             XR.store(r as u32, Ordering::SeqCst);
