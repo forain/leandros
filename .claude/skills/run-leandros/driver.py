@@ -2326,7 +2326,10 @@ class _Serial:
 
 def _echo_seen(buf: bytes, line: str) -> bool:
     want = re.sub(r"\s", "", line)
-    return want in re.sub(r"\s", "", _lrc_clean(buf[-(8 * len(line) + 8192):], True))
+    tail = buf[-(8 * len(line) + 8192):]
+    # Without kernel lines first; then with them, as the line itself may hold
+    # what looks like one ("grep '[I]D ...'").
+    return any(want in re.sub(r"\s", "", _lrc_clean(tail, k)) for k in (True, False))
 
 
 def _type_line(ser, line, echo_timeout, attempts=3, pace=True, watch_login=False):
