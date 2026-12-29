@@ -7966,39 +7966,56 @@ fn readlink_at(backing: &[u8], max: usize) -> Option<Vec<u8>> {
 pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
-    ns_resolve_links_for(ns, ns_path, follow, false)
+    ns_resolve_links_for(ns, ns_path, follow, Next::Any)
 }
-/// [`ns_resolve_links`]. `strict_call`: a strict call on the path follows, and the caller resolves it again without this when that
-/// answers `VFS_ELINKRACE`. In the first tree the names on a FUSE mount are not asked for links then: its server sees each question,
-/// and Linux looks a name up once for one call.
-fn ns_resolve_links_for(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict_call: bool)
+/// What follows when a path is resolved.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    /// Nothing is known of it.
+    Any,
+    /// A strict call on the path, and the caller resolves it again with `Any` when that answers `VFS_ELINKRACE`. In the first tree
+    /// the names on a FUSE mount are not asked for links then: its server sees each question, and Linux looks a name up once for
+    /// one call.
+    Strict,
+    /// `Strict`, and the call only looks the path up, or opens what is there: names on other file systems aren't asked for links
+    /// either.
+    Lookup,
+}
+/// [`ns_resolve_links`] for the call that `next` describes.
+fn ns_resolve_links_for(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, next: Next)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
     // Again when a rename moved mounts that a component may have led to.
     let own = sched::current_mntns();
     for _ in 0..mnt::moves::TRIES {
         let at = (mnt::moves::gen(ns), mnt::moves::gen(own));
-        let r = ns_resolve_once(ns, ns_path, follow, strict_call);
+        let r = ns_resolve_once(ns, ns_path, follow, next);
         if (mnt::moves::gen(ns), mnt::moves::gen(own)) == at && !matches!(r, Err(mnt::moves::VFS_EMOVED)) { return r; }
     }
     Err(-16)
 }
 /// What is known of the components between two paths: no link among them, no way through them, a link or something else to look at one
-/// by one, or not all of them in one mount of one file system.
-enum Run { Free, Ends, Look, Apart }
+/// by one, or not all of them in one mount of one file system. `Last`: only the last one is a link.
+enum Run { Free, Ends, Look, Apart, Last }
 /// The components of `to`, a path of the tree `ns`, after `cur`, which leads to them without links. A file system that is asked for
 /// `to` in a strict call looks at every component itself and says so when one is a link. That takes one walk from the root, not one for
 /// each component.
-fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<Run, i32> {
+///
+/// `whole`: `to` is the whole path, and what the call that follows makes of its last component counts. With `Next::Lookup` that call
+/// is the walk, so nothing is asked here (`Free`), unless the mount has flags that are checked with the resolved path.
+fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8], whole: Option<Next>) -> Result<Run, i32> {
     let (Some(a), Some(b)) = (mnt::translate(ns, if cur.is_empty() { b"/" } else { cur }), mnt::translate(ns, to)) else { return Ok(Run::Apart) };
     if a.mnt_id != b.mnt_id { return Ok(Run::Apart); }
     // (The built-in trees are not one file system, and the links of /proc are none that a strict call tells.)
     if OWN_TREES[..3].contains(&first_comp(&b.backing)) || is_tmp_path(&a.backing) { return Ok(Run::Apart); }
     let Some(port) = route_port_of(&b.backing).filter(|r| route_port_of(&a.backing) == Some(*r)) else { return Ok(Run::Apart) };
     if fscore::serve::get(port.0).map_or(true, |s| s.strict_samedir.load(core::sync::atomic::Ordering::Relaxed)) { return Ok(Run::Apart); }
+    // (A name that the VFS answers itself never gets to the file system, link or not.)
+    if whole.is_some() && (fuse_port(port.0) || should_lookup_ramfs(&b.backing).is_some()) { return Ok(Run::Apart); }
     mnt::moves::pass(ns, &b.backing)?;
     // A bind root swapped for a link must fail before that link is followed.
     bindpin_verify(ns, b.mnt_id)?;
+    if whole == Some(Next::Lookup) && b.flags & (mnt::MNT_RDONLY | mnt::MNT_NODEV | mnt::MNT_NOSYMFOLLOW) == 0 { return Ok(Run::Free); }
     let mut p = b.backing;
     p.push(0);
     let mut st = [0u8; STAT_SIZE];
@@ -8007,6 +8024,7 @@ fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<Run, i32> {
     sched::set_strict_links(was);
     Ok(match r {
         0 if read_stat_mode(st.as_ptr() as usize) & 0o170000 != 0o120000 => Run::Free,
+        0 if whole.is_some() => Run::Last,
         -2 | -13 | -20 => Run::Ends,
         _ => Run::Look,
     })
@@ -8025,7 +8043,7 @@ fn ns_all_fuse(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<bool, i32> 
     bindpin_verify(ns, b.mnt_id)?;
     Ok(true)
 }
-fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict_call: bool)
+fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, next: Next)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
     let own = sched::current_mntns();
@@ -8046,8 +8064,28 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict
     let mut span = usize::MAX;
     // The way has just come to the root of a mount.
     let mut entered = false;
+    // The rest of the path is asked for with one call: at the start, behind a link and on the next mount. (Landlock wants to see each
+    // directory. A last link that is not to be followed is for the call.)
+    let one = first && (next == Next::Lookup || follow) && !sched::landlock::watched();
+    let mut ask = one;
     loop {
-        if core::mem::take(&mut entered) && strict_call && !todo.iter().any(|c| c == b"." || c == b"..") {
+        if core::mem::take(&mut ask) && !todo.is_empty() && !todo.iter().any(|c| c == b"." || c == b"..")
+            // (Those are never one file system.)
+            && !(cur.is_empty() && todo.last().map_or(false, |c| OWN_TREES[..3].contains(&&c[..])))
+        {
+            let mut to = cur.clone(); // bounded: PATH_MAX and the links followed
+            for c in todo.iter().rev() { to.push(b'/'); to.extend_from_slice(c); }
+            match ns_run(ns, &cur, &to, Some(next))? {
+                Run::Free | Run::Ends => { cur = to; break; }
+                Run::Last if follow => {
+                    to.truncate(to.len() - todo[0].len() - 1);
+                    cur = to;
+                    todo.truncate(1);
+                }
+                _ => {}
+            }
+        }
+        if core::mem::take(&mut entered) && next != Next::Any && !todo.iter().any(|c| c == b"." || c == b"..") {
             let mut to = cur.clone(); // bounded: PATH_MAX and the links followed
             for c in todo.iter().rev() { to.push(b'/'); to.extend_from_slice(c); }
             if ns_all_fuse(ns, &cur, &to)? { cur = to; break; }
@@ -8060,7 +8098,7 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict
                 let mut to = cur.clone(); // bounded: PATH_MAX and the links followed
                 for c in todo.iter().rev().take(n) { to.push(b'/'); to.extend_from_slice(c); }
                 let left = todo.len() - n;
-                match ns_run(ns, &cur, &to)? {
+                match ns_run(ns, &cur, &to, None)? {
                     // What is missing or shut on the way is so for the call, too; but `.` and `..` ask for each directory.
                     Run::Free => {}
                     Run::Ends if !todo[..left].iter().any(dots) => {}
@@ -8115,6 +8153,7 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, strict
         // (The root of a file system is never a link, and one whose server doesn't answer must not be asked: umount comes by here.)
         let t = if first && up == 0 && fs_root(&x.backing) { None } else if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
         entered = first && up == 0 && t.is_none() && !last;
+        ask = one && (entered || t.is_some());
         if let Some(mut t) = t {
             if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
             let mut link = true;
@@ -8784,6 +8823,41 @@ fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut O
     Ok(())
 }
 
+/// Does the call only look at what its path names, and make nothing there?
+fn looks_only(msg: &Message) -> bool {
+    match msg.tag {
+        VFS_STAT | VFS_LSTAT | VFS_ACCESS | VFS_READLINK => true,
+        VFS_OPEN => { let fl = arg(msg, 1) as u32; fl & O_CREAT == 0 && fl & O_TMPFILE_BITS != O_TMPFILE_BITS }
+        _ => false,
+    }
+}
+
+/// `vfs.mnttree=1`: is `path`, noted as `c`, a name on the root file system of the caller's tree that is the same in the tree and
+/// below it, with no other mount and no name of the VFS itself on the way? Then a strict call on it does all that
+/// [`ns_resolve_links_for`] with [`Next::Lookup`] would do: [`ns_run`] says `Free` of the whole of it, under the same conditions. Not
+/// when the root mount has one of the flags that are checked with the resolved path, or of `flags`.
+fn plain_path(parked: bool, c: &mnt::CallCtx, path: &[u8], flags: u8) -> Result<bool, i32> {
+    let own = sched::current_mntns();
+    if own == 0 || sched::ns::first_mntns() == 0 || sched::landlock::watched() { return Ok(false); }
+    if parked || c.out.is_some() || c.hidden_flags.is_some() || c.via.is_some() || c.ns.map_or(false, |n| n != own) || c.ns_path != path { return Ok(false); }
+    if path.first() != Some(&b'/') || path[1..].split(|&b| b == b'/').any(|n| matches!(n, b"" | b"." | b"..")) { return Ok(false); }
+    if OWN_TREES[..3].contains(&first_comp(path)) || is_tmp_path(path) { return Ok(false); }
+    let Some(port) = route_port_of(path).filter(|r| route_port_of(b"/") == Some(*r)) else { return Ok(false) };
+    if fscore::serve::get(port.0).map_or(true, |s| s.strict_samedir.load(atomic::Ordering::Relaxed)) { return Ok(false); }
+    if fuse_port(port.0) || should_lookup_ramfs(path).is_some() { return Ok(false); }
+    if !mnt::on_root(own, c.mnt_id, path, flags | mnt::MNT_RDONLY | mnt::MNT_NODEV | mnt::MNT_NOSYMFOLLOW) { return Ok(false); }
+    mnt::moves::pass(own, path)?;
+    Ok(true)
+}
+/// [`plain_path`] for a program to run: may its path, in the buffer at `ptr`, be opened with [`OPEN_ONCE`] before its links are
+/// resolved?
+pub fn plain_exec(ptr: usize, path: &[u8]) -> bool {
+    sched::ns::first_mntns() != 0 && !sched::landlock::confined()
+        && mnt::callctx_ref(sched::current_pid(), ptr).map_or(false, |(parked, c)| plain_path(parked, &c, path, mnt::MNT_NOEXEC) == Ok(true))
+}
+/// Argument 3 of a `VFS_OPEN` of the kernel's own: a link on the way is the answer (`VFS_ELINKRACE`), not a reason to look again.
+pub const OPEN_ONCE: u64 = 1;
+
 /// `again`: the call was made before and met a link that was not followed here.
 fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>, again: bool)
     -> Result<(), i32>
@@ -8795,7 +8869,23 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     // Mount-namespace tasks: symlinks resolve in namespace space (an absolute
     // target is anchored at the pivoted root, not at the backing volume root).
     let pid = sched::current_pid();
-    if let Some(mut cx) = mnt::callctx_get(pid, ptr) {
+    let noted = mnt::callctx_ref(pid, ptr);
+    if let Some((parked, c)) = &noted {
+        // One object, resolved already ([`rewrite_outside`]).
+        if c.out.as_ref().map_or(false, |o| path == &o.floor[..]) && !parked && !is_tmp_path(path)
+            && c.hidden_flags.unwrap_or(0) & (mnt::MNT_RDONLY | mnt::MNT_NODEV) == 0 {
+            sched::set_strict_links(true);
+            if c.ns.is_some() { *mid_out = Some(c.mnt_id); }
+            return Ok(());
+        }
+        // A call that only looks does the walk, and there is nothing to translate.
+        if !again && looks_only(msg) && plain_path(*parked, c, path, 0)? {
+            sched::set_strict_links(true);
+            *mid_out = Some(c.mnt_id);
+            return Ok(());
+        }
+    }
+    if let Some(mut cx) = noted.map(|(parked, c)| mnt::CallCtx { parked, ..(*c).clone() }) {
         if let Some(o) = cx.out.take() { return rewrite_outside(msg, idx, path, follow, mnt::CallCtx { out: Some(o.clone()), ..cx }, &o, buf, mid_out); }
         if let Some(hf) = cx.hidden_flags {
             if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::ns0::is_root(cx.mnt_id, path) { return Err(mount_root_errno(msg.tag, path)); }
@@ -8820,7 +8910,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if sched::current_mntns() != 0 || foreign.is_some() { sched::set_strict_links(true); }
         // (O_CREAT | O_EXCL makes the name itself.)
         let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL && sched::ns::first_mntns() != 0;
-        let rr = ns_resolve_links_for(ns, &cx.ns_path, follow && !excl, !again && !sched::landlock::watched())?;
+        let looks = looks_only(msg);
+        let next = if again || sched::landlock::watched() { Next::Any }
+            else if looks && cx.via.is_none() && foreign.is_none() { Next::Lookup } else { Next::Strict };
+        let rr = ns_resolve_links_for(ns, &cx.ns_path, follow && !excl, next)?;
         // That namespace is gone, and with it the flags of the mount.
         if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
         if let Some((end, nsp, backing, mid)) = rr {
@@ -8856,10 +8949,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         return Err(mount_root_errno(msg.tag, path));
     }
     // (In a namespace's tree it was checked above.)
-    let via = mnt::callctx_get(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
+    let via = mnt::callctx_look(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via, path, follow); }
 
-    let (mid, mfl) = mnt::callctx_get(pid, ptr).and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
+    let (mid, mfl) = mnt::callctx_look(pid, ptr).and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
     // (O_CREAT | O_EXCL makes the name itself.)
     let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let (mut resolved, on) = pool_links(mid, path, follow && !excl)?;
@@ -8903,8 +8996,8 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         let (id, fl) = on.unwrap_or((0, 0));
         mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None, parked: false });
     // The mount of namespace 0 the path is still in: its flags, and the descriptor belongs to it.
-    } else if let Some(c) = mnt::callctx_get(pid, ptr).filter(|c| !left && c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id) && mnt::ns0::holds_landed(c.mnt_id, path, &buf[..buf.len() - 1])) {
-        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ..c });
+    } else if let Some(c) = mnt::callctx_look(pid, ptr).filter(|c| !left && c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id) && mnt::ns0::holds_landed(c.mnt_id, path, &buf[..buf.len() - 1])) {
+        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ..(*c).clone() });
     }
     msg.data[idx * 8..idx * 8 + 8]
         .copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
@@ -9137,6 +9230,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                 r = err_reply(if redirects > MAX_REDIRECTS { -40 } else { -2 });
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
+                if msg.tag == VFS_OPEN && arg(msg, 3) == OPEN_ONCE { break r; }
                 attempt += 1;
                 // (Landlock has to look at the new way first.)
                 if attempt > 100 || sched::landlock::refuse() { r = err_reply(-40); } else { continue; }
@@ -9933,7 +10027,7 @@ fn dispatch(msg: &Message, caller_pid: u32) -> Message {
 fn open_inner(msg: &Message, caller_pid: u32, ask: bool) -> (Message, bool) {
     // The mount of the path: the new description remembers it (`OpenMnt`), so a
     // later fchmod/fchown/futimens can answer EROFS on a read-only one.
-    let cx = mnt::callctx_get(sched::current_pid(), arg(msg,0) as usize);
+    let cx = mnt::callctx_look(sched::current_pid(), arg(msg,0) as usize);
     let mut on = OpenMnt { cx, path_ptr: arg(msg,0) as usize, ask, ..OpenMnt::none() };
     let r = handle_open_m(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32, &mut on);
     (noatime_opened(caller_pid, open_table(caller_pid), arg(msg,0) as usize, arg(msg,1) as u32, r), on.created)
@@ -14718,7 +14812,7 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
 /// file system goes on by a path of its own, which is not registered.
 fn dev_refused(untrusted: bool, volume: bool, path_ptr: usize, opened: &[u8], landed: &[u8]) -> bool {
     if untrusted { return true; }
-    let Some(c) = mnt::callctx_get(sched::current_pid(), path_ptr) else { return volume };
+    let Some(c) = mnt::callctx_look(sched::current_pid(), path_ptr) else { return volume };
     if c.via.map_or(false, |m| rec_flags_on(m, landed) & mnt::MNT_NODEV != 0) { return true; }
     match c.hidden_flags {
         Some(f) if mnt::ns0::is_gen(c.mnt_id) => if mnt::ns0::holds_landed(c.mnt_id, opened, landed) { f & mnt::MNT_NODEV != 0 } else { volume },
@@ -14729,7 +14823,7 @@ fn dev_refused(untrusted: bool, volume: bool, path_ptr: usize, opened: &[u8], la
 
 /// An open by a path in an alias or bind mount of the initial namespace?
 fn own_mount(path_ptr: usize) -> bool {
-    mnt::callctx_get(sched::current_pid(), path_ptr).map_or(false, |c| c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id))
+    mnt::callctx_look(sched::current_pid(), path_ptr).map_or(false, |c| c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id))
 }
 
 /// [`mount_open`] (`first`: its answer, if it was asked already) of the path at `path_ptr`, `raw`, with nodev checked for the
@@ -22759,7 +22853,7 @@ fn writer_port(kind: &VnodeKind, flags: u32) -> u32 {
 /// What an open knows of the mount its path lies in.
 struct OpenMnt {
     /// The context of the path, which is at `path_ptr`.
-    cx: Option<mnt::CallCtx>,
+    cx: Option<alloc::sync::Arc<mnt::CallCtx>>,
     path_ptr: usize,
     /// The file came from another descriptor: the mount of that one. The new description keeps it.
     reopened: Option<Option<MntRec>>,
@@ -24389,7 +24483,7 @@ fn statfs_add_mount(buf_ptr: usize, flags: Option<u8>) {
 /// The flags of the mount the path at `path_ptr` of this call is on, with `vfs.mnttree=1`.
 fn call_mount_flags(path_ptr: usize) -> Option<u8> {
     if sched::ns::first_mntns() == 0 { return None; }
-    let cx = mnt::callctx_get(sched::current_pid(), path_ptr)?;
+    let cx = mnt::callctx_look(sched::current_pid(), path_ptr)?;
     let own = || cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id));
     Some(match cx.via { Some(m) if m != MNT_GONE => mnt_rec_flags(m), _ => own() })
 }
