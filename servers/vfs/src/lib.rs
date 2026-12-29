@@ -9109,10 +9109,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         return Err(mount_root_errno(msg.tag, path));
     }
     // (In a namespace's tree it was checked above.)
-    let via = mnt::callctx_look(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
+    let cx = mnt::callctx_look(pid, ptr).filter(|cx| cx.hidden_flags.is_some());
+    let via = cx.as_ref().and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via, path, follow); }
 
-    let (mid, mfl) = mnt::callctx_look(pid, ptr).and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
+    let (mid, mfl) = cx.and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
     // (O_CREAT | O_EXCL makes the name itself.)
     let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let (mut resolved, on) = pool_links(mid, path, follow && !excl)?;
