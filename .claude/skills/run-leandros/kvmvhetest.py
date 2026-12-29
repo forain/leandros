@@ -73,8 +73,8 @@ def main():
                         log += "\n" + _f.read().decode("utf-8", "replace")
                 except OSError:
                     pass
-                if LINE in log or "[el] running at EL" in log:
-                    if not ktest or "elcheck PASS" in log or "elcheck FAIL" in log:
+                if driver.full_log_has(log, LINE) or driver.full_log_has(log, "[el] running at EL"):
+                    if not ktest or driver.full_log_has(log, "elcheck PASS") or driver.full_log_has(log, "elcheck FAIL"):
                         break
                 time.sleep(5)
             return log, ""
@@ -88,10 +88,10 @@ def main():
             check(f"{mode}: boots with virtualization=on", log is not None, err)
             if log is None:
                 continue
-            check(f"{mode}: boot line '{LINE}'", LINE in log,
-                  "no [el] line: kernel not built with CONFIG_KVM=y?" if "[el]" not in log else "wrong EL line")
+            check(f"{mode}: boot line '{LINE}'", driver.full_log_has(log, LINE),
+                  "no [el] line: kernel not built with CONFIG_KVM=y?" if not driver.full_log_has(log, "[el]") else "wrong EL line")
             if kt:
-                check(f"{mode}: ktest elcheck PASS", "elcheck PASS" in log, "see [KTEST] elcheck lines")
+                check(f"{mode}: ktest elcheck PASS", driver.full_log_has(log, "elcheck PASS"), "see [KTEST] elcheck lines")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"kvmvhetest: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")

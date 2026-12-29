@@ -14,6 +14,7 @@ and both reads fail with EIO.
 Usage: LEANDROS_RUN_ID=<lane> python3 nvmefaulttest.py [aarch64|x86_64]
 """
 import hashlib, json, os, re, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -73,7 +74,7 @@ def main():
         reset = None
         while time.time() - t0 < 90 and not reset:
             time.sleep(3)
-            reset = [l for l in serial_log(run_id).splitlines() if "[NVME]" in l and re.search(r"controller reset \((attempt|\d+ since boot\) with I/O in flight)", l)]
+            reset = [l for l in serial_log(run_id).splitlines() if driver.full_log_has(l, "[NVME]") and re.search(r"controller reset \((attempt|\d+ since boot\) with I/O in flight)", l)]
         print(f"after {time.time() - t0:.0f} s:", reset[-1] if reset else "no controller reset logged")
         if not reset:
             ok = False
@@ -100,7 +101,7 @@ def main():
         log = serial_log(run_id)
         for l in [l for l in log.splitlines() if "[NVME]" in l and re.search(r"TIMED OUT|reset|dead", l)][-6:]:
             print(l.strip()[-160:])
-        if any("marked dead" in l for l in log.splitlines() if "[NVME]" in l):
+        if any(driver.full_log_has(l, "marked dead") for l in log.splitlines() if driver.full_log_has(l, "[NVME]")):
             ok = False; print("FAIL: controller marked dead")
     finally:
         try: throttle(0)

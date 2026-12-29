@@ -18,6 +18,7 @@ A hung device (`break read_aio`) is deliberately NOT used: since commit
 Usage: LEANDROS_RUN_ID=<lane> python3 blkfaulttest.py [aarch64|x86_64]
 """
 import json, os, re, subprocess, sys, time
+import driver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -159,10 +160,10 @@ def main():
         try: log += open(f"/tmp/leandros-{run_id}-serial-full.log", errors="replace").read()
         except OSError: pass
         # An I/O error completion is not a dead device: the disk must stay usable.
-        dead = [l for l in log.splitlines() if "VIRTIO-BLK" in l and "marked dead" in l]
+        dead = [l for l in log.splitlines() if driver.full_log_has(l, "VIRTIO-BLK") and driver.full_log_has(l, "marked dead")]
         if dead:
             ok = False; print("FAIL: an I/O error completion marked the disk dead\n" + dead[-1])
-        wd = [l for l in log.splitlines() if "[WDOG]" in l and "f2fstest" in l]
+        wd = [l for l in log.splitlines() if driver.full_log_has(l, "[WDOG]") and driver.full_log_has(l, "f2fstest")]
         if wd:
             ok = False; print("FAIL: f2fstest tripped the watchdog\n" + wd[-1])
     finally:

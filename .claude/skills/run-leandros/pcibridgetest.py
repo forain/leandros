@@ -8,6 +8,7 @@ DTB) that the RAM DTB scan ran before it, i.e. before the allocator.
 Usage: LEANDROS_RUN_ID=<lane> python3 pcibridgetest.py [aarch64|x86_64]
 """
 import os, re, subprocess, sys
+import driver
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -42,13 +43,13 @@ def main():
             ok = False; print("FAIL: virtio-rng behind the bridges not enumerated")
         elif int(found[-1], 16) < 2:
             ok = False; print("FAIL: virtio-rng expected two bridges deep (bus >= 2)")
-        rsv = [l[l.index("[early] dtb reserved:"):] for l in log.splitlines() if "[early] dtb reserved:" in l]
+        rsv = [l[l.index("[early] dtb reserved:"):] for l in log.splitlines() if driver.full_log_has(l, "[early] dtb reserved:")]
         print("\n".join(rsv[:8]) or "no dtb reserved line")
         if arch == "aarch64" and not rsv:
             ok = False; print("FAIL: no '[early] dtb reserved:' summary at boot")
         # lane/dtblate: when Limine hands over no DTB, the RAM scan must run
         # before the allocator is seeded, i.e. before the reservation summary.
-        if arch == "aarch64" and "DTB not found via Limine" in log:
+        if arch == "aarch64" and driver.full_log_has(log, "DTB not found via Limine"):
             i_scan = log.find("[early] dtb ram scan:")
             i_rsv = log.find("[early] dtb reserved:")
             i_mm = log.find("DTB not found via Limine")

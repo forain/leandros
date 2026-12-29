@@ -12,6 +12,7 @@ Usage: LEANDROS_RUN_ID=<id> python3 blkslowtest.py [aarch64|x86_64]
 """
 import imgclone
 import os, shutil, subprocess, sys
+import driver
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
@@ -64,13 +65,13 @@ def main():
             if not st or st[-1] != "hello_status=135":
                 ok = False; print("FAIL: page-in I/O error was not SIGBUS (want 135 = 128+SIGBUS)")
         log = open(LOG, "rb").read().decode("utf-8", "replace").splitlines()
-        hits = [l for l in log if "[VIRTIO-BLK]" in l or "mount is now read-only" in l]
+        hits = [l for l in log if driver.full_log_has(l, "[VIRTIO-BLK]") or driver.full_log_has(l, "mount is now read-only")]
         print("\n".join(hits[:8]) or "no VIRTIO-BLK lines")
-        if not any("inject: request" in l for l in hits):
+        if not any(driver.full_log_has(l, "inject: request") for l in hits):
             ok = False; print(f"FAIL: request #{NTH} never issued (lower BLKSLOW_NTH)")
-        if any("marked dead" in l or "read-only" in l for l in hits):
+        if any(driver.full_log_has(l, "marked dead") or driver.full_log_has(l, "read-only") for l in hits):
             ok = False; print("FAIL: a slow request killed the disk")
-        if not any("completed after" in l for l in hits):
+        if not any(driver.full_log_has(l, "completed after") for l in hits):
             ok = False; print("FAIL: no 'completed after' line for the slow request")
     finally:
         drv("stop", timeout=60)

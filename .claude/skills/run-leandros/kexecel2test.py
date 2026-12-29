@@ -113,22 +113,22 @@ class Chain:
         check(f"{tag}: kexec -e reaches the new kernel", rc == 0, lg[-200:].replace("\n", " | "))
         if rc != 0:
             return False
-        check(f"{tag}: old kernel logs 'EL2 handover: {want_handover}'", f"[KEXEC] EL2 handover: {want_handover}" in lg,
+        check(f"{tag}: old kernel logs 'EL2 handover: {want_handover}'", driver.full_log_has(lg, f"[KEXEC] EL2 handover: {want_handover}"),
               " ".join(re.findall(r"EL2 handover: \w+|EL2 stub[^\n]*", lg)) or "no handover line")
         el_seen = " ".join(re.findall(r"\[el\][^\n]*", lg)) or "no [el] line"
         if want_el:
-            check(f"{tag}: new kernel logs '[el] {want_el}'", f"[el] {want_el}" in lg, el_seen)
+            check(f"{tag}: new kernel logs '[el] {want_el}'", driver.full_log_has(lg, f"[el] {want_el}"), el_seen)
         else:  # a non-KVM kernel at EL1 without a stub prints no [el] line
-            check(f"{tag}: new kernel is at EL1 without a stub", "(EL2 stub)" not in lg and "EL2 (VHE)" not in lg, el_seen)
+            check(f"{tag}: new kernel is at EL1 without a stub", not driver.full_log_has(lg, "(EL2 stub)") and not driver.full_log_has(lg, "EL2 (VHE)"), el_seen)
         if want_park:
-            check(f"{tag}: old kernel took the park route", "[KEXEC] secondaries: park loop" in lg,
+            check(f"{tag}: old kernel took the park route", driver.full_log_has(lg, "[KEXEC] secondaries: park loop"),
                   " ".join(re.findall(r"secondaries: [^\n]*", lg)) or "no secondaries line")
         if want_dump:
             check_dump(tag, lg)
         check(f"{tag}: 4 CPUs online", self.cpus())
         if kvm_gen:
             _, o = guest("test -c /dev/kvm && echo HAVEKVM")
-            check(f"{tag}: /dev/kvm present", "HAVEKVM" in o, "running at EL1: no /dev/kvm" if f"[el] running at EL1" in lg else o.strip()[-60:])
+            check(f"{tag}: /dev/kvm present", "HAVEKVM" in o, "running at EL1: no /dev/kvm" if driver.full_log_has(lg, f"[el] running at EL1") else o.strip()[-60:])
             rc, o = guest("/bin/kvmtest all", timeout=300)
             check(f"{tag}: kvmtest all passes", rc == 0 and "FAIL" not in o, o.strip()[-120:])
         return True
@@ -144,7 +144,7 @@ def check_dump(tag, lg):
     (bsp-post) and the next kernel's boot state must have every timer disabled (CTL.ENABLE=0), GICH_HCR=0
     and the PMU counters off."""
     for which in ("bsp-post", "boot"):
-        ln = next((l for l in lg.splitlines() if f"[el2dump] {which} " in l), "")
+        ln = next((l for l in lg.splitlines() if driver.full_log_has(l, f"[el2dump] {which} ")), "")
         check(f"{tag}: [el2dump] {which} line", bool(ln), "missing")
         if not ln:
             continue
@@ -166,9 +166,9 @@ def chain(tag, virt, mode, hops, first_el):
         _, lg = guest("cat /proc/cmdline; dmesg 2>/dev/null | grep -a '\\[el\\]' | head -n 2")
         full = log_from(0)
         if first_el:
-            check(f"{tag} gen0: '[el] {first_el}'", f"[el] {first_el}" in full, " ".join(re.findall(r"\[el\][^\n]*", full)) or "no [el] line")
+            check(f"{tag} gen0: '[el] {first_el}'", driver.full_log_has(full, f"[el] {first_el}"), " ".join(re.findall(r"\[el\][^\n]*", full)) or "no [el] line")
         else:
-            check(f"{tag} gen0: EL1, no stub", "(EL2 stub)" not in full)
+            check(f"{tag} gen0: EL1, no stub", not driver.full_log_has(full, "(EL2 stub)"))
         check(f"{tag} gen0: 4 CPUs online", c.cpus())
         for h in hops:
             if not c.hop(*h):

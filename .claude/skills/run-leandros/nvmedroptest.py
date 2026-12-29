@@ -50,13 +50,15 @@ def cpu_ticks(text):
 def no_its(arch, run_id):
     """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
     about an ITS then; one that is there but did not start is a failure, not a reason to skip."""
-    return arch == "aarch64" and "[ITS] " not in serial_log(run_id)
+    import driver
+    return arch == "aarch64" and not driver.full_log_has(serial_log(run_id), "[ITS] ")
 
 
 def its_down(arch, run_id):
     """aarch64: the ITS of the machine is not in use."""
+    import driver
     log = serial_log(run_id)
-    return arch == "aarch64" and ("[ITS] ready" not in log or "ITS not used" in log)
+    return arch == "aarch64" and (not driver.full_log_has(log, "[ITS] ready") or driver.full_log_has(log, "ITS not used"))
 
 
 def one_mode(arch, run_id, mode, img, want_hash, base, check):

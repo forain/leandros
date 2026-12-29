@@ -78,7 +78,7 @@ def main(argv):
         with open(driver.SERIAL_FULL_LOG, "rb") as f:
             boot_log = f.read().decode(errors="replace")  # boot + login, before any command of ours
         _, out = sh("cat /proc/cmdline")
-        lifted = "secret knob wifi.psk= lifted" in boot_log
+        lifted = driver.full_log_has(boot_log, "secret knob wifi.psk= lifted")
         verdict("lifted_control", lifted, "(boot log: wifi.psk= lifted off the cmdline)" if lifted else "(no lift line: knob missing or not scrubbed)")
         ok = FAKE not in out and "wifi.ssid=PskLeakNet" in out
         verdict("proc_root", ok, "(root /proc/cmdline has no PSK)" if ok else "(root sees the PSK, or cmdline missing)")
@@ -92,7 +92,7 @@ def main(argv):
         kl = [count("wc -c < /tmp/psklog-k.txt"), count("grep 'kernel cmdline' /tmp/psklog-k.txt | wc -l"),
               count("grep -- '" + FAKE + "' /tmp/psklog-k.txt | wc -l")]
         verdict("klog", kl[2] == "0", f"(espctl klog: {kl[0]} bytes, cmdline lines {kl[1]}, fake hits {kl[2]})")
-        hits = [l for l in boot_log.splitlines() if FAKE in l]
+        hits = [l for l in boot_log.splitlines() if driver.full_log_has(l, FAKE)]
         verdict("serial", not hits, f"({len(hits)} boot serial line(s) with the fake PSK"
                 + (f", first: {hits[0][:60].replace(FAKE, '<FAKE>')!r})" if hits else ")"))
     finally:

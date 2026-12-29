@@ -104,11 +104,11 @@ def main(argv):
                 return ""
 
         lg = log()
-        verdict("its_ready", re.search(r"\[ITS\] ready", lg) is not None)
-        verdict("its_selftest", "ITS selftest: LPI delivered" in lg)
+        verdict("its_ready", driver.full_log_has(lg, "[ITS] ready"))
+        verdict("its_selftest", driver.full_log_has(lg, "ITS selftest: LPI delivered"))
         verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0+\+0*800 mapped", lg) is not None)
-        verdict("net_msix", re.search(r"\[NET\] MSI-X armed", lg) is not None)
-        verdict("nvme_msix", re.search(r"MSI-X vector 0 -> LPI", lg) is not None)
+        verdict("net_msix", driver.full_log_has(lg, "[NET] MSI-X armed"))
+        verdict("nvme_msix", driver.full_log_has(lg, "MSI-X vector 0 -> LPI"))
 
         def lpis():
             _, out = sh("cat /proc/interrupts", 30)
@@ -141,7 +141,7 @@ def main(argv):
         driver, env, scale, ok = b
         lg = log()
         for st_ in ("C0", "S1", "S2", "S3", "S4"):
-            verdict(f"diag2_{st_}", f"ITS diag2 {st_}: delivered" in lg)
+            verdict(f"diag2_{st_}", driver.full_log_has(lg, f"ITS diag2 {st_}: delivered"))
         try:
             shutil.copyfile(driver.SERIAL_FULL_LOG, f"/tmp/a64its-{arch}-diag2-serial.log")
         except Exception:  # noqa: BLE001
@@ -153,9 +153,9 @@ def main(argv):
             return 1
         driver, env, scale, ok = b
         lg = log()
-        verdict("its_off", "[ITS] disabled by gic.its=0" in lg and "[ITS] ready" not in lg)
+        verdict("its_off", driver.full_log_has(lg, "[ITS] disabled by gic.its=0") and not driver.full_log_has(lg, "[ITS] ready"))
         _, out = sh("ping -c 2 10.0.2.2 2>&1 | tail -n 1", 60) if ok else (1, "")
-        verdict("intx_net", "[NET] INTx armed" in lg and "0% packet loss" in out, out.strip()[-60:])
+        verdict("intx_net", driver.full_log_has(lg, "[NET] INTx armed") and "0% packet loss" in out, out.strip()[-60:])
         try:
             shutil.copyfile(driver.SERIAL_FULL_LOG, f"/tmp/a64its-{arch}-off-serial.log")
         except Exception:  # noqa: BLE001

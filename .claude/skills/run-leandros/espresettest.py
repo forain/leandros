@@ -107,7 +107,7 @@ def main(argv):
         if "fault" in only:
             mark = len(log())
             rc, out = deploy("--append", "espctl.fault_boot=1")
-            failed = wait_for(lambda: "one-shot reset FAILED" in log()[mark:], 120 * scale)
+            failed = wait_for(lambda: driver.full_log_has(log()[mark:], "one-shot reset FAILED"), 120 * scale)
             verdict("setup", "NEW KERNEL RUNNING: trial" in out and bool(failed),
                     f"deploy rc={rc} injected={bool(failed)}" + ("" if failed else f" ({out[-300:]!r})"))
             if not results["setup"]:
@@ -126,7 +126,7 @@ def main(argv):
             rc, out = deploy("--append", "leandros.testhang=1", reboot=False)
             mark = len(log())
             remote("reboot", "--no-wait", timeout=120)
-            hung = wait_for(lambda: "leandros.testhang=1: hanging before userland" in log()[mark:], 400 * scale)
+            hung = wait_for(lambda: driver.full_log_has(log()[mark:], "leandros.testhang=1: hanging before userland"), 400 * scale)
             if not hung:
                 verdict("hang", False, f"trial never hung (deploy rc={rc} {out[-200:]!r})")
                 return 1
@@ -135,7 +135,7 @@ def main(argv):
             driver._monitor_send("system_reset")
             m = wait_for(lambda: re.search(r"espctl: booted (\S+) kernel", log()[cut:]), 400 * scale)
             slot = m.group(1) if m else None
-            noted = wait_for(lambda: "did not reach userland" in log()[cut:], 60 * scale)
+            noted = wait_for(lambda: driver.full_log_has(log()[cut:], "did not reach userland"), 60 * scale)
             verdict("hang", slot == "good" and bool(noted), f"next boot: {slot} disarm-noted={bool(noted)}")
     finally:
         stop()

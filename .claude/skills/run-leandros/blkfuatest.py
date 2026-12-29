@@ -79,14 +79,14 @@ def main():
         for _ in range(60):
             time.sleep(5)
             log = serial_log(run_id)
-            if "[KTEST] summary:" in log or "--- KERNEL PANIC ---" in log: break
-        if "--- KERNEL PANIC ---" in log:
-            print("FAIL kernel panic\n" + log[log.index("--- KERNEL PANIC ---"):][:1500])
+            if driver.full_log_has(log, "[KTEST] summary:") or driver.full_log_has(log, "--- KERNEL PANIC ---"): break
+        if driver.full_log_has(log, "--- KERNEL PANIC ---"):
+            print("FAIL kernel panic\n" + ("--- KERNEL PANIC ---" + driver.full_log_split(log, "--- KERNEL PANIC ---")[1])[:1500])
             return 1
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "blkreuse" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
-        ok = driver.full_log_find(log, "[KTEST] blkfua PASS") is not None and driver.full_log_find(log, "[KTEST] blkreuse PASS") is not None and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
+        ok = driver.full_log_find(log, "[KTEST] blkfua PASS") is not None and driver.full_log_find(log, "[KTEST] blkreuse PASS") is not None and driver.full_log_has(log, "[KTEST] summary:") and driver.full_log_has(log, "ok   real disk: unfenced write works")
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
         of_size = lambda p: f"$(grep -lx {size[p] >> 9} /sys/block/vd*/size | cut -d/ -f4)"
         runs = [f"/bin/vfstest discard {node} {can}" for node, can in

@@ -136,7 +136,7 @@ def run(arch, scale, drv, login):
         time.sleep(secs)
         text = log_since(mark)
         alive = driver._qemu_pid() is not None
-        return alive and not re.search(armed_pat, text) and "going down" not in text, text
+        return alive and not re.search(armed_pat, text) and not driver.full_log_has(text, "going down"), text
 
     # an unprivileged user can neither write the knobs nor signal init nor power off over the UPower interface (it has no such method)
     mark = log_size()
@@ -144,7 +144,7 @@ def run(arch, scale, drv, login):
              "kill -USR2 1 2>/dev/null && echo SIGNALLED; id -u; echo unpriv-done' </dev/null", 60)
     time.sleep(3)
     step("unpriv", "unpriv-done" in out and re.search(r"^1000\s*$", out, re.M) and not re.search(r"^(WROTE|SIGNALLED)", out, re.M)
-         and "going down" not in log_since(mark), "uid 1000: knobs read-only, no signal to init")
+         and not driver.full_log_has(log_since(mark), "going down"), "uid 1000: knobs read-only, no signal to init")
 
     # garbage readings
     up = re.search(r"^(\d+)\.", sh("cat /proc/uptime"), re.M)
@@ -186,7 +186,7 @@ def run(arch, scale, drv, login):
     setbat(ac=1)
     cancelled = wait_log(mark, r"battery power-off cancelled", 20)
     time.sleep(25)
-    alive = driver._qemu_pid() is not None and "going down" not in log_since(mark)
+    alive = driver._qemu_pid() is not None and not driver.full_log_has(log_since(mark), "going down")
     step("cancel", armed and cancelled and alive, f"armed={armed} cancelled={cancelled} alive={alive}")
     setbat(cap=100, ac=0)
     time.sleep(6)
@@ -225,9 +225,9 @@ def run(arch, scale, drv, login):
     ser = driver._Serial()
     boot_log = log_since(0 if log_size() < mark else mark)
     got = driver.serial_run("cat /root/battlow-marker; ls /root/battlow-marker.copy", timeout=60 * scale, arch=arch, ser=ser)["output"]
-    clean = re.search(r"checkpoint ver \d+ is a clean unmount", boot_log) and "is NOT a clean unmount" not in boot_log
+    clean = re.search(r"checkpoint ver \d+ is a clean unmount", boot_log) and not driver.full_log_has(boot_log, "is NOT a clean unmount")
     step("file_survived", marker and marker[0] in got and "battlow-marker.copy" in got, f"marker={marker}")
-    step("clean_unmount", bool(clean) and "roll-forward" not in boot_log.lower(), "root checkpoint was a clean unmount")
+    step("clean_unmount", bool(clean) and not driver.full_log_has(boot_log.lower(), "roll-forward"), "root checkpoint was a clean unmount")
     ser.close()
 
     # nobody answers: init ignores the battery, the kernel's shutdown hangs; the power must go off all the same
@@ -244,8 +244,8 @@ def run(arch, scale, drv, login):
     while time.time() - t0 < 240 * scale and driver._qemu_pid() is not None:
         time.sleep(1)
     text = log_since(mark)
-    seen = [bool(re.search(p, text)) for p in (r"battery critical for 60 s", r"init did not power off within 3000 ms",
-                                                r"\[STOPTEST\] shutdown hangs here", r"cutting the power without a sync")]
+    seen = [driver.full_log_has(text, p) for p in ("battery critical for 60 s", "init did not power off within 3000 ms",
+                                                "[STOPTEST] shutdown hangs here", "cutting the power without a sync")]
     step("backstop", driver._qemu_pid() is None and all(seen), f"asked/fallback/hung/cut={seen} after {time.time() - t0:.0f}s")
 
 

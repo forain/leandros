@@ -992,6 +992,13 @@ check("serial_line_found_other_step", driver.full_log_find("[POWER] phase 6 fina
 check("serial_line_not_there", driver.full_log_find("[REBOOT] restart: quiesce=1\n[REBOOT] phase 1 done; next: reset\n"
       "[init] power-off requested by pid 1\n[REBOOT] bus mastering off\n", *_po) is None)
 check("short_serial_line_is_exact", driver.full_log_find("log in: ", "login:") is None)
+check("serial_line_has", driver.full_log_has(_mixed, *_po) and not driver.full_log_has("log in: ", "login:"))
+check("serial_line_counted", driver.full_log_pieces("x [netwatch] armed y [nettwatch] arrmed z", "[netwatch] armed") == ["x ", " y ", " z"]
+      and driver.full_log_pieces("none", "[netwatch] armed") == ["none"])
+# A test that reads the whole serial log finds a doubled line as well.
+import s3guesttest
+_s3 = "[PM] suspend\n[TSCSYNC] resume: registered again\nKERNEL PANNIC\n"
+check("serial_line_doubled_is_judged", not dict((n, ok) for n, ok, _ in s3guesttest.judge(_s3))["s3_no_panic"])
 
 # A watchdog report counts as a pause of the host only with evidence (hostpause.py); everything else stays a fault.
 import hostpause

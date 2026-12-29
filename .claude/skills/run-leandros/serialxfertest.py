@@ -94,7 +94,7 @@ def main():
         with open(driver.SERIAL_FULL_LOG, "rb") as f:
             f.seek(mark)
             log = f.read().decode("latin-1")
-        parked = "no PSCI CPU_OFF" in log
+        parked = driver.full_log_has(log, "no PSCI CPU_OFF")
         mbox = len(re.findall(r"\[SMP\] cpu\d+ mpidr 0x[0-9a-fA-F]+ psci rc -4 \(ALREADY_ON", log))
         online = re.findall(r"\[SMP\] (\d+) CPUs online", log)
         print(f"  parked={parked} mailbox_starts={mbox} online={online[-1:] }", flush=True)

@@ -12,6 +12,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import driver
 
 SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,26 +33,26 @@ def reap(rid):
 
 def judge(log):
     """(name, ok, detail) of what the kernel says about the sleep."""
-    lines = [x for x in log.splitlines() if "[PM]" in x or "[TSCSYNC] resume" in x]
+    lines = [x for x in log.splitlines() if driver.full_log_has(x, "[PM]") or driver.full_log_has(x, "[TSCSYNC] resume")]
     has = lambda s: any(s in x for x in lines)
-    wakes = [x.strip() for x in lines if "RESUMED from S3" in x]
+    wakes = [x.strip() for x in lines if driver.full_log_has(x, "RESUMED from S3")]
     # The hooks of the real sleeps: a virtio device was reset, so "state kept" would mean that nobody noticed.
-    asleep = log.split("RESUMED from S3", 1)[1].splitlines() if wakes else []
-    hooks = [x.strip() for x in asleep if "[PM] resume " in x]
-    virtio = [x for x in hooks if "resume virtio-" in x]
-    bad = [x for x in hooks if "FAILED" in x] + [x for x in virtio if "set up again" not in x]
+    asleep = driver.full_log_split(log, "RESUMED from S3")[1].splitlines() if wakes else []
+    hooks = [x.strip() for x in asleep if driver.full_log_has(x, "[PM] resume ")]
+    virtio = [x for x in hooks if driver.full_log_has(x, "resume virtio-")]
+    bad = [x for x in hooks if driver.full_log_has(x, "FAILED")] + [x for x in virtio if not driver.full_log_has(x, "set up again")]
     out = [("s3_core_restore", has("core restore done"), ""),
-           ("s3_resumed_twice", len(wakes) == 2 and all("RTC 1" in x for x in wakes), f"{len(wakes)} wakes; {wakes[-1][-150:] if wakes else ''}"),
-           ("s3_complete", sum("S3: resume complete" in x for x in lines) >= 3, ""),
-           ("s3_devices", (NVME or sum("resume virtio-blk" in x for x in virtio) == 2) and not bad, "; ".join(bad)[-300:]),
+           ("s3_resumed_twice", len(wakes) == 2 and all(driver.full_log_has(x, "RTC 1") for x in wakes), f"{len(wakes)} wakes; {wakes[-1][-150:] if wakes else ''}"),
+           ("s3_complete", sum(driver.full_log_has(x, "S3: resume complete") for x in lines) >= 3, ""),
+           ("s3_devices", (NVME or sum(driver.full_log_has(x, "resume virtio-blk") for x in virtio) == 2) and not bad, "; ".join(bad)[-300:]),
            ("s3_canary", not has("S3 VERIFY FAILED"), ""),
-           ("s3_no_panic", "KERNEL PANIC" not in log, "")]
+           ("s3_no_panic", not driver.full_log_has(log, "KERNEL PANIC"), "")]
     if NVME:
-        nv = [x for x in hooks if "resume nvme:" in x]
-        out.append(("s3_nvme", len(nv) == 2 and all("set up again" in x for x in nv), "; ".join(nv)[-200:] or "no hook ran"))
-    pv = [x.strip() for x in lines if "[TSCSYNC] resume" in x]
+        nv = [x for x in hooks if driver.full_log_has(x, "resume nvme:")]
+        out.append(("s3_nvme", len(nv) == 2 and all(driver.full_log_has(x, "set up again") for x in nv), "; ".join(nv)[-200:] or "no hook ran"))
+    pv = [x.strip() for x in lines if driver.full_log_has(x, "[TSCSYNC] resume")]
     if pv:  # only where the kernel uses KVM's clock record
-        out.append(("s3_pvclock", all("registered again" in x and "not stable" not in x for x in pv), pv[-1][-120:]))
+        out.append(("s3_pvclock", all(driver.full_log_has(x, "registered again") and not driver.full_log_has(x, "not stable") for x in pv), pv[-1][-120:]))
     else:
         print("s3_pvclock: SKIP (no KVM clock record in use)")
     return out

@@ -124,7 +124,7 @@ def held(text, hold):
 def stopped(text):
     """The stop took, and the kernel still printed its next line."""
     m = re.search(r"\[POWER\] other CPUs stopped: (\d+) of (\d+)", text)
-    return m and m.group(1) == m.group(2) and int(m.group(1)) >= 1 and "[POWER] phase 6" in text[m.end():]
+    return m and m.group(1) == m.group(2) and int(m.group(1)) >= 1 and driver.full_log_has(text[m.end():], "[POWER] phase 6")
 
 
 def missing(text, hold, stop=False):
@@ -188,7 +188,7 @@ def send(cmd, arch, scale):
 def reboot(name, arch, hold, scale):
     m = size()
     send("reboot", arch, scale)
-    ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
+    ok = wait_for(lambda: driver.full_log_has(log(m), "other CPUs stopped") and driver.full_log_has(driver.full_log_split(log(m), "other CPUs stopped")[1], "login:"), 150 * scale)
     t = log(m)
     # The next cycle writes over the log: say here which line is missing.
     why = missing(t, hold, True)
@@ -322,7 +322,7 @@ def fault(name, arch, hold, extra=""):
         verdict(f"{name} report complete", ok and not missing(t, hold), missing(t, hold) if ok else "report not complete" + tail(t))
         if not ok:
             return
-        named = "CPUs that did not stop" in t
+        named = driver.full_log_has(t, "CPUs that did not stop")
         verdict(f"{name} every CPU stopped or named", named == (hold == "irqoff" and arch == "aarch64"))
         m = end.search(t).end()
         time.sleep(15)
@@ -345,7 +345,7 @@ def nested(name, arch, where, hold):
         why = missing(t, hold) or (f"the report does not name {', '.join(gone)}" if gone else "")
         if not verdict(f"{name} reported", m and not why, why if m else "report not complete; " + why + tail(t)):
             return
-        verdict(f"{name} every CPU stopped", "CPUs that did not stop" not in t)
+        verdict(f"{name} every CPU stopped", not driver.full_log_has(t, "CPUs that did not stop"))
         time.sleep(15)
         late = [l for l in log()[m.end():].splitlines() if l.strip() and not l.startswith(("[WDT]", "[KLOG]"))]
         verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
@@ -373,7 +373,7 @@ def resetlog(name, arch):
         scale = driver.wait_scale(arch, "uefi")
         if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
             return
-        verdict(f"{name} cold boot shows none", "[prevreset]" not in log())
+        verdict(f"{name} cold boot shows none", not driver.full_log_has(log(), "[prevreset]"))
         m = size()
         send("reboot", arch, scale)
         wait_for(lambda: re.search(r"\[prevreset\] end[\s\S]*login:", log(m)), 150 * scale)
@@ -385,7 +385,8 @@ def resetlog(name, arch):
 def kept(text, kind):
     """The lines of the record that this boot found, without the tag; "" when there is none of this kind."""
     m = re.search(r"\[prevreset\] \[klog\.keep\] " + kind + r", record \d+: .*?\[prevreset\] end\r?\n", text, re.S)
-    return "\n".join(l.split("[prevreset] ", 1)[1] for l in m.group(0).splitlines() if "[prevreset] " in l) if m else ""
+    parts = (driver.full_log_split(l, "[prevreset] ") for l in m.group(0).splitlines()) if m else ()
+    return "\n".join(p[1] for p in parts if p)
 
 
 KEPT_NONE = "[prevreset] [klog.keep] no record"
@@ -426,12 +427,12 @@ def keptlog(name, arch):
         if not kept_area(log()):
             no_area(name, log())
             return False
-        verdict(f"{name} cold boot finds none", KEPT_NONE in log())
+        verdict(f"{name} cold boot finds none", driver.full_log_has(log(), KEPT_NONE))
         m = size()
         send("reboot", arch, scale)
         wait_for(lambda: re.search(r"\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log(m)), 150 * scale)
         rec = kept(log(m), "shutdown")
-        want = [w for w in ("device-shutdown: ", "[POWER] phase 6") if w not in rec]
+        want = [w for w in ("device-shutdown: ", "[POWER] phase 6") if not driver.full_log_has(rec, w)]
         if not verdict(f"{name} reboot in the next boot", rec and not want, "" if rec and not want else f"missing {want}" + tail(log(m))):
             return True
         if not login(scale):
@@ -444,11 +445,11 @@ def keptlog(name, arch):
         if not kept_area(log(m)):
             no_area(name + " kexec", log(m))
             return True
-        verdict(f"{name} read only once", KEPT_NONE in log(m))
+        verdict(f"{name} read only once", driver.full_log_has(log(m), KEPT_NONE))
         wait_for(lambda: re.search(r"\[PANIC\] restarting[\s\S]*\[klog\.keep\][\s\S]*\[prevreset\] end[\s\S]*login:", log(m)), 300 * scale)
         panicked(f"{name} panic", log(m), "panic.test: deliberate late panic")
         moved = f"[klog.keep] the boot before wrote to {KEPT_OTHER[arch]}, this one takes "
-        verdict(f"{name} panic found at another address", moved in log(m), "" if moved in log(m) else f"no line `{moved}...`")
+        verdict(f"{name} panic found at another address", driver.full_log_has(log(m), moved), "" if driver.full_log_has(log(m), moved) else f"no line `{moved}...`")
         if login(scale):
             keptfiles(name + " panic", arch, scale, "panic", "panic.test: deliberate late panic")
         else:
@@ -458,8 +459,9 @@ def keptlog(name, arch):
 
 def panicked(name, text, what):
     """The boot after the panic shows its report, whole."""
-    rec = kept(text.split("[PANIC] restarting", 1)[-1], "panic")
-    ok = "--- KERNEL PANIC ---" in rec and what in rec and ("NESTED" in what or re.search(r"bt:( [0-9a-f]{16})+", rec))
+    after = driver.full_log_split(text, "[PANIC] restarting")
+    rec = kept(after[1] if after else text, "panic")
+    ok = driver.full_log_has(rec, "--- KERNEL PANIC ---") and driver.full_log_has(rec, what) and ("NESTED" in what or re.search(r"bt:( [0-9a-f]{16})+", rec))
     verdict(f"{name} in the next boot", ok, "" if ok else tail(rec or text))
 
 

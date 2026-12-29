@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import hashlib
+import driver
 
 SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -80,9 +81,9 @@ for b in boots:
                     log += open(f, errors="replace").read()
                 # On CPU 0 (the BSP, which keeps global time) a dead tick can also stop the
                 # guest from ever reaching a shell: that is the same defect, so it is red too.
-                ok = rc != 0 and ("FAIL: tick is dead" in log or (cpu == "0" and "dead_local_tick: cpu" not in log))
+                ok = rc != 0 and (driver.full_log_has(log, "FAIL: tick is dead") or (cpu == "0" and not driver.full_log_has(log, "dead_local_tick: cpu")))
                 why = "red as expected" if ok else "expected red (tick is dead) but got rc=%d" % rc
-                retry = not ok and "dead_local_tick: INCONCLUSIVE" in log
+                retry = not ok and driver.full_log_has(log, "dead_local_tick: INCONCLUSIVE")
             else:
                 ok = rc == 0
                 why = "green" if ok else "rc=%d" % rc
@@ -90,11 +91,11 @@ for b in boots:
                     log = captured
                     for f in glob.glob(os.path.join(out_base, f"tests-{rtag}*", "**", "serial-full.log"), recursive=True):
                         log += open(f, errors="replace").read()
-                    retry = "dead_local_tick: INCONCLUSIVE" in log
+                    retry = driver.full_log_has(log, "dead_local_tick: INCONCLUSIVE")
                     if retry:
                         why = "INCONCLUSIVE (stall never killed the tick)"
-                    elif "dead_local_tick: FAIL:" in log:
-                        why = "rc=%d: " % rc + log.split("dead_local_tick: FAIL:", 1)[1].split("\n", 1)[0].strip()
+                    elif driver.full_log_has(log, "dead_local_tick: FAIL:"):
+                        why = "rc=%d: " % rc + driver.full_log_split(log, "dead_local_tick: FAIL:")[1].split("\n", 1)[0].strip()
         except subprocess.TimeoutExpired:
             ok = red and cpu == "0"  # a dead BSP tick hangs the whole guest: the expected red
             why = f"HANG: no result within {BOOT_TIMEOUT}s" + (" (BSP tick dead, red as expected)" if ok else "")

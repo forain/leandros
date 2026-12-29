@@ -214,6 +214,7 @@ def phase_unplug(arch, run_id, env):
 
 
 def phase_notready(arch, run_id, env):
+    import driver
     ok = True
     ia = os.path.join(REPO, f"usbunplug-nr-{run_id}.img")
     ha = make_img(ia)
@@ -237,12 +238,12 @@ def phase_notready(arch, run_id, env):
             if back: break
             time.sleep(2)
         log = serial_log(run_id)
-        bg = [l for l in log.splitlines() if "in the background" in l]
+        bg = [l for l in log.splitlines() if driver.full_log_has(l, "in the background")]
         for l in bg[-2:]: print(l.strip()[-160:])
         print(f"not-ready stick readable: {back}")
         if not back:
             ok = False; print("FAIL: not-ready stick never became readable")
-        if not any("became ready" in l for l in bg):
+        if not any(driver.full_log_has(l, "became ready") for l in bg):
             ok = False; print("FAIL: no background readiness line (boot waited, or the knob is missing)")
     finally:
         try: drv("stop", timeout=60)
@@ -560,11 +561,13 @@ def mouse_events(run_id, dev, node="/dev/input/event1", secs=1.5):
 
 
 def hid_log(run_id, words):
+    import driver
     return [l.strip()[-160:] for l in serial_log(run_id).splitlines()
-            if "[USB-HID]" in l and any(w in l.lower() for w in words)]
+            if driver.full_log_has(l, "[USB-HID]") and any(w in l.lower() for w in words)]
 
 
 def phase_hid(arch, run_id, env):
+    import driver
     ok = True
     env = dict(env)
     env["LEANDROS_QEMU_EXTRA"] = ("-device qemu-xhci,id=xhs -device usb-kbd,bus=xhs.0,id=kbd1 "
@@ -595,7 +598,7 @@ def phase_hid(arch, run_id, env):
         print(f"(b) mouse1 rel motion bytes on event1 (informational): {mouse_events(run_id, 'mouse1')}")
         def kbd_lines():
             return [l.strip()[-120:] for l in serial_log(run_id).splitlines()
-                    if "Keyboard" in l and ("[USB]" in l or "[USB-HID]" in l) and "removed" not in l]
+                    if driver.full_log_has(l, "Keyboard") and (driver.full_log_has(l, "[USB]") or driver.full_log_has(l, "[USB-HID]")) and not driver.full_log_has(l, "removed")]
         before = len(kbd_lines())
         rc, o = drv("qmp", "device_add", json.dumps({"driver": "usb-kbd", "bus": "xhs.0", "id": "kbd1"}), timeout=60)
         print(f"device_add kbd1 rc={rc} {o.strip()[-100:]}")
