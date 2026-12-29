@@ -9048,10 +9048,13 @@ pub fn prefault_user_page(addr: usize) -> bool {
 /// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
 pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
     loop {
-        if !page_fault(addr, write, true) { return false; }
-        // `None`: the address space is going away.
-        match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
-        if signal::fatal_signal_pending() { return false; }
+        // Looked at before the first fault: a mapping whose pages were all put in when it was made (a private one of a file
+        // that is not read page by page) takes no fault at all. `None`: the address space is going away.
+        match with_current_address_space_mut(|a| a.user_prefix(addr, 1, write) == 1 && a.page_ready(addr, write)) {
+            Some(false) => {}
+            r => return r.is_some(),
+        }
+        if signal::fatal_signal_pending() || !page_fault(addr, write, true) { return false; }
     }
 }
 
