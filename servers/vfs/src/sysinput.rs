@@ -49,6 +49,11 @@ pub struct Info {
 
 impl Info {
     pub const fn empty() -> Self { Info { name: [0; NAME_MAX], name_len: 0, ids: [0; 4] } }
+    /// The name as text: what EVIOCGNAME answers ends with a NUL byte, a file does not.
+    fn text(&self) -> &[u8] {
+        let b = &self.name[..self.name_len.min(NAME_MAX)];
+        &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+    }
 }
 
 /// What the evdev server registers; both must be callable with no VFS lock held.
@@ -285,13 +290,13 @@ pub fn attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
         }
         Node::DevFile(n, "name") => {
             let i = (o.info)(n)?;
-            for &c in &i.name[..i.name_len] { let _ = w.write_char(c as char); }
+            for &c in i.text() { let _ = w.write_char(c as char); }
             let _ = w.write_str("\n");
         }
         Node::DevFile(n, "uevent") => {
             let i = (o.info)(n)?;
             let _ = write!(w, "PRODUCT={:x}/{:x}/{:x}/{:x}\nNAME=\"", i.ids[0], i.ids[1], i.ids[2], i.ids[3]);
-            for &c in &i.name[..i.name_len] { let _ = w.write_char(c as char); }
+            for &c in i.text() { let _ = w.write_char(c as char); }
             let _ = w.write_str("\"\n");
         }
         Node::DevFile(n, "properties") => {
@@ -318,6 +323,40 @@ pub fn attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
         _ => return None,
     }
     Some(w.pos)
+}
+
+/// `/proc/bus/input/devices`: one paragraph per live device, the lines of Linux `input_devices_seq_show`.
+pub fn proc_devices(out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    let Some(o) = ops() else { return };
+    for n in 0..MAX_N {
+        let Some(i) = (o.info)(n) else { continue };
+        let mut buf = [0u8; 1024];
+        let mut w = W { out: &mut buf, pos: 0 };
+        let _ = write!(w, "I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"", i.ids[0], i.ids[1], i.ids[2], i.ids[3]);
+        for &c in i.text() { let _ = w.write_char(c as char); }
+        let _ = write!(w, "\"\nP: Phys=\nS: Sysfs=/class/input/input{n}\nU: Uniq=\nH: Handlers=event{n} \nB: PROP=");
+        let mut bits = [0u8; 8];
+        (o.props)(n, &mut bits);
+        put_bitmap(&mut w, &bits);
+        let _ = w.write_str("\n");
+        let mut types = [0u8; 96];
+        (o.bits)(n, 0, &mut types);
+        for (name, ev) in CAPS {
+            // EV always, a type only where the device has it.
+            if ev != 0 && types[ev / 8] >> (ev % 8) & 1 == 0 { continue; }
+            let mut bits = [0u8; 96];
+            (o.bits)(n, ev, &mut bits);
+            let _ = w.write_str("B: ");
+            for c in name.chars() { let _ = w.write_char(c.to_ascii_uppercase()); }
+            let _ = w.write_str("=");
+            put_bitmap(&mut w, &bits);
+            let _ = w.write_str("\n");
+        }
+        let _ = w.write_str("\n");
+        let l = w.pos;
+        out.extend_from_slice(&buf[..l]);
+    }
 }
 
 fn put_name(out: &mut [u8; NAME_LEN], s: &str) -> usize {

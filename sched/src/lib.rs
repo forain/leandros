@@ -2816,15 +2816,34 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 
 /// Step the wall clock so that CLOCK_REALTIME reads `realtime_ns` NOW.
 pub fn set_realtime_ns(realtime_ns: u64) {
-    let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
-    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
-    clock_publish();
+    set_realtime_offset_ns((realtime_ns as i64).saturating_sub(monotonic_ns() as i64));
 }
 
 /// Step the wall clock to another offset from CLOCK_MONOTONIC.
 pub fn set_realtime_offset_ns(off: i64) {
-    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    let old = REALTIME_OFFSET_NS.swap(off, Ordering::Relaxed);
+    if !clock_was_set() {
+        let end = (monotonic_ns() as i64).saturating_add(old).max(1);
+        if EARLY_END_NS.compare_exchange(0, end, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            EARLY_SHIFT_NS.store(off.saturating_sub(old), Ordering::Relaxed);
+            CLOCK_SET.store(true, Ordering::Release);
+        }
+    }
     clock_publish();
+}
+
+/// What CLOCK_REALTIME read when it was set for the first time (0 = not yet), and how far that moved it.
+static EARLY_END_NS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static EARLY_SHIFT_NS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static CLOCK_SET: AtomicBool = AtomicBool::new(false);
+
+/// Has the wall clock been set since boot (battery clock, network time, `date -s`)?
+pub fn clock_was_set() -> bool { CLOCK_SET.load(Ordering::Acquire) }
+
+/// The wall-clock time of a stamp the kernel took itself with [`realtime_ns`]: one from before the clock was first set counts
+/// from 1970 and is moved by what that first setting moved the clock. Any other stamp comes back as it is.
+pub fn early_stamp(t: i64) -> i64 {
+    if clock_was_set() && t < EARLY_END_NS.load(Ordering::Relaxed) { t.saturating_add(EARLY_SHIFT_NS.load(Ordering::Relaxed)) } else { t }
 }
 
 /// Convert an absolute CLOCK_REALTIME instant into the monotonic reading the

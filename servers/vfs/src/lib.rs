@@ -4287,7 +4287,7 @@ fn proc_synth_owned(path: &[u8]) -> bool {
     path.strip_prefix(b"/proc").map_or(false, |rem| rem.len() > 1 && proc_claim(rem))
 }
 
-/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, `/sysvipc/**`, the global names, `self` and
+/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, `/sysvipc/**`, `/bus/input/devices`, the global names, `self` and
 /// `thread-self` and `net` (links the Serve walk follows, with what is below `net`), `<pid>`, `<pid>/task`, `<pid>/task/<tid>`, `<pid>[/task/<tid>]/<moved file>`, the
 /// same names below `self`, and `thread-self/<moved file>`.
 pub fn proc_claim(rem: &[u8]) -> bool {
@@ -4299,6 +4299,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     if let Some(f) = r.strip_prefix(b"sysvipc") {
         return f.is_empty() || f.strip_prefix(b"/").map_or(false, |f| sysvipc::PROC_FILES.iter().any(|p| p.as_bytes() == f));
     }
+    if matches!(r, b"bus" | b"bus/input" | b"bus/input/devices") { return true; }
     if r == b"self" || r == b"thread-self" || proc_net_name(r) || PROC_SYNTH_NAMES.contains(&r) { return true; }
     if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
@@ -14640,6 +14641,13 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             p = write_u64(buf, p, limit);
             p = write_lit(buf, p, b"\n");
         }
+        if let Some((vol, invol, ..)) = sched::thread_rusage(pid) {
+            p = write_lit(buf, p, b"voluntary_ctxt_switches:\t");
+            p = write_u64(buf, p, vol as u64);
+            p = write_lit(buf, p, b"\nnonvoluntary_ctxt_switches:\t");
+            p = write_u64(buf, p, invol as u64);
+            p = write_lit(buf, p, b"\n");
+        }
         return Some(p);
     }
 
@@ -24308,7 +24316,11 @@ pub fn write_stat_full_rdev(
     gid:      u32,
     rdev:     u64,
 ) {
-    let kb = build_stat_rdev(stat_ptr, mode, nlink, size, ino, uid, gid, rdev);
+    let mut kb = build_stat_rdev(stat_ptr, mode, nlink, size, ino, uid, gid, rdev);
+    // What has no times of its own (device nodes, generated files) is as old as the system, not from 1970.
+    // Who knows better calls `write_stat_times` next.
+    let boot = sched::boot_epoch_secs().to_ne_bytes();
+    for at in [72, 88, 104] { kb[at..at + 8].copy_from_slice(&boot); }
     unsafe { sched::uaccess::copy_raw(stat_ptr as *mut u8, kb.as_ptr(), STAT_SIZE); }
 }
 
@@ -24326,6 +24338,14 @@ pub fn write_stat_times(stat_ptr: usize, atime: (i64, i64), mtime: (i64, i64), c
         (p.add(40) as *mut i64).write_unaligned(ctime.1);
         sched::uaccess::copy_raw((stat_ptr as *mut u8).add(72), kb.as_ptr(), 48);
     }
+}
+
+/// The times of an entry of `/proc/<pid>`: when the task started.
+pub fn write_task_times(stat_ptr: usize, pid: u32) {
+    let Some(start) = sched::task_start_ns(pid) else { return };
+    let ns = sched::realtime_ns().saturating_sub(sched::monotonic_ns().saturating_sub(start));
+    let t = ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64);
+    write_stat_times(stat_ptr, t, t, t);
 }
 
 // ── struct statfs ─────────────────────────────────────────────────────────────
@@ -25086,6 +25106,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             if let Some(port) = find_mount_port(path) { let _ = stat_mount_call(port, path_ptr, st.as_mut_ptr() as usize, follow, &mut DevSrc::Path); }
         }
         write_stat_full(stat_ptr, proc_kind_mode(path, dir, name), if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
+        write_task_times(stat_ptr, owner);
         return ok_reply();
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;

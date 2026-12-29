@@ -12339,6 +12339,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
     }
     let (u, g) = sched::cred::proc_dump_owner(pid);
     vfs::write_stat_full(statbuf_ptr, mode, 1, size, ino, u, g);
+    vfs::write_task_times(statbuf_ptr, pid);
     Some(0)
 }
 

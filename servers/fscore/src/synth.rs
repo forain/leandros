@@ -273,7 +273,23 @@ struct Node {
     stamp: Option<&'static Stamp>,
     /// Open handles on this node: a retired node with open handles stays until the last one is released.
     opens: u32,
+    /// When the object now under this name was first looked at ([`Clock::now`]): Linux stamps a procfs or sysfs inode when it makes it.
+    born: i64,
 }
+
+/// The wall clock of the times these files report (see [`set_clock`]).
+pub struct Clock {
+    /// Now, in ns since 1970.
+    pub now: fn() -> i64,
+    /// A stamp of `now` as it is to be shown: one taken before the clock was set is moved.
+    pub shown: fn(i64) -> i64,
+    /// Has the clock been set? Until then the times shown are not kept.
+    pub set: fn() -> bool,
+}
+static CLOCK: spin::Once<&'static Clock> = spin::Once::new();
+/// Give all trees a clock; without one (host tests) every time is 0. Set once, before the first tree is made.
+pub fn set_clock(c: &'static Clock) { CLOCK.call_once(|| c); }
+fn born_now() -> i64 { CLOCK.get().map_or(0, |c| (c.now)()) }
 
 /// "This provider directory was found current" memo, read without any lock. `ino` never changes after the stamp is
 /// published; `v` is the external key (`Synth::set_memo_key`) the node was last validated at, 0 = not valid.
@@ -425,7 +441,7 @@ impl Synth {
                      copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
         let mut nodes = map();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
-            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
+            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
         Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
@@ -515,7 +531,7 @@ impl Synth {
         let (name, key) = (room::copy(name).map_err(|_| ENOMEM)?, (dir, room::copy(name).map_err(|_| ENOMEM)?));
         let (ino, gen) = Self::alloc_ino(&mut st, &key, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name, spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
+        st.nodes.insert(ino, Node { parent: dir, name, spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
         k.by_name.insert(key.1, ino);
@@ -656,8 +672,10 @@ impl Synth {
         };
         // Nobody changes the mode of a link; /proc/<pid>/fd says in it how the descriptor is open.
         let perm = if fmt == S_IFLNK { n.spec.mode & 0o777 } else { perm };
+        let t = CLOCK.get().map_or(n.born, |c| (c.shown)(n.born));
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
-            gen: n.gen, attributes: if n.spec.gate.is_some() { ATTR_GATED | if n.spec.gate_wr { ATTR_GATE_WR } else { 0 } | if n.spec.gate_all { ATTR_GATE_ALL } else { 0 } } else { 0 }, ..Default::default() })
+            gen: n.gen, attributes: if n.spec.gate.is_some() { ATTR_GATED | if n.spec.gate_wr { ATTR_GATE_WR } else { 0 } | if n.spec.gate_all { ATTR_GATE_ALL } else { 0 } } else { 0 },
+            atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, ..Default::default() })
     }
 
     /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
@@ -687,7 +705,7 @@ impl Synth {
     }
 
     /// How long the serve layer may answer for the node without asking again.
-    fn ttl_of(n: &Node) -> u64 { if n.spec.per_caller { 0 } else if n.dynamic { DYN_TTL_NS } else { TTL_FOREVER } }
+    fn ttl_of(n: &Node) -> u64 { if n.spec.per_caller { 0 } else if n.dynamic || CLOCK.get().is_some_and(|c| !(c.set)()) { DYN_TTL_NS } else { TTL_FOREVER } }
 
     fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
         let attr = self.attr_of(st, ino)?;
@@ -724,6 +742,7 @@ impl Synth {
                 let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
                 // Every lookup interns again: the stamp only goes when what a revalidation looks at actually changes.
                 if n.tok != tok || n.dead || !same || n.spec.uid != spec.uid || n.spec.gid != spec.gid || n.spec.gate.is_some() != spec.gate.is_some() { stamp_reset(n); }
+                if n.tok != tok || n.dead || !same { n.born = born_now(); }
                 n.tok = tok;
                 n.dead = false;
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
@@ -738,7 +757,7 @@ impl Synth {
         let gen = gen.max(st.gen_floor.wrapping_add(1).max(1));
         st.dyn_new += 1;
         st.nodes.insert(ino, Node { parent: dir, name, spec, gen, tok, dead: false, dynamic: true,
-            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
+            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
         if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.dyn_ids.insert(key.1, ino); }
         Ok(ino)
     }

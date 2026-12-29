@@ -582,6 +582,13 @@ fn caller_pid_cx() -> fscore::types::Cx { fscore::types::Cx { pid: sched::curren
 fn build(fs: &Synth) {
     let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
     build_sys(fs);
+    if let Ok(bus) = fs.add_ino(fscore::synth::ROOT, b"bus", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/bus")) {
+        if let Ok(input) = fs.add(bus, b"input", Spec::dir(0o555)) {
+            let mut sp = Spec::attr(Arc::new(|o: &mut Vec<u8>| vfs_server::sysinput::proc_devices(o)));
+            if let fscore::synth::Kind::Attr { size, .. } = &mut sp.kind { *size = 0; }
+            let _ = fs.add(input, b"devices", sp);
+        }
+    }
     let _ = fs.add_ino(fscore::synth::ROOT, b"sysvipc", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sysvipc"));
     for &name in vfs_server::sysvipc::PROC_FILES {
         let spec = Spec::pages(Arc::new(move |o: &mut Text, cx: &fscore::types::Cx, tok: u64| vfs_server::sysvipc::proc_show(name, cx.pid, tok, o).map_err(|e| errno(e as i32))))
@@ -638,11 +645,15 @@ pub fn mounts_changed(ns: sched::ns::NsId) {
     if let Some(fs) = fs { fs.notify_pages(); }
 }
 
+/// The times of the files of every synth tree.
+static CLOCK: fscore::synth::Clock = fscore::synth::Clock { now: || sched::realtime_ns() as i64, shown: sched::early_stamp, set: sched::clock_was_set };
+
 /// Mount the partial /proc. Idempotent; 0 or -errno.
 pub fn mount() -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
     let room = match fscore::serve::Room::take() { Ok(r) => r, Err(e) => return e as isize };
+    fscore::synth::set_clock(&CLOCK);
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
     fs.set_caller_pid(caller_pid_cx);

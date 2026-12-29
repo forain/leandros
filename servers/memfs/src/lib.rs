@@ -73,6 +73,9 @@ pub fn set_cmdline(cmdline: &str) {
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 
 fn now() -> i64 { sched::realtime_ns() as i64 }
+fn early_times(a: &mut Attr) {
+    for t in [&mut a.atime_ns, &mut a.mtime_ns, &mut a.ctime_ns, &mut a.btime_ns] { *t = sched::early_stamp(*t); }
+}
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] { match i { 0 => b"user.", 1 => b"trusted.", 2 => b"security.", _ => b"system." } }
@@ -203,6 +206,8 @@ struct Node {
     mname: fscore::fast::MemfdName,
     /// Made by the kernel (devtmpfs): `k_remove` deletes only such an inode (Linux `dev_mynode`).
     kmade: bool,
+    /// Its times are from before the wall clock was set and are shown with [`sched::early_stamp`], until somebody sets them.
+    early: bool,
 }
 
 struct St {
@@ -259,20 +264,25 @@ impl St {
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: FIRST_SEQ, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), stored: None, ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false });
+                                      ext: Ext::default(), stored: None, ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false, early: false });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
         let n = self.nodes.get(&ino)?;
         let mut a = n.attr;
         if a.kind() == S_IFREG { a.blocks = n.ext.n * 8; }
+        if n.early { early_times(&mut a); }
         // Said here, the attributes are cached as they are; else every first use of an inode asks for the ACL as well.
         if n.xattrs.is_empty() { a.attributes |= ATTR_NO_ACL; }
         Some(a)
     }
+    /// The times of an early node change without a call when the clock is set: not kept for long before that.
+    fn attr_ttl(&self, ino: u64) -> u64 {
+        if self.nodes.get(&ino).is_some_and(|n| n.early) && !sched::clock_was_set() { 1_000_000_000 } else { TTL_FOREVER }
+    }
     fn entry(&self, ino: u64) -> Entry {
         let a = self.attr_of(ino).unwrap_or_default();
-        Entry { ino: Ino(ino), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }
+        Entry { ino: Ino(ino), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: self.attr_ttl(ino) }
     }
     fn dir(&self, d: Ino) -> R<&Dir> {
         let n = self.nodes.get(&d.0).ok_or(ESTALE)?;
@@ -826,6 +836,10 @@ impl InodeOps for MemFs {
         Ok(s.entry(*ino))
     }
     fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock_keyed(&ST).attr_of(ino.0).ok_or(ESTALE) }
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
+        let s = self.st.lock_keyed(&ST);
+        Ok((s.attr_of(ino.0).ok_or(ESTALE)?, s.attr_ttl(ino.0)))
+    }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         self.rw()?;
         let io = self.io_of(ino)?;
@@ -872,6 +886,7 @@ impl InodeOps for MemFs {
             }
             if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
             if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
+            if n.early && sa.mask & (sa::ATIME | sa::MTIME) != 0 { early_times(&mut n.attr); n.early = false; }
             if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
             if sa.mask & sa::ATIME_NOW != 0 { n.attr.atime_ns = t; }
             if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
@@ -1680,7 +1695,9 @@ fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, 
             Some(i) => { if s.nodes.get(&i).map_or(true, |n| n.dir.is_none()) { return -20; } i }
             None => {
                 let i = s.mk(S_IFDIR | 0o755, cur, 0, 0, 0);
-                s.nodes.get_mut(&i).unwrap().kmade = true;
+                let n = s.nodes.get_mut(&i).unwrap();
+                n.kmade = true;
+                n.early = !sched::clock_was_set();
                 s.add(cur, c, i);
                 s.nodes.get_mut(&cur).unwrap().attr.nlink += 1;
                 s.touch_dir(cur);
@@ -1697,6 +1714,7 @@ fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, 
     {
         let n = s.nodes.get_mut(&ino_n).unwrap();
         n.kmade = kmade;
+        n.early = !sched::clock_was_set();
     }
     if let K::Link(t) = &k {
         let nd = s.nodes.get_mut(&ino_n).unwrap();
@@ -1759,6 +1777,7 @@ pub fn devtmpfs_init() -> isize {
     let r = mount_inner("/dev", &o, 0, 0, Default::default(), None, "devtmpfs");
     if r != 0 { return r; }
     let Some(m) = find_mnt("/dev") else { return -2 };
+    if let Some(n) = m.fs.st.lock_keyed(&ST).nodes.get_mut(&1) { n.early = !sched::clock_was_set(); }
     DEV_FS.call_once(|| m);
     vfs_server::devtmpfs::start(dev_mknod, dev_remove);
     0
