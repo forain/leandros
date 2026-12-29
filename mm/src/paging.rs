@@ -305,17 +305,21 @@ pub fn tlb_flush_range(root: usize, va: usize, pages: usize) {
     unsafe { arch_tlb_flush_range(root, va, pages); }
 }
 
+/// CPUs a [`FlushTicket`] has a generation for: none where a flush is complete on return, so that the ticket, which every unmap
+/// makes and moves, is two words there.
+const TICKET_CPUS: usize = if cfg!(target_arch = "x86_64") { 64 } else { 0 };
+
 /// Outstanding remote part of a TLB flush (x86-64; always empty on AArch64,
 /// whose broadcast TLBI is complete on return).
 #[repr(C)]
 pub struct FlushTicket {
     pub mask: u64,
     pub root: usize,
-    pub gens: [u64; 64],
+    pub gens: [u64; TICKET_CPUS],
 }
 
 impl FlushTicket {
-    pub const EMPTY: FlushTicket = FlushTicket { mask: 0, root: 0, gens: [0; 64] };
+    pub const EMPTY: FlushTicket = FlushTicket { mask: 0, root: 0, gens: [0; TICKET_CPUS] };
     #[inline]
     pub fn is_empty(&self) -> bool { self.mask == 0 }
 }
