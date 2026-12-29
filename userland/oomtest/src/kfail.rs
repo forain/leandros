@@ -97,8 +97,8 @@ const KNOWN: &[&str] = &[
     "unlinkmapped:23", "unlinkmapped:24", "unlinkmapped:25", "unlinkmapped:26", "unlinkmapped:27", "unlinkmapped:28", "unlinkmapped:29", "unlinkmapped:31",
     "inotify:6", "inotify:7", "inotify:8", "inotify:9", "inotify:17", "inotify:18", "inotify:19", "inotify:20", "inotify:27", "inotify:28", "inotify:29",
     "inotify:30", "inotify:31", "inotify:32", "inotify:33", "inotify:34", "inotify:35", "inotify:36", "inotify:37", "inotify:38",
-    "fanotify:6", "fanotify:7", "fanotify:8", "fanotify:9", "fanotify:18", "fanotify:19", "fanotify:20", "fanotify:21", "fanotify:26", "fanotify:27",
-    "fanotify:28", "fanotify:29", "fanotify:31", "fanotify:37", "fanotify:38", "fanotify:39", "fanotify:40",
+    "fanotify:7", "fanotify:8", "fanotify:9", "fanotify:10", "fanotify:19", "fanotify:20", "fanotify:21", "fanotify:22", "fanotify:27", "fanotify:28",
+    "fanotify:29", "fanotify:30", "fanotify:32", "fanotify:38", "fanotify:39", "fanotify:40", "fanotify:41",
 ];
 
 /// Known wrong errnos (not panics): the attempt runs, and exactly this rc (or an acceptable one, once fixed) passes.
