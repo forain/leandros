@@ -48,6 +48,7 @@ mod locale1;
 mod login1;
 mod nm;
 mod packagekit;
+mod pkresult;
 mod pk_auth_test;
 mod pk_test;
 mod pkauth;
