@@ -3159,6 +3159,34 @@ static void t_fanperm_umount(void)
     if (system(cmd)) {}
 }
 
+/* The start of a script asks once for the script and once for its interpreter. */
+static char xo_seen[4][128];
+static int xo_n;
+static void xo_hook(int fd)
+{
+    char l[64]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t n = xo_n < 4 ? readlink(l, xo_seen[xo_n], sizeof xo_seen[0] - 1) : -1;
+    if (n >= 0) xo_seen[xo_n][n] = 0;
+    xo_n++;
+}
+static void t_fanperm_exec_once(void)
+{
+    char s[128], in[128], cmd[600]; uint64_t m[4]; int asked, named;
+    mkd("xo"); path(s, "xo/s"); path(in, "xo/true");
+    snprintf(cmd, sizeof cmd, "cat /bin/true > %s; echo '#!%s' > %s; chmod 755 %s %s", in, in, s, in, s);
+    int r = system(cmd), ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    int mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM, AT_FDCWD, s) | fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM, AT_FDCWD, in);
+    memset(xo_seen, 0, sizeof xo_seen); xo_n = 0; ps_hook = xo_hook;
+    int rc = perm_serve(ffd, pl_exec, s, FAN_ALLOW, "/xo/s", &asked, &named, m);
+    ps_hook = NULL;
+    int ok = r == 0 && mr == 0 && rc == 0 && asked == 2 && named == 1 && ends_with(xo_seen[0], "/xo/s") && ends_with(xo_seen[1], "/xo/true");
+    if (!ok) printf("  fanperm_exec_once%s: r=%d mr=%d rc=%d asked=%d named=%d %s %s\n", tg, r, mr, rc, asked, named, xo_seen[0], xo_seen[1]);
+    report("t_fanperm_exec_once", ok);
+    close(ffd);
+    path(s, "xo"); snprintf(cmd, sizeof cmd, "rm -rf '%s'", s);
+    if (system(cmd)) {}
+}
+
 /* The interpreter that the ELF file `f` asks for, in `out`. */
 static int elf_interp(const char *f, char out[128])
 {
@@ -3456,7 +3484,7 @@ int main(int argc, char **argv)
         t_limit_perkuid(); t_limit_userns(); t_userns_mntns();
         run_on("/run", "@tmpfs");
         run_on("/root", "@f2fs");
-        t_fanperm_special(); t_fanperm_new_queue(); t_fanperm_umount(); t_fan_exec_interp(); t_trunc_special(); t_ns_open_fails();
+        t_fanperm_special(); t_fanperm_new_queue(); t_fanperm_umount(); t_fanperm_exec_once(); t_fan_exec_interp(); t_trunc_special(); t_ns_open_fails();
     } else {
         printf("real cases: SKIP (kernel booted with vfs.inotify=0)\n");
     }
