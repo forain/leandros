@@ -102,6 +102,7 @@ Options:
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             gpulock  host:gpulocktest.py alone (ktest=gpulock: a console print under the virtio-gpu lock returns, also from another module; opt-in)
                              vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
                              tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
@@ -1668,6 +1669,7 @@ SUITES = {
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
+    "gpulock": ["host:gpulocktest.py"],  # ktest=gpulock, a console print under the virtio-gpu lock, also from another module. Opt-in.
     "vmatable": ["host:vmatabletest.py"],  # ktest=vmatable, the VMA table and its index against a page model. Opt-in.
     "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.

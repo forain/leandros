@@ -73,8 +73,9 @@ pub extern "C" fn kapi_vgpu_register(owner: KmodId, ops: *const u8, size: usize)
         if unsafe { *words.add(i) } == 0 { return core::ptr::null(); }
     }
     let t: &'static KVirtioGpuOps = unsafe { &*(ops as *const KVirtioGpuOps) };
-    if !drivers::vgpu::register_ops(t) { return core::ptr::null(); }
-    registry::note_registration(gate::owner(owner), RegKind::VIRTIO_GPU, 0);
+    let id = gate::owner(owner);
+    if !drivers::vgpu::register_ops(id.0, t) { return core::ptr::null(); }
+    registry::note_registration(id, RegKind::VIRTIO_GPU, 0);
     &drivers::vgpu_shared::SHARED
 }
 

@@ -101,7 +101,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
-            #[cfg(feature = "drv-virtio-gpu")]
+            #[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "mkwrite" => t_mkwrite(),
@@ -4039,24 +4039,38 @@ impl Cksum {
 /// needs `VIRTIO_GPU`. Before the fix this spun forever (`[WDOG] ... spinning
 /// for VIRTIO_GPU held by` this CPU) and the test never finished; now the
 /// flush is put back and sent once the lock is free.
-#[cfg(feature = "drv-virtio-gpu")]
+/// All of it a second time as code of another loadable module (a generation no module has), as when a module prints
+/// while it loads: with the driver as a module its lock note was refused as that module's, and the print spun again.
+#[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
 fn t_gpulock() -> T {
     let mut t = T::new("gpulock");
+    if !drivers::vgpu::present() { t.skip("no virtio-gpu device"); return t; }
+    gpulock_print(&mut t, "from the kernel");
+    let prev = sched::kmodgen::get();
+    sched::kmodgen::set(u16::MAX);
+    gpulock_print(&mut t, "from another module");
+    let after = sched::kmodgen::get();
+    sched::kmodgen::set(prev);
+    t.check(after == u16::MAX, "the driver calls gave the caller's module generation back");
+    t
+}
+
+#[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
+fn gpulock_print(t: &mut T, who: &str) {
     let before = drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed);
     let t0 = now();
     {
         let _g = drivers::vgpu::lock_held();
-        t.check(drivers::framebuffer::gpu_held_here(), "VIRTIO_GPU held by this CPU");
+        t.check(drivers::framebuffer::gpu_held_here(), &format!("VIRTIO_GPU held by this CPU, {}", who));
         // Through the framebuffer console, not `log` (raw UART).
         crate::serial_print_str("[KTEST] gpulock: console line printed under VIRTIO_GPU\n");
     }
     let dt = now() - t0;
-    t.check(true, "console print under VIRTIO_GPU returned");
+    t.check(true, &format!("console print under VIRTIO_GPU returned, {}", who));
     say!("gpulock: print under the lock took {} us, re-entrant flushes put back {}",
          dt / 1000, drivers::framebuffer::FLUSH_DEFERRED_REENTRY.load(Ordering::Relaxed) - before);
     t.check(!drivers::framebuffer::gpu_held_here(), "VIRTIO_GPU released");
     drivers::framebuffer::fb_flush_deferred();
-    t
 }
 
 fn t_firmware(path: Option<&str>) -> T {
