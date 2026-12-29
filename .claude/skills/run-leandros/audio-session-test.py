@@ -66,13 +66,34 @@ def sh(c, t=30):
     return o
 
 
+def gap_counts():
+    """Gaps in the sound that our side made and counted: silence the driver put in, silent cycles of the sound graph."""
+    m = re.search(r"^\s*(\d+)\s*$", sh("grep -c 'silence inside sound' /run/user/1000/pipewire.log", 20), re.M)
+    return dict(driver=open(f"{OUT}/serial.log", errors="replace").read().count("[SND] sound behind silence"),
+                graph=int(m.group(1)) if m else None)
+
+
+def lost_by(analysis, tone_res):
+    """Which side made the gaps of a captured tone. What neither of our counters saw was lost behind the driver
+    (emulator or host)."""
+    if not (analysis.get("dips_10ms") or analysis.get("discontinuities")):
+        return "nothing lost"
+    before, after = tone_res["gaps_before"], tone_res["gaps_after"]
+    if None in (before["graph"], after["graph"]):
+        return "unknown: no count from the sound graph"
+    sides = [name for name, k in (("driver padding", "driver"), ("sound graph", "graph")) if after[k] > before[k]]
+    return " + ".join(sides) or "behind the driver"
+
+
 def tone(label):
+    g0 = gap_counts()
     a = wav_size()
     t0 = time.time()
     o = sh(f"{ENV} /usr/bin/pw-play /usr/share/sounds/leandros/tone-440-10s.wav; echo rc=$?", 40)
     b = wav_size()
     MARKS.append((label, a, b))
-    res[label] = dict(secs=round(time.time() - t0, 2), wav_bytes=b - a, out=o[-300:])
+    res[label] = dict(secs=round(time.time() - t0, 2), wav_bytes=b - a, out=o[-300:],
+                      gaps_before=g0, gaps_after=gap_counts())
 
 
 def analyze():
@@ -221,6 +242,9 @@ def main():
         time.sleep(2)
         res["marks"] = MARKS
         res["analysis"] = analyze()
+        for label, t in res["analysis"].items():
+            if isinstance(t, dict) and label in res:
+                t["lost_by"] = res["counts"][f"{label}_lost_by"] = lost_by(t, res[label])
     json.dump(res, open(f"{OUT}/results.json", "w"), indent=1, default=str)
     log("ANALYSIS", json.dumps(res.get("analysis")))
     log("COUNTS", json.dumps(res["counts"]))

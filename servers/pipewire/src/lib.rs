@@ -25,6 +25,8 @@ use ipc::{Message, port};
 use drivers::snd::VirtioSnd;
 use drivers::hda::Hda;
 mod hdmi_ops;
+mod spool;
+use spool::Spool;
 use drivers::pci;
 use kmod_abi::{KSndOps, KSND_CAPTURE};
 
@@ -37,6 +39,14 @@ enum Backend {
     Hda(Hda),
     /// A loadable sound module (`kapi_snd_register`): the same calls through `KSndOps`.
     Module { ops: &'static KSndOps, ctx: usize },
+}
+
+const _: () = assert!(spool::CHUNK == drivers::snd::TX_BUF_BYTES);
+
+impl spool::Device for (&mut Backend, bool) {
+    fn send(&mut self, data: &[u8]) -> usize { self.0.send_pcm_data(data) }
+    fn top_up(&mut self) { self.0.top_up_silence() }
+    fn pads_silence(&self) -> bool { self.1 }
 }
 
 /// Text from a module callback that fills `(buf, cap) -> len`.
@@ -166,11 +176,13 @@ struct PipeWireState {
     bound_port: u32,
     initialized: bool,
     
-    // Spooling buffer for non-blocking audio
-    spool: [u8; SPOOL_BYTES],
-    spool_head: usize,
-    spool_tail: usize,
-    spool_len: usize,
+    /// Sound the device has not taken yet.
+    spool: Spool<SPOOL_BYTES>,
+    /// Bytes of one frame, as last configured.
+    frame: usize,
+    /// The backend's `top_up_silence` queues silence (virtio-sound, built in or as a module). The HD
+    /// Audio and HDMI drivers only bring their ring position up to date there.
+    pads: bool,
     last_pcm_us: u64,
 }
 
@@ -180,48 +192,32 @@ impl PipeWireState {
             snd_driver: Backend::None,
             bound_port: 0,
             initialized: false,
-            spool: [0u8; SPOOL_BYTES],
-            spool_head: 0,
-            spool_tail: 0,
-            spool_len: 0,
+            spool: Spool::new(),
+            frame: 4,
+            pads: false,
             last_pcm_us: 0,
         }
     }
 
-    fn push_spool(&mut self, data: &[u8]) -> usize {
-        let mut total = 0;
-        for &b in data {
-            if self.spool_len >= self.spool.len() { break; }
-            self.spool[self.spool_tail] = b;
-            self.spool_tail = (self.spool_tail + 1) % self.spool.len();
-            self.spool_len += 1;
-            total += 1;
-        }
-        total
+    /// Install a backend and learn whether it pads. The driver's name is the first line of its info
+    /// text, the only thing that tells the modules apart.
+    fn set_backend(&mut self, b: Backend) {
+        self.snd_driver = b;
+        self.pads = self.snd_driver.info().starts_with("backend: virtio-sound");
+    }
+
+    fn configure(&mut self, freq: u32, channels: u8) {
+        self.frame = channels.max(1) as usize * 2;
+        self.snd_driver.reconfigure_stream(0, freq, channels);
     }
 
     fn drain_spool(&mut self) {
-        if !self.initialized { return; }
-        
-        while self.spool_len > 0 {
-            // Read from spool in chunks of up to TX_BUF_BYTES bytes
-            let mut chunk = [0u8; drivers::snd::TX_BUF_BYTES];
-            let n = self.spool_len.min(drivers::snd::TX_BUF_BYTES);
-            
-            // Handle wrapping
-            for i in 0..n {
-                chunk[i] = self.spool[(self.spool_head + i) % self.spool.len()];
-            }
-            
-            let accepted = self.snd_driver.send_pcm_data(&chunk[..n]);
-            // 0 = hardware ring full, or a sub-frame tail that must wait
-            // for the producer's next push (the driver only sends whole
-            // frames).
-            if accepted == 0 { break; }
-            
-            self.spool_head = (self.spool_head + accepted) % self.spool.len();
-            self.spool_len -= accepted;
-        }
+        if self.initialized { self.spool.drain(&mut (&mut self.snd_driver, self.pads)); }
+    }
+
+    /// Drain, then keep the device's ring filled (see `Spool::service`).
+    fn service_spool(&mut self) {
+        if self.initialized { self.spool.service(&mut (&mut self.snd_driver, self.pads), self.frame); }
     }
 }
 
@@ -397,13 +393,12 @@ fn push_spool_blocking(data: &[u8]) -> usize {
             let mut state = STATE.lock();
             if !state.initialized { break; }
             state.drain_spool();
-            let pushed = state.push_spool(&data[off..]);
+            let pushed = state.spool.push(&data[off..]);
             off += pushed;
             if pushed != 0 { continue; }
-            // Pad from here too: after a recovery the spool is nearly empty
-            // and QEMU's next gulp would otherwise hit an empty queue — the
-            // one remaining path into the permanent-stall spiral.
-            state.snd_driver.top_up_silence();
+            // Nothing fitted, so the spool is full: feed the ring again (it
+            // may have moved), which adds no silence in front of that sound.
+            state.service_spool();
             let now = monotonic_us();
             let used = state.snd_driver.tx_used_idx();
             if used != last_used {
@@ -473,21 +468,21 @@ pub fn init(cmdline: &str) -> Result<u32, i32> {
     if want != "hda" {
         let mut v = VirtioSnd::new();
         if v.probe().is_ok() {
-            state.snd_driver = Backend::Virtio(v);
+            state.set_backend(Backend::Virtio(v));
         }
     }
     if matches!(state.snd_driver, Backend::None) && want != "virtio" {
         let mut h = Hda::new();
         if h.probe().is_ok() {
             pci::serial_debug("[PW] playback device: Intel HD Audio\n");
-            state.snd_driver = Backend::Hda(h);
+            state.set_backend(Backend::Hda(h));
         }
     }
     if matches!(state.snd_driver, Backend::None) && (want == "auto" || want == "hdmi") {
         // The built-in HDMI backend goes through the same KSndOps adapter a module would use.
         if let Some((ops, ctx)) = hdmi_ops::probe(cmdline) {
             pci::serial_debug("[PW] playback device: HDMI audio (hdmi0)\n");
-            state.snd_driver = Backend::Module { ops, ctx };
+            state.set_backend(Backend::Module { ops, ctx });
         }
     }
     if matches!(state.snd_driver, Backend::None) {
@@ -503,7 +498,7 @@ pub fn init(cmdline: &str) -> Result<u32, i32> {
 pub fn attach(ops: &'static KSndOps, ctx: usize) -> Result<u32, i32> {
     let mut state = STATE.lock();
     if !matches!(state.snd_driver, Backend::None) { return Err(-16); }
-    state.snd_driver = Backend::Module { ops, ctx };
+    state.set_backend(Backend::Module { ops, ctx });
     let port = if state.initialized {
         state.bound_port
     } else {
@@ -672,8 +667,7 @@ fn tick_pump() {
     let mut ready = false;
     if let Some(mut state) = STATE.try_lock() {
         if state.initialized {
-            state.drain_spool();
-            state.snd_driver.top_up_silence();
+            state.service_spool();
             ready = READER.load(core::sync::atomic::Ordering::Acquire) != 0
                 && state.snd_driver.capture_pending() >= CAPTURE_PERIOD;
         }
@@ -812,7 +806,7 @@ pub fn handle(msg: &Message) -> Message {
     let reply = match msg.tag {
         0x100 => { // Legacy SET_PARAMS
             let freq = u32::from_le_bytes([msg.data[0], msg.data[1], msg.data[2], msg.data[3]]);
-            state.snd_driver.reconfigure_stream(0, freq, msg.data[4]);
+            state.configure(freq, msg.data[4]);
             Message::empty()
         }
         0x300 => { // PUMP
@@ -844,7 +838,7 @@ fn ioctl(cmd: u32, arg_val: usize) -> Message {
             let mut state = STATE.lock();
             if !state.initialized { return Message::empty(); }
             state.drain_spool();
-            state.snd_driver.reconfigure_stream(0, freq, channels);
+            state.configure(freq, channels);
             state.drain_spool();
             val_reply(0)
         }
@@ -858,7 +852,7 @@ fn ioctl(cmd: u32, arg_val: usize) -> Message {
                 let mut state = STATE.lock();
                 if !state.initialized { return Message::empty(); }
                 state.drain_spool();
-                (state.spool_len + state.snd_driver.queued_bytes()) as u32
+                (state.spool.len() + state.snd_driver.queued_bytes()) as u32
             };
             let b = delay.to_le_bytes();
             if unsafe { copy_to_user(arg_val, b.as_ptr(), 4) } != 0 { return err_reply(-14); }
