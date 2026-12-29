@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 33] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat", "kvmgen"];
+const EXTRA: [&str; 34] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat", "kvmgen", "userroot"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -82,6 +82,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "vmatable" => t_vmatable(),
             "tlbpark" => t_tlbpark(),
             "tlbirepeat" => t_tlbirepeat(),
+            "userroot" => t_userroot(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -368,6 +369,176 @@ fn t_tlbirepeat() -> T {
 
 #[cfg(not(target_arch = "aarch64"))]
 fn t_tlbirepeat() -> T { let mut t = T::new("tlbirepeat"); t.skip("aarch64 only"); t }
+
+// ── userroot ─────────────────────────────────────────────────────────────────
+/// `ktest=userroot`: which user page tables a CPU walks (`arch_aarch64::userroot`). A CPU that left a task finds
+/// nothing at a user address, whatever others do with the tables and whatever the options. Loading a root forgets what the
+/// CPU cached of the tables before. With `a64.asid=1` every user leaf has nG, and only then; a kernel leaf never. If a CPU refuses that, the fallback is checked and a line says SKIP.
+///
+/// QEMU's own emulation (TCG) empties the whole TLB whenever the ASID in TTBR0 changes, and at every `tlbi aside1`. There the
+/// 2000 loads pass with a missing or wrong flush by ASID too; only a CPU's own TLB (KVM, HVF, a board) can fail them.
+#[cfg(target_arch = "aarch64")]
+fn t_userroot() -> T {
+    use arch_aarch64::userroot;
+    use mm::paging::{self, PageFlags};
+    use mm::vmm::AddressSpace;
+    extern "C" { fn arch_alloc_page_table_root() -> usize; fn arch_set_page_table(root: usize); fn arch_load_kernel_page_table(); }
+    const VA: usize = 0x10_0000_0000;
+    const SECOND: u64 = 1_000_000_000;
+    /// The page a user access to `VA` would reach on this CPU, None: a fault.
+    fn walk() -> Option<usize> {
+        let par: u64;
+        unsafe { core::arch::asm!("at s1e0r, {v}", "isb", "mrs {p}, par_el1", v = in(reg) VA, p = out(reg) par, options(nostack)); }
+        if par & 1 != 0 { None } else { Some((par & 0x0000_FFFF_FFFF_F000) as usize) }
+    }
+    /// Reads `VA` as user space would. Only while it is mapped.
+    fn peek() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("ldtr {v}, [{a}]", v = out(reg) v, a = in(reg) VA, options(nostack, readonly)); }
+        v
+    }
+    /// The level 3 entry of `VA`; all tables exist.
+    unsafe fn slot(root: usize) -> *mut u64 {
+        let mut t = mm::phys_to_virt(root) as *mut u64;
+        for sh in [39usize, 30, 21] { t = mm::phys_to_virt((t.add((VA >> sh) & 0x1FF).read() & 0x0000_FFFF_FFFF_F000) as usize) as *mut u64; }
+        t.add((VA >> 12) & 0x1FF)
+    }
+    fn move_to(cpu: usize) -> bool {
+        let _ = sched::cred::sched_setaffinity(0, Some(1 << cpu));
+        for _ in 0..500 { if unsafe { sched::cpu_id() } as usize == cpu { return true; } kthread::msleep(2); }
+        false
+    }
+    /// Kernel threads run with interrupts masked, so this CPU keeps the root it has.
+    fn wait_for(step: &AtomicU32, v: u32) -> bool {
+        let t0 = now();
+        while step.load(Ordering::Acquire) != v { if now() - t0 > 2 * SECOND { return false; } paging::tlb_service_pending(); core::hint::spin_loop(); }
+        true
+    }
+
+    let mut t = T::new("userroot");
+    let wants = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.asid") == Some("1"));
+    let mode = userroot::mode();
+    if wants && mode == userroot::ASID_REFUSED { say!("userroot: SKIP the part with a64.asid=1: a CPU refuses it, see [MMU] above"); }
+    else { t.check((mode == userroot::ASID) == wants, &format!("the kernel is in mode {}", mode)); }
+    // Without the option on the command line either value is right.
+    if let (false, Some(v @ ("0" | "1"))) = (wants, crate::boot_cmdline().and_then(|c| opt(c, "a64.zeroroot"))) {
+        t.check(userroot::alone() == (v == "1"), &format!("a64.zeroroot={}, returns to user space {} write the root", v, if userroot::alone() { "never" } else { "may" }));
+    }
+
+    // Every CPU, the later started ones too: a kernel thread after whatever ran there.
+    for cpu in 0..sched::active_cpu_count() {
+        let seen = Arc::new(AtomicU32::new(0));
+        let s = seen.clone();
+        let th = kthread::spawn("ktest-root", move || {
+            if !move_to(cpu) { return; }
+            for _ in 0..20 { if userroot::detached() { s.fetch_add(1, Ordering::AcqRel); } kthread::msleep(2); }
+        });
+        let ended = th.map_or(false, |th| th.join_timeout(5 * SECOND));
+        let n = seen.load(Ordering::Acquire);
+        t.check(ended && n == 20, &format!("CPU {}: {} of 20 looks from a kernel thread on the zero root", cpu, n));
+    }
+
+    let root = unsafe { arch_alloc_page_table_root() };
+    if root == 0 { t.check(false, "a page table root"); return t; }
+    let space = AddressSpace::new(root);
+    let (Some(fa), Some(fb)) = (mm::buddy::alloc(0), mm::buddy::alloc(0)) else { t.check(false, "two pages"); return t; };
+    unsafe {
+        (mm::phys_to_virt(fa) as *mut u64).write_volatile(0xA);
+        (mm::phys_to_virt(fb) as *mut u64).write_volatile(0xB);
+    }
+    let flags = PageFlags::PRESENT | PageFlags::USER;
+    if !unsafe { paging::map_page(root, VA, fa, flags) } { t.check(false, "map a page"); return t; }
+
+    // This CPU leaves the tables, then another one changes them.
+    if sched::active_cpu_count() < 2 { say!("userroot: one CPU, nobody else to change the tables"); } else {
+        let step = Arc::new(AtomicU32::new(0));
+        let s = step.clone();
+        let th = kthread::spawn("ktest-unmap", move || {
+            if !move_to(1) { return; }
+            s.store(1, Ordering::Release);
+            if !wait_for(&s, 2) { return; }
+            unsafe { paging::unmap_page(root, VA); }
+            if unsafe { paging::map_page(root, VA, fb, flags) } { s.store(3, Ordering::Release); }
+        });
+        let there = move_to(0) && (0..1000).any(|_| { kthread::msleep(2); step.load(Ordering::Acquire) == 1 });
+        let (mut on_a, mut left, mut changed) = (None, None, false);
+        if there {
+            unsafe { arch_set_page_table(root); }
+            on_a = walk();
+            unsafe { arch_load_kernel_page_table(); }
+            step.store(2, Ordering::Release);
+            changed = wait_for(&step, 3);
+            left = walk();
+        }
+        let ended = th.map_or(false, |th| th.join_timeout(5 * SECOND));
+        t.check(there && changed && ended, "a CPU changes tables that another one has left");
+        t.check(on_a == Some(fa), &format!("the loaded tables are walked ({:x?})", on_a));
+        t.check(left.is_none(), &format!("after leaving them nothing is there ({:x?})", left));
+        if !ended { core::mem::forget(space); return t; } // it may still use the tables
+    }
+
+    // One CPU, two contents of one address in turn, and no flush but that of the load.
+    let mut wrong = 0;
+    unsafe {
+        let leaf = slot(root);
+        let bits = leaf.read() & !0x0000_FFFF_FFFF_F000;
+        for i in 0..2000 {
+            let (frame, want) = if i & 1 == 0 { (fa, 0xA) } else { (fb, 0xB) };
+            leaf.write_volatile(frame as u64 | bits);
+            core::arch::asm!("dsb ishst", "isb", options(nostack));
+            arch_set_page_table(root);
+            if peek() != want { wrong += 1; }
+            arch_load_kernel_page_table();
+            leaf.write_volatile(0);
+            core::arch::asm!("dsb ishst", "isb", options(nostack));
+        }
+        paging::tlb_flush_range(root, VA, 1);
+    }
+    t.check(wrong == 0, &format!("2000 loads after a change of the tables: {} stale reads", wrong));
+
+    // nG, by each of the three ways to map.
+    let ng = userroot::ng();
+    // If only a later CPU refused, the leaves keep nG.
+    t.check(ng == wants || mode == userroot::ASID_REFUSED, &format!("user leaves {} global", if ng { "are not" } else { "are" }));
+    const NG: u64 = 1 << 11;
+    const RUN: usize = VA + 0x20_0000 - 0x1000; // over the end of a leaf table
+    const BLOCK: usize = VA + 0x60_0000 - 0x1000;
+    let frames = [fa, fb];
+    let made = unsafe {
+        paging::map_page(root, VA, fa, flags) && paging::map_run(root, RUN, &frames, flags) == 2 && paging::map_block(root, BLOCK, fa, 2, flags) == 2
+    };
+    let leaves = [VA, RUN, RUN + 0x1000, BLOCK, BLOCK + 0x1000].map(|v| paging::leaf_pte(root, v));
+    t.check(made && leaves.iter().all(|&e| e & 1 != 0 && (e & NG != 0) == ng), &format!("map_page, map_run and map_block: {:x?}", leaves));
+    unsafe { for v in [VA, RUN, RUN + 0x1000, BLOCK, BLOCK + 0x1000] { paging::unmap_page(root, v); } }
+    paging::tlb_flush_as(root);
+    // The kernel's: one of this stack, and one that is mapped now.
+    let mark = 0u64;
+    let kernel_leaf = |va: usize| paging::leaf_pte(paging::get_kernel_root(), va);
+    let stack = kernel_leaf(core::ptr::addr_of!(mark) as usize);
+    let mapped = mm::buddy::alloc(0).map_or(0, |f| match mm::kva::vmap(&[f as u64], mm::kva::CacheMode::WriteBack) {
+        Some(va) => { let e = kernel_leaf(va); mm::kva::unmap_and_free(va, &[(f, 0)]); e }
+        None => { mm::buddy::free(f, 0); 0 }
+    });
+    t.check([stack, mapped].iter().all(|&e| e & 1 != 0 && e & NG == 0), &format!("kernel leaves are global: stack {:x}, vmap {:x}", stack, mapped));
+
+    // The registers: the ASID of a loaded root, and where the CPU takes it from.
+    let (tcr, ttbr0): (u64, u64);
+    unsafe {
+        arch_set_page_table(root);
+        core::arch::asm!("mrs {}, tcr_el1", "mrs {}, ttbr0_el1", out(reg) tcr, out(reg) ttbr0, options(nomem, nostack));
+        arch_load_kernel_page_table();
+    }
+    t.check(ttbr0 & 0x0000_FFFF_FFFF_F000 == root as u64 && ttbr0 >> 48 == userroot::by_asid() as u64 && ttbr0 & 1 == 0, &format!("TTBR0 of a loaded root {:x}", ttbr0));
+    t.check(!ng || tcr & (1 << 22 | 1 << 36) == 0, &format!("TCR.A1 and TCR.AS ({:x})", tcr));
+    let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
+    drop(space);
+    mm::buddy::free(fa, 0);
+    mm::buddy::free(fb, 0);
+    t
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn t_userroot() -> T { let mut t = T::new("userroot"); t.skip("aarch64 only"); t }
 
 // ── tlbpark ──────────────────────────────────────────────────────────────────
 /// `ktest=tlbpark`: freed kernel stacks whose TLB flush is not acknowledged (here: every ticket is held) stay in the

@@ -618,7 +618,7 @@ mod psci_ap_tests {
 
 #[cfg(test)]
 mod tlbi_errata_tests {
-    use super::tlbi_errata::repeat_tlbi;
+    use super::tlbi_errata::{no_asid, repeat_tlbi};
 
     fn midr(implementer: u64, part: u64, variant: u64, revision: u64) -> u64 {
         implementer << 24 | variant << 20 | 0xF << 16 | part << 4 | revision
@@ -650,6 +650,22 @@ mod tlbi_errata_tests {
         assert!(repeat_tlbi(midr(0x51, 0x800, 1, 0)).is_none());
         assert!(repeat_tlbi(midr(0x51, 0x205, 10, 4)).is_some());
         assert!(repeat_tlbi(midr(0x51, 0x305, 10, 4)).is_none());
+    }
+
+    #[test]
+    fn cores_without_asids() {
+        const PIPT: u64 = 0b11 << 14;
+        for m in [0x414F_D0B1, 0x410F_D083, 0x000F_0510, midr(0x41, 0xD0C, 3, 1), midr(0x41, 0xD4F, 0, 1), midr(0x61, 0x022, 1, 0)] {
+            assert_eq!(no_asid(m, PIPT), None, "{m:#x}");
+            assert_eq!(no_asid(m, 0b10 << 14), None, "{m:#x}, VIPT");
+            assert!(no_asid(m, 0b01 << 14).is_some(), "{m:#x}, AIVIVT");
+        }
+        for (p, v, r, bad) in [(0x800, 0, 0, true), (0x800, 1, 0, false), (0x205, 10, 4, true), (0x804, 12, 14, false)] {
+            assert_eq!(no_asid(midr(0x51, p, v, r), PIPT), bad.then_some("E1003"), "Qualcomm {p:#x} r{v}p{r}");
+        }
+        for (p, v, r, bad) in [(0x0A1, 0, 0, true), (0x0A1, 1, 1, true), (0x0A1, 1, 2, false), (0x0A2, 0, 0, true), (0x0A2, 0, 1, false), (0x0AF, 0, 0, false)] {
+            assert_eq!(no_asid(midr(0x43, p, v, r), PIPT), bad.then_some("27456"), "Cavium {p:#x} r{v}p{r}");
+        }
     }
 
     /// A broadcast TLBI outside arch/aarch64/src/tlbi.rs would miss the workaround.

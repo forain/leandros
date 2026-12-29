@@ -797,7 +797,7 @@ fn main() {
     }
     if args.get(2).map(|s| s.as_str()) == Some("exec_root") {
         let r = execroot::run(iters);
-        match &r { Ok(s) => println!("exec_root: PASS ({})", s), Err(e) => println!("exec_root: FAIL {}", e) }
+        match &r { Ok(s) => println!("exec_root: {}", s), Err(e) => println!("exec_root: FAIL {}", e) }
         unsafe { _exit(r.is_err() as i32); }
     }
     // Lane proclife's modes run by name, or all three as `proclife`; the

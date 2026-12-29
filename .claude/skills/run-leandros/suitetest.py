@@ -12,7 +12,8 @@ import sys
 
 SELF_BOOTS = True  # runtests.py below does
 HERE = os.path.dirname(os.path.abspath(__file__))
-ONLY = {"nitrox86": "x86_64", "nitrolevel": "x86_64", "cpuidlepoll": "x86_64", "cpuidleteo": "x86_64", "el2boot": "aarch64"}
+ONLY = {"nitrox86": "x86_64", "nitrolevel": "x86_64", "cpuidlepoll": "x86_64", "cpuidleteo": "x86_64", "el2boot": "aarch64", "a64root0": "aarch64",
+        "a64asid": "aarch64"}
 
 
 def main(argv):

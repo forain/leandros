@@ -55,6 +55,8 @@ bitflags! {
         const INNER_SHR = 3 << 8;
         /// Access Flag: set to 1 to avoid access faults.
         const AF        = 1 << 10;
+        /// Not global: the TLB entry belongs to the ASID it was walked with. Only below TTBR0, see `userroot::leaf_ng`.
+        const NOT_GLOBAL = 1 << 11;
         /// Privileged Execute-Never (stage 1, EL1&0 regime: bit 53).
         const PXN       = 1u64 << 53;
         /// Unprivileged Execute-Never (bit 54; was swapped with PXN until
@@ -234,9 +236,8 @@ const RANGE_TLBI_MAX: usize = 16;
 ///
 /// No IPI is involved: `TLBI …IS` is broadcast to the inner-shareable domain
 /// by hardware and the trailing `dsb ish` waits for every PE to complete it.
-/// There are no ASIDs (each TTBR0 switch does a local `tlbi vmalle1`), user
-/// entries are global, so the by-VA form is the all-ASID one and `root` is
-/// not needed to scope it.
+/// Both forms reach the entries of every ASID and the global ones, so they are
+/// right with and without `a64.asid=1`, and `root` is not needed to scope them.
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_flush_range(_root: usize, va: usize, pages: usize) {
     mm::paging::tlbstat::FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -272,8 +273,9 @@ pub unsafe extern "C" fn arch_tlb_flush_poll(_t: *mut mm::paging::FlushTicket) -
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_flush_wait(_t: *mut mm::paging::FlushTicket) -> bool { true }
 
-/// Translate mm::PageFlags bits to AArch64 page-descriptor flags.
-fn translate_flags(bits: u64) -> PageDescFlags {
+/// Translate mm::PageFlags bits to AArch64 page-descriptor flags for a mapping at `va` (or a run from there: none reaches
+/// from the user half into the kernel's).
+fn translate_flags(bits: u64, va: usize) -> PageDescFlags {
     use mm::paging::PageFlags;
     let src = PageFlags::from_bits_truncate(bits);
     // Always-required bits for a valid page descriptor with access flag.
@@ -285,6 +287,7 @@ fn translate_flags(bits: u64) -> PageDescFlags {
     if src.contains(PageFlags::USER)     { f |= PageDescFlags::USER | PageDescFlags::PXN; }
     if !src.contains(PageFlags::WRITABLE){ f |= PageDescFlags::RDONLY; }
     if !src.contains(PageFlags::EXECUTE) { f |= PageDescFlags::NO_EXEC; }
+    if crate::userroot::leaf_ng(va)      { f |= PageDescFlags::NOT_GLOBAL; }
     if src.contains(PageFlags::KERNEL_ONLY_X) { f |= PageDescFlags::UXN; }
     if src.contains(PageFlags::MMIO)     { f |= PageDescFlags::ATTR_DEV; }     // MAIR index 1
     else if src.contains(PageFlags::NOCACHE) { f |= PageDescFlags::ATTR_NOCACHE; } // MAIR index 3
@@ -305,7 +308,7 @@ pub unsafe extern "C" fn arch_map_page(
     phys: usize,
     flags: u64,
 ) -> bool {
-    map_4k(page_table_root as *mut u64, virt, phys, translate_flags(flags))
+    map_4k(page_table_root as *mut u64, virt, phys, translate_flags(flags, virt))
 }
 
 /// `arch_map_page` for `n` consecutive pages from `virt` with the frames `frames[..n]`: one walk per page table and one
@@ -313,7 +316,7 @@ pub unsafe extern "C" fn arch_map_page(
 /// Returns how many were mapped (fewer: no memory for a table).
 #[no_mangle]
 pub unsafe extern "C" fn arch_map_run(page_table_root: usize, virt: usize, frames: *const usize, n: usize, flags: u64) -> usize {
-    let bits = translate_flags(flags).bits() | 0b11;
+    let bits = translate_flags(flags, virt).bits() | 0b11;
     let mut done = 0usize;
     while done < n {
         let va = virt + (done << 12);
@@ -360,7 +363,7 @@ pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
 /// only when a table could not be allocated.
 #[no_mangle]
 pub unsafe extern "C" fn arch_map_block(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: u64) -> usize {
-    let bits = translate_flags(flags).bits() | 0b11;
+    let bits = translate_flags(flags, virt).bits() | 0b11;
     let mut done = 0;
     while done < pages {
         let va = virt + (done << 12);
@@ -440,28 +443,19 @@ pub unsafe extern "C" fn arch_get_kernel_root() -> usize {
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_set_page_table(root: usize) {
-    core::arch::asm!(
-        "msr ttbr0_el1, {r}",
-        "isb",
-        "tlbi vmalle1",
-        "dsb nsh",
-        "isb",
-        r = in(reg) root as u64,
-        options(nostack)
-    );
+    crate::userroot::load(root)
 }
 
-/// Detach this CPU from any task page table — no-op on AArch64.
+/// Detach this CPU from any task page table: TTBR0 gets the permanent zero root
+/// (`userroot`), whatever the options.
 ///
-/// The kernel runs from TTBR1, which never changes; a stale TTBR0 is only
-/// walked if kernel code touches user VAs outside a task's own context,
-/// which legitimate paths (software walks via the HHDM, as
-/// `sched::copy_to_task` does for another process) never do.  Unlike x86-64 there is also no
-/// IPI handler that reloads the root behind our back — TLB maintenance is
-/// hardware-broadcast (`tlbi …is`).  Clearing TTBR0 here is therefore not
-/// needed.
+/// The kernel runs from TTBR1, which never changes, and never touches user VAs
+/// outside a task's own context (`sched::copy_to_task` walks another process in
+/// software, via the HHDM). But the hardware may walk TTBR0 at any time, so the
+/// old root must be out of it before its tables can be freed.
 #[no_mangle]
 pub unsafe extern "C" fn arch_load_kernel_page_table() {
+    crate::userroot::leave()
 }
 
 // ── arch_free_user_page_tables ───────────────────────────────────────────────
@@ -477,6 +471,11 @@ pub unsafe extern "C" fn arch_load_kernel_page_table() {
 /// is a separate root and is never reachable from here. Block descriptors
 /// (bit 1 clear) are leaves and are skipped; leaf page frames belong to the
 /// VMA layer and are not touched.
+///
+/// No flush here: the caller (`AddressSpace::release_contents`) has done
+/// `tlbi vmalle1is` after the last CPU left the root, which also drops cached
+/// table entries. Nobody has the root loaded since, so nothing is cached again
+/// while the tables go one by one.
 #[no_mangle]
 pub unsafe extern "C" fn arch_free_user_page_tables(pgd_phys: usize) -> usize {
     const ADDR: u64 = 0x0000_FFFF_FFFF_F000;

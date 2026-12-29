@@ -22,7 +22,7 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 static OPTION: AtomicU8 = AtomicU8::new(0);
 static REPEATS: AtomicU64 = AtomicU64::new(0);
 
-fn midr() -> u64 {
+pub(crate) fn midr() -> u64 {
     let m: u64;
     unsafe { asm!("mrs {}, midr_el1", out(reg) m, options(nomem, nostack, preserves_flags)); }
     m

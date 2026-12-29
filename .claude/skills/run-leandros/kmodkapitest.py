@@ -103,6 +103,8 @@ def main():
             for p in pauses: print(f"the host paused a CPU: {p[:300]}")
             print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
             return 1 if fails else 0
+        for l in log.splitlines():  # a part that could not run here
+            if re.search(r"\[KTEST\] \S+: SKIP ", l): print(l.strip()[:300])
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]
         check(f"{KT} PASS line", driver.full_log_find(log, f"[KTEST] {KT} PASS") is not None, "; ".join(fails_in_log[:3]) or log[-200:])
         check("no failed check", not fails_in_log, "; ".join(fails_in_log[:3]))

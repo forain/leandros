@@ -211,7 +211,7 @@ pub fn init() {
     let ok = unsafe { crate::paging::map_page(root, BASE, probe, PageFlags::PRESENT | PageFlags::WRITABLE) };
     if ok {
         unsafe { crate::paging::unmap_page(root, BASE); }
-        crate::paging::tlb_flush_local_page(BASE);
+        crate::paging::tlb_flush_probe(BASE);
     }
     crate::buddy::free(probe, 0);
     if ok { STATE.lock().ready = true; }

@@ -898,7 +898,9 @@ check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad
 check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
 _told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if re.match(r"host:suite(test|x86|a64)\.py ", c)}
 _one = {"stepaudittest.py": "x86_64", "batlowtest.py": "x86_64", "s3gstest.py": "x86_64", "suitex86.py nitrox86": "x86_64", "suitex86.py nitrolevel": "x86_64",
-        "suitex86.py cpuidlepoll": "x86_64", "suitex86.py cpuidleteo": "x86_64", "suitea64.py el2boot": "aarch64"}
+        "suitex86.py cpuidlepoll": "x86_64", "suitex86.py cpuidleteo": "x86_64", "suitea64.py el2boot": "aarch64",
+        "suitea64.py a64root0": "aarch64", "suitea64.py a64asid": "aarch64",
+        "userroottest.py 0": "aarch64", "userroottest.py 1": "aarch64", "userroottest.py asid": "aarch64"}
 check("tests_of_one_architecture_say_so", all("host:" + c in _std and runtests.HOST_ARCH_ONLY.get(c.split()[0]) == a and
       f"{a} only" in runtests.host_run("host:" + c, 5, {"x86_64": "aarch64", "aarch64": "x86_64"}[a])["output"] for c, a in _one.items()))
 import suitetest

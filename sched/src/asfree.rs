@@ -383,6 +383,13 @@ pub fn render(s: &mut alloc::string::String) {
     let _ = writeln!(s, "ll_exit_reaps {}", LL_EXIT_REAPS.load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_reprotected {}", crate::aswalk::FORKS_REDONE[0].load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_rezapped {}", crate::aswalk::FORKS_REDONE[1].load(Ordering::Relaxed));
+    #[cfg(target_arch = "aarch64")]
+    {
+        // The mode in use (`arch_aarch64::userroot::mode`): 0 zero root between tasks, 1 and no return
+        // to user space writes the root, 2 and flush by ASID, 3 that was refused by a CPU.
+        extern "C" { fn arch_user_root_mode() -> u8; }
+        let _ = writeln!(s, "user_root {}", unsafe { arch_user_root_mode() });
+    }
     let _ = writeln!(s, "exec_open {}", EXEC_OPEN.load(Ordering::Acquire) as u8);
     let _ = writeln!(s, "exec_windows {}", EXEC_WINDOWS.load(Ordering::Acquire));
     let _ = writeln!(s, "exec_old_live {}", EXEC_OLD_LIVE.load(Ordering::Relaxed));

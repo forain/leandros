@@ -62,7 +62,7 @@ pub fn init() -> bool {
         let va = BASE + off;
         if unsafe { paging::map_page(root, va, probe, PageFlags::PRESENT | PageFlags::WRITABLE) } {
             unsafe { paging::unmap_page(root, va); }
-            paging::tlb_flush_local_page(va);
+            paging::tlb_flush_probe(va);
         } else { ok = false; break; }
         off += L2;
     }

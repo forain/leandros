@@ -813,17 +813,14 @@ fn removed_space_unshared(rq: &RunQueue, t: &Task) -> bool {
 /// contents before the Box is dropped, so a stray `Arc` (an observer's clone)
 /// does not postpone the free past the group's report.
 ///
-/// Why no CPU walks the tables being freed. x86_64: the dispatch loop's
-/// "detach" after `cpu_switch_to` reloads the kernel CR3, so this CPU is off
-/// the space. aarch64: `arch_load_kernel_page_table` is EMPTY there and
-/// dispatch does not write TTBR0 for `page_table == 0`, so this CPU may keep
-/// the dead root in TTBR0 until its next user dispatch (which writes TTBR0 and
-/// runs `tlbi vmalle1`). That is sound because kernel code, running from
-/// TTBR1, never dereferences a user VA on a CPU whose current task is not the
-/// owner (foreign access goes through the HHDM), so the stale root is only
-/// reachable by the hardware's speculative walker, which cannot fault and whose
-/// TLB entries nothing consumes before the next TTBR0 write flushes them. On
-/// both arches no other CPU can load a space no slot refers to.
+/// Why no CPU walks the tables being freed: the dispatch loop's "detach" after
+/// `cpu_switch_to` loads the kernel CR3 (x86_64) or the permanent zero root
+/// (aarch64, TTBR0), so this CPU is off the space, and no other CPU can load a
+/// space no slot refers to. On aarch64 that counts although the kernel runs from
+/// TTBR1 and touches no user address here: the hardware may walk TTBR0 on its
+/// own, and what a walk of a freed table leaves behind can belong to any address.
+/// What was cached before the CPUs left goes with the flush at the start of
+/// `release_contents`.
 fn reap_close_space(t: &Task, sole: bool) {
     if !sole { return; }
     if asfree::any_armed() && asfree::legacy_is(t.tgid) { return; } // negative control
@@ -1352,8 +1349,8 @@ extern "C" {
     fn arch_set_page_table(root: usize);
     /// Detach this CPU from any task page table (x86-64: reload the boot
     /// kernel CR3, so that an exited task's freed page tables are never left
-    /// live on a CPU; AArch64: nothing, TTBR0 stays stale until the next user
-    /// dispatch, see `reap_close_space`).  Called after every switch-back.
+    /// live on a CPU; AArch64: TTBR0 gets the permanent zero root, see
+    /// `reap_close_space`).  Called after every switch-back.
     fn arch_load_kernel_page_table();
     fn arch_set_kernel_stack(rsp: u64);
     /// x86-64: the user GS.base the next return to user mode on this CPU
@@ -10468,8 +10465,10 @@ fn scheduler_run_loop() -> ! {
                 // if this task exits (reaped below) or exits later on another
                 // CPU, its tables are released and reused — a CPU still
                 // holding them in CR3/TTBR0 faults on its next TLB miss.
-                // x86_64 only: on aarch64 this is empty and TTBR0 stays stale
-                // until the next user dispatch (see `reap_close_space`).
+                // aarch64: its hardware may also walk them on its own (see
+                // `reap_close_space`). Always, before
+                // an interrupt is taken and before the run guard is released: no
+                // "the next task has the same root" shortcut here.
                 arch_load_kernel_page_table();
                 prof::stamp(6);
             }
@@ -12128,10 +12127,8 @@ fn release_exiting_address_space(pid: Pid) {
         }
         slot::publish(t);
         unsafe {
-            // x86_64: back onto the kernel CR3. aarch64:
-            // `arch_load_kernel_page_table` does nothing there; the next line
-            // sets TTBR0 := 0 + a local TLB flush on THIS CPU only (other
-            // CPUs: see `reap_close_space` for why a stale TTBR0 is harmless).
+            // x86_64: back onto the kernel CR3. aarch64: onto the zero root, and
+            // the second line does nothing more (other CPUs: `reap_close_space`).
             arch_load_kernel_page_table();
             arch_set_page_table(0);
             // This CPU's fast-path pointer must not keep naming the space
@@ -12479,7 +12476,6 @@ pub fn replace_address_space(
             // task that shares it (CLONE_VM) can free it on another CPU, and this
             // one loads the new root only below. Nothing in between uses user
             // memory; a switch away and back loads the new root from the slot.
-            // aarch64: this does nothing (see `reap_close_space`).
             unsafe { arch_load_kernel_page_table(); }
             let displaced = t.address_space.replace(alloc::sync::Arc::new(new_as));
             // Re-publish before the displaced one can be dropped (below).

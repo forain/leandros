@@ -537,6 +537,7 @@ pub extern "C" fn aarch64_sched_ap_entry() -> ! {
     }
     super::tlbi::init_ap();
     super::its::diag2_ap(); // its.diag2=1 only: no-op otherwise, IRQs still masked
+    unsafe { super::userroot::init_cpu(); } // off the identity root of the stub
     super::timer::init();
     ACTIVE_CPUS.fetch_add(1, Ordering::AcqRel);
     sched::ap_entry()
@@ -560,7 +561,7 @@ pub extern "C" fn gic_cpu_interface_init_ap() {
 /// Resolve a kernel virtual address to its physical address using the
 /// hardware translation (`AT S1E1R`).  Works for kernel-image addresses in
 /// both boot modes, unlike `mm::virt_to_phys` which only handles the HHDM.
-unsafe fn kvirt_to_phys(va: usize) -> Option<usize> {
+pub(crate) unsafe fn kvirt_to_phys(va: usize) -> Option<usize> {
     let par: u64;
     core::arch::asm!(
         "at s1e1r, {va}",
