@@ -1000,6 +1000,67 @@ _wrong = [k for k, s in _bad.items() if _wdog(s + "\n")[0] != 1]
 check(f"hostpause_keeps_every_other_report_a_fault {_wrong or ''}".rstrip(), not _wrong)
 check("hostpause_keeps_a_cpu_that_never_ticks_again_open", _wdog(_T + _NO) == (0, 1, 0) and _wdog(_T + _NO + _OVER.replace("cpu2", "cpu3") + "\n") == (1, 1, 0))
 
+# A QMP greeting that does not come: the error says whether QEMU kept silent, closed the connection or has ended.
+def qmp_open(serve, end_qemu=False):
+    """(session or None, error, what was printed) of _qmp_open with `serve` as QEMU's QMP server."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    driver._started[proc.pid] = proc
+    folder = tempfile.mkdtemp()
+    path, pid_file, sock_file = (os.path.join(folder, n) for n in ("q", "pid", "sockpath"))
+    for name, text in ((pid_file, str(proc.pid)), (sock_file, path)):
+        with open(name, "w") as f:
+            f.write(text)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+    done = threading.Event()
+
+    def run():
+        c, _ = srv.accept()
+        with c:
+            if end_qemu:
+                proc.kill()
+                proc.wait()
+            serve(c)
+            if not (end_qemu or serve is closes):
+                done.wait(20)
+    threading.Thread(target=run, daemon=True).start()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err), mock.patch.multiple(driver, QMP_LATE_S=0.3, QMP_GREETING_S=1.5, PID_FILE=pid_file, QMP_SOCK_FILE=sock_file):
+            driver._qmp_open(timeout=1).close()
+        return True, "", err.getvalue()
+    except SystemExit as e:
+        return False, str(e.code), err.getvalue()
+    finally:
+        done.set()
+        srv.close()
+        proc.kill()
+        proc.wait()
+        shutil.rmtree(folder)
+
+
+def closes(c): pass
+def silent(c): pass
+def greets(c, wait=0, answer=b'{"return": {}}\n'):
+    time.sleep(wait)
+    c.sendall(b'{"QMP": {}}\n')
+    c.recv(100)
+    c.sendall(answer)
+
+
+check("qmp_greeting", qmp_open(greets) == (True, "", ""))
+_r = qmp_open(lambda c: greets(c, 0.8))
+check(f"qmp_late_greeting_is_taken_and_told {_r[1]}".rstrip(), _r[0] and "greeting came after" in _r[2] and "QEMU runs" in _r[2])
+_r = qmp_open(silent)
+check("qmp_silent_server_is_a_timeout", not _r[0] and "no greeting" in _r[1] and "timeout, the connection is open; QEMU runs" in _r[1])
+_r = qmp_open(closes)
+check("qmp_closed_connection_is_no_timeout", not _r[0] and "the connection was closed; QEMU runs" in _r[1])
+_r = qmp_open(closes, end_qemu=True)
+check("qmp_says_that_qemu_has_ended", not _r[0] and "the connection was closed; QEMU has ended with exit code -9" in _r[1])
+_r = qmp_open(lambda c: greets(c, answer=b""))
+check("qmp_says_which_answer_is_missing", not _r[0] and "no answer to qmp_capabilities" in _r[1])
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

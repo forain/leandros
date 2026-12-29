@@ -2579,6 +2579,7 @@ class _QMPSession:
     def __init__(self, sock):
         self.sock = sock
         self.buf = b""
+        self.closed = False   # the other end has closed the connection
 
     def close(self):
         try:
@@ -2589,16 +2590,21 @@ class _QMPSession:
 
 def _qmp_recv(session, timeout):
     """Read one complete QMP JSON object (QMP is line-delimited: one object
-    per line). Returns the parsed dict, or None on timeout/EOF/bad JSON."""
-    deadline = time.time() + timeout
+    per line). Returns the parsed dict, or None on a timeout and, with
+    `session.closed` set, on EOF or a reset."""
+    deadline = time.monotonic() + timeout
     while True:
         while b"\n" not in session.buf:
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
             if select.select([session.sock], [], [], min(0.2, remaining))[0]:
-                chunk = session.sock.recv(4096)
+                try:
+                    chunk = session.sock.recv(4096)
+                except ConnectionResetError:
+                    chunk = b""
                 if not chunk:
+                    session.closed = True
                     return None
                 session.buf += chunk
         line, _, session.buf = session.buf.partition(b"\n")
@@ -2627,9 +2633,46 @@ def _qmp_command(session, execute, arguments=None, timeout=10):
             return msg
 
 
+QMP_GREETING_S = 60   # the greeting comes from QEMU alone, so a longer wait hides no fault of the guest
+QMP_LATE_S = 3        # from here on it is late, and what QEMU's threads do is recorded
+
+
+def _qemu_state():
+    """What this run's QEMU does, for a monitor that does not answer: that it has ended, or (Linux) name, state and
+    kernel wait of each thread."""
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return "QEMU's pid is not known"
+    if _ended(pid):
+        code = _exit_code(pid)
+        return "QEMU has ended" + ("" if code is None else f" with exit code {code}")
+    threads = []
+    for tid in sorted(os.listdir(f"/proc/{pid}/task"), key=int) if os.path.isdir(f"/proc/{pid}/task") else []:
+        def read(name):
+            try:
+                with open(f"/proc/{pid}/task/{tid}/{name}") as f:
+                    return f.read().strip()
+            except OSError:
+                return "?"
+        state = read("stat").rpartition(")")[2].split()
+        threads.append(f"{read('comm')} {state[0] if state else '?'} {read('wchan')}")
+    return "QEMU runs" + (": " + ", ".join(threads) if threads else "")
+
+
+def _qmp_failed(session, what, waited):
+    """End the program: `what` did not come. Says whether QEMU has ended, closed the connection or kept silent."""
+    session.close()
+    how = "the connection was closed" if session.closed else "timeout, the connection is open"
+    sys.exit(f"ERROR: no {what} from QEMU's QMP socket after {waited:.1f} s: {how}; {_qemu_state()}")
+
+
 def _qmp_open(timeout=10):
     """Connect to this run's QMP socket and complete the greeting +
-    qmp_capabilities handshake. Caller must .close() the returned session."""
+    qmp_capabilities handshake. Caller must .close() the returned session.
+    `timeout` is for the answer to qmp_capabilities; the greeting has
+    QMP_GREETING_S."""
     sock_path = _qmp_sock_path()
     if not sock_path:
         sys.exit("ERROR: no QMP socket for this run (start QEMU first, or set "
@@ -2639,12 +2682,25 @@ def _qmp_open(timeout=10):
         sys.exit(f"ERROR: cannot connect to QMP socket {sock_path}")
     s.setblocking(False)
     session = _QMPSession(s)
-    greeting = _qmp_recv(session, timeout)
-    if greeting is None or "QMP" not in greeting:
+    t0 = time.monotonic()
+    late = None
+    greeting = _qmp_recv(session, min(QMP_LATE_S, QMP_GREETING_S))
+    if greeting is None and not session.closed:
+        late = _qemu_state()
+        greeting = _qmp_recv(session, QMP_GREETING_S - (time.monotonic() - t0))
+    if late:
+        print(f"[qmp] greeting {'came' if greeting else 'missing'} after {time.monotonic() - t0:.1f} s; after {QMP_LATE_S} s: {late}",
+              file=sys.stderr, flush=True)
+    if greeting is None:
+        _qmp_failed(session, "greeting", time.monotonic() - t0)
+    if "QMP" not in greeting:
         session.close()
-        sys.exit(f"ERROR: no QMP greeting from {sock_path} (got {greeting!r})")
+        sys.exit(f"ERROR: no QMP greeting from {sock_path}, but {greeting!r}")
+    t0 = time.monotonic()
     resp = _qmp_command(session, "qmp_capabilities", timeout=timeout)
-    if resp is None or "return" not in resp:
+    if resp is None:
+        _qmp_failed(session, "answer to qmp_capabilities", time.monotonic() - t0)
+    if "return" not in resp:
         session.close()
         sys.exit(f"ERROR: qmp_capabilities failed: {resp!r}")
     return session
