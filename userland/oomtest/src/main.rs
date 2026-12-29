@@ -2292,7 +2292,10 @@ fn case_tmpfault() -> u32 {
             if !p.is_null() && p as isize != -1 && room as isize != -1 {
                 p = mremap(p, PG, 64 * PG, 3, ((room as usize + (2 << 20) - 1) & !((2 << 20) - 1)) as *mut u8);
             }
-            let there = pwrite(fd, b"D".as_ptr(), 1, 20 * PG as i64) == 1;
+            // Pages 39 and 41 exist too: page 40 is then taken alone. A run of several pages is not refused (x86_64 takes one for a
+            // file that lives in memory), only the single page it comes down to when memory is short.
+            let there = pwrite(fd, b"D".as_ptr(), 1, 20 * PG as i64) == 1
+                && [39, 41].iter().all(|&i| pwrite(fd, b"\0".as_ptr(), 1, i * PG as i64) == 1);
             if p.is_null() || p as isize == -1 || !there || p.read_volatile() != 0 { 2 } else {
                 write(knob, b"pages 1000".as_ptr(), 10);
                 let d = p.add(20 * PG).read_volatile();
