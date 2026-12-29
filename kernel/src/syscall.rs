@@ -16336,7 +16336,7 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
                     let p = show(&p[..len]);
                     write!(l, "{} open file(s), one is inode {} ({})", n, ino, core::str::from_utf8(&p[..len]).unwrap_or("?"))
                 }
-                None => write!(l, "an open file, closed by now"),
+                None => write!(l, "an open FIFO, or a file closed by now"),
             }
         }
         MountHolder::Mapping => {

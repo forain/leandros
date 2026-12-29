@@ -3253,6 +3253,61 @@ static void t_fifo_open_umount(void)
     if (system(cmd)) {}
 }
 
+/* A group whose events come with a descriptor hears of regular files and directories alone (Linux: fanotify_group_event_mask): the
+ * open of a FIFO is no event and no question. Whatever is told of one, the listener does not wait for its other end, gets no
+ * descriptor that it did not open, and is on the mount no longer once it has read. */
+static void t_fan_fifo(void)
+{
+    char f[160], r[160]; struct fev g[8];
+    mkd("uq"); path(uq_mnt, "uq"); snprintf(f, sizeof f, "%s/p", uq_mnt); snprintf(r, sizeof r, "%s/reg", uq_mnt);
+    if (mount("tmpfs", uq_mnt, "tmpfs", 0, "")) { printf("t_fan_fifo%s: SKIP (mount: %d)\n", tg, errno); return; }
+    int ok = mkfifo(f, 0644) == 0;
+    int rf = open(r, O_WRONLY | O_CREAT, 0644); if (rf >= 0) close(rf);
+    for (int k = 0; k < 2; k++) {
+        /* 0: opened, 1: closed */
+        int ffd = fan_perm_new(FAN_CLASS_NOTIF);
+        int mk = fanotify_mark(ffd, FAN_MARK_ADD | FAN_MARK_MOUNT, k ? FAN_CLOSE : FAN_OPEN, AT_FDCWD, uq_mnt);
+        int p = open(f, O_RDWR); int opened = p >= 0; if (opened) close(p);
+        rf = open(r, O_RDONLY); if (rf >= 0) close(rf);
+        /* The regular file comes last: whatever there is of the FIFO comes before it. */
+        int fifo = 0, bad = 0, reg = 0;
+        for (int i = 0; !reg && i < 500; i++) {
+            int n = fan_drain(ffd, g, 8);
+            for (int j = 0; j < n; j++) {
+                size_t l = strlen(g[j].link);
+                if (g[j].fd >= 0 && l > 4 && !strcmp(g[j].link + l - 4, "/reg")) reg = 1;
+                else { fifo++; bad += g[j].fd != FAN_NOFD; }
+                if (g[j].fd > 2) close(g[j].fd);
+            }
+            if (!n) usleep(10000);
+        }
+        close(ffd);
+        errno = 0;
+        int um = umount(uq_mnt), e = errno;
+        int good = !mk && opened && reg && !bad && (k || !fifo) && um == 0;
+        if (!good) printf("  t_fan_fifo%s: k=%d mark=%d opened=%d reg=%d fifo=%d bad=%d umount=%d/%d\n", tg, k, mk, opened, reg, fifo, bad, um, e);
+        ok &= good;
+        if (um) umount2(uq_mnt, MNT_DETACH);
+        if (mount("tmpfs", uq_mnt, "tmpfs", 0, "")) { ok = 0; break; }
+        ok &= mkfifo(f, 0644) == 0;
+        rf = open(r, O_WRONLY | O_CREAT, 0644); if (rf >= 0) close(rf);
+    }
+    report("t_fan_fifo", ok);
+    /* Nobody answers: an open that asked would not come back. */
+    int ffd = fan_perm_new(FAN_CLASS_CONTENT), st = -1;
+    int mk = fanotify_mark(ffd, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN_PERM, AT_FDCWD, uq_mnt);
+    pid_t c = fork();
+    if (c == 0) { int p = open(f, O_RDWR); _exit(p < 0); }
+    int back = child_ends(c, &st), asked = fan_drain(ffd, g, 1);
+    close(ffd);
+    int um = umount(uq_mnt);
+    if (um) umount2(uq_mnt, MNT_DETACH);
+    ok = !mk && back && WIFEXITED(st) && WEXITSTATUS(st) == 0 && !asked && um == 0;
+    if (!ok) printf("  t_fan_fifo_perm%s: mark=%d back=%d st=%#x asked=%d umount=%d\n", tg, mk, back, st, asked, um);
+    report("t_fan_fifo_perm", ok);
+    rmdir(uq_mnt);
+}
+
 /* The start of a script asks once for the script and once for its interpreter. */
 static char xo_seen[4][128];
 static int xo_n;
@@ -3578,7 +3633,7 @@ int main(int argc, char **argv)
         t_limit_perkuid(); t_limit_userns(); t_userns_mntns();
         run_on("/run", "@tmpfs");
         run_on("/root", "@f2fs");
-        t_fanperm_special(); t_fanperm_new_queue(); t_fanperm_umount(); t_fanperm_umount_ns(); t_fifo_open_umount(); t_fanperm_exec_once(); t_fan_exec_interp(); t_trunc_special(); t_ns_open_fails();
+        t_fanperm_special(); t_fanperm_new_queue(); t_fanperm_umount(); t_fanperm_umount_ns(); t_fifo_open_umount(); t_fan_fifo(); t_fanperm_exec_once(); t_fan_exec_interp(); t_trunc_special(); t_ns_open_fails();
     } else {
         printf("real cases: SKIP (kernel booted with vfs.inotify=0)\n");
     }

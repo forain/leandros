@@ -163,6 +163,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"damage" => return damage::damage(dir),
             b"mountkill" => return mountkill::mountkill(dir),
             b"umountbusy" => return umountbusy::umountbusy(dir),
+            b"umountbusy_exec" => return umountbusy::after_exec(),
             b"romap" => return romap::romap(dir),
             b"umlazy" => return umlazy::umlazy(dir),
             b"umlazydl" => return umlazy2::umlazydl(dir),

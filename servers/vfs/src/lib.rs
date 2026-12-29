@@ -3441,6 +3441,7 @@ pub fn mnt_rec_left(m: MntRec) -> Option<MntRec> { if mnt_rec_own(m) { None } el
 /// `still`: see [`proc_gated`]; Err(PROC_STALE) when it said no.
 fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut OpenMnt, still: &dyn Fn() -> bool, wait: &mut Option<FifoWait>) -> Result<VnodeKind, i32> {
     rm.reopened = None;
+    rm.fifo_of_fd = false;
     // One lookup for the file and its mount, and a reference: all that follows is about this file, whatever the number names
     // meanwhile.
     let (file, rec) = fd_ref_held(target, fd);
@@ -3454,6 +3455,11 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     if matches!(r, Ok(VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. } | VnodeKind::Pty { .. })) {
         // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
         rm.reopened = Some(rec.map(|m| (m.0, m.1, mnt_rec_flags(m))));
+    }
+    // (A pipe has none.)
+    if let Ok(VnodeKind::Pipe { .. }) = r {
+        rm.fifo_of_fd = true;
+        rm.reopened = rec.map(|m| Some((m.0, m.1, mnt_rec_flags(m))));
     }
     r
 }
@@ -9645,6 +9651,9 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
     let nlink = unsafe { ((st.as_ptr() as usize + ST_NLINK_OFF) as *const u32).read_unaligned() } as u64;
     Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000, special: matches!(mode & 0o170000, 0o010000 | 0o020000 | 0o060000 | 0o140000) })
 }
+
+/// Is `path` a device, FIFO or socket?
+pub fn is_special(path: &[u8]) -> bool { let _root = root_cred_guard(); inotify_ident(path).is_some_and(|i| i.special) }
 
 fn inotify_kind(path: &[u8]) -> Option<bool> { inotify_ident(path).map(|i| i.isdir) }
 
@@ -15937,13 +15946,13 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // VFS makes up.
     let denied = if rm.ask && !rm.asked { rm.ask(path, || inotify_kind(path) == Some(true)) } else { 0 };
     if let Some(w) = fifo_pending {
-        let r = if denied != 0 { denied } else { fifo_wait_hold(w, rm.record(kind, flags)) };
+        let r = if denied != 0 { denied } else { fifo_hold(w.0, rm.record(kind, flags), rm.fifo_of_fd) };
         if r != 0 { fifo_wait_abort(w); return err_reply(r); }
         let mut m = val_reply(0);
         fifo_wait_encode(&mut m, w);
         return m;
     }
-    let (mut aliased, mut flags) = (false, flags);
+    let (mut aliased, mut flags) = (None, flags);
     let owner = open_table(pid);
     if let Some(tf) = std_alias.filter(|_| owner != pid && denied == 0).and_then(|t| export_fd(pid, t)) {
         // exec of /dev/stdin: the file is in the process's table, the descriptor goes into the private one.
@@ -15954,7 +15963,14 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // Decided before the descriptor has a number: from then on other threads can use it, and give the number to another file.
     let mut rec = rm.record(kind, flags);
     // (Of a copy of fd 0, 1 or 2 the mount is known only then.)
-    let desc = if std_alias.is_some() { 0 } else { ofd::alloc_rec(rec, writer_port(&kind, flags)) };
+    let desc = match kind {
+        _ if std_alias.is_some() => 0,
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } if denied == 0 && fifo_port(ring) != TMPFS_SB => match fifo_desc(ring, rec, rm.fifo_of_fd) {
+            Ok(d) => d,
+            Err(e) => { pipe_drop_ref(ring, is_write, rdwr); return err_reply(e); }
+        },
+        _ => ofd::alloc_rec(rec, writer_port(&kind, flags)),
+    };
     let installed = if denied != 0 { Err(denied) } else if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(owner, &mut tbls) {
@@ -15967,7 +15983,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                         // The same open file: this open checked no permission, so it gives no access the first one lacks.
                         if !no_access_mode(&kind) { flags = flags & !3 | tbl.fds[t].flags & 3; }
                         rec = ofd::mnt_rec(tbl.fds[t].ofd);
-                        aliased = true;
+                        aliased = Some(tbl.fds[t].ofd);
                     } else if let VnodeKind::DevStdio { gen, .. } = &mut kind {
                         // Another name for the slot's console descriptor.
                         *gen = match tbl.fds[t].kind {
@@ -15980,8 +15996,12 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                     None     => Err(tbl.no_fd),
                     Some(fd) => {
                         // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
-                        if aliased { pipe_ref_inc(&kind); }
-                        let made = if std_alias.is_some() { ofd::alloc_rec(rec, writer_port(&kind, flags)) } else { desc };
+                        if aliased.is_some() { pipe_ref_inc(&kind); }
+                        let made = match aliased {
+                            Some(from) => { let d = ofd::alloc_file(writer_port(&kind, flags)); waitpin::share(from, d, rec); d }
+                            None if std_alias.is_some() => ofd::alloc_rec(rec, writer_port(&kind, flags)),
+                            None => desc,
+                        };
                         // (After an error nobody has seen the description; `desc` goes below.)
                         install_opened(tbl, fd, kind, flags, made).inspect_err(|_| if std_alias.is_some() { let _ = ofd::put_deferred(made); })
                     }
@@ -15998,7 +16018,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             m
         }
         // Nothing was claimed for a copy of fd N.
-        Err(e) if aliased => err_reply(e),
+        Err(e) if aliased.is_some() => err_reply(e),
         Err(e) => {
             if desc != 0 { ofd::put(desc); }
             // The open identity claimed above has no fd to own it; release it
@@ -17564,6 +17584,8 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // The other threads are gone, and one that waited for a connection or a lock did not come back to say so.
     let files = with_tbl(pid, |t| { t.fds.waits_gone(|_| true); t.files }).unwrap_or(0);
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 { with_locks(|t| t.waits_gone(files)); }
+    // This thread is in no open now: what is there under its id is of the leader whose id it took over.
+    waitpin::exit(pid);
     // One at a time, without a list (an exec under memory pressure closes every one), and released with the table
     // unlocked: release_vnode takes a pipe ring and may call out to a device port. Without the release the sweep
     // silently leaked a reference on every pipe end it retired, so the peer's reader never reached EOF: brush's
@@ -20115,7 +20137,11 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
             let mut z = ev.path.clone();
             z.push(0);
             // (No name: the file has lost it, and another one may have it now.)
-            let r = if ev.path.is_empty() { -2 } else { reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0)) };
+            let r = if ev.path.is_empty() { -2 } else {
+                let m = handle_open(pid, z.as_ptr() as usize, evflags, 0);
+                // A FIFO without a peer (it was closed, or the name is its by now): no descriptor, and the listener does not wait for one.
+                match fifo_wait_decode(&m).filter(|_| reply_val(&m) >= 0) { Some(w) => { fifo_wait_abort(w); -2 } None => reply_val(&m) }
+            };
             if r >= 0 { efd = r as i32; }
             // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
             // An event here holds the file's name, which follows renames, not the file: when only that name does not open (any more), an
@@ -21995,12 +22021,25 @@ fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
     m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
 }
 
-/// The open is going to wait: from here on it keeps the mount `rec` and the file system of the FIFO in use, as on Linux where the
-/// opener has the path. 0 or a negative error, also that the path has to be looked up again.
-fn fifo_wait_hold(w: FifoWait, rec: Option<MntRec>) -> i32 {
-    let port = pipe::lock(w.0).map_or(TMPFS_SB, |r| r.fifo_port);
-    let sv = if port == TMPFS_SB { None } else { match fscore::serve::get(port) { Some(sv) => Some(sv), None => return fscore::serve::VFS_ESHUT } };
-    waitpin::fifo(sv.as_ref().map(|sv| (port, &**sv)), rec)
+/// The file system the FIFO of `ring` is on. `TMPFS_SB`: the pool, or a pipe.
+fn fifo_port(ring: RingId) -> u32 { pipe::lock(ring).filter(|r| r.fifo != 0).map_or(TMPFS_SB, |r| r.fifo_port) }
+
+/// From here on the open keeps the mount `rec` and the file system of the FIFO in use, also while it waits, as on Linux where the
+/// opener has the path. 0 or a negative error, also that the path has to be looked up again. `of_fd`: there is no path, and the
+/// FIFO is open; then one whose file system ends opens all the same.
+fn fifo_hold(ring: RingId, rec: Option<MntRec>, of_fd: bool) -> i32 {
+    let port = fifo_port(ring);
+    let r = if port == TMPFS_SB { waitpin::fifo(None, rec) } else {
+        match fscore::serve::get(port) { Some(sv) => waitpin::fifo(Some((port, &*sv)), rec), None => fscore::serve::VFS_ESHUT }
+    };
+    if of_fd && r == fscore::serve::VFS_ESHUT { waitpin::fifo(None, rec) } else { r }
+}
+
+/// The description of a FIFO that opens without a wait, with what [`fifo_hold`] says.
+fn fifo_desc(ring: RingId, rec: Option<MntRec>, of_fd: bool) -> Result<u32, i32> {
+    let r = fifo_hold(ring, rec, of_fd);
+    if r != 0 { return Err(r); }
+    match waitpin::fifo_over() { Some(mut h) => h.description().map(|d| d.unwrap_or_else(ofd::alloc)), None => Ok(ofd::alloc()) }
 }
 
 /// A blocking FIFO open completed: install its descriptor now (EMFILE/ENFILE drop the end it registered).
@@ -22015,10 +22054,11 @@ pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32
             Some(fd) => {
                 // The description that held the mount goes on as the one of the descriptor.
                 held = waitpin::fifo_over();
-                let ofd = held.as_mut().and_then(|h| h.description()).unwrap_or_else(ofd::alloc);
-                tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd });
-                pipe::kept_done(); // the descriptor has the end now
-                Ok(fd)
+                held.as_mut().map_or(Ok(None), |h| h.description()).map(|d| {
+                    tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: d.unwrap_or_else(ofd::alloc) });
+                    pipe::kept_done(); // the descriptor has the end now
+                    fd
+                })
             }
         },
     };
@@ -23001,6 +23041,8 @@ struct OpenMnt {
     path_ptr: usize,
     /// The file came from another descriptor: the mount of that one. The new description keeps it.
     reopened: Option<Option<MntRec>>,
+    /// So did this pipe or FIFO. Its file system may not take new opens any more.
+    fifo_of_fd: bool,
     /// The mode of a file the open makes.
     mode: u32,
     /// The groups with a permission mark have to be asked, and they were (`OpenMnt::ask`).
@@ -23016,7 +23058,7 @@ struct OpenMnt {
 }
 impl OpenMnt {
     const fn none() -> OpenMnt {
-        OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, pins: waitpin::Pins::none(), created: false }
+        OpenMnt { cx: None, path_ptr: 0, reopened: None, fifo_of_fd: false, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, pins: waitpin::Pins::none(), created: false }
     }
 
     /// May the file with the real name `path` be opened? Asks once. Called without a lock, before the open has an effect.

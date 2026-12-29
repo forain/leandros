@@ -20,6 +20,10 @@ const LEN: usize = 64 * 1024;
 #[cfg(not(target_arch = "aarch64"))] const NR_MKNODAT: usize = 259;
 #[cfg(not(target_arch = "aarch64"))] const NR_WAITID: usize = 247;
 #[cfg(not(target_arch = "aarch64"))] const NR_READLINKAT: usize = 267;
+#[cfg(target_arch = "aarch64")] const NR_SOCKETPAIR: usize = 199;
+#[cfg(target_arch = "aarch64")] const NR_SENDMSG: usize = 211;
+#[cfg(not(target_arch = "aarch64"))] const NR_SOCKETPAIR: usize = 53;
+#[cfg(not(target_arch = "aarch64"))] const NR_SENDMSG: usize = 46;
 
 fn below(p: &[u8], mnt: &[u8]) -> bool { p.starts_with(mnt) && (p.len() == mnt.len() || p[mnt.len()] == b'/') }
 
@@ -96,6 +100,146 @@ unsafe fn holders(mnt: &[u8]) {
 
 fn pat(i: usize) -> u8 { (i as u8).wrapping_mul(7) ^ 0xA5 }
 
+unsafe fn busy(at: &[u8]) -> bool { umount2(at.as_ptr(), 0) == -1 && errno() == EBUSY }
+/// Unmount `at` (NUL-terminated) as soon as nobody uses it, at most 10 s from now.
+unsafe fn gone(at: &[u8]) -> bool {
+    for _ in 0..1000 {
+        if umount2(at.as_ptr(), 0) == 0 { return true; }
+        if errno() != EBUSY { return false; }
+        usleep(10_000);
+    }
+    false
+}
+unsafe fn mounted(dev: &[u8], at: &[u8]) -> bool { mount(dev.as_ptr(), at.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()) == 0 }
+unsafe fn end(kid: i32) { syscall::syscall4(NR_KILL, kid as usize, 9, 0, 0); wait4(kid, core::ptr::null_mut(), 0, core::ptr::null_mut()); }
+
+/// Send descriptor `fd` over the socket `to`.
+unsafe fn send_fd(to: i32, fd: i32) -> bool {
+    let b = [b'x'];
+    let iov = [b.as_ptr() as u64, 1];
+    // cmsghdr: length, SOL_SOCKET, SCM_RIGHTS.
+    let c = [20u64, 1 | 1 << 32, fd as u32 as u64];
+    let m = [0u64, 0, iov.as_ptr() as u64, 1, c.as_ptr() as u64, 24, 0];
+    syscall::syscall4(NR_SENDMSG, to as usize, m.as_ptr() as usize, 0, 0) == 1
+}
+
+/// `f2fstest umountbusy_exec /`: says that it runs, and waits to be killed.
+pub unsafe fn after_exec() -> i32 { write(1, b"x".as_ptr(), 1); loop { usleep(1_000_000); } }
+
+/// An open FIFO keeps the mount it was opened through in use, once per description, until the last descriptor is gone. `ff`: a FIFO on
+/// the volume `dev`, which is mounted at `mp`. Returns what is wrong.
+unsafe fn fifo_open(dev: &[u8], mp: &[u8], ff: *const u8) -> Option<&'static [u8]> {
+    macro_rules! must { ($e:expr, $s:literal) => { if !$e { return Some($s); } } }
+    macro_rules! free { ($s:literal) => { must!(gone(mp), $s); must!(mounted(dev, mp), b"mount again"); } }
+    // The ways to open one that do not wait.
+    let fd = open(ff, O_RDONLY | O_NONBLOCK, 0);
+    must!(fd >= 0 && busy(mp), b"nonblocking reader not EBUSY");
+    close(fd);
+    free!(b"nonblocking reader closed");
+    let fd = open(ff, O_RDWR, 0);
+    must!(fd >= 0 && busy(mp), b"O_RDWR not EBUSY");
+    let r = open(ff, O_RDONLY, 0);
+    close(fd);
+    must!(r >= 0 && busy(mp), b"reader with a peer not EBUSY");
+    close(r);
+    free!(b"reader with a peer closed");
+    // One that waited, and has its descriptor now.
+    let kid = fork();
+    if kid == 0 { let w = open(ff, O_WRONLY, 0); write(w, b"x".as_ptr(), 1); loop { usleep(1_000_000); } }
+    let waits = kid > 0 && sleeps(kid);
+    let (r, mut b) = (open(ff, O_RDONLY, 0), [0u8]);
+    let got = read(r, b.as_mut_ptr(), 1);
+    close(r);
+    let held = busy(mp);
+    if kid > 0 { end(kid); }
+    must!(waits && got == 1 && held, b"writer that waited not EBUSY");
+    free!(b"writer that waited killed");
+    // Copies of a descriptor.
+    let fd = open(ff, O_RDWR, 0);
+    let d = dup(fd);
+    close(fd);
+    must!(d >= 0 && busy(mp), b"dup not EBUSY");
+    close(d);
+    free!(b"dup closed");
+    let fd = open(ff, O_RDWR, 0);
+    let mut own = *b"/proc/self/fd/\0\0\0\0";
+    if fd >= 10 { own[14] = b'0' + (fd / 10 % 10) as u8; own[15] = b'0' + (fd % 10) as u8; } else { own[14] = b'0' + fd.max(0) as u8; }
+    let again = open(own.as_ptr(), O_RDWR, 0);
+    close(fd);
+    must!(again >= 0 && busy(mp), b"opened again by /proc/self/fd not EBUSY");
+    close(again);
+    free!(b"opened again by /proc/self/fd, closed");
+    let fd = open(ff, O_RDWR, 0);
+    let kid = fork();
+    if kid == 0 { loop { usleep(1_000_000); } }
+    close(fd);
+    let held = busy(mp);
+    if kid > 0 { end(kid); }
+    must!(kid > 0 && held, b"inherited descriptor not EBUSY");
+    free!(b"heir killed");
+    let mut s = [0i32; 2];
+    must!(syscall::syscall4(NR_SOCKETPAIR, 1, 1, 0, s.as_mut_ptr() as usize) == 0, b"socketpair");
+    let fd = open(ff, O_RDWR, 0);
+    must!(send_fd(s[0], fd), b"descriptor sent");
+    close(fd);
+    must!(busy(mp), b"descriptor on its way not EBUSY");
+    close(s[0]); close(s[1]);
+    free!(b"descriptor on its way dropped");
+    // Closed by an exec: free while the new program runs.
+    let (mut go, mut up) = ([0i32; 2], [0i32; 2]);
+    must!(pipe(go.as_mut_ptr()) == 0 && pipe(up.as_mut_ptr()) == 0, b"pipe");
+    let fd = open(ff, O_RDWR | O_CLOEXEC, 0);
+    let kid = fork();
+    if kid == 0 {
+        read(go[0], b.as_mut_ptr(), 1);
+        dup3(up[1], 1, 0);
+        let a = [b"f2fstest\0".as_ptr(), b"umountbusy_exec\0".as_ptr(), b"/\0".as_ptr(), core::ptr::null()];
+        execve(b"/proc/self/exe\0".as_ptr(), a.as_ptr(), a[3..].as_ptr());
+        exit(1);
+    }
+    close(fd); close(up[1]);
+    let held = busy(mp);
+    write(go[1], b"x".as_ptr(), 1);
+    let runs = kid > 0 && read(up[0], b.as_mut_ptr(), 1) == 1;
+    let left = held && runs && gone(mp);
+    if kid > 0 { end(kid); }
+    close(go[0]); close(go[1]); close(up[0]);
+    must!(held, b"before exec not EBUSY");
+    must!(runs, b"exec");
+    must!(left, b"closed by exec");
+    must!(mounted(dev, mp), b"mount again");
+    // A second mount of the volume: what is open through one of them is not in the way of the other.
+    let at2 = b"/tmp/ub_second\0";
+    mkdir(at2.as_ptr(), 0o755);
+    must!(mounted(dev, at2), b"second mount");
+    let two = second(mp, at2, ff);
+    if two.is_some() { umount2(at2.as_ptr(), 2); }
+    rmdir(at2.as_ptr());
+    if two.is_some() { return two; }
+    must!(mounted(dev, mp), b"mount again");
+    None
+}
+
+/// Ends with neither mounted.
+unsafe fn second(mp: &[u8], at2: &[u8], ff: *const u8) -> Option<&'static [u8]> {
+    let a = open(ff, O_RDONLY | O_NONBLOCK, 0);
+    if a < 0 || !busy(mp) { return Some(b"FIFO through the first of two mounts not EBUSY"); }
+    close(a);
+    let b = open(b"/tmp/ub_second/ub_fifo\0".as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+    let mut f = [0u8; 96];
+    let l = mp.iter().position(|&c| c == 0).unwrap_or(0);
+    f[..l].copy_from_slice(&mp[..l]);
+    f[l..l + 8].copy_from_slice(b"/ub_data");
+    let file = open(f.as_ptr(), O_RDONLY, 0);
+    if b < 0 || file < 0 || !busy(mp) { return Some(b"file in the first mount, FIFO through the second: not EBUSY"); }
+    close(file);
+    if !gone(mp) { return Some(b"FIFO through the second mount keeps the first"); }
+    if !busy(at2) { return Some(b"FIFO through the second mount, now alone: not EBUSY"); }
+    close(b);
+    if !gone(at2) { return Some(b"second mount, FIFO closed"); }
+    None
+}
+
 pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     let mut mp = [0u8; 64];
     for (i, &c) in mnt.iter().enumerate().take(60) { mp[i] = c; }
@@ -152,6 +296,10 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     let e = errno();
     if kid > 0 { syscall::syscall4(NR_KILL, kid as usize, 9, 0, 0); wait4(kid, core::ptr::null_mut(), 0, core::ptr::null_mut()); }
     if !waits || r != -1 || e != EBUSY { out(b"FAIL umountbusy: open of a FIFO not EBUSY\n"); return 1; }
+    if let Some(why) = fifo_open(&dev, &mp, ff) {
+        out(b"FAIL umountbusy: open FIFO: "); out(why); out(b" (last errno "); out_dec(errno()); out(b")\n");
+        return 1;
+    }
     unlink(ff);
     // 4. everything closed, and a child that exited with its cwd inside is not reaped yet (an exited process holds no
     // cwd): umount succeeds, remount, read back.

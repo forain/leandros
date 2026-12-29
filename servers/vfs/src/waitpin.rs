@@ -17,8 +17,17 @@ impl Drop for Desc { fn drop(&mut self) { crate::ofd::put(self.0); } }
 #[derive(Default)]
 pub struct Held { mount: Option<Desc>, port: Option<(u32, Option<Pin>)> }
 impl Held {
-    /// The description, which is the caller's from now on.
-    pub fn description(&mut self) -> Option<u32> { self.mount.take().map(|d| core::mem::ManuallyDrop::new(d).0) }
+    /// The description, which is the caller's from now on and keeps all that was held. None: nothing was.
+    pub fn description(&mut self) -> Result<Option<u32>, i32> {
+        let pin = self.port.take().and_then(|p| p.1);
+        let d = match self.mount.take() {
+            Some(d) => d,
+            None if pin.is_none() => return Ok(None),
+            None => match crate::ofd::alloc_file(0) { 0 => return Err(-23), id => Desc(id) },
+        };
+        if let Some(p) = pin { crate::ofd::set_pin(d.0, p); }
+        Ok(Some(core::mem::ManuallyDrop::new(d).0))
+    }
 }
 /// `open`: the number of its [`Pins`]; 0: of the FIFO that `thread` waits in, of which there can be one.
 struct Entry { open: u32, thread: u32, held: Held }
@@ -123,6 +132,14 @@ fn my_fifo() -> Option<impl Fn(&Entry) -> bool> {
 pub fn fifo_over() -> Option<Held> { take(my_fifo()?, |_| ()) }
 /// The wait is over and there is none.
 pub fn fifo_abort() { if let Some(f) = my_fifo() { give_back(f); } }
+
+/// The new description `to` is of the same open file as `from`: it keeps the same mount `rec` and file system in use.
+pub fn share(from: u32, to: u32, rec: Option<crate::MntRec>) {
+    counted(|| {
+        if let Some(p) = crate::ofd::pin_of(from) { crate::ofd::set_pin(to, p); }
+        if let Some((ns, mnt, mfl)) = rec { crate::ofd::set_mnt(to, ns, mnt, mfl); }
+    });
+}
 
 /// Thread `pid` is gone, and whatever it waited in.
 pub fn exit(pid: u32) { if N.load(Ordering::Acquire) != 0 { give_back(|e| e.thread == pid); } }

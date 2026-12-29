@@ -115,6 +115,9 @@ pub fn creates_watched() -> bool { CREATEW.load(Relaxed) != 0 }
 static MULTI: AtomicU32 = AtomicU32::new(0);
 /// fanotify mount marks (matched by path prefix).
 static FANM: AtomicU32 = AtomicU32::new(0);
+/// With IN_OPEN, inside this file: of a device, FIFO or socket. A group whose events come with a descriptor hears of regular files and
+/// directories alone, as on Linux.
+const NO_FD: u32 = 0x0080_0000;
 /// (st_dev, st_ino); (0, 0) = unknown.
 pub type Id = (u64, u64);
 pub const FAN_ONDIR: u32 = 0x4000_0000;
@@ -653,7 +656,7 @@ fn fan_mount(path: &[u8], mask: u32, named: bool, gone: bool) {
     let own = crate::own_path(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
     each_inst(|i| {
-        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { return false; }
+        if !i.fan || mask & NO_FD != 0 && i.fid == 0 || i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { return false; }
         for w in i.watches.iter() {
             if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { return false; }
             if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
@@ -807,6 +810,7 @@ fn dirent_of(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<Id>,
             let hit = if is_self { (by_i && id == Some(w.ino) && w.ino != (0, 0)) || (!w.multi && w.path == parent) } else { w.isdir && w.path == parent };
             if !hit || w.mask & mask & IN_ALL_EVENTS == 0 { continue; }
             if i.fan {
+                if mask & NO_FD != 0 && i.fid == 0 { continue; }
                 if w.ignore & mask != 0 { continue; }
                 if !is_self && i.watches.iter().any(|x| !x.mount && x.ignore & mask != 0 && is_joined(&x.path, parent, name)) { continue; }
                 if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
@@ -821,7 +825,7 @@ fn dirent_of(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<Id>,
                 push_named(i, dir, name, Ev { n: Num::new(0, !is_self), gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: w_ino })
             } else {
                 // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
-                let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
+                let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask & !NO_FD };
                 push_named(i, b"", name, Ev { n: Num::new(0, false), gen: 0, wd, mask, cookie, name: Vec::new(), ino: (0, 0) })
             };
             if changed || oneshot { keys.push(key(inst)); }
@@ -1080,6 +1084,8 @@ pub fn inode_id(path: &[u8], id: Option<Id>, mask: u32) { inode_of(path, id, mas
 /// `gone` as in [`dirent_of`].
 fn inode_of(path: &[u8], id: Option<Id>, mask: u32, gone: bool) {
     if !armed() { return; }
+    let no_fd = mask & (IN_OPEN | IN_ISDIR) == IN_OPEN && FANFD.load(Relaxed) != 0 && crate::is_special(path);
+    let mask = if no_fd { mask | NO_FD } else { mask };
     dirent_of(path, b"", mask, 0, id, gone);
     if let Some((par, name)) = split(path) { dirent_of(par, name, mask, 0, None, gone); }
     if FANM.load(Relaxed) != 0 { fan_mount(path, mask, false, gone); }
@@ -1228,7 +1234,8 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool, before: &mut dyn FnMut() ->
             if hit { ask.push(inst); }
         }
     });
-    if ask.iter().next().is_none() { return 0; }
+    // (See `NO_FD`.)
+    if ask.iter().next().is_none() || !isdir && crate::is_special(path) { return 0; }
     let r = before();
     if r != 0 { return r; }
     let mut waits: Vec<(u32, u32, Arc<AtomicI32>)> = Vec::with_capacity(ask.iter().count()); // bounded: the groups

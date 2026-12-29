@@ -412,8 +412,12 @@ struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this 
 /// of an open and an unmount that come together exactly one is told to give way.
 #[derive(Default)]
 struct Pins { n: AtomicUsize, turn: Mutex<()>, /** For the release hook; 0: not mounted yet. */ port: AtomicU32 }
-/// An open in progress ([`Serve::hold_open`]): the mount is in use, as with a file open. Dropped under any lock, by any task.
+/// An open in progress ([`Serve::hold_open`]) or an open FIFO, which the mount has no file of: the mount is in use, as with a file open. Dropped under any lock, by any task.
 pub struct Pin(Arc<Pins>);
+impl Clone for Pin {
+    /// One more of a mount that this one keeps in use: allowed whatever becomes of the mount.
+    fn clone(&self) -> Pin { self.0.n.fetch_add(1, SeqCst); Pin(self.0.clone()) }
+}
 impl Drop for Pin {
     /// The last one tells the release hook, as the close of a file does: the call that ends finishes a detached mount.
     fn drop(&mut self) {
@@ -2259,7 +2263,7 @@ impl Serve {
     fn text_key_of(&self, ino: u64, gen: u32) -> crate::textbusy::Key {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
-    /// The open files, and the opens in progress that have a [`Pin`].
+    /// The open files, and the opens in progress and open FIFOs, which have a [`Pin`].
     pub fn open_files(&self) -> usize { self.files.3.n.load(SeqCst) + self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// For an open that is going to wait for somebody's answer: until this is dropped the mount is busy, and one that is detached
     /// lives on. None: it goes with files open, no use to hold it. `VFS_ESHUT`: it ends, look the path up again. EINTR: killed

@@ -301,6 +301,20 @@ fn an_open_during_the_end_of_the_mount() {
     }
 }
 
+/// A copy of a hold, for a second description of the same FIFO, counts for itself.
+#[test]
+fn a_copied_hold_counts_for_itself() {
+    let t = T::new();
+    let a = t.sv.hold_open().unwrap();
+    assert!(!t.sv.shut_unless(|| false));
+    let b = a.clone();
+    assert_eq!(t.sv.open_files(), 2);
+    drop(a);
+    assert_eq!(t.sv.open_files(), 1);
+    drop(b);
+    assert_eq!(t.sv.open_files(), 0);
+}
+
 /// The last open that ends its wait tells whoever finishes a detached mount, with the port, as the close of a file does; also when the
 /// port leads nowhere any more.
 #[test]
