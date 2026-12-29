@@ -237,9 +237,10 @@ def main():
                 f"echo FULL=$(dmesg | grep -a -c '[f]s-khslow: not asked for: too many'); {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; echo H8_END", 240)
         check("helper: at most 50 at once, and usable afterwards", has(o, "SLOW=50", "FULL=3", "M_RC=0"), o.strip()[-250:])
         # A caller that is killed leaves its helper running, and that keeps its place: still 50, not 100.
+        # (The guest shell's kill takes one process at a time.)
         o = run(f"echo 'alias fs-khhold khhold' > {conf}; echo 'install khhold echo x >> /root/kh/hold; sleep 25' >> {conf}; p=; "
                 f"for i in $(seq 1 50); do {mnt % 'khhold'} & p=\"$p $!\"; done; "
-                "i=0; while [ $(grep -c x /root/kh/hold) -lt 50 ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; kill -9 $p; wait; "
+                "i=0; while [ $(grep -c x /root/kh/hold) -lt 50 ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; for q in $p; do kill -9 $q; done; wait; "
                 f"a=$(dmesg | grep -a -c '[f]s-khhold: not asked for'); {mnt % 'khhold'}; b=$(dmesg | grep -a -c '[f]s-khhold: not asked for'); "
                 f"echo REFUSED=$((b-a)); echo HELD=$(grep -c x /root/kh/hold); sleep 27; {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; echo H10_END", 240)
         check("helper: a killed caller's helper keeps its place until it ends", has(o, "REFUSED=1", "HELD=50", "M_RC=0"), o.strip()[-250:])
