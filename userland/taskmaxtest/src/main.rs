@@ -379,6 +379,42 @@ fn case_tasktab() -> u32 {
     } else { fail("tasktab", m) }
 }
 
+/// `/proc/lockstat` stamp rows summed over the CPUs, `from>to` -> (count,
+/// cycles), and the pages shared by forks. Empty without `sched.prof=1`.
+fn forkscale_stamps() -> (std::collections::BTreeMap<String, (u64, u64)>, u64) {
+    let (mut m, mut shared) = (std::collections::BTreeMap::new(), 0);
+    for l in std::fs::read_to_string("/proc/lockstat").unwrap_or_default().lines() {
+        let v: Vec<&str> = l.split_whitespace().collect();
+        match v[..] {
+            ["prof_stamp", _, from, to, n, c] => {
+                let e: &mut (u64, u64) = m.entry(format!("{from}>{to}")).or_default();
+                e.0 += n.parse().unwrap_or(0);
+                e.1 += c.parse().unwrap_or(0);
+            }
+            ["RUN_QUEUE", _, contended, us] => {
+                m.insert("RUN_QUEUE waits, us".into(), (contended.parse().unwrap_or(0), us.parse().unwrap_or(0)));
+            }
+            ["prof_ctr", "13", n] => shared = n.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (m, shared)
+}
+
+/// Where the time of `rounds` samples went: the steps most rounds took, in
+/// cycles (x86_64) or timer ticks (aarch64) each. Information, not a verdict.
+fn forkscale_phases(sleepers: usize, rounds: usize, before: (std::collections::BTreeMap<String, (u64, u64)>, u64)) {
+    let now = forkscale_stamps();
+    if !now.0.keys().any(|k| k.contains('>')) { return; }
+    println!("forkscale: {sleepers} phase pages shared per fork {}", (now.1 - before.1) / rounds as u64);
+    for (k, (n, c)) in &now.0 {
+        let (n0, c0) = before.0.get(k).copied().unwrap_or_default();
+        let (n, c) = (n - n0, c - c0);
+        if k.starts_with("RUN_QUEUE") { println!("forkscale: {sleepers} phase {k}: n={n} total={c}"); }
+        else if n as usize >= rounds / 2 { println!("forkscale: {sleepers} phase {k} n={n} each={}", c / n); }
+    }
+}
+
 /// Medians (ns) of `rounds` times fork(), and of the wait for a child that
 /// exits at once: `(fork, wait)`.
 fn forkscale_sample(rounds: usize) -> Result<(u64, u64), String> {
@@ -430,7 +466,10 @@ fn case_forkscale() -> u32 {
                 if let Some(p) = pids.pop() { unsafe { kill(p, 9); waitpid(p, core::ptr::null_mut(), 0); } }
             }
         }
-        match forkscale_sample(500) {
+        let before = forkscale_stamps();
+        let sample = forkscale_sample(500);
+        forkscale_phases(pids.len(), 500, before);
+        match sample {
             Ok((f, w)) => { println!("forkscale: {} sleepers: fork {f} ns, exit+wait {w} ns (medians)", pids.len()); rows.push((pids.len(), f, w)); }
             Err(e) => { err = e; break; }
         }
