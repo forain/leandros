@@ -2,6 +2,7 @@
 //! of Linux, where this runs too. Every case is a child that has given up CAP_IPC_LOCK and has a limit of its own.
 
 use crate::sys::*;
+use std::sync::atomic::Ordering::Relaxed;
 
 const PG: usize = 4096;
 const RW: c_int = libc::PROT_READ | libc::PROT_WRITE;
@@ -404,20 +405,178 @@ fn resized() -> c_int {
     bad
 }
 
-/// Locked private pages of a file get their copies when they become writable, not at the first write.
+/// Locked private pages of a file get their copies when they become writable, not at the first write: of a file on tmpfs, and of
+/// one on disk (this program).
 fn protect() -> c_int {
     let mut bad = 0;
-    let Some((fd, path)) = make_file("/tmp", "mlock", 4 * PG) else { return 94 };
+    let Some((tmp, path)) = make_file("/tmp", "mlock", 4 * PG) else { return 94 };
     unlink(&path);
-    let m = mmap(0, 4 * PG, libc::PROT_READ, libc::MAP_PRIVATE, fd);
-    if m < 0 { return 95; }
-    let m = m as usize;
-    want!(bad, "mlock", mlock(m, 2 * PG), 0);
-    want!(bad, "mprotect", sc(libc::SYS_mprotect, &[m, 4 * PG, RW as usize]), 0);
-    want!(bad, "copies", smaps(m, 2 * PG).anon, 8);
-    want!(bad, "none of the others", smaps(m + 2 * PG, 2 * PG).anon, 0);
-    want!(bad, "VmLck", vmlck(), 8);
+    for (name, fd) in [("tmpfs", tmp), ("disk", open("/proc/self/exe", libc::O_RDONLY, 0))] {
+        let m = mmap(0, 4 * PG, libc::PROT_READ, libc::MAP_PRIVATE, fd);
+        if m < 0 { say!("  {}: mmap {}\n", name, m); return 95; }
+        let m = m as usize;
+        want!(bad, name, mlock(m, 2 * PG), 0);
+        want!(bad, name, sc(libc::SYS_mprotect, &[m, 4 * PG, RW as usize]), 0);
+        want!(bad, name, smaps(m, 2 * PG).anon, 8);
+        want!(bad, name, smaps(m + 2 * PG, 2 * PG).anon, 0);
+        want!(bad, name, vmlck(), 8);
+        munmap(m, 4 * PG);
+    }
     bad
+}
+
+/// What cannot be mapped because of the limit (8 pages) takes nothing away.
+fn fixed_refused() -> c_int {
+    let mut bad = 0;
+    let a = area(9);
+    poke(a, 7);
+    let fixed = ANON | libc::MAP_FIXED;
+    want!(bad, "9 pages in their place", mmap(a, 9 * PG, RW, fixed | libc::MAP_LOCKED, -1), e(libc::EAGAIN));
+    want!(bad, "what is there", peek(a), 7);
+    want!(bad, "VmLck", vmlck(), 0);
+    want!(bad, "8 pages in their place", mmap(a, 8 * PG, RW, fixed | libc::MAP_LOCKED, -1), a as isize);
+    want!(bad, "what is there then", peek(a), 0);
+    want!(bad, "VmLck then", vmlck(), 32);
+    bad
+}
+
+#[inline(never)]
+fn deep(n: usize, f: &mut dyn FnMut()) {
+    let mut b = [0u8; 4096];
+    poke(b.as_mut_ptr() as usize, n as u8);
+    if n == 0 { f() } else { deep(n - 1, f) }
+    std::hint::black_box(&b);
+}
+
+/// The used part of a stack counts, however large it is.
+fn stack_used() -> c_int {
+    let mut bad = 0;
+    want!(bad, "mlockall", mlockall(libc::MCL_CURRENT), 0);
+    let before = vmlck();
+    let mut after = 0;
+    munlockall();
+    deep(200, &mut || {
+        want!(bad, "mlockall, deep in the stack", mlockall(libc::MCL_CURRENT), 0);
+        after = vmlck();
+    });
+    // The first 132 KiB counted before.
+    if after < before + 600 { say!("  VmLck: {}, before 800 KiB of stack {}\n", after, before); bad += 1; }
+    bad
+}
+
+/// What is mapped in place of the stack counts in full, whichever of its pages are in use. Built with glibc this
+/// fails on Linux: what malloc reserves for the thread is over the limit by itself.
+fn stack_replaced() -> c_int {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let top = maps.lines().find(|l| l.ends_with("[stack]")).and_then(|l| l.split(['-', ' ']).nth(1)).and_then(|h| usize::from_str_radix(h, 16).ok());
+    let Some(top) = top else { return 94 };
+    // The thread ends the process: its first thread has no stack to return to.
+    let _ = std::thread::spawn(move || {
+        let mut bad = 0;
+        let put = |pages: usize| {
+            let at = top - pages * PG;
+            if mmap(at, pages * PG, RW, ANON | libc::MAP_FIXED, -1) != at as isize { exit_(95); }
+            poke(at, 1);
+            at
+        };
+        put(2 * PLENTY);
+        want!(bad, "mlockall with more than the limit there", mlockall(libc::MCL_CURRENT), e(libc::ENOMEM));
+        want!(bad, "VmLck after it", vmlck(), 0);
+        munmap(top - 2 * PLENTY * PG, 2 * PLENTY * PG);
+        let at = put(256);
+        want!(bad, "mlockall", mlockall(libc::MCL_CURRENT), 0);
+        let all = vmlck();
+        want!(bad, "munlock", munlock(at, 256 * PG), 0);
+        want!(bad, "what the mapping counted for", all - vmlck(), 1024);
+        exit_(bad)
+    }).join();
+    96
+}
+
+/// Run `f(0)` to `f(n - 1)` at the same time, started together, and add up what they return.
+fn together(n: usize, f: impl Fn(usize) -> c_int + Sync) -> c_int {
+    let gate = std::sync::Barrier::new(n);
+    std::thread::scope(|s| {
+        let t: Vec<_> = (0..n).map(|i| { let (gate, f) = (&gate, &f); s.spawn(move || { gate.wait(); f(i) }) }).collect();
+        t.into_iter().map(|t| t.join().unwrap_or(1)).sum()
+    })
+}
+
+/// 1 and a message if more than `pages` are locked.
+fn above(what: &str, pages: usize) -> c_int {
+    let v = vmlck();
+    if (0..=(pages * PG / 1024) as i64).contains(&v) { return 0; }
+    say!("  {}: VmLck {}\n", what, v);
+    1
+}
+
+/// Four threads let locked mappings grow at the same time, with a limit of 64 pages: only one can have 40.
+fn race_mremap() -> c_int {
+    const MAYMOVE: usize = 1;
+    together(4, |_| {
+        let mut a = area(1);
+        if mlock(a, PG) != 0 { return 1; }
+        for _ in 0..300 {
+            let r = sc(libc::SYS_mremap, &[a, PG, 40 * PG, MAYMOVE]);
+            if above("mremap", 64) != 0 { return 1; }
+            if r == e(libc::EAGAIN) { continue; }
+            if r < 0 { say!("  mremap: {}\n", r); return 1; }
+            a = r as usize;
+            if sc(libc::SYS_mremap, &[a, 40 * PG, PG, 0]) != a as isize { say!("  mremap to less\n"); return 1; }
+        }
+        0
+    })
+}
+
+/// A growing break under mlockall(MCL_FUTURE) against mlock in another thread, 40 pages each with a limit of 64.
+fn race_brk() -> c_int {
+    let a = area(40);
+    let ready = std::sync::Barrier::new(2);
+    together(2, |i| {
+        // Both threads have their stacks by now.
+        if i == 0 && mlockall(libc::MCL_FUTURE) != 0 { return 1; }
+        ready.wait();
+        let old = sc(libc::SYS_brk, &[0]);
+        for _ in 0..500 {
+            if i == 0 {
+                let r = sc(libc::SYS_brk, &[old as usize + 40 * PG]);
+                if above("brk", 64) != 0 { return 1; }
+                if r != old && r != old + (40 * PG) as isize { say!("  brk: {:#x}, from {:#x}\n", r, old); return 1; }
+                sc(libc::SYS_brk, &[old as usize]);
+            } else {
+                let r = mlock(a, 40 * PG);
+                if above("mlock", 64) != 0 { return 1; }
+                if r != 0 && r != e(libc::ENOMEM) { say!("  mlock: {}\n", r); return 1; }
+                munlock(a, 40 * PG);
+            }
+        }
+        0
+    })
+}
+
+/// Two threads lock 1500 mappings of one page each, with a limit of 2000 pages. On Linux one of them succeeds. Here both may fail,
+/// each with a part locked.
+fn race_many() -> c_int {
+    const N: usize = 1500;
+    let a = area(2 * N);
+    for i in (0..2 * N).step_by(2) {
+        if sc(libc::SYS_mprotect, &[a + i * PG, PG, libc::PROT_READ as usize]) != 0 { return 95; }
+    }
+    for _ in 0..20 {
+        let won = std::sync::atomic::AtomicUsize::new(0);
+        let bad = together(2, |i| {
+            let r = mlock(a + i * N * PG, N * PG);
+            if r == 0 { won.fetch_add(1, Relaxed); }
+            else if r != e(libc::ENOMEM) { say!("  mlock: {}\n", r); return 1; }
+            above("mlock", 2000)
+        });
+        if bad != 0 { return bad; }
+        let won = won.load(Relaxed);
+        if won > 1 { say!("  both locked {} pages\n", N); return 1; }
+        if won == 1 && vmlck() < (N * PG / 1024) as i64 { say!("  VmLck {} with {} pages locked\n", vmlck(), N); return 1; }
+        if munlock(a, 2 * N * PG) != 0 || vmlck() != 0 { say!("  VmLck after munlock: {}\n", vmlck()); return 1; }
+    }
+    0
 }
 
 pub fn cases() {
@@ -434,4 +593,10 @@ pub fn cases() {
     case("mlock_madvise", 64, advice);
     case("mlock_mremap", 64, resized);
     case("mlock_mprotect", 64, protect);
+    case("mlock_fixed_refused", 8, fixed_refused);
+    case("mlock_stack_used", PLENTY, stack_used);
+    case("mlock_stack_replaced", PLENTY, stack_replaced);
+    case("mlock_race_mremap", 64, race_mremap);
+    case("mlock_race_brk", 64, race_brk);
+    case("mlock_race_many", 2000, race_many);
 }

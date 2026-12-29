@@ -3553,13 +3553,29 @@ const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// only need their protection recorded so the fault path refuses them.
 ///
 /// `bars` is recorded there too: once the hold ends another thread may mprotect the mapping.
-fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, bars: MmapBars, ok: bool) -> bool {
+fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, bars: MmapBars, lock: &mlock::NewLock, ok: bool) -> bool {
     if !ok { return false; }
-    if !bars.sealed_since() && (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
+    if !bars.sealed_since() && (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) {
+        lock.mark(as_, at, len);
+        return true;
+    }
     // A file was sealed meanwhile (sys_mmap starts again), or what cannot happen (the range is one whole mapping: no split,
     // no W^X); never leave the fresh mapping accessible.
     as_.unmap_range(at, len);
     false
+}
+
+/// Where a new mapping goes, in the hold that makes it: for MAP_FIXED, `virt` with what was there gone. None if there is no room
+/// for it, or if it would be locked and that is over the limit (`lock.refused`): then what was at `virt` stays, but for a large
+/// range, which was emptied ahead of this hold.
+fn mmap_dest(as_: &mut mm::vmm::AddressSpace, virt: usize, len: usize, place: MmapCand, fixed: bool, lock: &mut mlock::NewLock) -> Option<usize> {
+    if !lock.admit(as_, len) {
+        if fixed && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { as_.drop_placeholders(virt, virt + len); }
+        return None;
+    }
+    if !fixed { return mmap_place(as_, virt, len, place); }
+    as_.unmap_range(virt, len);
+    Some(virt)
 }
 
 /// What mprotect may never give a new mapping, because of the file and how it was opened; and the mount it was opened through.
@@ -3634,6 +3650,7 @@ struct MmapTrace {
     io_ns: u64,
     fixup_ns: u64,
     bytes: usize,
+    lock: mlock::NewLock,
 }
 
 /// `(superblock, inode, seals)` of a memfd on memfs: one lookup for a whole mmap(2) (`fscore::fast::anon_map`).
@@ -3651,20 +3668,17 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>, anon: AnonFile) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
-    let lock = mlock::of_new(flags & mlock::MAP_LOCKED != 0);
-    let flags = flags & !mlock::MMAP_LOCK | if lock != 0 { mlock::MMAP_LOCK } else { 0 };
-    let r = sys_mmap_fd(addr, len, prot, flags, fd, off);
+    let mut lock = mlock::NewLock::new(flags & mlock::MAP_LOCKED != 0);
+    let r = sys_mmap_fd(addr, len, prot, flags, fd, off, &mut lock);
     if flags & 0x10 != 0 { replaced_flush(); } // MAP_FIXED
-    if lock != 0 && r >= 0 {
-        if let Err(e) = mlock::new_mapping(r as usize, len, lock) { return e; }
-    }
+    if r >= 0 { lock.fill(r as usize, len); }
     r
 }
 
 fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
-               flags: usize, fd: usize, off: usize) -> isize {
+               flags: usize, fd: usize, off: usize, lock: &mut mlock::NewLock) -> isize {
     let fd = int_arg(fd);
-    if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
+    if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none(), lock); }
     // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
     // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
     let pid = current_pid();
@@ -3672,7 +3686,7 @@ fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
         let file = vfs::fd_ref(pid, fd);
         // As Linux, for every kind of file and before any other check: what was opened with O_PATH is not mapped.
         if file.path_only() { return -9; } // EBADF
-        let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
+        let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file, lock);
         if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
         if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
     }
@@ -3685,8 +3699,8 @@ fn is_block_device(kind: Option<vfs::VnodeKind>) -> bool { matches!(kind, Some(v
 
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
-               flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
-    let mut tr = MmapTrace::default();
+               flags: usize, fd: usize, off: usize, file: &vfs::FileRef, lock: &mut mlock::NewLock) -> isize {
+    let mut tr = MmapTrace { lock: *lock, ..Default::default() };
     let t0 = monotonic_ns();
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
@@ -3709,7 +3723,14 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     };
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, anon, bars, &mut tr);
+    if r < 0 && tr.lock.refused { r = -11; } // EAGAIN
     if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
+    // The KVM module knows nothing of locks. Its few pages are marked here; if another thread used up the limit since the check,
+    // they stay unlocked.
+    if r > 0 && matches!(file.kind(), Some(vfs::VnodeKind::KvmObj { .. })) {
+        with_current_address_space_mut(|as_| if tr.lock.admit(as_, len) { tr.lock.mark(as_, r as usize, len) });
+    }
+    *lock = tr.lock;
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
     if r > 0 && matches!(file.kind(), Some(vfs::VnodeKind::DevZero | vfs::VnodeKind::KvmObj { .. }))
         && with_current_address_space_mut(|as_| bars.set(as_, r as usize, len)) != Some(true) { r = -12; }
@@ -3779,15 +3800,10 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
     // unmap below then only sees empty VMAs.
     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
     let mapped = with_current_address_space_mut(|as_| {
-        let at = if flags & MAP_FIXED != 0 {
-            as_.unmap_range(virt, len);
-            virt
-        } else {
-            match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-        };
+        let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon(at, at + len); } true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); tr.lock.mark(as_, at, len); if !is_shared { as_.merge_anon(at, at + len); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -3878,6 +3894,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // KVM vCPU fd: the kvm_run page (drv-kvm / mod-kvm; inert for every other fd).
     #[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
     if let Some(vfs::VnodeKind::KvmObj { .. }) = file.kind() {
+        if let Err(e) = tr.lock.early(len) { return e; }
         if let Some(r) = crate::kvm_slot::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
 
@@ -3886,9 +3903,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         None    => return -22,
     };
     if end > USER_SPACE_END { return -22; }
-    if flags & mlock::MMAP_LOCK != 0 {
-        if let Err(e) = mlock::may_map(flags & mlock::MAP_LOCKED != 0, len) { return e; }
-    }
+    if let Err(e) = tr.lock.early(len) { return e; }
 
     // ── Anonymous mmap ────────────────────────────────────────────────────────
     if flags & MAP_ANONYMOUS != 0 {
@@ -4144,12 +4159,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
         let mut pins_consumed = false;
         let mapped = with_current_address_space_mut(|as_| {
-            let at = if flags & MAP_FIXED != 0 {
-                as_.unmap_range(virt, len);
-                virt
-            } else {
-                match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-            };
+            let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
             let ok = match &pinned {
                 None => as_.map_device(at, phys_addr, len, dev_flags, !bars.write),
                 Some(frames) => {
@@ -4158,7 +4168,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     as_.map_shared_frames(at, frames, dev_flags)
                 }
             };
-            let ok = mmap_fixup(as_, at, len, prot, bars, ok);
+            let ok = mmap_fixup(as_, at, len, prot, bars, &tr.lock, ok);
             Some((ok, at))
         });
         if let Some(f) = &pinned { if !pins_consumed { release_pins(f); } }
@@ -4215,16 +4225,11 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         tr.kind = 3;
         if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
         let placed = with_current_address_space_mut(|as_| {
-            let at = if flags & MAP_FIXED != 0 {
-                as_.unmap_range(virt, len);
-                virt
-            } else {
-                match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-            };
+            let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
             let writer = matches!(kind, Some(vfs::VnodeKind::TmpFile { writable: true, .. }));
             let ok = if shared { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64, writer) }
                      else { as_.map_private_vmo_lazy(at, len, page_flags, vmo_id, off as u64) };
-            let ok = mmap_fixup(as_, at, len, prot, bars, ok);
+            let ok = mmap_fixup(as_, at, len, prot, bars, &tr.lock, ok);
             Some((ok, at))
         });
         return match placed {
@@ -4256,12 +4261,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     // unmap below then only sees empty VMAs.
                     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                     let placed = with_current_address_space_mut(|as_| {
-                        let at = if flags & MAP_FIXED != 0 {
-                            as_.unmap_range(virt, len);
-                            virt
-                        } else {
-                            match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-                        };
+                        let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
                         let ok = if flags & MAP_SHARED == 0 {
                             as_.map_private_vmo_frames(at, &frames, page_flags)
                         } else {
@@ -4269,7 +4269,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         };
                         // Named by its object: truncation, mremap growth and
                         // /proc/<pid>/maps find it through this.
-                        let ok = mmap_fixup(as_, at, len, prot, bars, ok);
+                        let ok = mmap_fixup(as_, at, len, prot, bars, &tr.lock, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
                         if ok && writable { as_.mark_writer(at); }
                         Some((ok, at))
@@ -4395,14 +4395,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 // unmap below then only sees empty VMAs.
                 if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                 let mapped = with_current_address_space_mut(|as_| {
-                    let at = if flags & MAP_FIXED != 0 {
-                        as_.unmap_range(virt, len);
-                        virt
-                    } else {
-                        match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-                    };
+                    let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
                     let ok = map(as_, at);
-                    Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
+                    Some((mmap_fixup(as_, at, len, prot, bars, &tr.lock, ok), at))
                 });
                 if !give { tr.map_ns = monotonic_ns().wrapping_sub(tm); }
                 if !nameless && matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd, file); }
@@ -4571,17 +4566,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
     let mut root = 0usize;
     let mapped = with_current_address_space_mut(|as_| {
-        let at = if flags & MAP_FIXED != 0 {
-            as_.unmap_range(virt, len);
-            virt
-        } else {
-            mmap_place(as_, virt, len, place)?
-        };
+        let at = mmap_dest(as_, virt, len, place, flags & MAP_FIXED != 0, &mut tr.lock)?;
         root = as_.root();
         if !as_.map_prefill(at, len, page_flags, &mut fill, prot as u32) { return None; }
         as_.set_prot(at, prot as u32);
         as_.mark_file_copy(at);
-        if !mmap_fixup(as_, at, len, prot, bars, true) { return None; }
+        if !mmap_fixup(as_, at, len, prot, bars, &tr.lock, true) { return None; }
         Some(at)
     });
     tr.map_ns += monotonic_ns().wrapping_sub(tm);
@@ -4855,9 +4845,11 @@ fn sys_mremap(
     };
     // RLIMIT_AS, and RLIMIT_DATA for a private writable mapping.
     let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
-    if src.locked && new_len > old_len {
-        let limit = mlock::limit();
-        if with_current_address_space(|a| mlock::over(a, new_len - old_len, limit)) == Some(true) { return -11; } // EAGAIN
+    // RLIMIT_MEMLOCK, for an error before anything changes. The hold that moves or grows the mapping decides (`try_move`).
+    let lock_limit = core::cell::Cell::new(if src.locked { Some(mlock::limit()) } else { None });
+    let lock_more = new_len.saturating_sub(old_len) + if fixed || dontunmap { src.lock_spare * PAGE } else { 0 };
+    if let Some(limit) = lock_limit.get().filter(|_| lock_more != 0) {
+        if with_current_address_space(|a| mlock::over(a, lock_more, limit)) == Some(true) { return -11; } // EAGAIN
     }
     if more != 0 && !vm_limits_admit(more, src.data) { return -12; }
 
@@ -4884,18 +4876,29 @@ fn sys_mremap(
     // gets the entry back), then the VMA moves in one short hold, then the entries come in at the new place.
     let large = cur_len > UNMAP_CHUNK_PAGES * PAGE;
     const NOT_YET: isize = isize::MIN;
+    // The mapping was locked since the first look: the limit has to be looked up, outside the hold.
+    const NO_LIMIT: isize = isize::MIN + 1;
+    let mut lock_fill = None; // what has to be brought in when it is done: from this offset on
     let (mut hold_t0, mut hold_us) = (0u64, 0u64);
     let mut try_move = |as_: &mut mm::vmm::AddressSpace, cleared: bool| -> isize {
         hold_t0 = monotonic_ns();
         // A sibling thread may have changed the range while it was unlocked.
-        match as_.mremap_source(old_addr, cur_len) {
-            Ok(s) if s.vmo == src.vmo && s.vmo_off == src.vmo_off => {}
+        let now = match as_.mremap_source(old_addr, cur_len) {
+            Ok(s) if s.vmo == src.vmo && s.vmo_off == src.vmo_off => s,
             Ok(_) => return -14,
             Err(e) => return e,
-        }
+        };
+        let limit = match lock_limit.get() { Some(l) => l, None if now.locked => return NO_LIMIT, None => usize::MAX };
+        if now.locked && grow > 0 && mlock::over(as_, grow, limit) { return -11; } // EAGAIN
+        lock_fill = if now.locked && grow > 0 { Some(cur_len) } else { None };
         if !fixed && !dontunmap && grow > 0 {
             let r = as_.mremap_grow(old_addr, cur_len, new_len);
             if r >= 0 || r == -14 || flags & MREMAP_MAYMOVE == 0 { return r; }
+        }
+        // Elsewhere all of it counts, also what did not as the unused part of the stack.
+        if now.lock_spare != 0 {
+            if mlock::over(as_, grow + now.lock_spare * PAGE, limit) { return -11; }
+            lock_fill = Some(0);
         }
         if large && !cleared && !src.device { return NOT_YET; }
         let dest = if fixed {
@@ -4909,13 +4912,19 @@ fn sys_mremap(
         hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
         r
     };
-    let mut attempt = |cleared: bool| with_current_address_space_mut(|as_| {
+    let mut attempt_once = |cleared: bool| with_current_address_space_mut(|as_| {
         let r = try_move(as_, cleared);
         // A destination that was emptied ahead of a move that then failed must not keep its placeholder. What another thread
         // has put there since is that thread's.
-        if r < 0 && r != NOT_YET && emptied { as_.drop_placeholders(new_addr, new_addr + new_len); }
+        if r < 0 && r != NOT_YET && r != NO_LIMIT && emptied { as_.drop_placeholders(new_addr, new_addr + new_len); }
         r
     }).unwrap_or(-14);
+    let mut attempt = |cleared: bool| {
+        let r = attempt_once(cleared);
+        if r != NO_LIMIT { return r; }
+        lock_limit.set(Some(mlock::limit()));
+        attempt_once(cleared)
+    };
     let mut r = attempt(false);
     if r == NOT_YET {
         let (mut at, mut width) = (old_addr, usize::MAX);
@@ -4941,8 +4950,8 @@ fn sys_mremap(
         ps("\n");
     }
     replaced_flush();
-    if r >= 0 && src.locked && grow > 0 {
-        mlock::fill(r as usize + old_len, r as usize + new_len, mm::vmm::LockFill::Range, true);
+    if let Some(from) = lock_fill.filter(|_| r >= 0) {
+        mlock::fill(r as usize + from, r as usize + new_len, mm::vmm::LockFill::Range, true);
     }
     r
 }
@@ -7677,7 +7686,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
     let mut join = None; // where to go on joining VMAs, once the pages are done
     let (mut alone, mut gone) = (false, None); // see `protect_again`
-    let mut locked = false;
+    // Locked private pages that become writable get their own copies, as on Linux: the parts of the range where that is so.
+    let (mut own, mut own_n) = ([(0usize, 0usize); 8], 0);
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
@@ -7693,10 +7703,10 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
         if !as_.reserve_vma_slots(a0, end) { return -12; }
+        if prot & 2 != 0 && as_.locked_pages() != 0 { own_n = as_.locked_read_only(a0, end, &mut own); }
         if !as_.mprotect_begin(a0, end - a0, prot as u32) { return -22; } // EINVAL
         hole = end < e0;
         e0 = end;
-        locked = as_.locked_pages() != 0;
         at = as_.mprotect_pages(a0, e0, &mut width);
         (alone, gone) = as_.protect_again(a0, e0);
         if at >= e0 && !alone { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
@@ -7713,8 +7723,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         }).unwrap_or((e0, None));
     }
     if let Some((s, e)) = gone { join_vmas(s, e); }
-    // Locked private pages that become writable get their own copies now, as on Linux.
-    if r == 0 && locked && prot & 2 != 0 { mlock::fill(a0, e0, mm::vmm::LockFill::PrivateLocked, true); }
+    if r == 0 { for &(s, e) in &own[..own_n] { mlock::fill(s, e, mm::vmm::LockFill::PrivateLocked, true); } }
     if r == 0 && hole { -12 } else { r }
 }
 
@@ -7901,9 +7910,10 @@ fn madvise_remove(addr: usize, end: usize) -> isize {
 /// `DBG_ENOMEM` makes it visible.
 fn sys_brk(new_end: usize) -> isize {
     let page = mm::buddy::PAGE_SIZE;
+    let round = |at: usize| at.saturating_add(page - 1) & !(page - 1);
     // After this many turns everything is done in one hold.
     let mut tries = 0;
-    let mut grown = None; // the old break, when the new pages are locked
+    let mut grown = None; // the old break and the lock of what comes above it
     let r = loop {
         // Every step below counts from this break; when another thread moved it in between, start again.
         let from = if new_end == 0 { None } else { with_current_address_space(|a| (a.heap_start, a.current_break())) };
@@ -7914,11 +7924,10 @@ fn sys_brk(new_end: usize) -> isize {
                 let lim = sched::current_rlimit(sched::task::RLIMIT_DATA);
                 let heap_over = lim != sched::task::RLIM_INFINITY && (new_end - start) as u64 > lim;
                 if heap_over || !vm_limits_admit(new_end - cur, false) { return cur as isize; }
-                grown = if mlock::of_new(false) != 0 { Some(cur) } else { None };
-                if grown.is_some() && mlock::may_map(false, new_end - cur).is_err() { return cur as isize; }
-            }
+                grown = Some((cur, mlock::NewLock::new(false)));
+            } else { grown = None; }
             // A large shrink goes in bounded holds, from the top down, each of which moves the break.
-            let to = new_end.saturating_add(page - 1) & !(page - 1);
+            let to = round(new_end);
             if tries < 16 && new_end >= start && to < cur && cur - to > UNMAP_CHUNK_PAGES * page {
                 if unmap_chunked_inner(to, cur - to, false, Some(cur)) == Unmap::NoMemory {
                     return with_current_address_space(|a| a.current_break()).unwrap_or(cur) as isize;
@@ -7929,6 +7938,13 @@ fn sys_brk(new_end: usize) -> isize {
         }
         let step = with_current_address_space_mut(|as_| {
             if tries < 16 && from.is_some_and(|(_, cur)| cur != as_.current_break()) { return None; }
+            let cur = as_.current_break();
+            if new_end > cur {
+                // The first look may have seen another break, when many turns did not settle it.
+                let (from, lock) = grown.get_or_insert_with(|| (cur, mlock::NewLock::default()));
+                *from = cur;
+                if !lock.admit(as_, round(new_end) - round(cur)) { return Some(cur as isize); }
+            }
             Some(as_.brk(new_end))
         });
         match step {
@@ -7937,9 +7953,7 @@ fn sys_brk(new_end: usize) -> isize {
             Some(Some(r)) => break r,
         }
     };
-    if let Some(cur) = grown.filter(|&c| r > c as isize) {
-        mlock::fill(cur.next_multiple_of(page), (r as usize).next_multiple_of(page), mm::vmm::LockFill::Range, true);
-    }
+    if let Some((cur, lock)) = grown.filter(|g| r > g.0 as isize) { lock.fill(round(cur), round(r as usize) - round(cur)); }
     if new_end != 0 && r >= 0 && (r as usize) < new_end {
         let _ = enomem_map_site("brk/refused");
     }
@@ -9420,7 +9434,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         let r = enomem_map_site("execve/user-stack");
         drop(new_as); return r;
     }
-    new_as.stack_top = USER_STACK_TOP;
+    new_as.set_main_stack(USER_STACK_TOP);
     let vdso_base = crate::vdso::map_into(&mut new_as).unwrap_or(0);
 
     // Map the sigreturn trampoline page (read+exec) and fill in the

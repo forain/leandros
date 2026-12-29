@@ -2,7 +2,7 @@
 //! are in `vfs_server::sysvipc`.
 
 use super::*;
-use vfs::sysvipc::{self as ipc, ctl, msg, sem, shm, Caller, Charge, NewPerm, Perm, EINVAL, ENOMEM};
+use vfs::sysvipc::{self as ipc, ctl, msg, sem, shm, Caller, Charge, NewPerm, Perm, EINVAL, ENOMEM, EAGAIN};
 
 const E2BIG: isize = -7;
 const EFAULT: isize = -14;
@@ -87,21 +87,26 @@ fn do_shmat(id: i32, addr: usize, flags: u32) -> Result<usize, isize> {
         let end = at.checked_add(len).ok_or(EINVAL)?;
         if end > USER_SPACE_END { return Err(ENOMEM); }
     }
-    let lock = mlock::of_new(false);
-    if lock != 0 { mlock::may_map(false, len)?; }
+    let mut lock = mlock::NewLock::new(false);
+    lock.early(len)?;
     let prot = 1 | if write { 2 } else { 0 } | if exec { 4 } else { 0 };
     let remap = flags & SHM_REMAP != 0;
     if remap && len > UNMAP_CHUNK_PAGES * page { unmap_chunked_reserve(at, len); }
     let at = with_current_address_space_mut(|as_| {
+        if !lock.admit(as_, len) {
+            if remap && len > UNMAP_CHUNK_PAGES * page { as_.drop_placeholders(at, at + len); }
+            return Err(EAGAIN);
+        }
         let at = if at == 0 { mmap_place(as_, 0, len, MmapCand::Any).ok_or(ENOMEM)? }
             else if remap { if !as_.unmap_range(at, len) { return Err(ENOMEM); } at }
             else if as_.range_is_free(at, len) { at } else { return Err(EINVAL) };
         if !as_.map_shm(at, len, prot_to_page_flags(prot), prot as u32, seg) { return Err(ENOMEM); }
         // mprotect can never give a read-only attach write access.
         if !write && !as_.mark_nomaywrite(at, len) { as_.unmap_range(at, len); return Err(ENOMEM); }
+        lock.mark(as_, at, len);
         Ok(at)
     }).unwrap_or(Err(EINVAL))?;
-    if lock != 0 { mlock::new_mapping(at, len, lock)?; }
+    lock.fill(at, len);
     Ok(at)
 }
 

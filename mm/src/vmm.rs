@@ -530,11 +530,13 @@ pub const MAP_DONTDUMP: u32 = 1 << 26;
 pub const MAP_MLOCKED: u32 = 1 << 13;
 /// With [`MAP_MLOCKED`]: locked as they come, not brought in by the lock (`MLOCK_ONFAULT`, `MCL_ONFAULT`).
 pub const MAP_LOCK_ONFAULT: u32 = 1 << 14;
-/// With [`MAP_MLOCKED`], for the main stack under mlockall: only its first [`STACK_LOCKED`] pages count. The mapping has its full
-/// size from the start here, while Linux counts a stack as it grows.
+/// With [`MAP_MLOCKED`], for the main stack under mlockall: only what is above `AddressSpace::stack_from` counts and is brought in.
+/// The mapping has its full size from the start here, while Linux counts a stack as it grows.
 const MAP_LOCK_STACK: u32 = 1 << 15;
+/// The mapping is (a part of) the stack that the program was started with. What is mapped over it, or moved away, is not.
+const MAP_MAIN_STACK: u32 = 1 << 16;
 pub const LOCK_BITS: u32 = MAP_MLOCKED | MAP_LOCK_ONFAULT | MAP_LOCK_STACK;
-/// The size of a new stack on Linux (`stack_guard_gap` aside): 132 KiB.
+/// The size of a new stack on Linux (`stack_guard_gap` aside): 132 KiB. A stack counts for at least this much.
 const STACK_LOCKED: usize = 33;
 /// Did any program ever lock its future mappings? Else a new mapping has nothing to look for.
 pub static ANY_LOCK_FUTURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -843,7 +845,7 @@ pub const MAP_PLACEHOLDER: u32 = 1 << 19;
 const MAP_BITS: &[u32] = &[
     MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_PLACEHOLDER, MAP_WRITER, MAP_NOMAYWRITE, MAP_NOEXEC_MOUNT, MAP_FILE_COPY,
     MAP_EOF_SIGBUS, MAP_DONTFORK, MAP_WIPEONFORK, MAP_GUARD, GUARD_PROT, MAP_DONTDUMP,
-    MAP_MLOCKED, MAP_LOCK_ONFAULT, MAP_LOCK_STACK,
+    MAP_MLOCKED, MAP_LOCK_ONFAULT, MAP_LOCK_STACK, MAP_MAIN_STACK,
 ];
 const _: () = {
     let (mut i, mut seen) = (0, 0u32);
@@ -854,12 +856,12 @@ const _: () = {
     }
 };
 
-/// How many pages of `[start, end)` count as locked in a mapping with `map_flags`, below a main stack that ends at `stack_top`.
+/// How many pages of `[start, end)` count as locked in a mapping with `map_flags`, where a main stack counts from `stack_from` on.
 /// A sum over parts of a range is the value of the range.
 #[inline]
-fn lock_cost(stack_top: usize, start: usize, end: usize, map_flags: u32) -> usize {
+fn lock_cost(stack_from: usize, start: usize, end: usize, map_flags: u32) -> usize {
     if map_flags & MAP_MLOCKED == 0 { return 0; }
-    let from = if map_flags & MAP_LOCK_STACK != 0 { stack_top.saturating_sub(STACK_LOCKED * PAGE_SIZE) } else { 0 };
+    let from = if map_flags & MAP_LOCK_STACK != 0 { stack_from } else { 0 };
     end.saturating_sub(start.max(from)) / PAGE_SIZE
 }
 
@@ -884,11 +886,9 @@ pub enum Populate {
 /// Which mappings [`AddressSpace::lock_populate_step`] brings in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LockFill {
-    /// All but those locked on fault.
+    /// The locked ones, but those locked on fault; of the main stack what counts.
     Range,
-    /// The same, but the main stack only from its lowest page in use on.
-    All,
-    /// The locked private ones that can be written.
+    /// Of these the private ones that can be written.
     PrivateLocked,
 }
 
@@ -1180,6 +1180,8 @@ pub struct MremapSource {
     /// Private and writable: counts for RLIMIT_DATA.
     pub data: bool,
     pub locked: bool,
+    /// Pages of the range that do not count as locked where they are (the unused part of the main stack), but would elsewhere.
+    pub lock_spare: usize,
 }
 
 /// Room kept free above the brk break when the heap lies in the window.
@@ -1205,6 +1207,10 @@ pub struct AddressSpace {
     locked: usize,
     /// What a new mapping gets of [`LOCK_BITS`]: mlockall(MCL_FUTURE).
     lock_future: u32,
+    /// The limit of the caller that set `lock_future`, in pages.
+    future_limit: usize,
+    /// From here on the main stack counts as locked (`MAP_LOCK_STACK`). Fixed when mlockall locks it.
+    stack_from: usize,
     /// Virtual address where the heap begins (set by ELF loader; 0 = no heap).
     pub heap_start: usize,
     /// Where `execve` put the auxiliary vector on the stack (0: nowhere).
@@ -1520,6 +1526,8 @@ impl AddressSpace {
             rss: 0,
             locked: 0,
             lock_future: 0,
+            future_limit: 0,
+            stack_from: 0,
             heap_start: 0,
             auxv: 0,
             heap_end: 0,
@@ -3120,18 +3128,18 @@ impl AddressSpace {
 
     /// Move the end of the VMA in `slot`; the range it grows into is free. Not for a change of its page count.
     fn resize_vma(&mut self, slot: usize, end: usize) {
-        let top = self.stack_top;
+        let from = self.stack_from;
         let Some(r) = self.regions[slot].as_mut() else { return };
         self.shape += 1;
         self.index.set_end(r.start, end);
-        let had = lock_cost(top, r.start, r.end, r.map_flags);
+        let had = lock_cost(from, r.start, r.end, r.map_flags);
         r.end = end;
-        self.locked = (self.locked + lock_cost(top, r.start, end, r.map_flags)).saturating_sub(had);
+        self.locked = (self.locked + lock_cost(from, r.start, end, r.map_flags)).saturating_sub(had);
     }
 
     /// The pages of `r` that count as locked.
     #[inline]
-    fn lock_cost(&self, r: &VmaRegion) -> usize { lock_cost(self.stack_top, r.start, r.end, r.map_flags) }
+    fn lock_cost(&self, r: &VmaRegion) -> usize { lock_cost(self.stack_from, r.start, r.end, r.map_flags) }
 
     /// Slot of the VMA that holds `va`; `find_hint` first.
     #[inline]
@@ -3326,7 +3334,7 @@ impl AddressSpace {
             }
             let r_end = r.end;
             // What moves to the tail is counted again when the tail goes in.
-            self.locked = self.locked.saturating_sub(lock_cost(self.stack_top, boundary, r_end, r.map_flags));
+            self.locked = self.locked.saturating_sub(lock_cost(self.stack_from, boundary, r_end, r.map_flags));
 
             // Left half: ends at boundary, keeps its file offset but its file
             // extent is clipped to what precedes the boundary.
@@ -4045,6 +4053,7 @@ impl AddressSpace {
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
             ends_vma: end == r.end,
             locked: r.map_flags & MAP_MLOCKED != 0,
+            lock_spare: if r.map_flags & MAP_LOCK_STACK != 0 { len / PAGE_SIZE - lock_cost(self.stack_from, addr, end, r.map_flags) } else { 0 },
             data: r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r),
         })
     }
@@ -4123,7 +4132,7 @@ impl AddressSpace {
         let pt = self.page_table_root;
         let mut r = self.regions[idx].take().unwrap();
         self.locked = self.locked.saturating_sub(self.lock_cost(&r));
-        r.map_flags &= !MAP_LOCK_STACK;
+        r.map_flags &= !(MAP_LOCK_STACK | MAP_MAIN_STACK); // all of it counts now: see `MremapSource::lock_spare`
         let had = r.resident_pages();
         let old_pages = r.pages();
 
@@ -5163,20 +5172,49 @@ impl AddressSpace {
     /// The [`LOCK_BITS`] that new mappings get.
     pub fn lock_future(&self) -> u32 { self.lock_future }
 
-    pub fn set_lock_future(&mut self, bits: u32) {
+    /// `limit`: how many pages the caller may lock, for a new mapping whose maker did not know that it needs its own.
+    pub fn set_lock_future(&mut self, bits: u32, limit: usize) {
         if bits != 0 { ANY_LOCK_FUTURE.store(true, Ordering::SeqCst); }
         self.lock_future = bits;
+        self.future_limit = limit;
+    }
+
+    pub fn future_limit(&self) -> usize { self.future_limit }
+
+    /// The mapping that ends at `top` is the main stack.
+    pub fn set_main_stack(&mut self, top: usize) {
+        self.stack_top = top;
+        if let Some(r) = self.slot_of(top - 1).and_then(|i| self.regions[i].as_mut()) { r.map_flags |= MAP_MAIN_STACK; }
+    }
+
+    /// Does `r` count under mlockall as a stack does, by its use? Not if mlock was asked for all of it.
+    fn counts_as_stack(&self, r: &VmaRegion) -> bool {
+        r.map_flags & MAP_MAIN_STACK != 0 && self.is_stack_vma(r) && r.map_flags & (MAP_MLOCKED | MAP_LOCK_STACK) != MAP_MLOCKED
+    }
+
+    /// Where the locked part of the main stack `r` begins: at its lowest page in use, or at the size a stack starts with. What
+    /// the program uses below that later is neither locked nor counted until the next mlockall.
+    fn stack_bound(&self, r: &VmaRegion) -> usize {
+        let used = if r.lazy { r.lazy_pages.present().next().map_or(r.end, |(i, _)| r.start + i * PAGE_SIZE) } else { r.start };
+        used.min(self.stack_top.saturating_sub(STACK_LOCKED * PAGE_SIZE)).max(r.start)
     }
 
     /// How many pages mlockall(MCL_CURRENT) is measured by: all that is mapped, with the main stack at the size it counts for.
     pub fn lockable_pages(&self) -> usize {
-        let spare = self.stack_top.checked_sub(1).and_then(|a| self.find(a)).map_or(0, |r| r.pages().saturating_sub(STACK_LOCKED));
-        (self.index.span() / PAGE_SIZE).saturating_sub(spare)
+        let stack = self.stack_top.checked_sub(1).and_then(|a| self.find(a)).filter(|r| self.counts_as_stack(r));
+        (self.index.span() / PAGE_SIZE).saturating_sub(stack.map_or(0, |r| (self.stack_bound(r) - r.start) / PAGE_SIZE))
     }
 
-    /// The pages of `[at, end)` that count as locked already. Walks the VMAs there.
-    pub fn locked_in(&self, at: usize, end: usize) -> usize {
-        self.overlapping(at, end).map(|r| lock_cost(self.stack_top, r.start.max(at), r.end.min(end), r.map_flags)).sum()
+    /// The pages of `[at, end)` that count as locked already, as far as one bounded hold goes, and where to go on.
+    pub fn locked_in_step(&self, at: usize, end: usize) -> (usize, usize) {
+        let (mut at, mut pages) = (at, 0);
+        for _ in 0..WALK_BUDGET {
+            let Some(e) = self.index.from(at).filter(|e| at < end && e.start < end) else { return (pages, end) };
+            let stop = e.end.min(end);
+            if let Some(r) = self.regions[e.slot as usize].as_ref() { pages += lock_cost(self.stack_from, r.start.max(at), stop, r.map_flags); }
+            at = stop;
+        }
+        (pages, at)
     }
 
     /// The first address in `[at, end)` whose mapping is locked.
@@ -5187,8 +5225,9 @@ impl AddressSpace {
 
     /// mlock, munlock and mlockall: give the mappings of `[at, end)` (page aligned) the lock markers `bits`, as far as one bounded
     /// hold goes. Returns where to go on, `end` when done. A hole is ENOMEM, unless `holes`; so is a VMA table without room for
-    /// a split. What came before keeps its new state, as on Linux. A device's window is never locked.
-    pub fn lock_step(&mut self, at: usize, end: usize, bits: u32, holes: bool) -> Result<usize, isize> {
+    /// a split, and a mapping that would bring the locked pages over `limit`. What came before keeps its new state, as on Linux.
+    /// A device's window is never locked.
+    pub fn lock_step(&mut self, at: usize, end: usize, bits: u32, holes: bool, limit: usize) -> Result<usize, isize> {
         let mut at = at;
         for _ in 0..WALK_BUDGET / 2 {
             if at >= end { return Ok(end); }
@@ -5198,10 +5237,13 @@ impl AddressSpace {
                 at = e.start;
             }
             let stop = e.end.min(end);
-            let Some(r) = self.regions[e.slot as usize].as_ref() else { return Err(-12) };
-            let stack = holes && bits & MAP_MLOCKED != 0 && self.is_stack_vma(r) && r.start == at && r.end == stop;
-            let bits = if stack { bits | MAP_LOCK_STACK } else { bits };
-            if r.file_cap != usize::MAX && r.map_flags & LOCK_BITS != bits {
+            let slot = e.slot as usize;
+            let Some(r) = self.regions[slot].as_ref() else { return Err(-12) };
+            if holes && bits & MAP_MLOCKED != 0 && r.start == at && r.end == stop && self.counts_as_stack(r) {
+                if !self.lock_stack(slot, bits | MAP_LOCK_STACK, limit) { return Err(-12); }
+            } else if r.file_cap != usize::MAX && r.map_flags & LOCK_BITS != bits {
+                let (had, now) = (lock_cost(self.stack_from, at, stop, r.map_flags), lock_cost(0, at, stop, bits));
+                if now > had && self.locked + (now - had) > limit { return Err(-12); }
                 if self.try_split_at(at).is_err() || self.try_split_at(stop).is_err() { return Err(-12); }
                 let Some(slot) = self.slot_of(at) else { return Err(-12) };
                 self.set_lock_bits(slot, bits);
@@ -5211,12 +5253,51 @@ impl AddressSpace {
         Ok(at)
     }
 
+    /// Lock the main stack in `slot`, or lock it again: `stack_from` follows its use. False if that is over `limit`.
+    fn lock_stack(&mut self, slot: usize, bits: u32, limit: usize) -> bool {
+        let Some(r) = self.regions[slot].as_ref() else { return true };
+        let (old, from) = (self.stack_from, self.stack_bound(r));
+        // Parts that were cut off the stack since it was locked are counted from the same address.
+        let parts = |bound: usize| -> usize {
+            self.overlapping(old.min(from), self.stack_top).filter(|p| p.start != r.start && p.map_flags & MAP_LOCK_STACK != 0)
+                .map(|p| lock_cost(bound, p.start, p.end, p.map_flags)).sum()
+        };
+        let had = parts(old) + self.lock_cost(r);
+        let now = parts(from) + lock_cost(from, r.start, r.end, bits);
+        let locked = (self.locked + now).saturating_sub(had);
+        if now > had && locked > limit { return false; }
+        self.locked = locked;
+        self.stack_from = from;
+        if let Some(r) = self.regions[slot].as_mut() { r.map_flags = r.map_flags & !LOCK_BITS | bits; }
+        true
+    }
+
+    /// Give the mapping that this hold just made at `[at, end)` the lock markers `bits`. The caller has checked the limit.
+    pub fn lock_new(&mut self, at: usize, end: usize, bits: u32) {
+        let mut at = at;
+        while at < end { match self.lock_step(at, end, bits, true, usize::MAX) { Ok(n) => at = n, Err(_) => return } }
+    }
+
     fn set_lock_bits(&mut self, slot: usize, bits: u32) {
-        let top = self.stack_top;
+        let from = self.stack_from;
         let Some(r) = self.regions[slot].as_mut() else { return };
-        let had = lock_cost(top, r.start, r.end, r.map_flags);
+        let had = lock_cost(from, r.start, r.end, r.map_flags);
         r.map_flags = r.map_flags & !LOCK_BITS | bits;
-        self.locked = (self.locked + lock_cost(top, r.start, r.end, r.map_flags)).saturating_sub(had);
+        self.locked = (self.locked + lock_cost(from, r.start, r.end, r.map_flags)).saturating_sub(had);
+    }
+
+    /// The parts of `[at, end)` whose locked private mappings cannot be written yet, for an mprotect that allows it: those get
+    /// their own pages then. Neighbours are one part, and when `out` is full its last part takes in the rest. Returns how many.
+    pub fn locked_read_only(&self, at: usize, end: usize, out: &mut [(usize, usize)]) -> usize {
+        let mut n = 0;
+        for r in self.overlapping(at, end) {
+            if r.map_flags & (MAP_MLOCKED | MAP_LOCK_ONFAULT | MAP_SHARED | MAP_GUARD) != MAP_MLOCKED || r.prot & PROT_WRITE != 0
+                || r.file_cap == usize::MAX { continue; }
+            let (start, stop) = (r.start.max(at), r.end.min(end));
+            if n > 0 && (out[n - 1].1 == start || n == out.len()) { out[n - 1].1 = stop; }
+            else { out[n] = (start, stop); n += 1; }
+        }
+        n
     }
 
     /// Bringing in what was locked: the next page of `[at, end)` that is not there as its mapping needs it, in one bounded hold.
@@ -5228,12 +5309,12 @@ impl AddressSpace {
             let Some(r) = self.regions[e.slot as usize].as_ref() else { return LockPopulate::Next(end) };
             va = va.max(r.start);
             let own = r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0;
-            if r.file_cap == usize::MAX || r.map_flags & MAP_LOCK_ONFAULT != 0
-                || (fill == LockFill::PrivateLocked && (!own || r.map_flags & MAP_MLOCKED == 0)) { va = r.end; continue; }
+            if r.file_cap == usize::MAX || r.map_flags & (MAP_MLOCKED | MAP_LOCK_ONFAULT) != MAP_MLOCKED
+                || (fill == LockFill::PrivateLocked && !own) { va = r.end; continue; }
             if r.prot & PROT_ACCESS == 0 { return LockPopulate::NoAccess(r.end); }
-            if fill == LockFill::All && va == r.start && self.is_stack_vma(r) {
-                va = r.lazy_pages.present().next().map_or(r.end, |(i, _)| r.start + i * PAGE_SIZE);
-                if va >= r.end { continue; }
+            if r.map_flags & MAP_LOCK_STACK != 0 && va < self.stack_from {
+                va = self.stack_from.min(r.end);
+                continue;
             }
             if !self.page_ready(va, own) { return LockPopulate::Fault(va, own); }
             va += PAGE_SIZE;
@@ -5977,6 +6058,9 @@ impl VmaRegion {
     /// CoW'd private file page): `written` has one bit per such page.
     fn file_anon_split(&self) -> (usize, usize) {
         let n = self.resident_pages();
+        // A copy made by mmap does not know which pages were written. Locked and writable, all of them are private pages.
+        if self.map_flags & (MAP_FILE_COPY | MAP_MLOCKED | MAP_LOCK_ONFAULT) == MAP_FILE_COPY | MAP_MLOCKED
+            && self.prot & PROT_WRITE != 0 { return (0, n); }
         if !is_file_backed(self.file_cap) || !self.lazy { return (n, 0); }
         let file_pages = self.file_pages();
         let bss = if file_pages >= self.pages() { 0 } else {

@@ -141,7 +141,7 @@ fn start(slot: &sched::helper::Slot, path: &str, alias: &str) -> bool {
     // The starter uses no stack; execve makes the real one.
     const TOP: usize = 0x1000_0000;
     if !as_.map_lazy(TOP - 4096, 4096, PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE, false) { return false; }
-    as_.stack_top = TOP;
+    as_.set_main_stack(TOP);
     match sched::helper::spawn(slot, elf.entry, TOP - 64, as_, vfs_server::register_helper) {
         Ok(_) => true,
         Err(0) => false,
