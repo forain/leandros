@@ -1,5 +1,5 @@
-//! `f2fstest clone DIR`: FICLONE, FICLONERANGE and copy_file_range on a volume whose files can share blocks (XFS with
-//! xfs.rw_reflink=1). Fails where they are EOPNOTSUPP. It leaves `clone_src`, `clone_dst` and `clone_part` in DIR; what it prints of
+//! `f2fstest clone DIR`: FICLONE, FICLONERANGE FIDEDUPERANGE and copy_file_range on a volume whose files can share blocks (XFS with
+//! xfs.rw_reflink=1). Fails where they are EOPNOTSUPP. It leaves `clone_src`, `clone_dst`, `clone_part` and `clone_same` in DIR; what it prints of
 //! the free space tells a clone from a copy. Run as root: the last part gives that up.
 
 use leandros_libc::*;
@@ -7,11 +7,12 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall6};
 use crate::churn::{out, out_dec, path};
 
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const FSYNC: usize = 82; pub const FCHMOD: usize = 52; pub const FSTAT: usize = 80; pub const FSTATFS: usize = 44; pub const IOCTL: usize = 29; pub const CFR: usize = 285; pub const SETRESUID: usize = 147; pub const MODE_AT: usize = 16; }
+pub(crate) mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const FSYNC: usize = 82; pub const FCHMOD: usize = 52; pub const FSTAT: usize = 80; pub const FSTATFS: usize = 44; pub const IOCTL: usize = 29; pub const CFR: usize = 285; pub const SETRESUID: usize = 147; pub const MODE_AT: usize = 16; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const FSYNC: usize = 74; pub const FCHMOD: usize = 91; pub const FSTAT: usize = 5; pub const FSTATFS: usize = 138; pub const IOCTL: usize = 16; pub const CFR: usize = 326; pub const SETRESUID: usize = 117; pub const MODE_AT: usize = 24; }
+pub(crate) mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const FSYNC: usize = 74; pub const FCHMOD: usize = 91; pub const FSTAT: usize = 5; pub const FSTATFS: usize = 138; pub const IOCTL: usize = 16; pub const CFR: usize = 326; pub const SETRESUID: usize = 117; pub const MODE_AT: usize = 24; }
 const FICLONE: usize = 0x4004_9409;
 const FICLONERANGE: usize = 0x4020_940d;
+const FIDEDUPERANGE: usize = 0xc018_9436;
 const N: usize = 4096;
 const BLOCKS: usize = 2048;
 const LEN: u64 = (N * BLOCKS) as u64;
@@ -25,12 +26,12 @@ unsafe fn step(what: &[u8], got: isize, want: isize) -> bool {
     out_dec(got.unsigned_abs() as u64); out(b"\n");
     false
 }
-unsafe fn ficlone(d: i32, s: i32) -> isize { syscall3(nr::IOCTL, d as usize, FICLONE, s as usize) }
+pub(crate) unsafe fn ficlone(d: i32, s: i32) -> isize { syscall3(nr::IOCTL, d as usize, FICLONE, s as usize) }
 unsafe fn range(d: i32, s: i32, so: u64, len: u64, doff: u64) -> isize {
     let r = [s as i64 as u64, so, len, doff];
     syscall3(nr::IOCTL, d as usize, FICLONERANGE, r.as_ptr() as usize)
 }
-unsafe fn fsync(fd: i32) -> isize { syscall3(nr::FSYNC, fd as usize, 0, 0) }
+pub(crate) unsafe fn fsync(fd: i32) -> isize { syscall3(nr::FSYNC, fd as usize, 0, 0) }
 unsafe fn free(fd: i32) -> u64 {
     let mut b = [0u64; 32];
     if syscall3(nr::FSTATFS, fd as usize, b.as_mut_ptr() as usize, 0) != 0 { return 0; }
@@ -42,7 +43,14 @@ unsafe fn stat_word(fd: i32, at: usize) -> u64 {
     b[at / 8] >> (at % 8 * 8)
 }
 unsafe fn mode(fd: i32) -> u32 { stat_word(fd, nr::MODE_AT) as u32 & 0o7777 }
-unsafe fn size(fd: i32) -> u64 { stat_word(fd, 48) }
+pub(crate) unsafe fn size(fd: i32) -> u64 { stat_word(fd, 48) }
+/// FIDEDUPERANGE of `len` bytes to one destination: what the ioctl says, and the status and the bytes of that destination.
+unsafe fn dedupe(s: i32, so: u64, len: u64, d: i32, doff: u64) -> (isize, isize, u64) {
+    // src_offset, src_length, dest_count and reserved; dest_fd, dest_offset, bytes_deduped, status and reserved
+    let mut a = [so, len, 1, d as i64 as u64, doff, 0, 0];
+    let r = syscall3(nr::IOCTL, s as usize, FIDEDUPERANGE, a.as_mut_ptr() as usize);
+    (r, a[6] as u32 as i32 as isize, a[5])
+}
 /// Block `b` of the source: its number and `v` in every word.
 unsafe fn put(fd: i32, b: usize, v: u32) -> isize {
     let p = (&raw mut BUF).cast::<u32>();
@@ -112,11 +120,42 @@ pub unsafe fn clone(dir: &[u8]) -> i32 {
     ok = ok && step(b"copy_file_range of it all", copy(s, e, 0, 0, LEN as usize), LEN as isize) && step(b"fsync", fsync(e), 0);
     let took2 = f1.saturating_sub(free(s));
     ok = ok && step(b"blocks that copy took", (took2 > 64) as isize, 0) && step(b"its last block", has(e, BLOCKS - 1, BLOCKS - 1, V) as isize, 1);
+    // FIDEDUPERANGE: equal bytes on blocks of their own come to be on the same ones, others stay as they are
+    let g = open_new(b"clone_same");
+    ok = ok && step(b"open", (g < 0) as isize, 0);
+    for b in 0..BLOCKS { ok = ok && step(b"write", put(g, b, V), N as isize); }
+    ok = ok && step(b"fsync", fsync(g), 0);
+    let f2 = free(s);
+    let half = LEN / 2;
+    let r = dedupe(e, half, half, g, half);
+    ok = ok && step(b"dedupe", r.0, 0) && step(b"its status", r.1, 0) && step(b"its bytes", r.2 as isize, half as isize) && step(b"fsync", fsync(g), 0);
+    let back = free(s).saturating_sub(f2);
+    ok = ok && step(b"the space came back", (back > BLOCKS as u64 / 2 - 64) as isize, 1);
+    for b in 0..BLOCKS { ok = ok && step(b"block after the dedupe", has(g, b, b, V) as isize, 1); }
+    ok = ok && step(b"write", put(g, 1, 3), N as isize);
+    let r = dedupe(e, 0, 4 * n, g, 0);
+    ok = ok && step(b"dedupe of other bytes", r.0, 0) && step(b"its status", r.1, 1) && step(b"block after it", has(g, 1, 1, 3) as isize, 1);
+    let there = open(b"/tmp/f2fstest-clone\0".as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600);
+    ok = ok && step(b"dedupe to no descriptor", dedupe(e, 0, n, 999, 0).1, -9) && step(b"dedupe to another file system", dedupe(e, 0, n, there, 0).1, -18);
+    ok = ok && step(b"dedupe from inside a block", dedupe(e, 1, n, g, 0).1, -22) && step(b"dedupe past the end", dedupe(e, LEN, n, g, 0).0, -22);
+    close(there);
+    unlink(b"/tmp/f2fstest-clone\0".as_ptr());
+    let mut many = [0u64; 512];
+    (many[1], many[2]) = (n, 200);
+    ok = ok && step(b"dedupe to 200 files", syscall3(nr::IOCTL, e as usize, FIDEDUPERANGE, many.as_mut_ptr() as usize), -12);
+    (many[2], many[3], many[4]) = (1 | 1 << 32, g as u64, 0);
+    ok = ok && step(b"dedupe with a reserved word", syscall3(nr::IOCTL, e as usize, FIDEDUPERANGE, many.as_mut_ptr() as usize), -22);
+    path(&mut p, dir, b"clone_same", None);
+    let gro = open(p.as_ptr(), O_RDONLY, 0);
+    ok = ok && step(b"root dedupes to a read-only descriptor", dedupe(e, 8 * n, n, gro, 8 * n).1, 0);
     // the set-ID bit goes with a clone by somebody else, and stays when the clone is refused
     ok = ok && step(b"fchmod", syscall3(nr::FCHMOD, e as usize, 0o4755, 0), 0) && step(b"setresuid", syscall3(nr::SETRESUID, 1000, 1000, 1000), 0);
     ok = ok && step(b"refused clone", range(e, s, 1, n, 0), -22) && step(b"set-ID bit after it", mode(e) as isize, 0o4755);
     ok = ok && step(b"clone", range(e, s, 0, n, 0), 0) && step(b"set-ID bit after it", mode(e) as isize, 0o755);
-    close(s); close(d); close(e);
+    // (by now with another user ID)
+    ok = ok && step(b"dedupe to a read-only descriptor of somebody else's file", dedupe(e, 10 * n, n, gro, 10 * n).1, -1);
+    ok = ok && step(b"dedupe to a writable one", dedupe(e, 10 * n, n, g, 10 * n).1, 0);
+    close(s); close(d); close(e); close(g); close(gro);
     if ok { out(b"clone: took "); out_dec(took); out(b" and "); out_dec(took2); out(b" blocks for 2048 each\nPASS clone\n"); }
     !ok as i32
 }

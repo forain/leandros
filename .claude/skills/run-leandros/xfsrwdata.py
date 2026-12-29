@@ -10,8 +10,13 @@
           replays it on a copy and has all of that (control: without the replay it has none of it), xfs_repair -n is clean.
   boot 2  without xfs.rw_recover a rw mount of B is refused; image unchanged.
   boot 3  with it, B mounts read-write, what was fsynced is there, more is written; umount. Host: as for A.
-  boot 4  with xfs.rw_reflink=1, on A: `f2fstest clone` (FICLONE, FICLONERANGE, copy_file_range), `f2fstest fsx`; umount.
-          Host: xfs_repair -n is clean, Linux reads the same and the clone has the blocks of its source.
+  boot 4  with xfs.rw_reflink=1, on A: `f2fstest clone` (FICLONE, FICLONERANGE, copy_file_range, FIDEDUPERANGE), `f2fstest fsx`;
+          umount. Host: xfs_repair -n is clean, Linux reads the same and the clone has the blocks of its source.
+  boot 5  random writes to a file and its clone (`f2fstest cowrand` against models), one pair cloned by Linux and one here, on C: the
+          same after dropped caches and a new mount. The VM is killed while `f2fstest cowtail` writes to a clone and clones on.
+  host    D: Linux makes clones of a file in 1024 pieces and is stopped (xfs_io shutdown) in the middle of them. Linux replays the logs
+          of copies of C and D.
+  boot 6  C and D are recovered here: the same files as in Linux's replay, `cowrand` on them again; umount; xfs_repair -n, Linux.
 
 Image FILES only. Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwdata.py [aarch64|x86_64]
 """
@@ -113,6 +118,125 @@ COUNT = "echo ND=$(ls nd 2>/dev/null | grep -c '^a-longer-name-') NA=$(getfattr 
 def is_clean(img):
     r = x.run(["xfs_logprint", "-t", img])
     return "<CLEAN>" in r.stdout
+
+
+PAIRS = "lin_src lin_dst our_src our_dst"
+SUMS = 'sums() { T=$1; shift; for n in "$@"; do echo ${T}_$n=$(wc -c < $n | tr -d " "),$(sha256sum < $n | cut -c1-64); done; }; '
+
+
+def tagged(out, tag):
+    """{file: "size,sum"} of the lines `sums TAG ...` printed."""
+    return dict(re.findall(rf"^{tag}_(\S+)=(\d+,[0-9a-f]{{64}})\s*$", out, re.M))
+
+
+def cut_off(img):
+    """Linux clones a file of 1024 pieces again and again and stops in the middle: nothing after that moment gets to the disk."""
+    return x.linuxtool.mount_run(img, "xfs", """cd /mnt/t
+(i=0; while [ $i -lt 1024 ]; do echo "pwrite -q -S $((i % 251 + 1)) $((i * 8192)) 4096"; i=$((i+1)); done; echo fsync) | xfs_io -f src
+for l in 1 2 3; do (k=0; while [ $k -lt 12 ]; do xfs_io -f -c "reflink src" c${l}_$k || break; k=$((k+1)); done) >/dev/null 2>&1 & done
+(k=0; until [ -e c1_1 ]; do :; done; while xfs_io -c "pwrite -q -S 77 $((k % 900 * 4096)) 12288" -c fsync c1_0; do k=$((k+7)); [ $k -gt 9000 ] && break; done) >/dev/null 2>&1 &
+n=0; until [ -e c2_3 ] || [ $n -gt 6000 ]; do n=$((n+1)); usleep 10000; done
+xfs_io -x -c "shutdown -f" /mnt/t; echo DOWN=$?
+wait; true""", options="nouuid")
+
+
+def cow(arch, tmp):
+    """Boots 5 and 6: writes to files that share blocks, and logs that end in the middle of clones. False: no boot."""
+    val, mount_run = x.val, x.linuxtool.mount_run
+    c, d = os.path.join(tmp, "c.img"), os.path.join(tmp, "d.img")
+    uc, ud = x.mkimg(c, "rdc"), x.mkimg(d, "rdd")
+    knobs = f"xfs.rw=1 xfs.rw_uuid={uc},{ud} xfs.rw_data=1 xfs.rw_reflink=1"
+    q = mount_run(c, "xfs", SUMS + "cd /mnt/t && dd if=/dev/urandom of=lin_src bs=1M count=8 2>/dev/null && xfs_io -f -c 'reflink lin_src' lin_dst && sync && sums L lin_src lin_dst", options="nouuid")
+    made = tagged(q.stdout, "L")
+    check("Linux makes a file and its clone", q.returncode == 0 and len(made) == 2 and len(set(made.values())) == 1, q.stdout + q.stderr + q.kernel_log[-300:])
+    if not x.boot(arch, tmp, "cow", knobs, [c]):
+        return False
+    out = x.guest(SUMS + f"M=/mnt/c; mkdir -p $M; mount -t xfs $(findl rdc) $M; echo MNT=$?; cd $M; sums G lin_src lin_dst; "
+                  "/bin/f2fstest cowrand $M lin_src lin_dst 3000 1; echo RL=$?; /bin/f2fstest cowrand $M our_src our_dst 3000 2 new; echo RO=$?; "
+                  f"sums W {PAIRS}; sync; echo 3 > /proc/sys/vm/drop_caches; sums C {PAIRS}; "
+                  f"cd /; umount $M; echo UMNT=$?; mount -t xfs $(findl rdc) $M; cd $M; sums R {PAIRS}; "
+                  # the second time the files share only some of their blocks
+                  "/bin/f2fstest cowrand $M lin_src lin_dst 1000 3; echo RL2=$?; /bin/f2fstest cowrand $M our_src our_dst 1000 4; echo RO2=$?; "
+                  f"cp our_dst old_dst; echo CP=$?; sync; sums T {PAIRS} old_dst; echo END5", timeout=900)
+    print(out.strip()[-1500:])
+    w, t = tagged(out, "W"), tagged(out, "T")
+    check("the guest reads the clone that Linux made", val(out, "MNT") == "0" and tagged(out, "G") == made, out)
+    check("random writes to a file and its clone: made by Linux, made here", (val(out, "RL"), val(out, "RO")) == ("0", "0"), out)
+    check("control: the files and their clones are not the same any more", len(w) == 4 == len(set(w.values())), f"{w}")
+    check("the same from the disk and after umount and mount", val(out, "UMNT") == "0" and len(w) == 4 and w == tagged(out, "C") == tagged(out, "R"), out)
+    check("random writes again", (val(out, "RL2"), val(out, "RO2"), val(out, "CP")) == ("0", "0", "0") and len(t) == 5 and t["old_dst"] == t["our_dst"], out)
+    out = x.guest("/bin/f2fstest cowtime /mnt/c; echo TIME=$?; sync; (/bin/f2fstest cowtail /mnt/c our_src our_dst >/tmp/tail.out 2>&1 &); "
+                  "i=0; until grep -q . /tmp/tail.out || [ $i -gt 200 ]; do i=$((i+1)); sleep 1; done; echo TAIL=$(tr ' ' _ < /tmp/tail.out | head -1)", timeout=500)
+    print(out.strip()[-600:])
+    subprocess.run(["pkill", "-9", "-f", f"qemu.*{tmp}"])  # the machine dies while it writes and clones
+    stop()
+    check("times of random writes", val(out, "TIME") == "0", out)
+    check("writes to a clone and more clones until the kill", val(out, "TAIL") == "cowtail:_runs", out)
+    check("control: the log of C is dirty", not is_clean(c))
+    keep = {n: t.get(n) for n in ("lin_src", "lin_dst", "our_src", "old_dst")}
+
+    def half_written(who, img):
+        """Every block of our_dst is the old one, or in the second half what cowtail puts there."""
+        (old, _), (new, unw) = on_disk(img, "old_dst"), on_disk(img, "our_dst")
+        n = len(old)
+        put = {b for b in new if b >= n // 2 and new[b] == (0xC0DE << 48 | b).to_bytes(8, "little") * 512}
+        bad = [b for b in range(n) if b in unw or (b not in put and new.get(b) != old[b])]
+        check(f"{who}: every block of the clone is the old or the new one", n == 2048 == len(new) and not bad, f"{n} {len(new)} blocks, bad: {len(bad)} {bad[:12]}")
+        check(f"{who}: some are new", put, "none")
+
+    cl = c[:-4] + "-linux.img"
+    subprocess.run(["cp", "--sparse=always", c, cl], check=True)
+    q = mount_run(cl, "xfs", SUMS + f"cd /mnt/t && sums L {' '.join(keep)}", options="nouuid")
+    check("C: Linux replays our log, the other files are as they were", q.returncode == 0 and tagged(q.stdout, "L") == keep, q.stdout + q.stderr + q.kernel_log[-400:])
+    r = x.run(["xfs_repair", "-n", cl])
+    check("C: xfs_repair -n clean after Linux replayed the log", r.returncode == 0, r.stdout + r.stderr)
+    half_written("C after Linux", cl)
+    os.unlink(cl)
+    # Linux stops in the middle of a clone. (That one was cut off shows in its size; when none was, once more.)
+    dl, whole = d[:-4] + "-linux.img", str(1023 * 8192 + 4096)
+    for turn in range(4):
+        if turn:
+            os.unlink(d)
+            ud2 = x.mkimg(d, "rdd")
+            knobs, ud = knobs.replace(ud, ud2), ud2
+        q = cut_off(d)
+        dirty = not is_clean(d)
+        subprocess.run(["cp", "--sparse=always", d, dl], check=True)
+        p = mount_run(dl, "xfs", SUMS + "cd /mnt/t && sums L src c*", options="nouuid")
+        oracle = tagged(p.stdout, "L")
+        part = sorted(n for n, v in oracle.items() if v.split(",")[0] != whole)
+        print(f"D: {len(oracle)} files, cut off: {part}")
+        if part:
+            break
+    check("control: the log of D is dirty and ends in the middle of a clone", "DOWN=0" in q.stdout and dirty and part, q.stdout + q.stderr + q.kernel_log[-300:])
+    check("D: Linux replays its own log", p.returncode == 0 and oracle.get("src", "").startswith(whole + ","), p.stdout + p.stderr + p.kernel_log[-300:])
+    os.unlink(dl)
+    # ---------------- boot 6 ----------------
+    if not x.boot(arch, tmp, "cowrec", knobs + " xfs.rw_recover=1", [c, d]):
+        return False
+    out = x.guest(SUMS + f"M=/mnt/c; N=/mnt/d; mkdir -p $M $N; mount -t xfs $(findl rdc) $M; echo CM=$?; mount -t xfs $(findl rdd) $N; echo DM=$?; "
+                  f"cd $N; sums D src c*; cd $M; sums K {' '.join(keep)}; echo END6", timeout=600)
+    print(out.strip()[-1500:])
+    ours = tagged(out, "D")
+    check("C and D are recovered here", (val(out, "CM"), val(out, "DM")) == ("0", "0"), out)
+    check("C: the other files are as they were", tagged(out, "K") == keep, out)
+    check("D: the same files as after Linux's replay", ours and ours == oracle, f"{[(n, ours.get(n), oracle.get(n)) for n in sorted(set(ours) | set(oracle)) if ours.get(n) != oracle.get(n)][:4]}")
+    full = next((n for n in sorted(ours) if n != "src" and ours[n].split(",")[0] == whole), "none")
+    big = next((n for n in part if n in ours and int(ours[n].split(",")[0]) >= 4096), None)
+    out = x.guest(SUMS + f"M=/mnt/c; N=/mnt/d; /bin/f2fstest cowrand $N src {full} 2000 5; echo RD=$?; "
+                  + (f"/bin/f2fstest cowrand $N src {big} 500 6; echo RP=$?; " if big else "echo RP=0; ") +
+                  f"cp $M/our_dst $M/after; echo CP=$?; cd $N; sums D src c*; cd $M; sums K {PAIRS} old_dst after; cd /; umount $M; echo UC=$?; umount $N; echo UD=$?", timeout=900)
+    print(out.strip()[-1500:])
+    stop()
+    check("D: random writes to the files that shared blocks at the cut", (val(out, "RD"), val(out, "RP")) == ("0", "0"), out)
+    check("C and D: more is written, umount", (val(out, "CP"), val(out, "UC"), val(out, "UD")) == ("0", "0", "0"), out)
+    half_written("C after our replay", c)
+    for who, img, tag, names in (("C", c, "K", PAIRS + " old_dst after"), ("D", d, "D", "src c*")):
+        r = x.run(["xfs_repair", "-n", img])
+        check(f"{who}: the log is clean, xfs_repair -n clean", is_clean(img) and r.returncode == 0, r.stdout + r.stderr)
+        lx, us = tagged(x.linux_sh(img, tmp, SUMS + f"cd /mnt/t && sums L {names}"), "L"), tagged(out, tag)
+        check(f"{who}: Linux reads the same", us and lx == us, f"{[n for n in sorted(set(us) | set(lx)) if us.get(n) != lx.get(n)]}")
+    return True
 
 
 def main():
@@ -249,7 +373,7 @@ def main():
                       "umount $M; echo UMNT=$?", timeout=600)
         print(out.strip()[-1200:])
         stop()
-        check("clones: FICLONE, FICLONERANGE and copy_file_range", x.val(out, "MNT") == "0" and x.val(out, "CLONE") == "0", out)
+        check("clones: FICLONE, FICLONERANGE, copy_file_range and FIDEDUPERANGE", x.val(out, "MNT") == "0" and x.val(out, "CLONE") == "0", out)
         check("fsx with the option", x.val(out, "FSX") == "0" and x.val(out, "UMNT") == "0", out)
         r = x.run(["xfs_repair", "-n", a])
         check("A with clones: the log is clean, xfs_repair -n clean", is_clean(a) and r.returncode == 0, r.stdout + r.stderr)
@@ -260,6 +384,8 @@ def main():
         # block 7 was written in the clone, block 9 in the source
         check("the clone has the blocks of the source but the written ones", len(two[0]) == len(two[1]) == 2048
               and sorted(k for k in two[0] if two[0][k] != two[1][k]) == [7, 9], f"{len(two[0])} {len(two[1])}")
+        if not cow(arch, tmp):
+            return 1
         if other(written, linux) or other(written, cold) or other(cold, killed):
             # B/kept is the source of the copies: what stands in A in its place?
             kept, _ = on_disk(b, "kept")

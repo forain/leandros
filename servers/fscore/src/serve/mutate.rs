@@ -403,6 +403,16 @@ impl Serve {
                 let (ino_i, dir_i, fh_i, _, fl_i) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 let (ino_o, dir_o, fh_o, _, fl_o) = self.file_info(a(2)).ok_or(Wr::E(EBADF))?;
                 if dir_i || dir_o { return Err(Wr::E(EISDIR)); }
+                if matches!(a(6), 2 | 3) {
+                    // a dedupe: nothing that a file shows changes, so whoever could write to it may ask (Linux allow_file_dedupe)
+                    let m = self.fs.remap().ok_or(Wr::E(EOPNOTSUPP))?;
+                    if fl_i & 1 != 0 { return Err(Wr::E(EINVAL)); }
+                    if a(6) == 2 && !can_write(fl_o) {
+                        let v = self.iview(host, ino_o)?;
+                        if c.euid != v.attr.uid && !self.mayf(c, &v, xattr::MAY_WRITE) { return Err(Wr::E(EPERM)); }
+                    }
+                    return Ok(m.remap_range(Ino(ino_i), a(1), Ino(ino_o), a(3), a(4), crate::types::RemapFlags(crate::types::RemapFlags::DEDUPE))? as i64);
+                }
                 if fl_i & 1 != 0 || !can_write(fl_o) || fl_o & 0o2000 != 0 { return Err(Wr::E(EBADF)); }
                 let clone = if a(6) == 1 { Some(self.fs.remap().ok_or(Wr::E(EOPNOTSUPP))?) } else { None };
                 // what is refused leaves the set-ID bits

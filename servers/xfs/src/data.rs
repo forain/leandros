@@ -27,7 +27,7 @@ use crate::rw::Rw;
 use fscore::{Cx, DirtyPage, Errno, R};
 use xfs_log::bmap::{load_ro, Ext, Fork};
 use xfs_log::ns::Now;
-use xfs_log::reflink::{clone_piece, first_shared, unshare_with};
+use xfs_log::reflink::{clone_piece, dedupe_piece, first_shared, first_shared_in, unshare_with};
 use xfs_log::Resv;
 use xfs_log::ops_data::{DataIo, DIFLAG_APPEND, DIFLAG_PREALLOC, DIFLAG_REALTIME, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, MAX_FILE_SIZE};
 
@@ -48,6 +48,8 @@ const UNSHARE_STEP: u64 = (BOUNCE / BLOCK) as u64;
 /// A hold of a clone: at most this many pieces, and blocks.
 const CLONE_HOLD: u32 = 32;
 const CLONE_STEP: u64 = 1 << 15;
+/// Blocks a dedupe compares and shares in one hold: two times this many go into the bounce buffer.
+const DEDUPE_STEP: u64 = UNSHARE_STEP / 2;
 /// How often a clone writes pages back that a mapping keeps dirtying, before each hold.
 const CLONE_FLUSHES: u32 = 3;
 /// How long a caller that needs `wb` waits for memory in all, without it.
@@ -471,7 +473,9 @@ impl<'a> File<'a> {
         while b < b1 {
             let to = b1.min(b + UNSHARE_STEP);
             let acc = self.d.state(self.ino).map_or((0, 0), |s| s.acc);
-            match self.with_wb(|wb| self.step_now(|xl, x| self.private(xl, x, b, to, acc, wb))) {
+            // most writes after the first ones find blocks of their own: nothing to change
+            let own = self.owns(b, to).unwrap_or(false);
+            match if own { Ok(to) } else { self.with_wb(|wb| self.step_now(|xl, x| self.private(xl, x, b, to, acc, wb))) } {
                 Ok(end) => {
                     self.update(|s| {
                         s.acc = if s.acc.0 <= b && b <= s.acc.1 { (s.acc.0, s.acc.1.max(end)) } else { (b, end) };
@@ -485,6 +489,12 @@ impl<'a> File<'a> {
             }
         }
         Ok(b)
+    }
+    /// Are all blocks of [b0, b1) there, written, and used by nobody else? Without `io` that can end at once.
+    fn owns(&self, b0: u64, b1: u64) -> core::result::Result<bool, i32> {
+        let f = self.fork(true)?;
+        if unready(&f, b0, b1, (0, 0)) != 0 || !ready(&f, b0, b1, (b0, b1)) { return Ok(false); }
+        self.rw.read_mode(true, |xl| Ok(first_shared_in(xl, &f, b0, b1 - b0)?.is_none()))
     }
     /// Blocks for [b0, b1) that no other mapping uses, and what the conversion of the unwritten ones needs. Up to which block it
     /// worked, above `b0`. In a hold that `gen` moved for.
@@ -522,6 +532,7 @@ impl<'a> File<'a> {
                 if pg >= blocks(size) { Err(LogError::Invalid("EFAULT")) } else { Ok(()) }
             };
             if self.fork(true)?.reflink {
+                if self.owns(pg, pg + 1)? { return Ok(()); }
                 return self.with_wb(|wb| self.step_now(|xl, x| { inside(xl)?; self.private(xl, x, pg, pg + 1, acc, wb).map(|_| ()) }));
             }
             // (a clone that comes between has the block shared: write-back sees to it)
@@ -837,15 +848,19 @@ impl<'a> File<'a> {
         Ok((self.d.state(self.ino).map_or(ip.d.size, |s| s.size), ip.d.flags & DIFLAG_REALTIME != 0))
     }
 
+    /// `io` of this file and of `src`, by address: the two hash to any order, or to one lock.
+    fn lock_both(&self, src: u64) -> impl Sized + 'a {
+        let (a, b) = (self.d.io(self.ino), self.d.io(src));
+        let (a, b) = if (a as *const _) <= (b as *const _) { (a, b) } else { (b, a) };
+        let first = a.lock();
+        (first, (!core::ptr::eq(a, b)).then(|| b.lock()))
+    }
+
     /// [doff, doff + len) of this file becomes what `src` has at `soff`, on the same blocks (`clone_check` has the rules). The bytes
     /// done, from the start, and why it is not all.
     pub(crate) fn clone_from(&self, src: u64, soff: u64, doff: u64, len: u64) -> (u64, R<()>) {
         let other = File { ino: src, ..*self };
-        let (a, b) = (self.d.io(self.ino.min(src)), self.d.io(self.ino.max(src)));
-        // by address: the two hash to any order, or to one lock
-        let (a, b) = if (a as *const _) <= (b as *const _) { (a, b) } else { (b, a) };
-        let _a = a.lock();
-        let _b = (!core::ptr::eq(a, b)).then(|| b.lock());
+        let _io = self.lock_both(src);
         let len = match self.clone_check(src, soff, doff, len).and_then(|n| self.open_state().map(|s| (n, s.size))) {
             Ok((0, _)) => return (0, Ok(())),
             Ok((n, _)) => n,
@@ -907,6 +922,67 @@ impl<'a> File<'a> {
             match r {
                 Ok(true) => flushed = 0,
                 Ok(false) => { flushed += 1; if !pages.write_back(src.ino) { return Err(fscore::EIO); } }
+                Err(ENOSPC) if !tried && self.make_space() => tried = true,
+                Err(e) => return Err(er(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Linux's rules for a dedupe of [soff, soff + len) of `src` and the same at `doff` here. The bytes to look at: less than `len`
+    /// when that ends inside a block and not at the end of both files.
+    fn dedupe_check(&self, src: &File, soff: u64, doff: u64, len: u64) -> R<u64> {
+        let ((ssize, srt), (dsize, drt)) = (src.shape()?, self.shape()?);
+        if srt || drt { return Err(fscore::errno::EOPNOTSUPP); }
+        if len == 0 { return Ok(0); }
+        if soff % BS != 0 || doff % BS != 0 { return Err(fscore::EINVAL); }
+        let inside = |off: u64, size: u64| off.checked_add(len).filter(|e| *e <= size).ok_or(fscore::EINVAL);
+        let (send, dend) = (inside(soff, ssize)?, inside(doff, dsize)?);
+        let len = if send == ssize && dend == dsize { len } else { len / BS * BS };
+        let whole = blocks(len) * BS;
+        if src.ino == self.ino && soff < doff + whole && doff < soff + whole { return Err(fscore::EINVAL); }
+        Ok(len)
+    }
+
+    /// FIDEDUPERANGE: when [doff, doff + len) of this file has the same bytes as `src` at `soff`, both use the blocks of `src` from
+    /// now on. EBADE: they differ; what came before the difference may be shared by then. Nothing that a file reads changes, nor its
+    /// times. What is compared, and shared, is what the device has: a page dirtied meanwhile stays dirty, and write-back gives the
+    /// file a copy of its own for it.
+    pub(crate) fn dedupe_from(&self, src: u64, soff: u64, doff: u64, len: u64) -> R<()> {
+        const EBADE: i32 = -52;
+        let other = File { ino: src, ..*self };
+        let _io = self.lock_both(src);
+        let len = self.dedupe_check(&other, soff, doff, len)?;
+        let pages = &self.rw.names.pages;
+        let flush = || if pages.write_back(src) && (src == self.ino || pages.write_back(self.ino)) { Ok(()) } else { Err(fscore::EIO) };
+        if len != 0 { flush()?; }
+        let (sfb, dfb, n) = (soff / BS, doff / BS, blocks(len));
+        let (mut done, mut tried, mut flushed) = (0, false, 0);
+        while done < n {
+            if kenv::killed() { return Err(fscore::errno::EINTR); }
+            let step = (n - done).min(DEDUPE_STEP);
+            let bytes = (step * BS).min(len - done * BS) as usize;
+            let r = self.with_wb(|wb| {
+                let dirty = |ino, b: u64| pages.first_dirty(ino, b).is_some_and(|p| p < b + step);
+                if flushed < CLONE_FLUSHES && (dirty(src, sfb + done) || dirty(self.ino, dfb + done)) { return Ok(false); }
+                let (a, b) = wb.split_at_mut((DEDUPE_STEP * BS) as usize);
+                let (a, b) = (&mut a[..bytes], &mut b[..bytes]);
+                other.read_blocks(&*other.fork(true)?, (sfb + done) * BS, a).map_err(|e| -e.0)?;
+                self.read_blocks(&*self.fork(true)?, (dfb + done) * BS, b).map_err(|e| -e.0)?;
+                if a != b { return Err(EBADE); }
+                other.update(|s| s.acc = (0, 0));
+                self.update(|s| s.acc = (0, 0));
+                self.step_now(|xl, _| {
+                    self.d.fork_forget(src);
+                    self.m.cache_forget(src);
+                    let mut k = 0;
+                    while k < step { k += dedupe_piece(xl, src, sfb + done + k, self.ino, dfb + done + k, step - k)?; }
+                    Ok(true)
+                })
+            });
+            match r {
+                Ok(true) => { done += step; flushed = 0; }
+                Ok(false) => { flushed += 1; flush()?; }
                 Err(ENOSPC) if !tried && self.make_space() => tried = true,
                 Err(e) => return Err(er(e)),
             }

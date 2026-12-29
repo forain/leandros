@@ -387,8 +387,9 @@ impl fscore::InodeOps for XfsFs {
 }
 
 impl fscore::RemapOps for XfsFs {
-    /// FICLONE and FICLONERANGE. The caller has checked both files and written nothing.
+    /// FICLONE and FICLONERANGE, and one destination of FIDEDUPERANGE (EBADE: the data differs). The caller has checked both files and written nothing.
     fn remap_range(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64, f: fscore::RemapFlags) -> R<u64> {
+        if f.0 == fscore::RemapFlags::DEDUPE { return self.file(d)?.dedupe_from(s.0, so, doff, len).map(|_| len); }
         if f.0 != fscore::RemapFlags::CLONE { return Err(fscore::errno::EOPNOTSUPP); }
         let (n, r) = self.file(d)?.clone_from(s.0, so, doff, len);
         r.map(|_| n)

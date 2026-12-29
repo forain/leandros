@@ -306,14 +306,16 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
     {
         let mut l = n.life.lock();
         if !end && (l.opens.contains_key(&ino) || l.unnamed.get(&ino).is_some_and(|n| *n != 0)) { return false; }
-        if !l.orphans.remove(&ino) { return false; }
+        // Another task (the flusher) may be on its way to free it: whoever comes first to the mutex does. An unlink that went back
+        // here before that would leave a full volume full for the next caller.
+        if !l.orphans.remove(&ino) && !l.freeing.contains(&ino) { return false; }
         l.freeing.insert(ino);
     }
     // Asked after the inode is closed to new opens: a mapping needs an open file.
     if !end && n.pages.mapped(ino) {
         let mut l = n.life.lock();
-        l.freeing.remove(&ino);
-        l.orphans.insert(ino);
+        // (another task may have found it unmapped meanwhile and freed it)
+        if l.freeing.remove(&ino) { l.orphans.insert(ino); }
         return false;
     }
     let mut ran = false;
@@ -321,6 +323,12 @@ fn reap(m: &XMount, rw: &rw::Rw, ino: u64, end: bool) -> bool {
         ran = true;
         // the end of the mount took it over and freed it
         if !n.life.lock().freeing.contains(&ino) { return Ok(()); }
+        // the number may stand for a newer file by now, unlinked and still mapped
+        if !end && n.pages.mapped(ino) {
+            let mut l = n.life.lock();
+            if l.freeing.remove(&ino) { l.orphans.insert(ino); }
+            return Ok(());
+        }
         n.gen.fetch_add(1, Ordering::AcqRel);
         m.cache_forget(ino);
         n.dir_forget(ino);

@@ -18,6 +18,7 @@ mod full;
 mod fsbench;
 mod lxbench;
 mod clone;
+mod cowrand;
 mod cmpto;
 mod fsx;
 mod fsyncsub;
@@ -122,6 +123,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return fsx::fsx(dir, num(3, 10000).max(1), num(4, 0x9E3779B97F4A7C15));
             }
             b"clone" => return clone::clone(dir),
+            b"cowrand" if argc >= 7 => {
+                let num = |i: usize| arg(argv, i).iter().fold(0u64, |a, &c| a * 10 + c.wrapping_sub(b'0') as u64);
+                return cowrand::cowrand(dir, arg(argv, 3), arg(argv, 4), num(5), num(6), argc > 7);
+            }
+            b"cowtail" if argc >= 5 => return cowrand::cowtail(dir, arg(argv, 3), arg(argv, 4)),
+            b"cowtime" => return cowrand::cowtime(dir),
             b"cmpto" if argc >= 5 => {
                 let len = arg(argv, 4).iter().filter(|c| c.is_ascii_digit()).fold(0u64, |a, &c| a * 10 + (c - b'0') as u64);
                 return cmpto::cmpto(*argv.add(2), *argv.add(3), len);

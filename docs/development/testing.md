@@ -13,7 +13,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `vfstest` | `rmdir`, cross-mount `rename` (including POSIX replace), `flock`/`fcntl` locking, permissions, chroot, xattrs, tmpfs files |
 | `chroottest` | `openat2` (`open_how` versioning, `RESOLVE_*`), `vfork` and `clone(CLONE_VFORK)`, `clone3` (versioning, pidfd, stacks), `CLONE_PIDFD` `EMFILE`, paths longer than 255 bytes (also inside a chroot whose root is itself that long), `/proc` and `/dev` mounted into a chroot, bind mounts; checked against a Linux host |
 | `permtest` | Permission enforcement beyond `open(2)`: traversal, creation, removal, AF_UNIX `connect`, shared between tmpfs and F2FS |
-| `f2fstest` | Direct, indirect and double-indirect block pointers, directories |
+| `f2fstest` | Direct, indirect and double-indirect block pointers, directories; `clone`, `cowrand`, `cowtail`, `cowtime`: files that share blocks on XFS (suite `xfsrwdata`) |
 | `pthreadtest` | `pthread_create`/`join`, mutex, condvar, TSD, cleanup handlers |
 | `clocktest` | clock ids: CPU time of other threads and processes, `CLOCK_TAI`, `clock_getres`, timers on CPU time |
 | `timertest` | POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME`, sub-tick `clock_gettime`/timerfd intervals, `adjtimex` |

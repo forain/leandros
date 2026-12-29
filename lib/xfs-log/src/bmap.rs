@@ -783,6 +783,10 @@ fn plan_rebuild(n: usize, maxb: usize, rootmax: usize, plan: &mut [Vec<Nd>]) -> 
 /// inode's AG (where new blocks are tried first). Later work then never asks for a lower AG than
 /// one already held (the lock order), whatever AGs the data of a multi-AG file sits in.
 pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &[(u64, u64)]) -> Result<()> {
+    lock_fork_ags_and(a, ino, fk, ranges, None)
+}
+/// `lock_fork_ags`, with the AG of blocks that the fork does not map yet.
+pub(crate) fn lock_fork_ags_and<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &[(u64, u64)], also: Option<u32>) -> Result<()> {
     if a.xl.wr_break & WR_BREAK_LOCKS != 0 {
         return Ok(());
     }
@@ -797,6 +801,9 @@ pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &
         Ok(())
     };
     add(sb.ino_agno(ino))?;
+    if let Some(ag) = also {
+        add(ag)?;
+    }
     for &b in &fk.bmbt {
         add(sb.fsb_agno(b))?;
     }

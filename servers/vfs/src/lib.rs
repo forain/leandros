@@ -4098,10 +4098,10 @@ fn fuse_port_slow(port: u32) -> bool {
 pub fn copy_range_fs(pid: u32, a: &FileRef, off_in: u64, fd_out: usize, b: &FileRef, off_out: u64, len: u64) -> Option<i64> {
     let (Some((p1, f1)), Some((p2, f2))) = (a.mounted(), b.mounted()) else { return None };
     if p1 != p2 { return None; }
-    if fuse_port(p1) { return Some(copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, false)); }
+    if fuse_port(p1) { return Some(copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, 0)); }
     if !can_clone(p1) { return None; }
     // `len` lies inside the source: 0 would look like its end
-    Some(match copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, false) { 0 => -95, r => clone_done(pid, p1, fd_out, b, r) })
+    Some(match copy_range_msg(pid, p1, f1, off_in, f2, off_out, len, 0) { 0 => -95, r => clone_done(pid, p1, fd_out, b, r) })
 }
 /// Is `port` a volume whose files can share blocks?
 fn can_clone(port: u32) -> bool { fscore::serve::get(port).is_some_and(|s| s.can_remap()) }
@@ -4116,14 +4116,14 @@ fn clone_done(pid: u32, port: u32, fd: usize, b: &FileRef, r: i64) -> i64 {
     m.data[8..16].copy_from_slice(&kind.to_le_bytes());
     match reply_val(&call_port(port, m)) { e if e < 0 => e, _ => r }
 }
-/// `VFS_COPY_RANGE`; `clone`: all of it as shared blocks, or an error.
-fn copy_range_msg(pid: u32, p1: u32, f1: u32, off_in: u64, f2: u32, off_out: u64, len: u64, clone: bool) -> i64 {
+/// `VFS_COPY_RANGE`; `mode`: word 6 of it (0 a copy, 1 a clone, 2 and 3 a dedupe).
+fn copy_range_msg(pid: u32, p1: u32, f1: u32, off_in: u64, f2: u32, off_out: u64, len: u64, mode: u64) -> i64 {
     let pid = sched::tgid_of(pid);
     let mut m = Message::empty();
     m.tag = VFS_COPY_RANGE;
     for (i, v) in [f1 as u64, off_in, f2 as u64, off_out, len].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
     m.data[40..48].copy_from_slice(&(pid as u64).to_le_bytes());
-    m.data[48..56].copy_from_slice(&(clone as u64).to_le_bytes());
+    m.data[48..56].copy_from_slice(&mode.to_le_bytes());
     let r = call_port(p1, m);
     i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]))
 }
@@ -4148,7 +4148,55 @@ fn clone_range(pid: u32, src: &FileRef, fd: usize, dst: &FileRef, [so, len, doff
             Err(e) => return Some(e as i64),
         }
     }
-    Some(clone_done(pid, p1, fd, dst, copy_range_msg(pid, p1, f1, so, f2, doff, len, true)))
+    Some(clone_done(pid, p1, fd, dst, copy_range_msg(pid, p1, f1, so, f2, doff, len, 1)))
+}
+
+/// FIDEDUPERANGE from `src` on a volume whose files can share blocks; `arg`: the user's `struct file_dedupe_range`. `None`: the
+/// source is elsewhere. Each destination has its own status (0 shared, 1 the contents differ, or -errno), as on Linux.
+fn dedupe_range(pid: u32, src: &FileRef, arg: usize) -> Option<i32> {
+    const DIFFERS: i32 = 1;
+    let (port, id) = src.mounted()?;
+    if !can_clone(port) { return None; }
+    // source offset and length; number of destinations, reserved
+    let Some([so, len, n]) = sched::uaccess::read_user::<[u64; 3]>(arg) else { return Some(-14) };
+    let count = (n & 0xffff) as usize;
+    if 24 + 32 * count > 4096 { return Some(-12); }
+    let Some(s) = copy_facts_on(src) else { return Some(-9) };
+    if !s.readable || n >> 16 != 0 { return Some(-22); }
+    let sv = fscore::serve::get(port)?;
+    if sv.is_dir_file(id as u64) { return Some(-21); }
+    if so.checked_add(len).is_none_or(|e| e > i64::MAX as u64 || e > s.size) { return Some(-22); }
+    let len = len.min(1 << 30);
+    let one = |fd: i64, off: u64, reserved: u32| -> i64 {
+        if fd < 0 || fd > i32::MAX as i64 { return -9; }
+        // held until the end of the dedupe
+        let (dst, rec) = fd_ref_mnt(pid, fd as usize);
+        let Some(e) = dst.e else { return -9 };
+        if e.flags & 0o10000000 != 0 { return -9; }
+        if reserved != 0 { return -22; }
+        if rec_ro(rec, &dst) { return -30; }
+        if off.checked_add(len).is_none_or(|e| e > i64::MAX as u64) { return -22; }
+        let Some((p2, f2)) = dst.mounted() else { return -18 };
+        if p2 != port { return -18; }
+        if sv.is_dir_file(f2 as u64) { return -21; }
+        if len == 0 { return 0; }
+        if copy_facts_on(&dst).is_none_or(|d| d.iflags & 0x10 != 0) { return -1; }
+        let admin = sched::caps::host_capable_of(pid, 21);
+        copy_range_msg(pid, port, id, so, f2, off, len, 2 + admin as u64)
+    };
+    for i in 0..count {
+        let at = arg + 24 + 32 * i;
+        // descriptor, offset; bytes shared; status, reserved
+        let Some([fd, off, _, last]) = sched::uaccess::read_user::<[u64; 4]>(at) else { return Some(-14) };
+        let (done, status) = match one(fd as i64, off, (last >> 32) as u32) {
+            r if r >= 0 => (len, 0),
+            -52 => (0, DIFFERS),
+            e => (0, e as i32),
+        };
+        if !sched::uaccess::write_user(at + 16, [done, status as u32 as u64]) { return Some(-14); }
+        if sched::signal::fatal_signal_pending() { break; }
+    }
+    Some(0)
 }
 
 /// True when the mount served on `port` is a filesystem that honours O_DIRECT (f2fs, xfs).
@@ -20382,7 +20430,11 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Optio
         };
     }
     // Reflink family. Two files of a volume that can share blocks: `clone_range`. For the rest the verdict is the pure
-    // dispatch of `fscore::range::clone_dispatch` (EXDEV across superblocks, else EOPNOTSUPP); FIDEDUPERANGE has nobody yet.
+    // dispatch of `fscore::range::clone_dispatch` (EXDEV across superblocks, else EOPNOTSUPP).
+    if cmd == FIDEDUPERANGE {
+        let own = if h.is_some() { FileRef::none() } else { fd_ref(pid, fd) };
+        if let Some(r) = dedupe_range(pid, h.unwrap_or(&own), arg) { return Some(if r < 0 { err_reply(r) } else { ok_reply() }); }
+    }
     if matches!(cmd, FICLONE | FICLONERANGE) {
         let [sfd, r @ ..] = if cmd == FICLONE { [arg as i32 as i64 as u64, 0, 0, 0] } else {
             match sched::uaccess::read_user::<[u64; 4]>(arg) { Some(v) => v, None => return Some(err_reply(-14)) }

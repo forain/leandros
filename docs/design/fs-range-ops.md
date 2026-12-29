@@ -55,7 +55,10 @@ positions stay. Holes are copied as zeros (like Linux's splice fallback).
 `fs_range_ioctl` (servers/vfs): `clone_dispatch` gives EXDEV across superblocks, EOPNOTSUPP on the
 same one, EBADF for a bad/read-only fd, EINVAL for non-regular files. FICLONE and FICLONERANGE between two files of a volume
 with `Fs::remap` go to `clone_range`: `VFS_COPY_RANGE` with word 6 set, which shares all of the range or fails (`remap_check`
-runs before the set-ID bits go; past RLIMIT_FSIZE it is EFBIG, never a shorter clone). FIDEDUPERANGE is EOPNOTSUPP everywhere.
+runs before the set-ID bits go; past RLIMIT_FSIZE it is EFBIG, never a shorter clone).
+FIDEDUPERANGE from a file of such a volume is `dedupe_range`, with Linux's rules: a page of argument, at most 1 GiB, a status for
+each destination (1 = other bytes), and a destination that the caller may not write is EPERM. Word 6 of `VFS_COPY_RANGE` is 2 for it
+(3 with CAP_SYS_ADMIN). The server compares and shares with both files locked, each piece in one transaction. EOPNOTSUPP elsewhere.
 
 ## FIEMAP and SEEK_DATA/SEEK_HOLE
 f2fs: `fiemap` coalesces blocks with consecutive addresses (LAST flag on the extent reaching EOF),
@@ -85,4 +88,4 @@ Tests also: vfstest `falloc_reserve_f2fs`; f2fsorphantest phase 5 (`f2fstest fal
 `f2fscrash` also reserves half of the punched ranges again (`NEW_ADDR` slots at any crash point) and keeps one of its
 rewritten files behind a hole below an indirect node; with `--linux` the crashed images go through `fsck.f2fs`.
 Not done: unaligned punches in `f2fscrash`, tests for inline-data inodes (only Linux-formatted images contain them),
-FIDEDUPERANGE, clones on f2fs and through overlay, tmpfs chattr flags, a per-write (not per-open) immutable check.
+clones on f2fs and through overlay, tmpfs chattr flags, a per-write (not per-open) immutable check.
