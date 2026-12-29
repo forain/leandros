@@ -208,6 +208,17 @@ unsafe fn fifo_open(dev: &[u8], mp: &[u8], ff: *const u8) -> Option<&'static [u8
     must!(runs, b"exec");
     must!(left, b"closed by exec");
     must!(mounted(dev, mp), b"mount again");
+    // Detached with the FIFO open: the FIFO works on, and after its last close the volume can be mounted and unmounted as before.
+    let fd = open(ff, O_RDWR, 0);
+    must!(fd >= 0 && umount2(mp.as_ptr(), 2) == 0, b"detach");
+    b[0] = 0;
+    let works = write(fd, b"y".as_ptr(), 1) == 1 && read(fd, b.as_mut_ptr(), 1) == 1 && b[0] == b'y';
+    close(fd);
+    let mut again = false;
+    for _ in 0..1000 { again = mounted(dev, mp); if again { break; } usleep(10_000); }
+    must!(again, b"mount after detach and last close");
+    must!(works, b"FIFO of a detached mount");
+    free!(b"mounted again after detach");
     // A second mount of the volume: what is open through one of them is not in the way of the other.
     let at2 = b"/tmp/ub_second\0";
     mkdir(at2.as_ptr(), 0o755);

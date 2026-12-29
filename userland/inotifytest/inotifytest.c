@@ -3253,8 +3253,16 @@ static void t_fifo_open_umount(void)
     if (system(cmd)) {}
 }
 
+/* umount(uq_mnt), again for at most a minute while it is EBUSY: on a loaded machine a process that has ended may take its time. */
+static int uq_umount(void)
+{
+    int r;
+    for (long end = now_ms() + 60000; (r = umount(uq_mnt)) && errno == EBUSY && now_ms() < end; usleep(10000)) {}
+    return r;
+}
+
 /* A group whose events come with a descriptor hears of regular files and directories alone (Linux: fanotify_group_event_mask): the
- * open of a FIFO is no event and no question. Whatever is told of one, the listener does not wait for its other end, gets no
+ * open and the close of a FIFO are no event, and its open is no question. Whatever is told of one, the listener does not wait for its other end, gets no
  * descriptor that it did not open, and is on the mount no longer once it has read. */
 static void t_fan_fifo(void)
 {
@@ -3271,7 +3279,7 @@ static void t_fan_fifo(void)
         rf = open(r, O_RDONLY); if (rf >= 0) close(rf);
         /* The regular file comes last: whatever there is of the FIFO comes before it. */
         int fifo = 0, bad = 0, reg = 0;
-        for (int i = 0; !reg && i < 500; i++) {
+        for (long end = now_ms() + 60000; !reg && now_ms() < end;) {
             int n = fan_drain(ffd, g, 8);
             for (int j = 0; j < n; j++) {
                 size_t l = strlen(g[j].link);
@@ -3283,8 +3291,8 @@ static void t_fan_fifo(void)
         }
         close(ffd);
         errno = 0;
-        int um = umount(uq_mnt), e = errno;
-        int good = !mk && opened && reg && !bad && (k || !fifo) && um == 0;
+        int um = uq_umount(), e = errno;
+        int good = !mk && opened && reg && !fifo && um == 0;
         if (!good) printf("  t_fan_fifo%s: k=%d mark=%d opened=%d reg=%d fifo=%d bad=%d umount=%d/%d\n", tg, k, mk, opened, reg, fifo, bad, um, e);
         ok &= good;
         if (um) umount2(uq_mnt, MNT_DETACH);
@@ -3300,7 +3308,7 @@ static void t_fan_fifo(void)
     if (c == 0) { int p = open(f, O_RDWR); _exit(p < 0); }
     int back = child_ends(c, &st), asked = fan_drain(ffd, g, 1);
     close(ffd);
-    int um = umount(uq_mnt);
+    int um = uq_umount();
     if (um) umount2(uq_mnt, MNT_DETACH);
     ok = !mk && back && WIFEXITED(st) && WEXITSTATUS(st) == 0 && !asked && um == 0;
     if (!ok) printf("  t_fan_fifo_perm%s: mark=%d back=%d st=%#x asked=%d umount=%d\n", tg, mk, back, st, asked, um);

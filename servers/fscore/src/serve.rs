@@ -519,7 +519,8 @@ impl Files {
     fn end(&self) -> bool {
         if self.leave(ENDING).is_err() { return false; }
         // An insert that saw `TAKES` had its shard locked: its file is seen here.
-        let none = self.3.n.load(SeqCst) == 0 && !self.any(|_| true);
+        // The pins last: one may be made while a file that is closed then keeps the mount (`pin_used`).
+        let none = !self.any(|_| true) && self.3.n.load(SeqCst) == 0;
         if !none { self.take_again(); }
         none
     }
@@ -537,6 +538,13 @@ impl Files {
             SHUT | DOWN => Err(Errno(-VFS_ESHUT)),
             _ => Err(EAGAIN),
         }
+    }
+    /// While the caller has a file of the mount open: no unmount that is being tried can succeed. None: it was ended by force.
+    fn pin_used(&self) -> Option<Pin> {
+        let _t = self.3.turn.lock();
+        if matches!(self.2.load(SeqCst), GONE | DOWN) { return None; }
+        self.3.n.fetch_add(1, SeqCst);
+        Some(Pin(self.3.clone()))
     }
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
@@ -2264,7 +2272,11 @@ impl Serve {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
     /// The open files, and the opens in progress and open FIFOs, which have a [`Pin`].
-    pub fn open_files(&self) -> usize { self.files.3.n.load(SeqCst) + self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    pub fn open_files(&self) -> usize {
+        // The pins last, as in `Files::end`.
+        let files = self.files.sum(|t| t.iter().filter(|f| f.is_some()).count());
+        files + self.files.3.n.load(SeqCst)
+    }
     /// For an open that is going to wait for somebody's answer: until this is dropped the mount is busy, and one that is detached
     /// lives on. None: it goes with files open, no use to hold it. `VFS_ESHUT`: it ends, look the path up again. EINTR: killed
     /// while it waited for an unmount to end. No lock may be held.
@@ -2275,6 +2287,9 @@ impl Serve {
     }
     /// [`Serve::hold_open`] that never waits, for a caller with a lock: -EAGAIN while an unmount is being tried ([`moment`], then again).
     pub fn hold_open_now(&self) -> Result<Option<Pin>, i32> { self.files.pin().map_err(|e| -e.0) }
+    /// [`Serve::hold_open_now`] for a caller that has a file of this mount open until it returns: also while an unmount is being tried,
+    /// which that file makes fail. None: the mount was ended by force, no use to hold it.
+    pub fn hold_used(&self) -> Option<Pin> { self.files.pin_used() }
     /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
     /// open, or `used` finds another user.
     #[must_use]

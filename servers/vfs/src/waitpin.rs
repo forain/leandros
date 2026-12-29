@@ -47,7 +47,14 @@ impl Pins {
     /// Hold the file system behind `port`, in place of another one, and the mount `rec`. None: nothing to do. 0 or a negative error;
     /// then nothing has changed. Waits while an unmount is being tried.
     pub fn hold(&mut self, port: Option<(u32, &Serve)>, rec: Option<crate::MntRec>) -> i32 {
-        let port = port.filter(|p| self.port != Some(p.0));
+        self.hold_with(port.map(|p| p.0).filter(|p| self.port != Some(*p)), || port.map_or(Ok(None), |p| p.1.hold_open_now()), rec)
+    }
+    /// As [`Pins::hold`], for a caller that has a file of `sv` open until this returns: it is held even while an unmount is being tried.
+    pub fn hold_used(&mut self, port: u32, sv: &Serve, rec: Option<crate::MntRec>) -> i32 { self.hold_with(Some(port), || Ok(sv.hold_used()), rec) }
+    /// As [`Pins::hold`], what the open file description `from` keeps in use; the caller has a reference to it. Never waits for an unmount.
+    pub fn hold_like(&mut self, port: u32, from: u32, rec: Option<crate::MntRec>) -> i32 { self.hold_with(Some(port), || Ok(crate::ofd::pin_of(from)), rec) }
+    /// `pin` is called with the lock held; -EAGAIN from it: again in a moment.
+    fn hold_with(&mut self, port: Option<u32>, pin: impl Fn() -> Result<Option<Pin>, i32>, rec: Option<crate::MntRec>) -> i32 {
         if port.is_none() && rec.is_none() { return 0; }
         // Of no mount until the lock is held.
         let mut desc = match rec {
@@ -66,8 +73,8 @@ impl Pins {
                 continue;
             }
             let mut new = None;
-            if let Some((port, sv)) = port {
-                match sv.hold_open_now() {
+            if let Some(port) = port {
+                match pin() {
                     Ok(p) => new = Some((port, p)),
                     Err(-11) => { drop(t); if !fscore::serve::moment() { return -4; } continue; }
                     Err(e) => return e,
@@ -85,11 +92,17 @@ impl Pins {
             });
             let h = &mut t[at].held;
             if desc.is_some() { self.mount = true; h.mount = desc.take(); }
-            if new.is_some() { self.port = port.map(|p| p.0); core::mem::swap(&mut h.port, &mut new); }
+            if new.is_some() { self.port = port; core::mem::swap(&mut h.port, &mut new); }
             // What was there is dropped after the lock.
             drop(t);
             return 0;
         }
+    }
+    /// The calling thread's open is of a FIFO: what it holds stays until [`fifo_over`] or [`fifo_abort`].
+    pub fn into_fifo(&mut self) {
+        if self.open == 0 { return; }
+        if let Some(e) = HELD.lock().iter_mut().find(|e| e.open == self.open) { e.open = 0; }
+        *self = Pins::none();
     }
 }
 impl Drop for Pins {
@@ -117,10 +130,7 @@ pub fn counted<R>(f: impl FnOnce() -> R) -> R { let _t = HELD.lock(); f() }
 pub fn fifo(port: Option<(u32, &Serve)>, rec: Option<crate::MntRec>) -> i32 {
     let mut p = Pins::none();
     let r = p.hold(port, rec);
-    if r == 0 && p.open != 0 {
-        if let Some(e) = HELD.lock().iter_mut().find(|e| e.open == p.open) { e.open = 0; }
-        p.open = 0;
-    }
+    if r == 0 { p.into_fifo(); }
     r
 }
 fn my_fifo() -> Option<impl Fn(&Entry) -> bool> {

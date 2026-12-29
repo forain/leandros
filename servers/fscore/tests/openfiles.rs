@@ -366,3 +366,28 @@ fn an_open_that_waits_holds_the_mount() {
         assert_eq!(t.sv.open_files(), 0);
     }
 }
+
+/// A pin made while a file is open, which is closed then: an unmount in between finds one of them, whatever it had begun. Ended by
+/// force, there is no pin.
+#[test]
+fn a_pin_beside_an_open_file_during_an_unmount() {
+    let t = T::new();
+    let mut f = t.open("/f", CREAT);
+    for _ in 0..2000 {
+        let go = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let end = s.spawn(|| { go.wait(); t.sv.shut_unless(|| false) });
+            go.wait();
+            let pin = t.sv.hold_used();
+            assert!(pin.is_some());
+            assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+            assert!(!end.join().unwrap(), "the mount ended with a pin");
+        });
+        f = t.open("/f", 0);
+        assert!(f >= 0);
+    }
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    assert!(t.sv.shut_unless(|| false));
+    t.sv.shutdown();
+    assert!(t.sv.hold_used().is_none());
+}
