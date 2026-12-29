@@ -19,6 +19,7 @@ use leandros_libc::{
 #[path = "../../../lib/utmpx/utmpx.rs"]
 mod utmpx;
 mod memguard;
+mod session;
 mod rootspec;
 #[path = "../../../lib/batpolicy/batpolicy.rs"]
 mod batpolicy;
@@ -399,64 +400,66 @@ unsafe fn foreground_vt() -> Option<u32> {
     if r == 0 { Some(st[0] as u32) } else { None }
 }
 
-/// True when `pid` belongs to a local session (`in_local_session`) that is active, which for logind means: its VT is on the
-/// screen. The serial console has no VT and is always active.
-///
-/// The desktop starts programs detached: their parent is init and their session is their own, so nothing links them to their
-/// login. polkit has the same case with the services of `systemd --user` and takes the user's graphical session then; so does
-/// this, when the topmost ancestor belongs to the user (what came through sshd or another service has root's there).
-unsafe fn in_active_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
-    let shown = |vt: u32| foreground_vt().map_or(true, |v| v == vt);
-    let dm = |p: u32| dm_pid > 0 && p == dm_pid as u32;
-    let Some(uid) = proc_uid(pid) else { return false };
-    let mut p = pid;
-    for _ in 0..64 {
-        let Some((_state, ppid, _pgid, sid)) = proc_stat(p) else { return false };
-        for q in [p, sid] {
-            if dm(q) { return shown(DM_VT); }
-            if login_pid > 0 && q == login_pid as u32 { return true; }
-            let vts = &*core::ptr::addr_of!(VT_LOGIN_PID);
-            if let Some(i) = vts.iter().position(|&v| v > 0 && v as u32 == q) {
-                return shown(VT_LOGIN_FIRST as u32 + i as u32);
+struct ProcFs;
+
+impl session::Procs for ProcFs {
+    fn stat(&self, pid: u32) -> Option<(u32, u32)> {
+        unsafe { proc_stat(pid) }.map(|(_, ppid, _, sid)| (ppid, sid))
+    }
+
+    fn uid(&self, pid: u32) -> Option<u32> {
+        unsafe { proc_uid(pid) }
+    }
+
+    fn login(&self, pid: u32) -> Option<u32> {
+        let mut path = [0u8; 32];
+        let mut p = 0;
+        for &b in b"/proc/" { path[p] = b; p += 1; }
+        p += fmt_u32(&mut path[p..], pid);
+        for &b in b"/sessionid\0" { path[p] = b; p += 1; }
+        let mut buf = [0u8; 16];
+        let n = unsafe { read_file(&path[..p], &mut buf) };
+        parse_u32(buf[..n].trim_ascii()).filter(|&id| id != u32::MAX)
+    }
+
+    fn any(&self, f: &mut dyn FnMut(u32) -> bool) -> bool {
+        let fd = unsafe { open(b"/proc\0".as_ptr(), O_RDONLY, 0) };
+        if fd < 0 { return false; }
+        #[repr(align(8))]
+        struct Buf([u8; 2048]);
+        let mut buf = Buf([0; 2048]);
+        let mut found = false;
+        while !found {
+            let n = unsafe { syscall3(nr::GETDENTS64, fd as usize, buf.0.as_mut_ptr() as usize, buf.0.len()) } as isize;
+            if n <= 0 { break; }
+            let mut rest = &buf.0[..n as usize];
+            // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
+            while rest.len() > 19 && !found {
+                let len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+                if len <= 19 || len > rest.len() { break; }
+                let name = &rest[19..len];
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+                rest = &rest[len..];
+                found = parse_u32(name).map_or(false, |q| f(q));
             }
         }
-        if ppid <= 1 { break; }
-        p = ppid;
+        unsafe { close(fd) };
+        found
     }
-    if dm_pid <= 0 || proc_uid(p) != Some(uid) || proc_stat(p).map_or(true, |s| s.1 != 1) || !shown(DM_VT) { return false; }
-    // Is the user logged in graphically: is one of the display manager's descendants theirs?
-    let fd = open(b"/proc\0".as_ptr(), O_RDONLY, 0);
-    if fd < 0 { return false; }
-    #[repr(align(8))]
-    struct Buf([u8; 2048]);
-    let mut buf = Buf([0; 2048]);
-    let mut found = false;
-    while !found {
-        let n = syscall3(nr::GETDENTS64, fd as usize, buf.0.as_mut_ptr() as usize, buf.0.len()) as isize;
-        if n <= 0 { break; }
-        let mut rest = &buf.0[..n as usize];
-        // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
-        while rest.len() > 19 && !found {
-            let len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
-            if len <= 19 || len > rest.len() { break; }
-            let name = &rest[19..len];
-            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
-            rest = &rest[len..];
-            found = parse_u32(name).map_or(false, |q| proc_uid(q) == Some(uid) && descends(q, &dm));
-        }
-    }
-    close(fd);
-    found
 }
 
-/// One of `pid` and its ancestors is `of`.
-unsafe fn descends(pid: u32, of: &dyn Fn(u32) -> bool) -> bool {
-    let mut p = pid;
-    for _ in 0..64 {
-        if of(p) { return true; }
-        match proc_stat(p) { Some((_, up, _, _)) if up > 1 => p = up, _ => return false }
-    }
-    false
+/// `session::in_active_session` of this boot.
+unsafe fn in_active_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
+    let seats = session::Seats {
+        init: getpid() as u32,
+        dm_pid,
+        login_pid,
+        vt_logins: &*core::ptr::addr_of!(VT_LOGIN_PID),
+        first_vt: VT_LOGIN_FIRST as u32,
+        dm_vt: DM_VT,
+        foreground: foreground_vt(),
+    };
+    session::in_active_session(&ProcFs, &seats, pid)
 }
 
 /// Reap whatever has exited, and report whether anything but init is left

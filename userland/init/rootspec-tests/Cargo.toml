@@ -1,4 +1,4 @@
-# Host tests of how init reads root= from the command line (userland/init/src/rootspec.rs). Own workspace:
+# Host tests of init's root= reader, memory guard and session question (userland/init/src). Own workspace:
 #
 #   cd userland/init/rootspec-tests && cargo test
 [package]
