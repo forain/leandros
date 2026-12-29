@@ -109,9 +109,9 @@ Options:
                              tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
                              execroot /bin/killmt 5 exec_root (page tables a CPU has loaded while execve changes the address space)
-                             a64zeroroot fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=1 (aarch64: no return to user space writes the user root)
+                             a64root0 fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=0 (aarch64: a return to user space writes the user root if its frame names another; 1 is the default)
                              a64asid  the same with a64.asid=1 (aarch64: user pages not global, dispatch flushes one ASID)
-                             userroot host:userroottest.py 0, 1 and asid, a64zeroroot, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
+                             userroot host:userroottest.py 0, 1 and asid, a64root0, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -847,7 +847,7 @@ REGRESS2 = [
 NIGHT_FIRST = [
                 *[alone(x) for x in (
                     "aio", "uring", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
-                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc", "a64zeroroot", "a64asid")],
+                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc", "a64root0", "a64asid")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
@@ -1688,10 +1688,10 @@ SUITES = {
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "tlbirepeat": ["host:tlbirepeattest.py"],  # ktest=tlbirepeat (aarch64), the errata workaround of arch/aarch64/src/tlbi.rs forced on. Opt-in.
     "execroot": ["/bin/killmt 5 exec_root"],  # an execve between two address spaces while the last sharer of the old one exits
-    # aarch64: a64.zeroroot=1 or a64.asid=1 (set below); userroot also checks a64.zeroroot=0.
-    "a64zeroroot": A64_ROOT_CMDS,
+    # aarch64: a64.zeroroot=0 or a64.asid=1 (set below); every other run has the default, a64.zeroroot=1.
+    "a64root0": A64_ROOT_CMDS,
     "a64asid": A64_ROOT_CMDS,
-    "userroot": ["host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "host:suitea64.py a64zeroroot", "host:suitea64.py a64asid",
+    "userroot": ["host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "host:suitea64.py a64root0", "host:suitea64.py a64asid",
                  "/bin/killmt 5 exec_root"],
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
@@ -3488,8 +3488,8 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
     if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
-    if "a64zeroroot" in suites and "a64.zeroroot" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "a64.zeroroot=1") if x)
+    if "a64root0" in suites and "a64.zeroroot" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "a64.zeroroot=0") if x)
     if "a64asid" in suites and "a64.asid" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "a64.asid=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
