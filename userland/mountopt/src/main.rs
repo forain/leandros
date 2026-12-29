@@ -8,6 +8,7 @@ use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{exit, Command};
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 extern "C" {
     fn mount(src: *const c_char, dst: *const c_char, ty: *const c_char, flags: c_ulong, data: *const c_void) -> c_int;
@@ -2882,9 +2883,172 @@ fn helper(t: &mut T) {
     let _ = fs::remove_file(HELPER);
 }
 
+/// O_CREAT | O_EXCL makes the name itself: a link that has it is EEXIST, wherever it leads, and nothing is made there. In a mount
+/// namespace of its own, by a path, by a descriptor, and by a descriptor from the namespace before.
+fn new_name_is_a_link(t: &mut T) {
+    const EXCL: c_int = 0o1 | 0o100 | 0o200;
+    for (n, dir) in [("tmp", d("excl")), ("home", "/home/mo-excl".to_string())] {
+        let _ = fs::remove_dir_all(&dir);
+        let ln = |to: &str, name: &str| std::os::unix::fs::symlink(to, format!("{dir}/{name}")).is_ok();
+        let ok = fs::create_dir(&dir).is_ok() && fs::write(format!("{dir}/there"), "text").is_ok()
+            && ln("missing", "nowhere") && ln("there", "to-file") && ln(&format!("{dir}/missing"), "nowhere-abs");
+        let Ok(before) = fs::File::open(&dir) else { t.check(&format!("mo_excl_link_{n}"), false, "no directory"); continue };
+        let r = in_child(|| {
+            if en(unsafe { unshare(0x20000) }) != 0 { return 100; }
+            let Ok(now) = fs::File::open(&dir) else { return 101 };
+            for (i, l) in ["nowhere", "to-file", "nowhere-abs"].into_iter().enumerate() {
+                for (j, (at, p)) in [(-100, format!("{dir}/{l}")), (now.as_raw_fd(), l.into()), (before.as_raw_fd(), l.into())].into_iter().enumerate() {
+                    if en(unsafe { openat(at, cs(&p).as_ptr(), EXCL, 0o600) }) != 17 { return (1 + i * 3 + j) as i32; }
+                    if fs::symlink_metadata(format!("{dir}/missing")).is_ok() { return (11 + i * 3 + j) as i32; }
+                }
+            }
+            // Without O_EXCL the link is followed, and a name that is free is made.
+            if en(unsafe { openat(-100, cs(&format!("{dir}/free")).as_ptr(), EXCL, 0o600) }) != 0 { return 21; }
+            if en(unsafe { openat(-100, cs(&format!("{dir}/nowhere")).as_ptr(), 0o101, 0o600) }) != 0 { return 22; }
+            fs::symlink_metadata(format!("{dir}/missing")).is_err() as i32 * 23
+        });
+        t.check(&format!("mo_excl_link_{n}"), ok && r == 0, (ok, r));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the daemon of [`own_fuse`] and the test tell each other: LOOKUPs it got, a DESTROY it answered.
+#[repr(C)]
+struct Seen { lookups: AtomicI32, destroyed: AtomicI32, said: [AtomicI32; 10] }
+
+/// A FUSE daemon: its root (1) has the directory "d" (2) with the file "f" (3), which is this program. It takes its time for DESTROY.
+fn fuse_daemon(mut dev: fs::File, seen: &Seen) {
+    use std::io::{Read, Write};
+    let me = fs::read("/proc/self/exe").unwrap_or_default();
+    let mut rq = vec![0u8; 70000];
+    fn p32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
+    fn p64(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
+    let attr = |b: &mut [u8], n: u64| {
+        p64(b, 0, n);
+        if n == 3 { p64(b, 8, me.len() as u64); p64(b, 16, me.len().div_ceil(512) as u64); }
+        p32(b, 60, if n == 3 { 0o100755 } else { 0o040755 });
+        p32(b, 64, 1);
+        p32(b, 80, 4096);
+    };
+    loop {
+        let n = match dev.read(&mut rq) { Ok(n) if n >= 40 => n, Err(e) if e.raw_os_error() == Some(4) => continue, _ => return };
+        let u32at = |at: usize| u32::from_le_bytes(rq[at..at + 4].try_into().unwrap());
+        let u64at = |at: usize| u64::from_le_bytes(rq[at..at + 8].try_into().unwrap());
+        let (op, node) = (u32at(4), u64at(16));
+        let mut b = Vec::new();
+        let mut err = 0i32;
+        match op {
+            2 | 36 | 42 => continue, // FORGET, INTERRUPT, BATCH_FORGET: no answer
+            26 => { b.resize(64, 0); p32(&mut b, 0, 7); p32(&mut b, 4, 31); p32(&mut b, 8, 65536); p32(&mut b, 20, 65536); }
+            1 => {
+                seen.lookups.fetch_add(1, SeqCst);
+                let to = match (node, &rq[40..n]) { (1, b"d\0") => 2, (2, b"f\0") => 3, _ => 0 };
+                if to == 0 { err = -2; } else { b.resize(128, 0); p64(&mut b, 0, to); attr(&mut b[40..], to); }
+            }
+            3 => { b.resize(104, 0); attr(&mut b[16..], node); }
+            14 | 27 => { b.resize(16, 0); p64(&mut b, 0, 1); }
+            15 => {
+                let from = (u64at(48) as usize).min(me.len());
+                b.extend_from_slice(&me[from..(from + u32at(56) as usize).min(me.len())]);
+            }
+            17 => { b.resize(80, 0); p32(&mut b, 40, 4096); p32(&mut b, 44, 255); }
+            38 => {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                seen.destroyed.store(1, SeqCst);
+            }
+            18 | 25 | 28 | 29 => {}
+            _ => err = -38,
+        }
+        let mut out = vec![0u8; 16];
+        p32(&mut out, 0, (16 + b.len()) as u32);
+        p32(&mut out, 4, err as u32);
+        out[8..16].copy_from_slice(&rq[8..16]);
+        out.extend_from_slice(&b);
+        let _ = dev.write(&out);
+    }
+}
+
+/// A FUSE file system that a mount namespace of its own mounts, with `user` also in a user namespace of its own: its server is asked
+/// for each name once, a remount changes the file system and not the one mount, umount returns when the server has answered DESTROY,
+/// and the link to a running program is shut for somebody else.
+fn own_fuse(t: &mut T, user: bool) {
+    let n = |s: &str| format!("mo_fuse_{}{s}", if user { "user_" } else { "" });
+    let (m, b) = (d("fuse"), d("fuse2"));
+    let _ = (fs::create_dir(&m), fs::create_dir(&b));
+    unsafe { mknod(c"/dev/fuse".as_ptr(), 0o020666, (10 << 8) | 229) };
+    if fs::File::open("/dev/fuse").is_err() { println!("{}: SKIP (no FUSE)", n("mount")); return; }
+    let p = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    if p as isize == -1 { t.check(&n("mount"), false, "mmap"); return; }
+    let seen = unsafe { &*(p as *const Seen) };
+    for s in &seen.said { s.store(-1, SeqCst); }
+    let r = in_child(|| {
+        if user {
+            if en(unsafe { unshare(0x10000000) }) != 0 { return 100; }
+            if fs::write("/proc/self/uid_map", "0 0 1").is_err() || fs::write("/proc/self/setgroups", "deny").is_err() || fs::write("/proc/self/gid_map", "0 0 1").is_err() { return 1; }
+        }
+        let null = std::ptr::null;
+        if en(unsafe { unshare(0x20000) }) != 0 || en(unsafe { mount(null(), c"/".as_ptr(), null(), 0x44000, std::ptr::null()) }) != 0 { return 2; }
+        let Ok(dev) = fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") else { return 3 };
+        let opts = cs(&format!("fd={},rootmode=40000,user_id=0,group_id=0", dev.as_raw_fd()));
+        if en(unsafe { mount(c"motest".as_ptr(), cs(&m).as_ptr(), c"fuse.motest".as_ptr(), 0, opts.as_ptr().cast()) }) != 0 { return 4; }
+        let pid = unsafe { fork() };
+        if pid == 0 { fuse_daemon(dev, seen); unsafe { _exit(0) } }
+        drop(dev);
+        let file = format!("{m}/d/f");
+        let say = |i: usize, v: i32| seen.said[i].store(v, SeqCst);
+        let r = (|| {
+            if fs::metadata(&file).is_err() { return 5; }
+            let had = seen.lookups.load(SeqCst);
+            if fs::metadata(&file).is_err() { return 6; }
+            say(0, seen.lookups.load(SeqCst) - had);
+            if !user { say(1, Command::new(&file).arg("exe-other").status().map_or_else(|e| -errno_of(e), |s| s.code().unwrap_or(-1))); }
+            // The second mount shows whether the file system is read-only.
+            if en(unsafe { mount(cs(&m).as_ptr(), cs(&b).as_ptr(), null(), 4096, std::ptr::null()) }) != 0 { return 7; }
+            let write = || fs::OpenOptions::new().write(true).open(format!("{b}/d/f")).err().map_or(0, errno_of);
+            let remount = |fl: c_ulong| en(unsafe { mount(null(), cs(&m).as_ptr(), null(), 32 | fl, std::ptr::null()) });
+            say(2, remount(1) * 1000 + write());
+            say(3, remount(0) * 1000 + write());
+            let pick = |how: &str| unsafe {
+                let fd = syscall(433, -100 as c_long, cs(&m).as_ptr(), 0 as c_long) as c_int;
+                if fd < 0 { return en(fd); }
+                let mut r = en(syscall(431, fd as c_long, 0 as c_long, cs(how).as_ptr(), 0 as c_long, 0 as c_long) as c_int);
+                if r == 0 { r = en(syscall(431, fd as c_long, 7 as c_long, 0 as c_long, 0 as c_long, 0 as c_long) as c_int); }
+                close(fd);
+                r
+            };
+            say(4, pick("ro") * 1000 + write());
+            say(5, pick("rw") * 1000 + write());
+            if !um(&b) { return 8; }
+            // (Not the last one, that was the bind.)
+            say(6, seen.destroyed.load(SeqCst));
+            if !um(&m) { return 9; }
+            say(7, seen.destroyed.load(SeqCst));
+            0
+        })();
+        unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
+        r
+    });
+    if user && r == 100 { println!("{}: SKIP (no user namespaces)", n("mount")); } else {
+        let s = |i: usize| seen.said[i].load(SeqCst);
+        t.check(&n("mount"), r == 0, r);
+        t.check(&n("one_lookup"), s(0) == 2, s(0));
+        if !user { t.check(&n("exe_link_other"), s(1) == 13, s(1)); }
+        t.check(&n("remount"), s(2) == 30 && s(3) == 0, (s(2), s(3)));
+        t.check(&n("reconfigure"), s(4) == 30 && s(5) == 0, (s(4), s(5)));
+        t.check(&n("umount_waits"), s(6) == 0 && s(7) == 1, (s(6), s(7)));
+    }
+    unsafe { munmap(p, 4096) };
+    let _ = (fs::remove_dir(&m), fs::remove_dir(&b));
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("child") => exit(42),
+        // Somebody else at the link of this program, which is on a mount of root's: the errno.
+        Some("exe-other") => {
+            if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { exit(100); }
+            exit(fs::File::open("/proc/self/exe").err().map_or(0, errno_of));
+        }
         Some("euid") => exit((unsafe { geteuid() } != 0) as i32),
         _ => {}
     }
@@ -2950,6 +3114,9 @@ fn main() {
     links_in_tmp(&mut t);
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
+    new_name_is_a_link(&mut t);
+    own_fuse(&mut t, false);
+    own_fuse(&mut t, true);
     over_bind(&mut t);
     over_bind_mapped(&mut t);
     over_bind_flags(&mut t);

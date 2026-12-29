@@ -15122,6 +15122,10 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
                 let data = || Ok(mdata.clone());
                 let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount).and_then(|f| f(e.prefix, e.port, ro, None, &data)).unwrap_or(-95);
                 if r == 0 { vfs::mnt::setattr(mns, &target, set, clr, 0, false).map_or_else(|e| e as isize, |()| 0) } else { r }
+            } else if let Some((sb, e)) = fuse_at(mns, &target) {
+                if !vfs::mnt::sb_admin(sb) { return -1; }
+                let _stay = sched::ksync::must_finish();
+                fuse_sb_remount(&e, ro, &|| Ok(mdata.clone()))
             } else {
                 ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
             }
@@ -15510,6 +15514,16 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 if own { return volume_remounted(mns, &e, &target, set, clr); }
                 return ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
             }
+            if let Some((sb, e)) = fuse_at(mns, &target) {
+                if !vfs::mnt::sb_admin(sb) { return -1; }
+                let _stay = sched::ksync::must_finish();
+                let r = fuse_sb_remount(&e, flags & 1 != 0, &data);
+                if r != 0 { return r; }
+                let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, rec);
+                // As below.
+                if r != 0 { fuse_sb_remount(&e, e.rdonly, &|| Ok(alloc::string::String::new())); }
+                return r;
+            }
             if let Some(sb) = tmpfs_at(mns, &target) {
                 if !vfs::mnt::sb_admin(sb) { return -1; }
                 let was = vfs::mnt::sb_ro(sb);
@@ -15742,6 +15756,18 @@ fn volume_at(mns: sched::ns::NsId, target: &[u8]) -> Option<(vfs::MountEntry, bo
     (e.fstype == fs).then_some((e, true))
 }
 
+/// The FUSE file system that the mount at exactly `target` shows, if a mount namespace of its own mounted it, and its superblock.
+fn fuse_at(mns: sched::ns::NsId, target: &[u8]) -> Option<(u32, vfs::MountEntry)> {
+    let (sb, _, _) = vfs::mnt::shown_by(mns, target)?;
+    let e = vfs::top_mount_at(core::str::from_utf8(&vfs::mnt::sb_root(sb)?).ok()?)?;
+    e.fstype.starts_with("fuse").then_some((sb, e))
+}
+
+/// A remount of that file system itself, not of one mount of it.
+fn fuse_sb_remount(e: &vfs::MountEntry, ro: bool, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> isize {
+    crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount).and_then(|f| f(e.prefix, e.port, ro, None, data)).unwrap_or(0)
+}
+
 /// The volume `e` was remounted by the mount at `target`, which gets the flags. Whether files are open for writing was the volume's to ask
 /// (`f2fs_ro=force`). What a volume from boot had for itself is every mount's own since the tree was made.
 fn volume_remounted(mns: sched::ns::NsId, e: &vfs::MountEntry, target: &[u8], set: u8, clr: u8) -> isize {
@@ -15795,7 +15821,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
         umount_force_begin(&target, true);
     }
     // The FUSE file system whose last mount goes.
-    let fuse_of = |sb| if sched::ns::first_mntns() == 0 { None } else {
+    let fuse_of = |sb| {
         drain_map_holds(); // files that are unmapped by now are no users
         vfs::mnt::sb_root(sb).and_then(|r| vfs::top_mount_at(core::str::from_utf8(&r).ok()?)).filter(|e| e.fstype.starts_with("fuse")).map(|e| e.port)
     };
@@ -15858,9 +15884,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             Err(vfs::mnt::UMOUNT_OTHER) => continue, // it has the name since the look above
             Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => {
                 // Another umount may have taken the mount since the path was looked up: the name counts, not what it led to.
-                let now = if sched::ns::first_mntns() != 0 {
-                    match fscore::room::copy(target.ns_bytes()) { Ok(p) => KPath::from_ns(p).ok(), Err(e) => return e as isize }
-                } else { None };
+                let now = match fscore::room::copy(target.ns_bytes()) { Ok(p) => KPath::from_ns(p).ok(), Err(e) => return e as isize };
                 follow_exists(now.as_ref().unwrap_or(&target)).err().unwrap_or(-22)
             }
             Err(e) => e as isize,

@@ -7976,8 +7976,8 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
 enum Next {
     /// Nothing is known of it.
     Any,
-    /// A strict call on the path, and the caller resolves it again with `Any` when that answers `VFS_ELINKRACE`. In the first tree
-    /// the names on a FUSE mount are not asked for links then: its server sees each question, and Linux looks a name up once for
+    /// A strict call on the path, and the caller resolves it again with `Any` when that answers `VFS_ELINKRACE`. The
+    /// names on a FUSE mount are not asked for links then: its server sees each question, and Linux looks a name up once for
     /// one call.
     Strict,
     /// `Strict`, and the call only looks the path up, or opens what is there: names on other file systems aren't asked for links
@@ -8154,8 +8154,8 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool, next: 
         // (The root of a mount is not in the directory its source is in.)
         let up = if x.ns_prefix_len == cur.len() { 0 } else { x.backing.iter().rposition(|&b| b == b'/').unwrap_or(0) };
         // (The root of a file system is never a link, and one whose server doesn't answer must not be asked: umount comes by here.)
-        let t = if first && up == 0 && fs_root(&x.backing) { None } else if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
-        entered = first && up == 0 && t.is_none() && !last;
+        let t = if up == 0 && fs_root(&x.backing) { None } else if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
+        entered = up == 0 && t.is_none() && !last;
         ask = one && (entered || t.is_some());
         if let Some(mut t) = t {
             if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
@@ -8731,8 +8731,8 @@ pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> 
         }
     };
     sched::set_strict_links(was);
-    // `vfs.mnttree=1`: the caller may not look at a FUSE mount of somebody else (Linux `fuse_permission`).
-    if r == Err(-2) && refused.get() && sched::ns::first_mntns() != 0 { return Err(-13); }
+    // The caller may not look at a FUSE mount of somebody else (Linux `fuse_permission`).
+    if r == Err(-2) && refused.get() { return Err(-13); }
     r
 }
 
@@ -8766,6 +8766,8 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
     -> Result<(), i32>
 {
     sched::set_strict_links(true);
+    // (O_CREAT | O_EXCL makes the name itself.)
+    let follow = follow && !(msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL);
     let end = match path.iter().rposition(|&b| b == b'/') {
         Some(i) if path != &o.floor[..] => outside_walk(&path[..i.max(1)], &path[i + 1..], o, follow)?,
         _ => OutPath::Below(path.to_vec()),
@@ -8912,7 +8914,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         let ns = foreign.unwrap_or_else(sched::current_mntns);
         if sched::current_mntns() != 0 || foreign.is_some() { sched::set_strict_links(true); }
         // (O_CREAT | O_EXCL makes the name itself.)
-        let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL && sched::ns::first_mntns() != 0;
+        let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let looks = looks_only(msg);
         let next = if again || sched::landlock::watched() { Next::Any }
             else if looks && cx.via.is_none() && foreign.is_none() { Next::Lookup } else { Next::Strict };
@@ -8921,7 +8923,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
         if let Some((end, nsp, backing, mid)) = rr {
             if end == 0 && sched::landlock::watched() && ns != 0 { return Err(VFS_ELINKRACE); }
-            if end == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, cx.via.and_then(mnt_rec_left), (nsp, backing, mid)); }
+            if end == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow && !excl, cx.via.and_then(mnt_rec_left), (nsp, backing, mid)); }
             // The mount the path was on when it was looked up was taken away since. The file is still the one found there, so that
             // mount's flags count, not those of what it covered.
             let gone = mid != cx.mnt_id && cx.mnt_id != 0 && end == ns && nsp == cx.ns_path && mnt::flags_opt(ns, cx.mnt_id).is_none();
