@@ -15839,6 +15839,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                         if let Some(sb) = last {
                             if memfs_server::sb_busy(sb) || ovl_sb_busy(sb) { return -16; }
                             fuse = fuse_of(sb);
+                            if let Some(port) = fuse {
+                                if served_busy(port) { return -16; }
+                                if !crate::fstype::sync_for_umount(port) { return -4; }
+                                if served_busy(port) || used(false) { return -16; }
+                            }
                             if let Some(e) = vfs::mnt::sb_root(sb).and_then(|r| served_on(&r)) {
                                 if served_busy(e.port) { return -16; }
                                 if !crate::fstype::sync_for_umount(e.port) { return -4; }
@@ -15863,10 +15868,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                 if local == 1 { fuse = fuse_of(sb); }
                 // The last mount of a volume. What takes long is written while it is still there: a caller who is killed meanwhile
                 // leaves it as it was. Files may be opened in that time.
-                if let Some(e) = (local == 1).then(|| vfs::mnt::sb_root(sb)).flatten().and_then(|r| served_on(&r)) {
-                    let busy = || served_busy(e.port);
+                let served = || vfs::mnt::sb_root(sb).and_then(|r| served_on(&r)).map(|e| e.port);
+                if let Some(port) = if local == 1 { fuse.or_else(served) } else { None } {
+                    let busy = || served_busy(port);
                     if busy() { return -16; }
-                    if !crate::fstype::sync_for_umount(e.port) { return -4; }
+                    if !crate::fstype::sync_for_umount(port) { return -4; }
                     if busy() || id.is_some_and(|id| vfs::ofd::opened_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id))) { return -16; }
                 }
             }
@@ -15875,7 +15881,8 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
             else { vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) };
         return match r {
             Ok(()) => {
-                // Its daemon has what was written and has answered DESTROY when this returns; a signal that ends the caller ends the wait.
+                // Its daemon has what was written when this returns, and the connection is over. As on Linux only the daemon of a
+                // `fuseblk` mount is told (DESTROY) and waited for; its end or a signal that ends the caller ends the wait.
                 if let Some(port) = fuse {
                     fscore::detach::wait_port(port, &mut || { sched::kthread::msleep(1); !sched::signal::ending_signal_pending() });
                 }

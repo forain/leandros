@@ -59,7 +59,7 @@ pub trait FuseTransport: Send + Sync {
     fn exit_waited(&self, _start: u64) -> bool { true }
     /// End the connection now (umount with MNT_FORCE): every waiting call and every later one fails, the daemon reads ENODEV.
     fn abort(&self) {}
-    /// The mount is going away: DESTROY (bounded wait) and release the connection.
+    /// The mount is going away: release the connection (`fuseblk`: after the answer to DESTROY).
     fn destroy(&self) {}
 }
 

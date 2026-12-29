@@ -2912,12 +2912,16 @@ fn new_name_is_a_link(t: &mut T) {
     }
 }
 
-/// What the daemon of [`own_fuse`] and the test tell each other: LOOKUPs it got, a DESTROY it answered.
+/// What the daemon of [`own_fuse`] and the test tell each other: LOOKUPs it got, a DESTROY it got, the first byte written to "w".
 #[repr(C)]
-struct Seen { lookups: AtomicI32, destroyed: AtomicI32, said: [AtomicI32; 10] }
+struct Seen { lookups: AtomicI32, destroyed: AtomicI32, wrote: AtomicI32, said: [AtomicI32; 10] }
 
-/// A FUSE daemon: its root (1) has the directory "d" (2) with the file "f" (3), which is this program. It takes its time for DESTROY.
-fn fuse_daemon(mut dev: fs::File, seen: &Seen) {
+/// A FUSE daemon: its root (1) has the directory "d" (2) with the file "f" (3), which is this program, and the
+/// file "w" (4) of 4096 bytes, which can be written and takes its time for it. `Mute`: closes and the end of the mount get no answer.
+/// `Itself`: a LOOKUP of "end" in the root makes it unmount `m`, with the device open and nobody else to answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Daemon { Mute, Itself, Good }
+fn fuse_daemon(mut dev: fs::File, seen: &Seen, how: Daemon, m: &str) {
     use std::io::{Read, Write};
     let me = fs::read("/proc/self/exe").unwrap_or_default();
     let mut rq = vec![0u8; 70000];
@@ -2926,7 +2930,8 @@ fn fuse_daemon(mut dev: fs::File, seen: &Seen) {
     let attr = |b: &mut [u8], n: u64| {
         p64(b, 0, n);
         if n == 3 { p64(b, 8, me.len() as u64); p64(b, 16, me.len().div_ceil(512) as u64); }
-        p32(b, 60, if n == 3 { 0o100755 } else { 0o040755 });
+        if n == 4 { p64(b, 8, 4096); p64(b, 16, 8); }
+        p32(b, 60, match n { 3 => 0o100755, 4 => 0o100644, _ => 0o040755 });
         p32(b, 64, 1);
         p32(b, 80, 4096);
     };
@@ -2942,7 +2947,7 @@ fn fuse_daemon(mut dev: fs::File, seen: &Seen) {
             26 => { b.resize(64, 0); p32(&mut b, 0, 7); p32(&mut b, 4, 31); p32(&mut b, 8, 65536); p32(&mut b, 20, 65536); }
             1 => {
                 seen.lookups.fetch_add(1, SeqCst);
-                let to = match (node, &rq[40..n]) { (1, b"d\0") => 2, (2, b"f\0") => 3, _ => 0 };
+                let to = match (node, &rq[40..n]) { (1, b"d\0") => 2, (2, b"f\0") => 3, (2, b"w\0") => 4, _ => 0 };
                 if to == 0 { err = -2; } else { b.resize(128, 0); p64(&mut b, 0, to); attr(&mut b[40..], to); }
             }
             3 => { b.resize(104, 0); attr(&mut b[16..], node); }
@@ -2952,24 +2957,106 @@ fn fuse_daemon(mut dev: fs::File, seen: &Seen) {
                 b.extend_from_slice(&me[from..(from + u32at(56) as usize).min(me.len())]);
             }
             17 => { b.resize(80, 0); p32(&mut b, 40, 4096); p32(&mut b, 44, 255); }
-            38 => {
+            16 => {
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                seen.destroyed.store(1, SeqCst);
+                if n > 80 && u64at(48) == 0 { seen.wrote.store(rq[80] as i32, SeqCst); }
+                b.resize(8, 0);
+                p32(&mut b, 0, u32at(56));
             }
+            38 => seen.destroyed.store(1, SeqCst),
             18 | 25 | 28 | 29 => {}
             _ => err = -38,
         }
+        if how == Daemon::Mute && matches!(op, 18 | 38) { continue; }
         let mut out = vec![0u8; 16];
         p32(&mut out, 0, (16 + b.len()) as u32);
         p32(&mut out, 4, err as u32);
         out[8..16].copy_from_slice(&rq[8..16]);
         out.extend_from_slice(&b);
         let _ = dev.write(&out);
+        if how == Daemon::Itself && op == 1 && node == 1 && &rq[40..n] == b"end\0" {
+            // (EBUSY while the call that asked is on its way out.)
+            let mut e = 16;
+            for _ in 0..500 {
+                e = en(unsafe { umount2(cs(m).as_ptr(), 0) });
+                if e != 16 { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            seen.said[0].store(e, SeqCst);
+        }
     }
 }
 
+/// The end of a plain `fuse` mount, in the initial mount namespace or (`own`) one of its own: as on Linux what was written is with the
+/// daemon when umount returns, and nothing else is waited for. So neither a daemon that no longer answers holds it up, nor one that
+/// has a single thread and unmounts itself.
+fn fuse_ends(t: &mut T, own: bool) {
+    let n = |s: &str| format!("mo_fuse_end_{}{s}", if own { "own_" } else { "" });
+    let m = d("fuse3");
+    let _ = fs::create_dir(&m);
+    unsafe { mknod(c"/dev/fuse".as_ptr(), 0o020666, (10 << 8) | 229) };
+    if fs::File::open("/dev/fuse").is_err() { println!("{}: SKIP (no FUSE)", n("mute")); return; }
+    let p = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    if p as isize == -1 { t.check(&n("mute"), false, "mmap"); return; }
+    let seen = unsafe { &*(p as *const Seen) };
+    // Did the child end by itself in 20 s, and how?
+    let ends = |pid: c_int| {
+        let mut st = -1;
+        for _ in 0..2000 {
+            if unsafe { waitpid(pid, &mut st, 1) } == pid { return Some(st); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    };
+    for how in [Daemon::Mute, Daemon::Itself] {
+        for s in seen.said.iter().chain([&seen.wrote]) { s.store(-1, SeqCst); }
+        seen.destroyed.store(0, SeqCst);
+        let r = in_child(|| {
+            let null = std::ptr::null;
+            if own && (en(unsafe { unshare(0x20000) }) != 0 || en(unsafe { mount(null(), c"/".as_ptr(), null(), 0x44000, std::ptr::null()) }) != 0) { return 2; }
+            let Ok(dev) = fs::OpenOptions::new().read(true).write(true).open("/dev/fuse") else { return 3 };
+            let opts = cs(&format!("fd={},rootmode=40000,user_id=0,group_id=0", dev.as_raw_fd()));
+            if en(unsafe { mount(c"motest".as_ptr(), cs(&m).as_ptr(), c"fuse.motest".as_ptr(), 0, opts.as_ptr().cast()) }) != 0 { return 4; }
+            let pid = unsafe { fork() };
+            if pid == 0 { fuse_daemon(dev, seen, how, &m); unsafe { _exit(0) } }
+            drop(dev);
+            let r = if how == Daemon::Mute { (|| {
+                let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(format!("{m}/d/w")) else { return 5 };
+                let w = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 1, f.as_raw_fd(), 0) }; // shared: written later
+                if w as isize == -1 { return 6; }
+                unsafe { (w as *mut u8).write_volatile(b'W'); munmap(w, 4096); }
+                drop(f);
+                let c = unsafe { fork() };
+                if c == 0 {
+                    let e = en(unsafe { umount2(cs(&m).as_ptr(), 0) });
+                    seen.said[1].store(seen.wrote.load(SeqCst), SeqCst);
+                    seen.said[0].store(e, SeqCst);
+                    unsafe { _exit(0) }
+                }
+                if ends(c).is_some() { return 0; }
+                unsafe { kill(pid, 9); kill(c, 9); }
+                ends(c);
+                7
+            })() } else {
+                let _ = fs::metadata(format!("{m}/end"));
+                0
+            };
+            // The daemon reads ENODEV and ends.
+            let left = ends(pid).is_none();
+            if left { unsafe { kill(pid, 9); } ends(pid); }
+            if left && r == 0 { 8 } else { r }
+        });
+        let (e, wrote, told) = (seen.said[0].load(SeqCst), seen.said[1].load(SeqCst), seen.destroyed.load(SeqCst));
+        let mute = how == Daemon::Mute;
+        t.check(&n(if mute { "mute" } else { "itself" }), r == 0 && e == 0 && told == 0 && (!mute || wrote == b'W' as i32), (r, e, told, wrote));
+        if !own { unsafe { umount2(cs(&m).as_ptr(), 2); } }
+    }
+    unsafe { munmap(p, 4096) };
+    let _ = fs::remove_dir(&m);
+}
+
 /// A FUSE file system that a mount namespace of its own mounts, with `user` also in a user namespace of its own: its server is asked
-/// for each name once, a remount changes the file system and not the one mount, umount returns when the server has answered DESTROY,
+/// for each name once, a remount changes the file system and not the one mount, the server is told nothing of the umount (as on Linux: DESTROY is for `fuseblk`),
 /// and the link to a running program is shut for somebody else.
 fn own_fuse(t: &mut T, user: bool) {
     let n = |s: &str| format!("mo_fuse_{}{s}", if user { "user_" } else { "" });
@@ -2992,7 +3079,7 @@ fn own_fuse(t: &mut T, user: bool) {
         let opts = cs(&format!("fd={},rootmode=40000,user_id=0,group_id=0", dev.as_raw_fd()));
         if en(unsafe { mount(c"motest".as_ptr(), cs(&m).as_ptr(), c"fuse.motest".as_ptr(), 0, opts.as_ptr().cast()) }) != 0 { return 4; }
         let pid = unsafe { fork() };
-        if pid == 0 { fuse_daemon(dev, seen); unsafe { _exit(0) } }
+        if pid == 0 { fuse_daemon(dev, seen, Daemon::Good, &m); unsafe { _exit(0) } }
         drop(dev);
         let file = format!("{m}/d/f");
         let say = |i: usize, v: i32| seen.said[i].store(v, SeqCst);
@@ -3020,12 +3107,16 @@ fn own_fuse(t: &mut T, user: bool) {
             say(5, pick("rw") * 1000 + write());
             if !um(&b) { return 8; }
             // (Not the last one, that was the bind.)
-            say(6, seen.destroyed.load(SeqCst));
+            say(6, fs::metadata(&file).is_ok() as i32);
             if !um(&m) { return 9; }
-            say(7, seen.destroyed.load(SeqCst));
-            0
+            // Its device says ENODEV now, and it ends; what it was told before is counted then.
+            for _ in 0..1000 {
+                if unsafe { waitpid(pid, std::ptr::null_mut(), 1) } == pid { say(7, seen.destroyed.load(SeqCst)); return 0; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            10
         })();
-        unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
+        if r != 0 { unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); } }
         r
     });
     if user && r == 100 { println!("{}: SKIP (no user namespaces)", n("mount")); } else {
@@ -3035,7 +3126,7 @@ fn own_fuse(t: &mut T, user: bool) {
         if !user { t.check(&n("exe_link_other"), s(1) == 13, s(1)); }
         t.check(&n("remount"), s(2) == 30 && s(3) == 0, (s(2), s(3)));
         t.check(&n("reconfigure"), s(4) == 30 && s(5) == 0, (s(4), s(5)));
-        t.check(&n("umount_waits"), s(6) == 0 && s(7) == 1, (s(6), s(7)));
+        t.check(&n("umount_ends"), s(6) == 1 && s(7) == 0, (s(6), s(7)));
     }
     unsafe { munmap(p, 4096) };
     let _ = (fs::remove_dir(&m), fs::remove_dir(&b));
@@ -3117,6 +3208,8 @@ fn main() {
     new_name_is_a_link(&mut t);
     own_fuse(&mut t, false);
     own_fuse(&mut t, true);
+    fuse_ends(&mut t, false);
+    fuse_ends(&mut t, true);
     over_bind(&mut t);
     over_bind_mapped(&mut t);
     over_bind_flags(&mut t);

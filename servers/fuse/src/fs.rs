@@ -308,7 +308,7 @@ impl FuseFs {
     /// handle or a request in flight) and drop the generic caches that may still name them. Not a full
     /// `drop_caches` on every lookup. An overlay may use any of them (see `drop_caches`): below one it is twice as many, the
     /// directories its layers are rooted at stay, and the daemon is not told. The overlay gets ESTALE for one that is gone and looks
-    /// it up again; a daemon that was told could have given the node id to another file by then. It keeps such nodes until the DESTROY.
+    /// it up again; a daemon that was told could have given the node id to another file by then. It keeps such nodes until the end of the mount.
     fn trim(&self, keep: Ino) {
         if self.st.lock().nodes.len() <= MAX_NODES { return; }
         let stacked = self.sv.stacked();
@@ -545,7 +545,7 @@ impl SuperOps for FuseFs {
         self.sv.bind_sb(sb);
         if let Some((u, g)) = self.cfg.owner { self.sv.owner_only(u, g); }
     }
-    /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
+    /// The mount goes away: FORGET what the daemon was told about, then the end of the connection (`fuseblk`: DESTROY first).
     #[cfg(feature = "module")]
     fn shutdown(&self) { let _ = self.flush_all(true, false); self.settle(); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {

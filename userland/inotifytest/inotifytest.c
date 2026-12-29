@@ -2703,6 +2703,22 @@ static void t_fan_follow(void)
     wr("fo_e/t", "third"); ren("fo_e/t", "fo_e/f");
     FO_GET("replaced after the mark was removed", "n", "-");
     ok &= r == 0;
+    /* The file was opened and replaced while there was only an inotify watch: the group comes after that. */
+    close(ffd);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC), wd = inotify_add_watch(ifd, base, IN_CLOSE_WRITE);
+    wr("fo_e/f", "x"); path(f, "fo_e/f"); fd = open(f, O_WRONLY);
+    wr("fo_e/t", "new"); ren("fo_e/t", "fo_e/f");
+    ffd = fan_new(); mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d2);
+    close(fd); close(ifd);
+    ok &= wd >= 0;
+    FO_GET("replaced before the group was made", "x", "-");
+    /* Something is mounted over the directory while an event waits: not the file of that name on the new volume. */
+    wr("fo_e/f", "old"); r = mount("none", d2, "tmpfs", 0, "");
+    if (r == 0) {
+        wr("fo_e/f", "new");
+        FO_GET("mounted over", "o", "-", "-n"); /* (the mark has the name here, so it sees the new file, too) */
+        umount2(d2, MNT_DETACH);
+    } else { printf("  fan_follow%s: no tmpfs: errno=%d\n", tg, errno); ok = 0; }
 #undef FO_GET
     close(ffd);
     rm("fo_e/f"); rm("fo_d/f"); rmdir(d2); rmdir(d);

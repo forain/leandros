@@ -4263,6 +4263,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     let on = reg().route(prefix.as_bytes()).map_or(0, |r| r.port);
     reg().insert(made);
     note_cover(prefix.as_bytes(), on);
+    inotify::mounted_over(prefix.as_bytes());
     // A remount or a change to read-only that came in between is in the table only.
     let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied();
     if let Some(e) = e.filter(|e| (e.rdonly, e.nosuid) != (fl.rdonly, fl.nosuid)) { reg_set_flags(&e); }

@@ -6,8 +6,8 @@
 use super::*;
 use leandros_libc::syscall::{syscall3, syscall5};
 
-#[cfg(target_arch = "x86_64")] mod nr10 { pub const FALLOCATE: usize = 285; pub const LISTXATTR: usize = 194; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CLONE: usize = 56; pub const WRITEV: usize = 20; }
-#[cfg(target_arch = "aarch64")] mod nr10 { pub const FALLOCATE: usize = 47; pub const LISTXATTR: usize = 11; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CLONE: usize = 220; pub const WRITEV: usize = 66; }
+#[cfg(target_arch = "x86_64")] mod nr10 { pub const FALLOCATE: usize = 285; pub const LISTXATTR: usize = 194; pub const IOCTL: usize = 16; pub const PPOLL: usize = 271; pub const CLONE: usize = 56; pub const WRITEV: usize = 20; pub const STATFS: usize = 137; }
+#[cfg(target_arch = "aarch64")] mod nr10 { pub const FALLOCATE: usize = 47; pub const LISTXATTR: usize = 11; pub const IOCTL: usize = 29; pub const PPOLL: usize = 73; pub const CLONE: usize = 220; pub const WRITEV: usize = 66; pub const STATFS: usize = 43; }
 
 const M10: &[u8] = b"/tmp/fusemnt10\0";
 const M10B: &[u8] = b"/tmp/fusemnt10b\0";
@@ -129,6 +129,12 @@ unsafe fn mount10_flags(at: &[u8], tag: u8, tail: &[u8], fstype: &[u8], src: &[u
     let r = mount(src.as_ptr(), at.as_ptr(), fstype.as_ptr(), flags as _, o.as_ptr());
     let r = if r == 0 { 0 } else { -get_errno() };
     close(fd);
+    if r == 0 {
+        // The answer comes after the daemon's to INIT. DESTROY goes only to a daemon that has answered INIT (on Linux too),
+        // so an unmount before that would find the device free at once.
+        let mut st = [0u64; 32];
+        syscall3(nr10::STATFS, at.as_ptr() as usize, st.as_mut_ptr() as usize, 0);
+    }
     (pid, r)
 }
 unsafe fn umount10(at: &[u8]) -> bool {

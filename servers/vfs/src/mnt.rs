@@ -2638,6 +2638,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         if let Some(n) = old { super::sb_put(n); }
         if let Some(n) = old_dp { super::sb_put(n); }
         if let Some(on) = on { crate::note_cover_ns0(&on); }
+        crate::inotify::mounted_over(mountpoint);
         return Ok(());
     }
     if t.len() >= MAX_ALIASES { return Err(-28); }
@@ -2649,6 +2650,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     if let Some(n) = own_inst(source) { super::sb_get(n); }
     drop(t);
     if let Some(on) = on { crate::note_cover_ns0(&on); }
+    crate::inotify::mounted_over(mountpoint);
     Ok(())
 }
 

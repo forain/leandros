@@ -72,7 +72,7 @@ option `fscore=0|1` are ignored for FUSE.
   reply (LOOKUP, CREATE, MKDIR, MKNOD, SYMLINK, LINK, READDIRPLUS entries except `.`/`..`) is counted, also an
   entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
   FORGET is sent with the exact count (BATCH_FORGET for >1 node on minor >= 16) by `drop_caches` (also what
-  umount does before DESTROY), `evict`, and when the table passes 262144 nodes. Nodes with an open handle are
+  umount does before the connection ends), `evict`, and when the table passes 262144 nodes. Nodes with an open handle are
   kept. While an overlay is mounted over the file system (`Serve::stacked`) `drop_caches` forgets none, the table may have
   twice as many, and the roots of the layers stay. The daemon gets no FORGET for what goes past that, so it gives no node id to
   another file; the overlay looks such a file up again by its path (Linux keeps the ones the overlay has dentries of). Every trait call on a node id the server never returned is ESTALE.

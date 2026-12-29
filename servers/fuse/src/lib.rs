@@ -711,36 +711,36 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
     Ok(ci)
 }
 
-/// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount. The
-/// daemon of a `fuseblk` mount writes its device then: umount waits for the answer or the end of the daemon, as on Linux
-/// (in a thread of its own, see `unmount_apart` in the kernel).
+/// Tell the daemon of a `fuseblk` mount that it ends (DESTROY) and wait for its answer, however long it takes: until then it writes
+/// the device. The end of the daemon or of the connection ends the wait; whoever called umount(2) waits in a way that a signal ends
+/// (`unmount_apart` in the kernel). As on Linux (`fuse_conn_destroy`) the daemon of a plain `fuse` mount gets no DESTROY and nobody
+/// waits for it: what was written is with it by now, and it reads ENODEV next. Nor does one that never answered INIT.
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
-    #[cfg(feature = "kernel")]
-    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
-    #[cfg(feature = "module")]
-    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.blk);
-    #[cfg(not(any(feature = "kernel", feature = "module")))]
-    let blk = false;
-    // Without memory for the message the daemon sees only the end of the connection, as after an abort.
-    let Some(m) = build(DESTROY, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[]) else { return };
+    let Some(m) = build(DESTROY, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[]) else { return }; // without memory: as after an abort
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, open_id) else { return };
+        #[cfg(feature = "kernel")]
+        let blk = cn.dev.is_some();
+        #[cfg(feature = "module")]
+        let blk = cn.blk;
+        #[cfg(not(any(feature = "kernel", feature = "module")))]
+        let blk = false;
+        if !blk || !cn.init_done { return; }
         let u = cn.next_unique; cn.next_unique += 2;
         if !cn.queue(u, DESTROY, Some((Who::Nobody, [0; 2], None)), m) { return; }
     }
     kenv::wake_poll();
-    let end = kenv::monotonic_ns() + 300_000_000;
     loop {
-        let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || if blk { !cn.inflight.iter().any(|e| e.op == DESTROY) } else { cn.pending.is_empty() && cn.inflight.is_empty() }, None => true } };
-        if done || !blk && kenv::monotonic_ns() > end { break; }
+        let done = conn_g(&mut CONNS.lock(), ci, open_id).is_none_or(|cn| cn.dead || !cn.inflight.iter().any(|e| e.op == DESTROY));
+        if done { break; }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     }
 }
 
 /// The mount on connection `ci` (generation `open_id`) goes away (module build; the kernel already
-/// forgot the nodes): DESTROY, then the connection is free for the daemon's close to reap.
+/// forgot the nodes): DESTROY for `fuseblk`, then the connection is free for the daemon's close to reap.
 #[cfg(feature = "module")]
 pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
     let _stay = kenv::MustFinish::new();
@@ -907,7 +907,8 @@ impl Gone {
         };
         if alive {
             if let Some(f) = fsx { let _ = f.sync_fs(true); f.settle(); }
-            // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
+            // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET); those the
+            // daemon has not read when the connection ends are lost, as on Linux.
             let sv = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(id)).and_then(|c| c.serve.clone()) };
             if let Some(sv) = sv { sv.drop_caches(); }
             send_destroy_wait(ci, Some(id));
