@@ -368,6 +368,7 @@ mod icc {
     sysreg!(pmr_el1,    "S3_0_C4_C6_0");   // ICC_PMR_EL1
     sysreg!(igrpen1_el1,"S3_0_C12_C12_7"); // ICC_IGRPEN1_EL1
     sysreg!(iar1_el1,   "S3_0_C12_C12_0"); // ICC_IAR1_EL1
+    sysreg!(hppir1_el1, "S3_0_C12_C12_2"); // ICC_HPPIR1_EL1
     sysreg!(eoir1_el1,  "S3_0_C12_C12_1"); // ICC_EOIR1_EL1
     sysreg!(sgi1r_el1,  "S3_0_C12_C11_5"); // ICC_SGI1R_EL1
     // Group 0 (the stop FIQ)
@@ -1370,6 +1371,11 @@ pub fn ack() -> u32 {
     } else {
         unsafe { gicc_r32(GICC_IAR) }
     }
+}
+
+/// The interrupt that this CPU would acknowledge next (it stays pending); 1022 or 1023 for none.
+pub fn next_pending() -> u32 {
+    irq_id(if is_v3() { unsafe { icc::hppir1_el1::read() as u32 } } else { unsafe { gicc_r32(GICC_HPPIR) } })
 }
 
 /// Signal end-of-interrupt.

@@ -295,11 +295,15 @@ ret_to_user:
     // Switch address space if needed
     // Skip the write + flush when TTBR0 already holds this root: every TTBR0
     // write (arch_set_page_table) flushes, so an unchanged root has nothing
-    // stale. a64.retflush=1 restores the unconditional write + flush.
+    // stale. A64_RET_OPT (both off by default): bit 0 (a64.retflush=1)
+    // restores the unconditional write + flush, bit 1 (sched.tickcyc=1) notes
+    // when the CPU left the kernel. x24 and w26 survive the call; every other
+    // register is loaded from the frame below.
+    adrp x26, A64_RET_OPT
+    ldrb w26, [x26, :lo12:A64_RET_OPT]
+    cbnz w26, 3f
+4:
     cbz  x24, 1f
-    adrp x26, A64_RETFLUSH
-    ldrb w26, [x26, :lo12:A64_RETFLUSH]
-    cbnz w26, 2f
     mrs  x25, ttbr0_el1
     cmp  x25, x24
     b.eq 1f
@@ -327,6 +331,13 @@ ret_to_user:
     ldr  x30,      [sp, #240]
     add  sp, sp, #288
     eret
+3:
+    tbz  w26, #1, 5f
+    bl   a64_note_return
+5:
+    tbz  w26, #0, 4b
+    cbz  x24, 1b
+    b    2b
 
 .globl ret_to_user_fork
 ret_to_user_fork:

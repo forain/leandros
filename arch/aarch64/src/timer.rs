@@ -29,7 +29,7 @@
 //!
 //! Ref: ARM Architecture Reference Manual §D11 (Generic Timer)
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Target interrupt rate.
 const TICK_HZ: u64 = 100;
@@ -387,6 +387,82 @@ pub fn check_alive() -> bool {
 
 /// Called from the IRQ handler when PPI #27 fires (Virtual Timer).
 ///
+// ── how long a due tick waited on a CPU that would have taken it (`sched.tickcyc=1`) ──
+//
+// In user code and in the idle loop's halt interrupts are open. When the timer's interrupt has been due there for long, nothing
+// in this kernel held it back: whatever could (interrupts masked, a loop, a timer armed late, its interrupt disabled or not
+// completed) ends in kernel code on this CPU, and the CPU has executed none since it entered that stretch. So the machine did not
+// run the CPU, or did not deliver the interrupt.
+
+// Each in a section of its own, like `smp::KEY_TO_INDEX`: merged with other statics they change how untouched code addresses those.
+#[link_section = ".bss.open_on"]
+static OPEN_ON: AtomicBool = AtomicBool::new(false);
+/// Counter value when the CPU last left the kernel or an interrupt (`ret_to_user`), and when it last halted. 0 = not yet.
+#[link_section = ".bss.ret_at"]
+static RET_AT: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
+#[link_section = ".bss.halt_at"]
+static HALT_AT: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
+/// The sum of such waits since the CPU's last tick, in counter ticks. Only the CPU itself uses its own.
+#[link_section = ".bss.open"]
+static OPEN: [AtomicU64; TIMER_MAX_CPUS] = [const { AtomicU64::new(0) }; TIMER_MAX_CPUS];
+
+pub fn open_enable() {
+    OPEN_ON.store(true, Ordering::Release);
+    super::exception::ret_opt(super::exception::RET_NOTE);
+}
+
+/// From `ret_to_user`, right before the return, IRQs masked.
+#[no_mangle]
+extern "C" fn a64_note_return() {
+    let cpu = unsafe { super::smp::arch_cpu_id() }.min(TIMER_MAX_CPUS - 1);
+    RET_AT[cpu].store(cntvct(), Ordering::Relaxed);
+}
+
+/// The idle loop is about to halt `cpu`, IRQs masked.
+#[inline]
+pub fn note_halt(cpu: usize) {
+    if OPEN_ON.load(Ordering::Relaxed) { HALT_AT[cpu.min(TIMER_MAX_CPUS - 1)].store(cntvct(), Ordering::Relaxed); }
+}
+
+// The idle loop's halt, with IRQs open only for the `wfi`: an interrupt taken there returns to `a64_halt_wfi` or right after it.
+core::arch::global_asm!(
+    ".section .text.a64_halt, \"ax\"", ".balign 16",
+    ".globl a64_halt", "a64_halt:", "msr daifclr, #2",
+    ".globl a64_halt_wfi", "a64_halt_wfi:", "wfi", "msr daifset, #2", "ret",
+    ".previous",
+);
+extern "C" {
+    pub fn a64_halt();
+    fn a64_halt_wfi();
+}
+
+/// At the entry of interrupt `irq`, acknowledged and not handled yet, on `cpu` with IRQs masked.
+#[inline]
+pub fn irq_open(cpu: usize, irq: u32, now: u64, elr: u64, spsr: u64) {
+    if OPEN_ON.load(Ordering::Relaxed) { note_open(cpu.min(TIMER_MAX_CPUS - 1), irq, now, elr, spsr); }
+}
+
+#[cold]
+fn note_open(cpu: usize, irq: u32, now: u64, elr: u64, spsr: u64) {
+    let ret = RET_AT[cpu].load(Ordering::Relaxed);
+    let since = if spsr & 0xf == 0 { ret } else {
+        let halt = a64_halt_wfi as *const () as u64;
+        if elr != halt && elr != halt + 4 { return; }
+        ret.max(HALT_AT[cpu].load(Ordering::Relaxed))
+    };
+    let due = now.saturating_sub(read_cval());
+    if since == 0 || due < freq() / 1000 { return; }
+    // Another interrupt may be taken first after a pause. The timer's counts then only if this CPU would take it next.
+    let timer = |id| id == super::gic::ppi_virt_timer() || id == super::gic::ppi_phys_timer();
+    if !timer(irq) && !timer(super::gic::next_pending()) { return; }
+    OPEN[cpu].fetch_add(due.min(now.saturating_sub(since)), Ordering::Relaxed);
+}
+
+/// At a tick of `cpu`, on it: the sum since its tick before; None = not measured.
+fn take_open_ms(cpu: usize) -> Option<u64> {
+    OPEN_ON.load(Ordering::Acquire).then(|| OPEN[cpu].swap(0, Ordering::Relaxed) / (freq() / 1000).max(1))
+}
+
 /// Arms the next grid point on this CPU's (banked) timer and accounts the
 /// elapsed ticks. Global timekeeping and device polling are BSP-only so
 /// wall-clock ticks don't advance N× faster with N CPUs and the single
@@ -480,6 +556,6 @@ pub fn on_tick() {
     }
 
     // For a late tick: was the timer armed all the while, and did this CPU execute meanwhile (`LateTick`)?
-    sched::wedge::tick_timer(cpu, now.saturating_sub(cval) / (freq() / 1000).max(1), super::uart::tick_cycles_ms(cpu));
+    sched::wedge::tick_timer(cpu, now.saturating_sub(cval) / (freq() / 1000).max(1), super::uart::tick_cycles_ms(cpu), take_open_ms(cpu));
     sched::timer_tick_irq(passed);
 }

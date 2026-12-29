@@ -8459,6 +8459,7 @@ fn watchdog_over(id: usize, t: wedge::LateTick) {
     if let Some(ms) = t.due_ms { s(", timer due for "); n(ms); s(" ms"); }
     if let Some(ms) = t.ran_ms { s(", executed for "); n(ms); s(" ms"); }
     if t.idle_ms > 0 { s(", idle for "); n(t.idle_ms); s(" ms"); }
+    if let Some(ms) = t.open_ms { s(", waited with interrupts open for "); n(ms); s(" ms"); }
     if let Some(h) = t.by_host() { s(if h { ", host 1" } else { ", host 0" }); }
     s("\n");
 }

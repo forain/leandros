@@ -23,20 +23,17 @@ sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
 
-def qmp_key(key):
-    session = driver._qmp_open()
-    try:
-        r = driver._qmp_command(session, "send-key",
-                                {"keys": [{"type": "qcode", "data": key}], "hold-time": 50})
-        return r is not None and "return" in r
-    finally:
-        session.close()
+def qmp_key(session, key):
+    r = driver._qmp_command(session, "send-key",
+                            {"keys": [{"type": "qcode", "data": key}], "hold-time": 50})
+    return r is not None and "return" in r
 
 
 def main():
     arch = os.environ.get("LEANDROS_TEST_ARCH")
     ser = driver._Serial()
     box = {}
+    session = driver._qmp_open()   # before the program starts to wait for the key: a busy host may take seconds
 
     def guest():
         box["r"] = driver.serial_run("/bin/pollnarrow --input", timeout=120, arch=arch, ser=ser)
@@ -54,7 +51,7 @@ def main():
             if not sent_key and b"PN_WANT_KEY" in tail:
                 time.sleep(0.3)
                 sent_key = True
-                if not qmp_key("k"):
+                if not qmp_key(session, "k"):
                     notes.append("pollnarrow_qmp: FAIL send-key")
             if not sent_serial and b"PN_WANT_SERIAL" in tail:
                 time.sleep(0.3)
@@ -64,6 +61,7 @@ def main():
         t.join()
     finally:
         ser.close()
+        session.close()
     r = box.get("r") or {}
     out = r.get("output", "")
     print(out.strip())

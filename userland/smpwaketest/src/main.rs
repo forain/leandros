@@ -344,10 +344,12 @@ fn host_paused(waits: &[(i64, i64)], rqhold: &[u8]) -> bool {
 // The rule itself, on a record of a machine that paused the guest: a fault of the kernel must never pass as a pause.
 fn test_host_paused_rule() -> bool {
     let pause = b"# lock x\n# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 3 idle_ms 0 host 1\n";
-    let masked = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 820 idle_ms 0 host 0\n";
+    let masked = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 820 idle_ms 0 open_ms 0 host 0\n";
     let unknown = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 idle_ms 0\n";
+    let open = b"# late_tick 4 cpu 1 gap_ms 826 at_ms 56196 pid 1 idle 0 pc 0x1 due_ms 816 ran_ms 825 idle_ms 0 open_ms 815 host 1\n";
     let wait = [(807_000, 56_195)];
     let ok = host_paused(&wait, pause)
+        && host_paused(&wait, open)                                // a cycle counter that goes on during a pause
         && !host_paused(&wait, masked)                             // interrupts masked
         && !host_paused(&wait, unknown)                            // no evidence
         && !host_paused(&wait, b"")                                // every CPU ticked: the wakeup was late

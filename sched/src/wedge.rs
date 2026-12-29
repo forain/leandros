@@ -178,11 +178,14 @@ static TICK_STOLEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }
 static TICK_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// The newest late ticks of each CPU: number (0 while the rest is written), then the fields of `LateTick`. Only the CPU itself
 /// writes its row, so an entry never has two writers.
-static LATE: [[[AtomicU64; 10]; LATE_N]; MAX_CPUS] = [const { [const { [const { AtomicU64::new(0) }; 10] }; LATE_N] }; MAX_CPUS];
+static LATE: [[[AtomicU64; 11]; LATE_N]; MAX_CPUS] = [const { [const { [const { AtomicU64::new(0) }; 11] }; LATE_N] }; MAX_CPUS];
 static LATE_COUNT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// What the arch timer said of the tick it is about to report (`tick_timer`): `due_ms` and `ran_ms` of `LateTick`.
+/// What the arch timer said of the tick it is about to report (`tick_timer`): `due_ms`, `ran_ms` and `open_ms` of `LateTick`.
 static TICK_DUE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
 static TICK_RAN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
+// In a section of its own (`arch_aarch64::smp::KEY_TO_INDEX` says why).
+#[cfg_attr(target_os = "none", link_section = ".data.tick_open")]
+static TICK_OPEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_STOLEN) }; MAX_CPUS];
 
 /// A timer tick that came [`LATE_TICK_MS`] or more after the one before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,10 +206,15 @@ pub struct LateTick {
     /// while and its interrupt waited. Near 0: it was armed late.
     pub due_ms: Option<u64>,
     /// How much of the gap the CPU executed instructions, by its cycle counter at its highest clock (aarch64, `sched.tickcyc=1`).
-    /// About the gap: it ran with interrupts masked. Near 0: the host did not run it (or it slept).
+    /// About the gap: it ran with interrupts masked. Near 0: the host did not run it (or it slept). Some hypervisors (HVF) let the
+    /// counter go on while the CPU is halted or not run: about the gap then says nothing.
     pub ran_ms: Option<u64>,
     /// How much of the gap the CPU was in its idle loop's halt.
     pub idle_ms: u64,
+    /// How much of the gap the due timer interrupt waited while the CPU was in user code or in the idle loop's halt, with
+    /// interrupts open and no kernel code executed meanwhile (aarch64, `sched.tickcyc=1`). About the gap: the machine did not run
+    /// the CPU or did not deliver the interrupt. Near 0: nothing is known.
+    pub open_ms: Option<u64>,
 }
 
 impl LateTick {
@@ -215,19 +223,21 @@ impl LateTick {
     ///
     /// Stolen time proves a pause; little of it proves nothing, as the host counts no time that it spends for the CPU itself (a page
     /// fault, an exit). The cycle counter tells both ways: this kernel halts a CPU only in the idle loop, so what is neither idle nor
-    /// executed was not run. It counts at the highest clock, so a CPU at a lower one seems to run less: hence 3/4.
+    /// executed was not run. Where that counter goes on during a pause, `open_ms` proves one, so it goes first; it never speaks
+    /// against one, as a pause may also hit the CPU inside the kernel. The cycle counter counts at the highest clock, so a CPU at a lower one seems to run less: hence 3/4.
     pub fn by_host(&self) -> Option<bool> {
         let most = |ms: u64| ms >= self.gap_ms - self.gap_ms / 4;
-        if self.stolen_ms.is_some_and(most) { return Some(true); }
+        if self.stolen_ms.is_some_and(most) || self.open_ms.is_some_and(most) { return Some(true); }
         self.ran_ms.map(|ran| most(self.gap_ms.saturating_sub(self.idle_ms).saturating_sub(ran)))
     }
 }
 
-/// The arch timer, right before it reports a tick of `cpu` (on that CPU, IRQs masked): see `LateTick::due_ms` and `ran_ms`.
-pub fn tick_timer(cpu: usize, due_ms: u64, ran_ms: Option<u64>) {
+/// The arch timer, right before it reports a tick of `cpu` (on that CPU, IRQs masked): see `LateTick::due_ms`, `ran_ms` and `open_ms`.
+pub fn tick_timer(cpu: usize, due_ms: u64, ran_ms: Option<u64>, open_ms: Option<u64>) {
     let c = cpu.min(MAX_CPUS - 1);
     TICK_DUE[c].store(due_ms, Relaxed);
     TICK_RAN[c].store(ran_ms.unwrap_or(NO_STOLEN), Relaxed);
+    TICK_OPEN[c].store(open_ms.unwrap_or(NO_STOLEN), Relaxed);
 }
 
 /// How long ago `cpu` took its last tick; 0 before the first one. From any CPU.
@@ -255,10 +265,10 @@ pub fn tick_note(cpu: usize, now_ns: u64, pid: u32, idle: bool, stolen_ns: Optio
     let stolen_ms = stolen_ns.filter(|_| stolen0 != NO_STOLEN).map(|s| s.saturating_sub(stolen0) / 1_000_000);
     let idle_ms = idle_ns.saturating_sub(idle0) / 1_000_000;
     let n = LATE_COUNT[c].load(Relaxed) + 1;
-    let t = LateTick { n, gap_ms, at_ms: now_ns / 1_000_000, pid, idle, pc: LAST_ELR[c].load(Relaxed), stolen_ms, due_ms: said(TICK_DUE[c].load(Relaxed)), ran_ms: said(TICK_RAN[c].load(Relaxed)), idle_ms };
+    let t = LateTick { n, gap_ms, at_ms: now_ns / 1_000_000, pid, idle, pc: LAST_ELR[c].load(Relaxed), stolen_ms, due_ms: said(TICK_DUE[c].load(Relaxed)), ran_ms: said(TICK_RAN[c].load(Relaxed)), idle_ms, open_ms: said(TICK_OPEN[c].load(Relaxed)) };
     let e = &LATE[c][(n - 1) as usize % LATE_N];
     e[0].store(0, Release);
-    for (to, v) in e[1..].iter().zip([gap_ms, t.at_ms, pid as u64, idle as u64, t.pc, stolen_ms.unwrap_or(NO_STOLEN), TICK_DUE[c].load(Relaxed), TICK_RAN[c].load(Relaxed), idle_ms]) { to.store(v, Release); }
+    for (to, v) in e[1..].iter().zip([gap_ms, t.at_ms, pid as u64, idle as u64, t.pc, stolen_ms.unwrap_or(NO_STOLEN), TICK_DUE[c].load(Relaxed), TICK_RAN[c].load(Relaxed), idle_ms, TICK_OPEN[c].load(Relaxed)]) { to.store(v, Release); }
     e[0].store(n, Release);
     LATE_COUNT[c].store(n, Release);
     Some(t)
@@ -270,10 +280,10 @@ pub fn for_each_late_tick(mut f: impl FnMut(usize, LateTick)) {
         let last = LATE_COUNT[c].load(Acquire);
         for n in last.saturating_sub(LATE_N as u64) + 1..=last {
             let e = &LATE[c][(n - 1) as usize % LATE_N];
-            let v: [u64; 10] = core::array::from_fn(|i| e[i].load(Acquire));
+            let v: [u64; 11] = core::array::from_fn(|i| e[i].load(Acquire));
             // Written anew meanwhile: the CPU has a newer one there.
             if v[0] != n || e[0].load(Acquire) != n { continue; }
-            f(c, LateTick { n, gap_ms: v[1], at_ms: v[2], pid: v[3] as u32, idle: v[4] != 0, pc: v[5], stolen_ms: said(v[6]), due_ms: said(v[7]), ran_ms: said(v[8]), idle_ms: v[9] });
+            f(c, LateTick { n, gap_ms: v[1], at_ms: v[2], pid: v[3] as u32, idle: v[4] != 0, pc: v[5], stolen_ms: said(v[6]), due_ms: said(v[7]), ran_ms: said(v[8]), idle_ms: v[9], open_ms: said(v[10]) });
         }
     }
 }
@@ -502,8 +512,8 @@ mod tests {
         assert_eq!(tick_note(5, 1059 * MS, 7, false, Some(0), 0), None);
         assert!(kept(5).is_empty());
         irq_trail(5, 27, 0xabc);
-        let late = LateTick { n: 1, gap_ms: 397, at_ms: 1456, pid: 9, idle: true, pc: 0xabc, stolen_ms: Some(300), due_ms: Some(387), ran_ms: Some(2), idle_ms: 380 };
-        tick_timer(5, 387, Some(2));
+        let late = LateTick { n: 1, gap_ms: 397, at_ms: 1456, pid: 9, idle: true, pc: 0xabc, stolen_ms: Some(300), due_ms: Some(387), ran_ms: Some(2), idle_ms: 380, open_ms: Some(386) };
+        tick_timer(5, 387, Some(2), Some(386));
         assert_eq!(tick_note(5, 1456 * MS, 9, true, Some(300 * MS), 380 * MS), Some(late));
         assert_eq!(tick_note(5, 1466 * MS, 9, true, Some(300 * MS), 389 * MS), None, "the gap counts from the late tick on");
         // Another CPU has its own last tick and its own entries, of which the oldest make room.
@@ -512,14 +522,14 @@ mod tests {
         assert_eq!((v.len(), v[0].n, v[7].n, v[7].at_ms), (8, 3, 10, 1100));
         assert_eq!(kept(5), [late], "the late ticks of one CPU push out none of another");
         // Not 0: the host says nothing, or began to only after the tick before.
-        assert_eq!((v[7].stolen_ms, v[7].due_ms, v[7].ran_ms), (None, None, None));
+        assert_eq!((v[7].stolen_ms, v[7].due_ms, v[7].ran_ms, v[7].open_ms), (None, None, None, None));
         assert_eq!(tick_note(6, 2000 * MS, 1, false, Some(5000 * MS), 0).unwrap().stolen_ms, None);
         assert_eq!(tick_note(6, 2100 * MS, 1, false, Some(5000 * MS), 0).unwrap().stolen_ms, Some(0));
     }
 
     #[test]
     fn a_pause_by_the_host_is_told_from_a_fault_of_the_kernel() {
-        let t = |gap_ms, stolen_ms, ran_ms, idle_ms| LateTick { n: 1, gap_ms, at_ms: 5000, pid: 9, idle: false, pc: 0, stolen_ms, due_ms: Some(gap_ms - 10), ran_ms, idle_ms };
+        let t = |gap_ms, stolen_ms, ran_ms, idle_ms| LateTick { n: 1, gap_ms, at_ms: 5000, pid: 9, idle: false, pc: 0, stolen_ms, due_ms: Some(gap_ms - 10), ran_ms, idle_ms, open_ms: Some(0) };
         assert_eq!(t(817, None, Some(1), 0).by_host(), Some(true), "neither idle nor executed");
         assert_eq!(t(400, Some(390), None, 0).by_host(), Some(true));
         // Interrupts masked in a loop, at the highest clock and at 3/5 of it.
@@ -533,6 +543,11 @@ mod tests {
         // Nothing known, or little steal without cycles: not forgiven.
         assert_eq!(t(817, None, None, 0).by_host(), None);
         assert_eq!(t(3592, Some(746), None, 0).by_host(), None);
+        // The due interrupt waited with interrupts open, on a machine whose cycle counter goes on during a pause; busy, then idle.
+        let open = |open_ms, idle_ms| LateTick { open_ms: Some(open_ms), ..t(190, None, Some(189), idle_ms) }.by_host();
+        assert_eq!((open(180, 0), open(180, 188)), (Some(true), Some(true)));
+        // Most of the wait was in the kernel: not forgiven.
+        assert_eq!((open(100, 0), open(0, 0)), (Some(false), Some(false)));
     }
 
     #[test]

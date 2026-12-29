@@ -92,6 +92,9 @@ static ASSIGNED: AtomicUsize = AtomicUsize::new(1);
 static MPIDR_MT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const KEY_BITS: usize = 10;
+// In a section of its own: the compiler otherwise merges it with whatever statics lie beside it and addresses it through the first
+// of them, which makes every inlined "which CPU is this" an instruction longer as soon as an unrelated static is added.
+#[link_section = ".bss.key_to_index"]
 static KEY_TO_INDEX: [core::sync::atomic::AtomicU8; 1 << KEY_BITS] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 1 << KEY_BITS];
 /// Two assigned CPUs share a key: `arch_cpu_id` searches `CPU_MPIDRS`.
@@ -513,8 +516,9 @@ pub unsafe extern "C" fn arch_send_resched_ipi(cpu: usize) {
 /// Idle the CPU until an interrupt: `wfi`, IRQs masked on entry and exit
 /// (the x86_64 counterpart picks HLT/POLL/MWAIT).
 #[no_mangle]
-pub unsafe extern "C" fn arch_cpu_idle(_cpu: usize) {
-    core::arch::asm!("msr daifclr, #2; wfi; msr daifset, #2");
+pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
+    super::timer::note_halt(cpu);
+    super::timer::a64_halt();
 }
 
 // ── AP-side Rust wrappers ─────────────────────────────────────────────────────
