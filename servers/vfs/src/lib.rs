@@ -15018,10 +15018,6 @@ fn dev_left_mount(id: u32, path: &[u8], flags: u32) -> bool {
     }
 }
 
-fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
-    handle_open_m(pid, path_ptr, flags, mode, &mut OpenMnt::none())
-}
-
 /// Does `path` name a device that the open below serves itself? (Those of a mounted filesystem come to `devnode_open`.)
 fn is_dev_path(path: &[u8]) -> bool {
     path.starts_with(b"/dev/") && (cdev::builtin_by_path(path).is_some() || block::lookup_dev_node(path).is_some()
@@ -15137,6 +15133,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
 
     // Kernel exec open: a device is refused before its driver hears of it (a watchdog, a new pty pair).
     if exec_regular_only() && is_dev_path(path) { return err_reply(-13); }
+    if rm.plain && is_dev_path(path) { return err_reply(-2); }
 
     // The path is still the bytes the caller gave (no `.`/trailing-slash/self rewrite): an fscore mount may take it directly.
     let raw_ok = fwd_ptr == path_ptr && path.len() == plen && path.as_ptr() == pbuf.as_ptr();
@@ -15349,6 +15346,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                         let Some(g) = held else { return err_reply(-5) };
                         tmp = g;
                     }
+                    if rm.plain && (tmp[idx].devtype != 0 || tmp[idx].is_fifo) { return err_reply(-2); }
                     // An O_PATH open of a mknod'ed node is a handle on the tmpfs inode
                     // itself (no driver is reached, as on Linux): fchmod/fchown through
                     // it (crun's mknod_and_set_attrs) must find the entry again.
@@ -15854,6 +15852,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
                     let file_id_raw = mount_open_dev(None, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node, rm);
+                    if rm.refuses(port, file_id_raw) { return err_reply(-2); }
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -15882,6 +15881,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             None => find_mount_port(path).map(|port| (port, None)),
         }.map(|(port, r)| (port, mount_open_dev(r, path_ptr, port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node, rm)));
         if let Some((port, file_id_raw)) = routed {
+            if rm.refuses(port, file_id_raw) { return err_reply(-2); }
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                     Ok((k, w)) => { fifo_pending = w; k }
@@ -20160,11 +20160,10 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
             let mut z = ev.path.clone();
             z.push(0);
             // (No name: the file has lost it, and another one may have it now.)
-            // A device, FIFO or socket has no events here (`NO_FD`), but may have taken the name since: opening it would do something to it.
+            // A device, FIFO or socket has no events here (`NO_FD`), but may have taken the name since: opening it would do something to
+            // it. The open itself refuses a device or FIFO (`plain`), which may take the name after this look.
             let r = if ev.path.is_empty() || ev.mask & inotify::IN_ISDIR == 0 && is_special(&ev.path) { -2 } else {
-                let m = handle_open(pid, z.as_ptr() as usize, evflags, 0);
-                // A FIFO without a peer (it was closed, or the name is its by now): no descriptor, and the listener does not wait for one.
-                match fifo_wait_decode(&m).filter(|_| reply_val(&m) >= 0) { Some(w) => { fifo_wait_abort(w); -2 } None => reply_val(&m) }
+                reply_val(&handle_open_m(pid, z.as_ptr() as usize, evflags, 0, &mut OpenMnt { plain: true, ..OpenMnt::none() }))
             };
             if r >= 0 { efd = r as i32; }
             // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
@@ -23083,10 +23082,19 @@ struct OpenMnt {
     pins: waitpin::Pins,
     /// A mounted filesystem made the file.
     created: bool,
+    /// The kernel opens for a listener: a name that leads to a device or FIFO is ENOENT, before the driver or the peer hears of it.
+    plain: bool,
 }
 impl OpenMnt {
     const fn none() -> OpenMnt {
-        OpenMnt { cx: None, path_ptr: 0, reopened: None, fifo_of_fd: false, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, pins: waitpin::Pins::none(), created: false }
+        OpenMnt { cx: None, path_ptr: 0, reopened: None, fifo_of_fd: false, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, pins: waitpin::Pins::none(), created: false, plain: false }
+    }
+
+    /// Does [`Self::plain`] refuse what the file system on `port` answered to the open? (It has opened no device or FIFO itself.)
+    fn refuses(&self, port: u32, answer: i64) -> bool {
+        if !self.plain || answer > -DEVNODE_BASE { return false; }
+        if answer <= -FIFO_BASE { fifo_ack(port, (-answer - FIFO_BASE) as u64); }
+        true
     }
 
     /// May the file with the real name `path` be opened? Asks once. Called without a lock, before the open has an effect.

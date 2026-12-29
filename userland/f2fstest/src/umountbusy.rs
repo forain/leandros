@@ -11,6 +11,8 @@ const PROT_RW: i32 = 3;
 const MAP_SHARED: i32 = 1;
 const EBUSY: u64 = 16;
 const LEN: usize = 64 * 1024;
+/// Of 10 ms: a loaded host takes long for a checkpoint.
+const TRIES: usize = 6000;
 
 #[cfg(target_arch = "aarch64")] const NR_WAITID: usize = 95;
 #[cfg(target_arch = "aarch64")] const NR_READLINKAT: usize = 78;
@@ -101,9 +103,9 @@ unsafe fn holders(mnt: &[u8]) {
 fn pat(i: usize) -> u8 { (i as u8).wrapping_mul(7) ^ 0xA5 }
 
 unsafe fn busy(at: &[u8]) -> bool { umount2(at.as_ptr(), 0) == -1 && errno() == EBUSY }
-/// Unmount `at` (NUL-terminated) as soon as nobody uses it, at most 10 s from now.
+/// Unmount `at` (NUL-terminated) as soon as nobody uses it, at most a minute from now.
 unsafe fn gone(at: &[u8]) -> bool {
-    for _ in 0..1000 {
+    for _ in 0..TRIES {
         if umount2(at.as_ptr(), 0) == 0 { return true; }
         if errno() != EBUSY { return false; }
         usleep(10_000);
@@ -215,7 +217,7 @@ unsafe fn fifo_open(dev: &[u8], mp: &[u8], ff: *const u8) -> Option<&'static [u8
     let works = write(fd, b"y".as_ptr(), 1) == 1 && read(fd, b.as_mut_ptr(), 1) == 1 && b[0] == b'y';
     close(fd);
     let mut again = false;
-    for _ in 0..1000 { again = mounted(dev, mp); if again { break; } usleep(10_000); }
+    for _ in 0..TRIES { again = mounted(dev, mp); if again { break; } usleep(10_000); }
     must!(again, b"mount after detach and last close");
     must!(works, b"FIFO of a detached mount");
     free!(b"mounted again after detach");

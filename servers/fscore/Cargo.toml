@@ -54,6 +54,9 @@ required-features = ["kernel"]
 name = "perm_all"
 required-features = ["kernel"]
 [[test]]
+name = "detach_open"
+required-features = ["kernel"]
+[[test]]
 name = "openfiles"
 required-features = ["kernel"]
 # A benchmark, run by hand (see the file).

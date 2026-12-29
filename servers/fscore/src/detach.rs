@@ -16,6 +16,7 @@ use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::room::gather;
+use crate::serve::{EndErr, Serve};
 
 pub trait Detached: Send + Sync {
     /// IPC port of the detached mount.
@@ -190,6 +191,36 @@ fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> boo
     Some((e, nr))
 }
 fn finish((e, nr): (Arc<dyn Detached>, u64)) { e.finalize(); finalizing_end(nr); }
+
+/// What [`end`] did. All but `Gone`: the mount is registered again and goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum End {
+    Gone,
+    /// Somebody came after the look at [`Detached::busy`].
+    InUse,
+    /// Nobody uses it (any more), but it was not through: try again in a moment.
+    Later,
+    /// A failed `flush`, or `unmount` said no.
+    Refused,
+}
+/// The end of the mount `e`, which `sv` serves, for its [`Detached::finalize`]. `busy` was only a look: an open that found the mount
+/// before it was detached may come after it. Such an open keeps the mount when it was first; else it waits, and finds nothing
+/// when the mount is gone. `used`, `flush` and `dirty` as in [`Serve::end_when_flushed`].
+pub fn end(e: Arc<dyn Detached>, sv: Option<&Serve>, used: impl Fn() -> bool, mut flush: impl FnMut() -> bool, dirty: impl Fn() -> bool, unmount: impl FnOnce() -> bool) -> End {
+    let r = match sv {
+        Some(s) => s.end_when_flushed(used, flush, dirty),
+        None => if flush() { Ok(()) } else { Err(EndErr::Flush) },
+    };
+    let r = match r {
+        Ok(()) if unmount() => return End::Gone,
+        Ok(()) => { if let Some(s) = sv { s.opens_again(); } End::Refused }
+        Err(EndErr::Flush) => End::Refused,
+        // (Before it is registered: a close that comes in between needs the kick that `InUse` asks for.)
+        Err(EndErr::Used) => if e.busy() { End::InUse } else { End::Later },
+    };
+    register(e);
+    r
+}
 
 /// Who released something of which mount: `task << 32 | port`, 0: free. Written where nothing may sleep or allocate.
 /// When it is full the oldest go: those mounts are the reaper's alone.
