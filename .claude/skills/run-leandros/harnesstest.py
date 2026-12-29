@@ -790,6 +790,12 @@ import nfsservertest  # noqa: E402
 _ch = [p for l in nfsservertest.SERVER.splitlines() for p in l.split(";") if "/channel" in p]
 check("the_nfs_servers_tables_get_whole_lines", len(_ch) == 3 and all(re.match(r"\s*(do )?echo ", p) for p in _ch) and "'all 1 \\x00000000 '" in nfsservertest.SERVER)
 # No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
+# The vdec-test nodes come from a boot option: whatever lists a command that uses them gets it (alonefast and alonenew did not).
+check("vdectest_gets_its_boot_option",
+      all(runtests.needs_vdec_test(runtests.SUITES[s]) for s in ("alonefast", "alonenew", "vdec", "v4l2comp"))
+      and not runtests.needs_vdec_test(["/bin/camtest --probe", "/bin/true"]))
+
+
 def _nowhere():
     own = runtests.own_boot()
     return [s for s in runtests.SUITES if not runtests.where(s, own)]

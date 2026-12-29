@@ -3133,6 +3133,11 @@ def set_cmdline(img, cmdline):
 CARD_ALONE = re.compile(r"\b(venustest|drmsmoke|vttest|i915test|amdfaketest)\b")
 
 
+def needs_vdec_test(cmds):
+    """Whether a command uses the nodes of the vdec-test decoder, which the kernel creates only with `vdec.test=1`."""
+    return any(c.startswith("/bin/vdectest") or "/dev/video13" in c for c in cmds)
+
+
 def needs_the_card_alone(gpu, cmdline, cmds):
     has_card = gpu in ("venus", "virgl") or re.search(r"\b(i915|amdgpu)\.fake=[1-9]", cmdline or "")
     return bool(has_card) and any(CARD_ALONE.search(c) for c in cmds)
@@ -3411,7 +3416,7 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
-    if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
+    if ("regress" in suites or needs_vdec_test(cmds)) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
     if "regress" in suites:
         # The files oomtest failsites and sigorder write; idle until then. Each on its own: another suite of the run may have set one.
