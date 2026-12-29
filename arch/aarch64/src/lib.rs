@@ -14,6 +14,7 @@ pub mod power;
 pub mod rtc;
 pub mod smp;
 pub mod timer;
+pub mod tlbi;
 pub mod uart;
 
 #[no_mangle]
@@ -120,6 +121,9 @@ pub extern "C" fn arch_steal_known(_cpu: usize) -> bool { false }
 
 pub fn init(boot_info: &boot::BootInfo) {
     unsafe {
+        // Before the other CPUs start, and before the first flush below.
+        tlbi::init(boot_info.cmdline());
+
         // Initialize MMU features and memory attributes (MAIR_EL1)
         mmu::enable_identity(boot_info);
 
@@ -293,6 +297,7 @@ pub fn init(boot_info: &boot::BootInfo) {
         if boot_info.cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "stop.fiq=1")) { gic::stop_fiq_init(); }
         // Boot line: which exception level the kernel runs at (see hyp.rs).
         hyp::report();
+        tlbi::report();
 
         // Ensure timer is in a sane state
         init_timer();

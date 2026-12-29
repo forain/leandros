@@ -13,6 +13,7 @@ pub mod acpi_pages;
 pub mod earlyfb;
 pub mod device_tree;
 pub mod mpidr;
+pub mod tlbi_errata;
 pub mod limine;
 pub mod multiboot2;
 pub mod mb2_build;

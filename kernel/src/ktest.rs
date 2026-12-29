@@ -22,7 +22,7 @@ use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 31] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
+const EXTRA: [&str; 32] = ["homewake", "bootsleep", "vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark", "tlbirepeat"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -81,6 +81,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kstackrace" => t_kstackrace(),
             "vmatable" => t_vmatable(),
             "tlbpark" => t_tlbpark(),
+            "tlbirepeat" => t_tlbirepeat(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -327,6 +328,45 @@ fn t_vmatable() -> T {
     a.unmap_range(MMAP_BASE, PIECES * PG);
     t
 }
+
+// ── tlbirepeat ───────────────────────────────────────────────────────────────
+/// `ktest=tlbirepeat`: with the second TLBI + DSB on (`arch_aarch64::tlbi`), the tests that unmap and reuse kernel
+/// addresses pass and no flush goes without it; switched off, none is issued.
+#[cfg(target_arch = "aarch64")]
+fn t_tlbirepeat() -> T {
+    use arch_aarch64::tlbi;
+    use mm::paging::tlbstat::FLUSHES;
+    let mut t = T::new("tlbirepeat");
+    if let Some(v) = crate::boot_cmdline().and_then(|c| opt(c, "a64.tlbirepeat")) {
+        t.check(tlbi::active() == (v == "1"), "a64.tlbirepeat sets the state");
+    }
+    // A flush under way on another CPU may be counted on one side only.
+    let slack = sched::active_cpu_count() as u64;
+    let before = tlbi::test_set(tlbi::ON_COUNT);
+    let subs: [fn() -> T; 5] = [t_kva, t_kmodwin, t_kmodflush, t_tlbpark, t_lateflush];
+    let all = tlbi::repeats();
+    for f in subs {
+        let (r0, f0) = (tlbi::repeats(), FLUSHES.load(Ordering::Relaxed));
+        let sub = f();
+        let (fl, re) = (FLUSHES.load(Ordering::Relaxed) - f0, tlbi::repeats() - r0);
+        t.check(sub.fails == 0 && !sub.skipped, &format!("{} with the repeat on", sub.name));
+        // A test may make no flush at all: held-back flushes that another CPU already covered.
+        t.check(re + slack >= fl, &format!("{}: {} flushes, {} repeats", sub.name, fl, re));
+    }
+    let all = tlbi::repeats() - all;
+    t.check(all > slack, &format!("{} repeats in total", all));
+    let _ = tlbi::test_set(tlbi::OFF);
+    let r0 = tlbi::repeats();
+    let va = t_tlbirepeat as *const () as usize;
+    for _ in 0..1000 { unsafe { tlbi::range(va, 1); } }
+    let re = tlbi::repeats() - r0;
+    t.check(re <= slack, &format!("off: 1000 flushes, {} repeats", re));
+    let _ = tlbi::test_set(before);
+    t
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn t_tlbirepeat() -> T { let mut t = T::new("tlbirepeat"); t.skip("aarch64 only"); t }
 
 // ── tlbpark ──────────────────────────────────────────────────────────────────
 /// `ktest=tlbpark`: freed kernel stacks whose TLB flush is not acknowledged (here: every ticket is held) stay in the

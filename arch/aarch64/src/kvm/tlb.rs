@@ -33,9 +33,7 @@ unsafe fn in_guest_regime(vttbr: u64, body: impl FnOnce()) {
 /// EL2 only, kernel in VHE mode, `vttbr` a VTTBR_EL2 value (VMID in 63:48).
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn tlbi_vmid(vttbr: u64) {
-    in_guest_regime(vttbr, || {
-        asm!("tlbi vmalls12e1is", "dsb ish", options(nostack));
-    });
+    in_guest_regime(vttbr, || crate::tlbi::guest_all());
 }
 
 /// Invalidate the stage-1 (and combined) entries of the VMID in `vttbr` on this CPU only, and its instruction cache:
@@ -57,7 +55,7 @@ pub unsafe fn tlbi_local_vcpu(vttbr: u64) {
 /// EL2 only, kernel in VHE mode.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn tlbi_all() {
-    asm!("dsb ishst", "tlbi alle1is", "dsb ish", "isb", options(nostack));
+    crate::tlbi::all_vmids();
 }
 
 /// Invalidate the stage-2 (and combined) entries for one IPA page of the VM
@@ -67,11 +65,7 @@ pub unsafe fn tlbi_all() {
 /// As [`tlbi_vmid`].
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) {
-    let arg = (ipa >> 12) & 0x0000_0FFF_FFFF_FFFF;
-    in_guest_regime(vttbr, || {
-        asm!("tlbi ipas2e1is, {a}", "dsb ish", "tlbi vmalle1is", "dsb ish",
-             a = in(reg) arg, options(nostack));
-    });
+    in_guest_regime(vttbr, || crate::tlbi::guest_range(ipa, 1));
 }
 
 /// Invalidate a page-aligned IPA range page by page (a whole-VMID flush is
@@ -86,13 +80,7 @@ pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) {
     if pages > FLUSH_ALL_PAGES { return tlbi_vmid(vttbr); }
     // One guest-regime switch: IPAS2E1IS per page, then a single VMALLE1IS
     // (drops the combined stage-1+2 entries) once the stage-2 ones are gone.
-    in_guest_regime(vttbr, || {
-        for i in 0..pages {
-            let arg = ((ipa + i * 4096) >> 12) & 0x0000_0FFF_FFFF_FFFF;
-            asm!("tlbi ipas2e1is, {a}", a = in(reg) arg, options(nostack));
-        }
-        asm!("dsb ish", "tlbi vmalle1is", "dsb ish", options(nostack));
-    });
+    in_guest_regime(vttbr, || crate::tlbi::guest_range(ipa, pages));
 }
 
 /// Invalidate the whole stage-1+2 TLB of every VMID on all CPUs (VMID
@@ -102,7 +90,5 @@ pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) {
 /// As [`tlbi_vmid`].
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn tlbi_all_vmids() {
-    in_guest_regime(0, || {
-        asm!("tlbi alle1is", "dsb ish", options(nostack));
-    });
+    in_guest_regime(0, || crate::tlbi::all_vmids());
 }

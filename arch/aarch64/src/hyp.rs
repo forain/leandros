@@ -235,14 +235,11 @@ pub fn kexec_reset_el2() {
             "bic {t}, {t}, #1",
             "msr pmcr_el0, {t}",
             "3:",
-            // Flush every VMID's stage-1+2 entries (__kvm_flush_vm_context).
-            "dsb ishst",
-            "tlbi alle1is",
-            "dsb ish",
-            "isb",
             t = out(reg) _,
             options(nostack)
         );
+        // Flush every VMID's stage-1+2 entries (__kvm_flush_vm_context).
+        crate::tlbi::all_vmids();
         // GICv2 hosts: zero the virtual interface (the Pi 5's GIC-400).
         let gich = gich_va_kvm();
         if gich != 0 { super::gic::gich_quiesce(gich); }

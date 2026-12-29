@@ -215,13 +215,7 @@ pub unsafe extern "C" fn arch_tlb_shootdown_kernel() { arch_tlb_shootdown_all() 
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_shootdown_all() {
     mm::paging::tlbstat::FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    core::arch::asm!(
-        "dsb ishst",
-        "tlbi vmalle1is",   // broadcast across inner-shareable domain
-        "dsb ish",
-        "isb",
-        options(nostack)
-    );
+    crate::tlbi::all();
 }
 
 /// Broadcast TLBI is complete on return: the ticket is always empty.
@@ -246,16 +240,7 @@ const RANGE_TLBI_MAX: usize = 16;
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_flush_range(_root: usize, va: usize, pages: usize) {
     mm::paging::tlbstat::FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if pages > RANGE_TLBI_MAX {
-        core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack));
-        return;
-    }
-    core::arch::asm!("dsb ishst", options(nostack));
-    for i in 0..pages {
-        let arg = ((va + i * 4096) >> 12) & 0x0000_0FFF_FFFF_FFFF;
-        core::arch::asm!("tlbi vaae1is, {a}", a = in(reg) arg, options(nostack));
-    }
-    core::arch::asm!("dsb ish", "isb", options(nostack));
+    if pages > RANGE_TLBI_MAX { crate::tlbi::all(); } else { crate::tlbi::range(va, pages); }
 }
 
 /// Invalidate one page on this PE only: a permission upgrade (read-only →
@@ -361,8 +346,7 @@ pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
         if e & 1 == 0 { return false; }
         if lvl == 3 {
             t.add(ix).write(0);
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {a}", "dsb ish", "isb",
-                a = in(reg) (va >> 12) as u64, options(nostack));
+            crate::tlbi::range(va, 1);
             return true;
         }
         if lvl > 0 && e & 0b10 == 0 { return false; } // block descriptor
