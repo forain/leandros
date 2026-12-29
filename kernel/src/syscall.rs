@@ -8513,8 +8513,8 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 
 /// Exec permission for a script: some execute bit must be set (EACCES
 /// otherwise), asked of the owning filesystem through `VFS_ACCESS` so ACLs
-/// count, with the `VFS_STAT` mode-bit fallback `sys_faccessat` uses for a
-/// filesystem that predates it. Linux checks this at `open_exec` for every
+/// count, with the `VFS_STAT` fallback `sys_faccessat` uses for what
+/// nobody answers that for. Linux checks this at `open_exec` for every
 /// binary; here it is applied to `#!` scripts, whose exec bit is the only
 /// thing that distinguishes a program from a data file the interpreter
 /// would otherwise happily run.
@@ -8523,7 +8523,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 /// still needs at least one x bit). Used for the `#!` script and, since the
 /// ELF loader never asked, for the final binary as well — a 0644 ELF used to
 /// exec fine for anyone who could read it. A filesystem that cannot answer
-/// (ENOSYS: the initrd) falls back to the stat mode bits.
+/// (ENOSYS: the initrd) falls back to the owner and mode of stat.
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
     if path_noexec(kp) { return -13; }
@@ -8535,8 +8535,7 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     let mut stat_buf = [0u8; STAT_SIZE];
     let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
     if vfs_reply_val(&vfs::handle(&msg, pid)) < 0 { return 0; } // unknowable: as before
-    let st_mode = vfs::read_stat_mode(stat_buf.as_ptr() as usize);
-    if st_mode & 0o111 == 0 { -13 } else { 0 }
+    if vfs::access_by_stat(pid, kp.bytes(), stat_buf.as_ptr() as usize, X_OK as u32, true) { 0 } else { -13 }
 }
 /// MS_NOSUID (Linux `mnt_may_suid`): the file's mount, or any alias mount the path went through, ignores the set-ID bits.
 fn path_ignores_setid(kp: &KPath) -> bool {
@@ -18354,10 +18353,6 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     }
     let path_ptr = path.ptr();
 
-    const F_OK: usize = 0;
-    const X_OK: usize = 1;
-    const W_OK: usize = 2;
-    const R_OK: usize = 4;
     // Linux `AT_EACCESS`: check with the effective ids instead of the real
     // ones. Without it — plain `access(2)` always calls in with flags == 0 —
     // POSIX asks for the REAL uid/gid, so a setuid-root program can find out
@@ -18372,8 +18367,7 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     let ar = vfs_reply_val(&vfs::handle(&amsg, pid));
     if ar != -38 { return ar; } // anything but ENOSYS is the real answer
 
-    // Legacy fallback: VFS_STAT then answer R_OK/W_OK/X_OK from the raw mode
-    // bits, for a filesystem that doesn't implement VFS_ACCESS yet.
+    // Nobody answers VFS_ACCESS for it: by the owner and mode that stat shows.
     let mut stat_buf = [0u8; STAT_SIZE];
     let msg = make_vfs_msg(vfs::VFS_STAT, &[path_ptr as u64, stat_buf.as_mut_ptr() as u64]);
     let sr = vfs_reply_val(&vfs::handle(&msg, pid));
@@ -18388,18 +18382,7 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
         };
     }
 
-    // Existence-only probe: getting here already proves the path resolves.
-    if mode == F_OK { return 0; }
-
-    let st_mode = vfs::read_stat_mode(stat_buf.as_ptr() as usize);
-    // Everything runs as root today, but X_OK must still require that *some*
-    // execute bit is set — POSIX carves that case out of root's blanket
-    // access, and brush relies on it to reject 0644 data files in PATH.
-    let perm = st_mode & 0o777;
-    if mode & X_OK != 0 && perm & 0o111 == 0 { return -13; } // EACCES
-    if mode & W_OK != 0 && perm & 0o222 == 0 { return -13; }
-    if mode & R_OK != 0 && perm & 0o444 == 0 { return -13; }
-    0
+    if vfs::access_by_stat(pid, path.bytes(), stat_buf.as_ptr() as usize, mode as u32, eaccess) { 0 } else { -13 }
 }
 
 /// access(2) of the object that the caller's descriptor `fd` holds, by the mode and owner fstat reports. ENOENT: not open.

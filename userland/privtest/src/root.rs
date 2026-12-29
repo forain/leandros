@@ -1083,6 +1083,7 @@ pub unsafe fn root_main(c: &mut Ctx) -> i32 {
     }
     usleep(50000);
     root_cases(c);
+    crate::root_access_cases();
     root_setid_exec_cases();
     root_setid_write_cases();
     root_setid_chown_cases();

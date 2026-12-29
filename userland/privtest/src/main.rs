@@ -289,6 +289,50 @@ unsafe fn user_pgid_cases(c: &Ctx) {
 // legacy players reach the same device through the audio server's IPC port
 // (auxv 258, SET_PARAMS = tag 0x100), which must apply the same checks.
 
+/// access(2) of files that the kernel makes up goes by their owner and mode, as an open of them does.
+unsafe fn user_access_cases() {
+    for (name, p) in [("access_w_sysctl_eacces", &b"/proc/sys/kernel/pid_max\0"[..]), ("access_w_net_sysctl_eacces", b"/proc/sys/net/ipv4/ip_forward\0"),
+                      ("access_w_proc_dir_eacces", b"/proc\0"), ("access_w_meminfo_eacces", b"/proc/meminfo\0"), ("access_w_devpts_eacces", b"/dev/pts\0")] {
+        expect(name, access(p.as_ptr(), W_OK) as i64, EACCES);
+    }
+    expect("access_r_kmsg_eacces", access(b"/proc/kmsg\0".as_ptr(), R_OK) as i64, EACCES);
+    for (name, p) in [("access_r_sysctl_ok", &b"/proc/sys/kernel/pid_max\0"[..]), ("access_r_meminfo_ok", b"/proc/meminfo\0")] {
+        expect(name, access(p.as_ptr(), R_OK) as i64, 0);
+    }
+    expect("access_rx_proc_dir_ok", access(b"/proc\0".as_ptr(), R_OK | X_OK) as i64, 0);
+    expect("access_rwx_tmp_ok", access(b"/tmp\0".as_ptr(), R_OK | W_OK | X_OK) as i64, 0);
+    let cg = b"/sys/fs/cgroup/cgroup.procs\0";
+    if access(cg.as_ptr(), F_OK) == 0 {
+        expect("access_w_cgroup_procs_eacces", access(cg.as_ptr(), W_OK) as i64, EACCES);
+        expect("access_r_cgroup_procs_ok", access(cg.as_ptr(), R_OK) as i64, 0);
+    } else { skip("access_*_cgroup_procs", "no cgroup2 there"); }
+    let m = open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY);
+    let mut n = 0u32;
+    if m >= 0 && sc!(SYS_IOCTL, m, 0x80045430u32 /* TIOCGPTN */, &mut n as *mut u32) == 0 {
+        let s = bf!(32, "/dev/pts/{}", n);
+        expect("access_rw_own_pts_ok", access(s.p(), R_OK | W_OK) as i64, 0);
+        expect("access_x_own_pts_eacces", access(s.p(), X_OK) as i64, EACCES);
+    } else { skip("access_*_own_pts", "no pty"); }
+    if m >= 0 { close(m); }
+}
+/// The same as root; and an open virtual console has the owner and mode of its node.
+unsafe fn root_access_cases() {
+    expect("root_access_w_sysctl_ok", access(b"/proc/sys/kernel/pid_max\0".as_ptr(), W_OK) as i64, 0);
+    expect("root_access_w_fixed_sysctl_eacces", access(b"/proc/sys/kernel/random/boot_id\0".as_ptr(), W_OK) as i64, EACCES);
+    expect("root_access_x_sysctl_eacces", access(b"/proc/sys/kernel/pid_max\0".as_ptr(), X_OK) as i64, EACCES);
+    expect("root_access_w_meminfo_ok", access(b"/proc/meminfo\0".as_ptr(), W_OK) as i64, 0);
+    let p = b"/dev/tty3\0".as_ptr();
+    let (mut old, mut a, mut b) = (Stat::new(), Stat::new(), Stat::new());
+    let fd = open(p, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if fd < 0 || stat(p, &mut old) != 0 { skip("fstat_vt_is_its_node", "no /dev/tty3"); if fd >= 0 { close(fd); } return; }
+    let ok = chown(p, u(), g()) == 0 && chmod(p, 0o600) == 0 && stat(p, &mut a) == 0 && fstat(fd, &mut b) == 0;
+    chown(p, old.uid(), old.gid());
+    chmod(p, old.mode() & 0o7777);
+    close(fd);
+    check("fstat_vt_is_its_node", ok && b.uid() == u() && b.mode() == 0o020600
+          && (&a.0[..16], a.gid(), a.rdev()) == (&b.0[..16], b.gid(), b.rdev()) /* device and number come first */, "another owner, mode or number");
+}
+
 /// Partition table and buffer controls ask for CAP_SYS_ADMIN, whoever opened the descriptor.
 unsafe fn user_blk_ioctl_cases(c: &Ctx) {
     if c.blkfd < 0 { skip("blk_ioctl_*", "no block device opened by root"); return; }
@@ -546,6 +590,7 @@ unsafe fn user_cases(arg: *mut c_void) {
     user_mount_cases();
     user_misc_cases();
     user_file_cases(c);
+    user_access_cases();
     user_sched_cases(c);
     user_pgid_cases(c);
     user_dev_net_cases();

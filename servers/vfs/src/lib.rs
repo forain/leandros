@@ -14186,6 +14186,26 @@ fn proc_access(pid: u32, path: &[u8], amode: u32, eaccess: bool) -> Option<Messa
     Some(if ok { ok_reply() } else { err_reply(-13) })
 }
 
+/// access(2) by the owner and mode that a stat of `path` wrote to `st`, for what no server answers `VFS_ACCESS` for (cgroupfs, the
+/// files of /proc that belong to no process, the roots of the tmpfs, devpts).
+pub fn access_by_stat(pid: u32, path: &[u8], st: usize, amode: u32, eaccess: bool) -> bool {
+    if amode & 7 == 0 { return true; }
+    let (uid, gid) = read_stat_owner(st);
+    let meta = xattr::FileMeta { mode: read_stat_mode(st) as u16, uid, gid };
+    let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+    let mut amode = amode;
+    if amode & 2 != 0 && path.starts_with(b"/proc/sys/") {
+        // No capability writes a sysctl that has no store, or a directory of them (Linux `test_perm`). Who may write another one
+        // depends on the namespace, and an open asks that of the effective ids: when others are meant, the mode decides.
+        if meta.mode & 0o222 == 0 || meta.mode & 0o170000 == 0o040000 { return false; }
+        if eaccess || cred.euid == cred_of(pid).euid {
+            if proc_sys_open(&path[5..], pid, true, None).is_err() { return false; }
+            amode &= !2;
+        }
+    }
+    xattr::access_check(&meta, &cred, None, amode & 4 != 0, amode & 2 != 0, amode & 1 != 0)
+}
+
 /// stat of a per-process procfs path: `None` not one; `Some(None)` it names
 /// nothing (ENOENT); else `(is_dir, owner pid, file name)`.
 fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
@@ -23951,6 +23971,10 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
         return match r { 0 => ok_reply(), e => err_reply(e) };
     }
     if mqueue::inst_dir(strip_trailing_slash(raw)) { return err_reply(-38); } // by what stat says
+    // Nor has the file system of /dev the nodes of a devpts, or the directory of an instance.
+    if dev_special(raw) && (devpts::dir_inst(strip_trailing_slash(raw)).is_some() || ptmx_inst(raw).is_some() || pts_number(raw).is_some()) {
+        return err_reply(-38);
+    }
     if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) {
         let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
         return mqueue::access(mqueue::Which::Name(ns, name), &cred, amode);
@@ -24104,6 +24128,12 @@ pub const ST_MODE_OFF: usize = 16;
 /// Read `st_mode` back out of a filled `struct stat` buffer.
 pub fn read_stat_mode(stat_ptr: usize) -> u32 {
     unsafe { ((stat_ptr + ST_MODE_OFF) as *const u32).read_unaligned() }
+}
+
+/// Read `st_rdev` back out of a filled `struct stat` buffer.
+fn read_stat_rdev(stat_ptr: usize) -> u64 {
+    const OFF: usize = if cfg!(target_arch = "aarch64") { 32 } else { 40 };
+    unsafe { ((stat_ptr + OFF) as *const u64).read_unaligned() }
 }
 
 /// The links of a file, from a filled `struct stat`.
@@ -24767,6 +24797,16 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
                                  char_dev_rdev(&kind));
             if let Some(s) = pts_slot(pair) { tty_stat_times(stat_ptr, s); }
             return ok_reply();
+        }
+    }
+
+    // The slave of a VT session is /dev/ttyN: the owner and mode that node has now (a login gives it to its user).
+    if let VnodeKind::Pty { pair, is_master: false, .. } = kind {
+        let n = tty_server::pty::vt_of(pair) as u32;
+        if n != 0 {
+            let p = alloc::format!("/dev/tty{}\0", n);
+            if reply_val(&handle_stat(p.as_ptr() as usize, stat_ptr)) == 0
+                && read_stat_mode(stat_ptr) & 0o170000 == S_IFCHR && read_stat_rdev(stat_ptr) == makedev(4, n) { return ok_reply(); }
         }
     }
 
