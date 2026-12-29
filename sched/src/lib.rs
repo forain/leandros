@@ -12730,12 +12730,49 @@ impl MemStep {
     }
 }
 
+/// Under the address space's `busy`: the file that [`fetch_hidden`] reads stays open until then.
+fn hold_hidden(l: &mm::vmm::HiddenLoad) {
+    if let mm::vmm::HiddenLoad::File { cap, .. } = l { mm::vmm::file_retain(*cap); }
+}
+
+/// The page that `load_no_access` did not find in memory. Sleeps: with the address space unlocked, after [`hold_hidden`].
+fn fetch_hidden(l: mm::vmm::HiddenLoad) -> Option<alloc::vec::Vec<u8>> {
+    use mm::vmm::HiddenLoad;
+    let mut page = alloc::vec::Vec::new();
+    let room = page.try_reserve_exact(mm::buddy::PAGE_SIZE).is_ok();
+    if room { page.resize(mm::buddy::PAGE_SIZE, 0u8); }
+    let ok = match l {
+        HiddenLoad::File { cap, pos, len, eof } => {
+            let got = if !room { -12 } else if len == 0 { 0 } else { mm::vmm::file_read(cap, pos, page.as_mut_ptr(), len) };
+            mm::vmm::file_release(cap);
+            got >= 0 && (got != 0 || !eof)
+        }
+        HiddenLoad::Vmo { vmo, off } => {
+            let mut frame = [0usize; 1];
+            if !room || mm::vmm::vmo_pages(vmo, off, &mut frame).0 == 0 { return None; }
+            // SAFETY: the reference just taken holds the frame.
+            unsafe { core::ptr::copy_nonoverlapping(mm::phys_to_virt(frame[0]) as *const u8, page.as_mut_ptr(), mm::buddy::PAGE_SIZE); }
+            mm::pageref::unref_or_free(frame[0], 0);
+            true
+        }
+        _ => false,
+    };
+    ok.then_some(page)
+}
+
 impl TraceeMem {
     /// The memory `t` runs in. Under RUN_QUEUE, in the hold that decided that the caller may have it: an execve that comes
     /// later gives the task other memory, not the caller.
     pub(crate) fn of(rq: &RunQueue, t: &Task) -> Option<TraceeMem> {
         let a = t.address_space.as_ref().or_else(|| rq.find_pid(t.tgid)?.address_space.as_ref())?;
         Some(TraceeMem { space: alloc::sync::Arc::downgrade(a), pid: t.pid })
+    }
+
+    /// `f` on the memory, locked: the caller's own if the task runs in that (its vfork child). None: it is gone.
+    fn with<R>(&self, f: impl FnOnce(&mut mm::vmm::AddressSpace) -> R) -> Option<R> {
+        let cur = CURRENT_AS[unsafe { cpu_id() }].load(Ordering::Acquire);
+        if core::ptr::eq(cur, self.space.as_ptr()) { return with_current_address_space_mut(f); }
+        with_foreign_as(&self.space, self.pid, f)?.ok()
     }
 
     /// Bytes within one page.
@@ -12747,71 +12784,59 @@ impl TraceeMem {
         let ok = self.each(src, |a| {
             // Whatever the rights are: Linux reads with FOLL_FORCE.
             if !uaccess::user_range_ok(src, n) || src == 0 || a.find(src).is_none() { return MemStep::Done(false); }
-            hidden = a.load_no_access(src, dst);
-            match &hidden {
+            match a.load_no_access(src, dst) {
                 None => {}
-                Some(HiddenLoad::File { cap, .. }) => { mm::vmm::file_retain(*cap); return MemStep::Done(false); }
-                Some(l) => return MemStep::Done(matches!(l, HiddenLoad::Done)),
+                Some(HiddenLoad::Done) => return MemStep::Done(true),
+                Some(HiddenLoad::Refused) => return MemStep::Done(false),
+                Some(l) => { hold_hidden(&l); hidden = Some(l); return MemStep::Done(false); }
             }
             // A mapped device is not for reading by others (Linux: no access to VM_IO and VM_PFNMAP).
             if let Some(p) = a.virt_to_phys(src) {
                 return MemStep::Done(mm::buddy::is_ram(p, n) && a.read_user_buf(src, dst));
             }
             MemStep::plan(a.plan_user_page_fault(src, false))
-        }).unwrap_or_else(|()| unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 });
-        // What is not in memory is fetched with the address space unlocked.
+        });
+        let Some(l) = hidden else { return ok };
         let at = src % mm::buddy::PAGE_SIZE;
-        match hidden {
-            Some(HiddenLoad::File { cap, pos, len, eof }) => {
-                let mut page = alloc::vec::Vec::new();
-                let got = if page.try_reserve_exact(mm::buddy::PAGE_SIZE).is_err() { -12 } else {
-                    page.resize(mm::buddy::PAGE_SIZE, 0u8);
-                    if len == 0 { 0 } else { mm::vmm::file_read(cap, pos, page.as_mut_ptr(), len) }
-                };
-                mm::vmm::file_release(cap);
-                if got < 0 || (got == 0 && eof) { return false; }
-                dst.copy_from_slice(&page[at..at + n]);
-                true
-            }
-            Some(HiddenLoad::Vmo { vmo, off }) => {
-                let mut frame = [0usize; 1];
-                if mm::vmm::vmo_pages(vmo, off, &mut frame).0 == 0 { return false; }
-                // SAFETY: the reference just taken holds the frame.
-                unsafe { core::ptr::copy_nonoverlapping((mm::phys_to_virt(frame[0]) as *const u8).add(at), dst.as_mut_ptr(), n); }
-                mm::pageref::unref_or_free(frame[0], 0);
-                true
-            }
-            _ => ok,
-        }
+        fetch_hidden(l).map(|page| dst.copy_from_slice(&page[at..at + n])).is_some()
     }
 
     /// Bytes within one page, also into code (see `debug_store`).
     pub(crate) fn write(&self, dst: usize, src: &[u8]) -> bool {
+        use mm::vmm::DebugStore;
         if src.is_empty() { return true; }
-        self.each(dst, |a| {
-            if !uaccess::user_range_ok(dst, src.len()) || dst == 0 { return MemStep::Done(false); }
-            match a.debug_store(dst, src) {
-                mm::vmm::DebugStore::Done => MemStep::Done(true),
-                mm::vmm::DebugStore::Refused => MemStep::Done(false),
-                mm::vmm::DebugStore::Fault(p) => MemStep::plan(p),
-            }
-        }).unwrap_or_else(|()| unsafe { uaccess::copy_to_user(dst, src.as_ptr(), src.len()) == 0 })
+        let mut page: Option<(mm::vmm::HiddenFrom, alloc::vec::Vec<u8>)> = None;
+        // As in `each`: the mapping can change under the fetch only so often.
+        for _ in 0..16 {
+            let mut want = None;
+            let ok = self.each(dst, |a| {
+                if !uaccess::user_range_ok(dst, src.len()) || dst == 0 { return MemStep::Done(false); }
+                match a.debug_store(dst, src, page.as_ref().map(|(f, b)| (f, &b[..]))) {
+                    DebugStore::Done => MemStep::Done(true),
+                    DebugStore::Refused => MemStep::Done(false),
+                    DebugStore::Fault(p) => MemStep::plan(p),
+                    DebugStore::Fetch(f) => { hold_hidden(&f.load); want = Some(f); MemStep::Done(false) }
+                }
+            });
+            let Some(f) = want else { return ok };
+            let Some(b) = fetch_hidden(f.load) else { return false };
+            page = Some((f, b));
+        }
+        false
     }
 
-    /// `step` until it is done, each time after bringing in the page it asked for. Err: the task runs in the caller's own
-    /// memory (its vfork child).
-    fn each(&self, va: usize, mut step: impl FnMut(&mut mm::vmm::AddressSpace) -> MemStep) -> Result<bool, ()> {
+    /// `step` until it is done, each time after bringing in the page it asked for.
+    fn each(&self, va: usize, mut step: impl FnMut(&mut mm::vmm::AddressSpace) -> MemStep) -> bool {
         // Each round ends the access or brings the page in; it can be taken away again only so often.
         for _ in 0..16 {
-            match with_foreign_as(&self.space, self.pid, &mut step) {
-                None => return Ok(false),
-                Some(Err(())) => return Err(()),
-                Some(Ok(MemStep::Done(ok))) => return Ok(ok),
-                Some(Ok(MemStep::Again)) => {}
-                Some(Ok(MemStep::Plan(p))) => if !self.bring_in(va, p) { return Ok(false); },
+            match self.with(&mut step) {
+                None => return false,
+                Some(MemStep::Done(ok)) => return ok,
+                Some(MemStep::Again) => {}
+                Some(MemStep::Plan(p)) => if !self.bring_in(va, p) { return false; },
             }
         }
-        Ok(false)
+        false
     }
 
     fn bring_in(&self, va: usize, plan: mm::vmm::FaultPlan) -> bool {
@@ -12828,14 +12853,14 @@ impl TraceeMem {
                         None if p.len == 0 => 0,
                         None => mm::vmm::file_read(p.cap, p.pos, b.as_mut_ptr(), p.len),
                     };
-                    matches!(with_foreign_as(&self.space, self.pid, |a| a.install_file_fault(&p, &b, got)), Some(Ok(Fault::Handled)))
+                    self.with(|a| a.install_file_fault(&p, &b, got)) == Some(Fault::Handled)
                 });
                 mm::vmm::file_release(cap);
                 ok
             }
             FaultPlan::Mkwrite(p) => {
                 let ok = mm::vmm::file_mkwrite_sleep(p.cap, p.pgoff)
-                    && matches!(with_foreign_as(&self.space, self.pid, |a| a.finish_mkwrite(va, &p)), Some(Ok(Fault::Handled)));
+                    && self.with(|a| a.finish_mkwrite(va, &p)) == Some(Fault::Handled);
                 mm::vmm::file_release(p.cap);
                 ok
             }
@@ -12846,8 +12871,8 @@ impl TraceeMem {
                 p.win_n = 1;
                 let (k, _) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
                 let frames = &frames[..k];
-                match with_foreign_as(&self.space, self.pid, |a| a.install_vmo_fault(&p, frames)) {
-                    Some(Ok(f)) => f == Fault::Handled,
+                match self.with(|a| a.install_vmo_fault(&p, frames)) {
+                    Some(f) => f == Fault::Handled,
                     _ => { for &f in frames { mm::pageref::unref_or_free(f, 0); } false }
                 }
             }

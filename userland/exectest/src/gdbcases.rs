@@ -175,7 +175,8 @@ unsafe fn memory() -> c_int {
     step!(9, poke(c, shared, 5) == 0 && read_volatile(shared as *const u64) == 5);
     step!(10, poke(c, shared_file, 5) == EIO && poke(c, shared_ro, 5) == EIO && poke(c, gone, 5) == EIO);
     step!(11, poke(c, 8, 5) == EIO && poke(c, u64::MAX - 4095, 5) == EIO && poke(c, 1 << 63, 5) == EIO);
-    if ours() { step!(12, poke(c, none, 5) == EIO); }
+    // Without any access right, but private: the tracee gets a page of its own.
+    step!(12, poke(c, none, 5) == 0 && peek(c, none) == 5);
     step!(13, peek(c, shared_file) == first && peek(c, shared_ro) == 0);
     0
 }
