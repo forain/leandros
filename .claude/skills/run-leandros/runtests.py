@@ -168,6 +168,7 @@ Options:
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke
                              gpugl    /bin/gpuprobe gl (boots with virgl where the host has a GPU renderer, else "not applicable")
+                             fsspeed  /bin/ec2bench speed on /tmp and /home (file-system rows of a `fleet perf` speed test)
                            no commands and no --suite = regress
   --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
   --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
@@ -1809,6 +1810,8 @@ SUITES = {
     "i915infence": ["/bin/i915test infence", "/bin/i915test holds"],
     "drm": ["/bin/drmsmoke"],
     "gpugl": ["/bin/gpuprobe gl"],
+    # The file-system rows of a speed test (`ec2bench speed --help`): each prints its BENCH lines and leaves nothing behind.
+    "fsspeed": [f"/bin/ec2bench speed {d} && ! ls -d {d}/pfspeed.* 2>/dev/null" for d in ("/tmp", "/home")],
     # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
     "drmfmts": ["/bin/drmsmoke --fmts"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
@@ -3199,7 +3202,7 @@ BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk"), _GL),
-    **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
