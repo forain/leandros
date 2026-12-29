@@ -28,7 +28,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use ipc::Message;
 use spin::Mutex;
 
@@ -406,7 +406,13 @@ struct FShard(Mutex<FileTab>);
 pub enum EndErr { Used, Flush }
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
     /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
-    afterwards: either that one sees the file, or the opener the change. */ AtomicU32);
+    afterwards: either that one sees the file, or the opener the change. */ AtomicU32,
+    /** The opens that wait for an answer and have no file yet (`Pin`). */ Arc<AtomicUsize>);
+/// An open in progress ([`Serve::hold_open`]): the mount is in use, as with a file open. Dropped under any lock, by any task.
+pub struct Pin(Arc<AtomicUsize>);
+impl Drop for Pin {
+    fn drop(&mut self) { if self.0.fetch_sub(1, SeqCst) == 1 { crate::detach::kick(); } }
+}
 const TAKES: u32 = 0;
 /// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
 const ENDING: u32 = 1;
@@ -445,7 +451,7 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES)) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>, pins: Arc<AtomicUsize>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES), pins) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
@@ -500,9 +506,24 @@ impl Files {
     fn end(&self) -> bool {
         if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
         // An insert that saw `TAKES` had its shard locked: its file is seen here.
-        let none = !self.any(|_| true);
+        let none = self.3.load(SeqCst) == 0 && !self.any(|_| true);
         if !none { self.take_again(); }
         none
+    }
+    /// Counted first, then the state is read: whoever changes that looks at the count afterwards, as for a file.
+    fn pin(&self) -> Result<Option<Pin>, Errno> {
+        loop {
+            self.3.fetch_add(1, SeqCst);
+            let p = Pin(self.3.clone());
+            match self.2.load(SeqCst) {
+                TAKES => return Ok(Some(p)),
+                GONE => return Ok(None),
+                SHUT | DOWN => return Err(Errno(-VFS_ESHUT)),
+                _ => {}
+            }
+            drop(p);
+            if !moment() { return Err(Errno(4)); }
+        }
     }
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
@@ -905,6 +926,7 @@ pub struct Room {
     pgen: Gens,
     made: Gens,
     paths: Box<[AtomicU32; NPATHS]>,
+    pins: Arc<AtomicUsize>,
     nocap: NoCap,
     lc: LcTab,
     dc: DTab,
@@ -923,6 +945,7 @@ impl Room {
             pgen: Split::new(|| AtomicU64::new(1))?,
             made: Split::new(|| AtomicU64::new(0))?,
             paths: block(&|| AtomicU32::new(0))?,
+            pins: crate::room::arc(AtomicUsize::new(0)).ok()?,
             nocap: NoCap::new()?,
             lc: Split::new(|| LcPart { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_PN]) })?,
             dc: Split::new(|| Mutex::new(Bucket::new()))?,
@@ -938,7 +961,7 @@ impl Serve {
     }
     /// The `Serve` of a mount of `fs` at `prefix`.
     pub fn in_room(room: Room, fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
-        let Room { mut me, ngen, igen, pgen, made, paths, nocap, lc, dc, ic } = room;
+        let Room { mut me, ngen, igen, pgen, made, paths, pins, nocap, lc, dc, ic } = room;
         let info = fs.info();
         let root = fs.root().0;
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -949,7 +972,7 @@ impl Serve {
             door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
-            files: Files::new(paths), stats: Stats::default(),
+            files: Files::new(paths, pins), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false), aliases: core::sync::atomic::AtomicBool::new(false),
@@ -2227,7 +2250,12 @@ impl Serve {
     fn text_key_of(&self, ino: u64, gen: u32) -> crate::textbusy::Key {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
-    pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// The open files, and the opens in progress that have a [`Pin`].
+    pub fn open_files(&self) -> usize { self.files.3.load(SeqCst) + self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// For an open that is going to wait for somebody's answer: until this is dropped the mount is busy, and one that is detached
+    /// lives on. None: it goes with files open, no use to hold it. `VFS_ESHUT`: it ends, look the path up again. EINTR: killed
+    /// while it waited for an unmount to end. No lock may be held.
+    pub fn hold_open(&self) -> Result<Option<Pin>, i32> { self.files.pin().map_err(|e| -e.0) }
     /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
     /// open, or `used` finds another user.
     #[must_use]

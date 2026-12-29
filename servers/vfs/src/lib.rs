@@ -86,6 +86,7 @@ use pipe::{pipe_drop_ref, ring_change, ring_ident, ring_may};
 mod plock;
 mod tmpofd;
 mod walks;
+mod waitpin;
 mod procmem;
 pub mod sysctl;
 pub mod cwdref;
@@ -14903,8 +14904,13 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     // Forward the real creation mode (a hardcoded 0 was invisible only because f2fs ignored it).
     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
     // Read before the call: the mount may end meanwhile.
-    let asks = rm.ask && fscore::serve::get(port).is_some();
-    if asks { proxy.data[24..32].copy_from_slice(&fscore::serve::OPEN_ASK.to_le_bytes()); }
+    let sv = if rm.ask { fscore::serve::get(port) } else { None };
+    let asks = sv.is_some();
+    if let Some(sv) = sv {
+        let e = rm.hold(Some((port, &sv)));
+        if e != 0 { return e as i64; }
+        proxy.data[24..32].copy_from_slice(&fscore::serve::OPEN_ASK.to_le_bytes());
+    }
     let reply = call_port(port, proxy);
     *dev = DevNode::of_reply(&reply);
     let v = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
@@ -15003,7 +15009,8 @@ fn ask_pool(rm: &mut OpenMnt, tmp: &mut Option<impl Sized>, serial: u64, path: &
     if !rm.ask { return None; }
     if rm.asked_pool == Some(serial) { rm.asked = true; return None; }
     *tmp = None;
-    let r = open_perm(path, isdir);
+    let mut r = rm.hold(None);
+    if r == 0 { r = open_perm(path, isdir); }
     if r != 0 { return Some(err_reply(r)); }
     rm.asked_pool = Some(serial);
     rm.pool_asks += 1;
@@ -22981,20 +22988,44 @@ struct OpenMnt {
     /// Of a file of the pool: the object they were asked about, and how often.
     asked_pool: Option<u64>,
     pool_asks: u8,
+    /// Keeps the mount while they are asked. Given back when the open is over: the new description has references of its own.
+    pins: waitpin::Pins,
     /// A mounted filesystem made the file.
     created: bool,
 }
 impl OpenMnt {
     const fn none() -> OpenMnt {
-        OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, created: false }
+        OpenMnt { cx: None, path_ptr: 0, reopened: None, mode: 0, ask: false, asked: false, asked_pool: None, pool_asks: 0, pins: waitpin::Pins::none(), created: false }
     }
 
     /// May the file with the real name `path` be opened? Asks once. Called without a lock, before the open has an effect.
     fn ask(&mut self, path: &[u8], isdir: impl FnOnce() -> bool) -> i32 {
         if !self.ask || self.asked { return 0; }
-        let r = open_perm(path, isdir());
+        let mut r = self.hold(None);
+        if r == 0 { r = open_perm(path, isdir()); }
         if r == 0 { self.asked = true; }
         r
+    }
+
+    /// Before the wait for an answer, without a lock: the mount of the path is in use from here on, as on Linux where the opener is
+    /// on it, and so is the file system behind `port`. 0 or a negative error.
+    fn hold(&mut self, port: Option<(u32, &fscore::serve::Serve)>) -> i32 {
+        if let Err(e) = self.pins.port(port) { return e; }
+        // The descriptor that is opened again keeps its mount.
+        if self.reopened.is_some() || self.pins.has_mount() { return 0; }
+        let Some(rec) = self.path_mount() else { return 0 };
+        self.pins.mount(rec)
+    }
+    /// The mount the path lies in, for `hold`: as `mount_of`, before there is a file.
+    fn path_mount(&self) -> Option<MntRec> {
+        let cx = self.cx.as_ref()?;
+        if let Some(m) = cx.via { return if m == MNT_GONE { None } else { Some((m.0, m.1, mnt_rec_flags(m))) }; }
+        if read_cstr_raw(self.path_ptr).map_or(false, |(p, len)| mnt::proc_link(&p[..len])) { return None; }
+        match cx.hidden_flags {
+            Some(hf) if cx.out.is_some() => cx.ns.map(|n| (n, cx.mnt_id, hf)),
+            Some(hf) => if mnt::ns0::is_gen(cx.mnt_id) { Some((u16::MAX, cx.mnt_id, hf)) } else { None },
+            None => { let n = cx.ns.unwrap_or_else(sched::current_mntns); Some((n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id))) }
+        }
     }
 
     /// The mount to record for the opened file `kind`, before it gets a descriptor.

@@ -3088,9 +3088,9 @@ static void t_fanperm_which(void)
 }
 
 /* Files without a file system of their own: a queue and a device, with the rights first. */
-/* An unmount while the open of a file there waits for its answer. The event's descriptor keeps the mount busy. When that is closed,
- * Linux still says EBUSY, as the opener is on the mount; here the mount may go, and the open then ends with ENOENT. The same holds
- * for a lazy one, which always goes through. No case may hang, and the name can be used for a new mount afterwards. */
+/* An unmount while the open of a file there waits for its answer: the opener is on the mount, so it is busy even when the event's
+ * descriptor is closed. A lazy one goes through and the open ends on the detached mount. The mount is a tmpfs of its own, or (bind)
+ * another name of a directory. Afterwards nothing holds it. */
 static char uq_mnt[128];
 static int uq_flags, uq_r[2], uq_e[2];
 static void uq_hook(int fd)
@@ -3101,29 +3101,62 @@ static void uq_hook(int fd)
         if (uq_flags) break;
     }
 }
+/* Mounts it, with the file `f` in it and a listener for that. -1: no mount. */
+static int uq_make(int bind, char f[160])
+{
+    char src[128]; path(uq_mnt, "uq"); path(src, "uqs"); snprintf(f, 160, "%s/f", uq_mnt);
+    if (bind ? mount(src, uq_mnt, NULL, MS_BIND, NULL) : mount("tmpfs", uq_mnt, "tmpfs", 0, "")) return -1;
+    close(open(f, O_CREAT | O_WRONLY, 0644));
+    int ffd = fan_perm_new(FAN_CLASS_CONTENT);
+    if (fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f)) printf("  fanperm_umount%s: mark: %d\n", tg, errno);
+    return ffd;
+}
 static void t_fanperm_umount(void)
 {
+    static const char *const names[2][2] = { { "t_fanperm_umount_busy", "t_fanperm_umount_lazy" }, { "t_fanperm_umount_bind_busy", "t_fanperm_umount_bind_lazy" } };
     char f[160]; uint64_t m[4]; int asked, named;
-    mkd("uq"); path(uq_mnt, "uq"); snprintf(f, sizeof f, "%s/f", uq_mnt);
-    for (int k = 0; k < 2; k++) {
-        if (mount("tmpfs", uq_mnt, "tmpfs", 0, "")) { printf("t_fanperm_umount%s: SKIP (mount: %d)\n", tg, errno); return; }
-        close(open(f, O_CREAT | O_WRONLY, 0644));
-        int ffd = fan_perm_new(FAN_CLASS_CONTENT), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f);
+    mkd("uq"); mkd("uqs");
+    for (int bind = 0; bind < 2; bind++) for (int k = 0; k < 2; k++) {
+        int ffd = uq_make(bind, f);
+        if (ffd < 0) { printf("%s%s: SKIP (mount: %d)\n", names[bind][k], tg, errno); continue; }
         pl_flags = O_RDONLY; uq_flags = k ? MNT_DETACH : 0; uq_r[0] = uq_r[1] = 99;
         ps_hook = uq_hook;
         int rc = perm_serve(ffd, pl_open, f, FAN_ALLOW, "/f", &asked, &named, m);
         ps_hook = NULL;
+        errno = 0;
         int end = umount(uq_mnt), ee = errno;
-        int gone = k ? uq_r[0] == 0 : uq_r[1] == 0;
-        int ok = mr == 0 && named == 1 && (rc == 0 || (gone && rc == 100 + ENOENT)) && (gone ? end == -1 && ee == EINVAL : end == 0)
-            && (k ? gone : uq_r[0] == -1 && uq_e[0] == EBUSY && (gone || uq_e[1] == EBUSY));
-        if (ok && (rc || (gone && !k))) printf("  fanperm_umount%s: NOTE: unlike Linux (flags=%d rc=%d unmounted=%d)\n", tg, uq_flags, rc, gone);
-        if (!ok) printf("  fanperm_umount%s: flags=%d mr=%d rc=%d asked=%d first=%d/%d second=%d/%d end=%d/%d\n", tg, uq_flags, mr, rc, asked,
+        int ok = rc == 0 && asked == 1 && named == 1
+            && (k ? uq_r[0] == 0 && end == -1 && ee == EINVAL
+                  : uq_r[0] == -1 && uq_e[0] == EBUSY && uq_r[1] == -1 && uq_e[1] == EBUSY && end == 0);
+        if (!ok) printf("  %s%s: rc=%d asked=%d named=%d first=%d/%d second=%d/%d end=%d/%d\n", names[bind][k], tg, rc, asked, named,
             uq_r[0], uq_e[0], uq_r[1], uq_e[1], end, ee);
-        report(k ? "t_fanperm_umount_lazy" : "t_fanperm_umount_busy", ok);
+        report(names[bind][k], ok);
         close(ffd);
     }
+    /* The wait ends without an answer: the opener is killed, or the listener goes (then the open is allowed). */
+    for (int bind = 0; bind < 2; bind++) for (int k = 0; k < 2; k++) {
+        static const char *const ends[2][2] = { { "t_fanperm_umount_killed", "t_fanperm_umount_listener" }, { "t_fanperm_umount_bind_killed", "t_fanperm_umount_bind_listener" } };
+        int ffd = uq_make(bind, f), st = -1;
+        if (ffd < 0) { printf("%s%s: SKIP (mount: %d)\n", ends[bind][k], tg, errno); continue; }
+        struct fev g; pl_flags = O_RDONLY;
+        pid_t c = fork();
+        if (c == 0) { close(ffd); _exit(pl_open(f)); }
+        int got = fan_wait1(ffd, &g);
+        if (got && g.fd >= 0) close(g.fd);
+        int busy = umount(uq_mnt) == -1 && errno == EBUSY;
+        if (k) close(ffd); else kill(c, SIGKILL);
+        int gone = child_ends(c, &st);
+        errno = 0;
+        int end = umount(uq_mnt), ee = errno;
+        int ok = got && busy && gone && (k ? WIFEXITED(st) && WEXITSTATUS(st) == 0 : WIFSIGNALED(st)) && end == 0;
+        if (!ok) printf("  %s%s: got=%d busy=%d gone=%d st=%#x end=%d/%d\n", ends[bind][k], tg, got, busy, gone, st, end, ee);
+        report(ends[bind][k], ok);
+        if (!k) close(ffd);
+        if (end) umount2(uq_mnt, MNT_DETACH);
+    }
     rmdir(uq_mnt);
+    char cmd[200]; path(f, "uqs"); snprintf(cmd, sizeof cmd, "rm -rf '%s'", f);
+    if (system(cmd)) {}
 }
 
 /* The interpreter that the ELF file `f` asks for, in `out`. */

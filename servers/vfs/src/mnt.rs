@@ -1872,6 +1872,7 @@ pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
 pub fn callctx_exit(pid: u32) {
     moves::exit(pid);
     crate::walks::exit(pid);
+    crate::waitpin::exit(pid);
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return; }
     let old = { let mut g = sh.m.lock(); let old = g.take(Thread(pid)); sh.n.store(g.len(), Ordering::Release); old };

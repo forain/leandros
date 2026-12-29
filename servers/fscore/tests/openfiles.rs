@@ -300,3 +300,36 @@ fn an_open_during_the_end_of_the_mount() {
         });
     }
 }
+
+/// An open that waits for an answer has no file yet, and still the mount is in use; it is told when the mount ends or has ended.
+#[test]
+fn an_open_that_waits_holds_the_mount() {
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    let p = t.sv.hold_open().unwrap();
+    assert!(p.is_some());
+    assert_eq!(t.sv.open_files(), 1);
+    assert!(!t.sv.shut_unless(|| false));
+    let f = t.open("/f", 0);
+    assert!(f >= 0, "the mount goes on");
+    drop(p);
+    assert_eq!(t.sv.open_files(), 1, "the file");
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    let mut during = None;
+    assert!(t.sv.shut_unless(|| { during = Some(t.sv.hold_open().map(|_| ())); false }));
+    let again = Err(fscore::serve::VFS_ESHUT as i32);
+    assert_eq!((during, t.sv.hold_open().map(|_| ())), (Some(again), again));
+    assert_eq!(t.sv.open_files(), 0);
+    // Against threads: whoever was first, no mount is shut with somebody in it.
+    for _ in 0..200 {
+        let t = T::new();
+        std::thread::scope(|s| {
+            let o = s.spawn(|| t.sv.hold_open());
+            let shut = t.sv.shut_unless(|| false);
+            let p = o.join().unwrap();
+            assert_eq!((p.is_ok(), t.sv.open_files()), (!shut, !shut as usize));
+        });
+        assert_eq!(t.sv.open_files(), 0);
+    }
+}
