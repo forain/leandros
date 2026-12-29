@@ -24,13 +24,12 @@ fn mmap(a: usize, l: usize, p: c_int, f: c_int, fd: c_int) -> isize { sc(libc::S
 fn munmap(a: usize, l: usize) { sc(libc::SYS_munmap, &[a, l]); }
 fn e(v: c_int) -> isize { -(v as isize) }
 
-/// `n` new pages with a page on both sides that is not mapped, so that no other mapping joins them.
+/// `n` new pages with a page without access on both sides. With free space there the heap could put memory next to them,
+/// and that joins them.
 fn area(n: usize) -> usize {
     let r = mmap(0, (n + 2) * PG, libc::PROT_NONE, ANON, -1);
     if r < 0 { say!("  no memory for the test: {}\n", r); exit_(90); }
     let r = r as usize;
-    munmap(r, PG);
-    munmap(r + (n + 1) * PG, PG);
     if sc(libc::SYS_mprotect, &[r + PG, n * PG, RW as usize]) != 0 { exit_(91); }
     r + PG
 }
