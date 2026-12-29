@@ -112,7 +112,7 @@ fn finish_battery(d: &mut Dev, status: &str) {
         if d.state == 1 { d.time_to_full = ((d.energy_full - d.energy).max(0.0) / d.energy_rate * 3600.0) as i64; }
     }
     d.battery_level = if d.state == 4 { 8 } else if d.percentage <= 5.0 { 4 } else if d.percentage <= 15.0 { 3 } else { 6 };
-    // upower's defaults (low 20, critical 5, action 2), the same table init acts on (lib/batpolicy).
+    // Low 20, critical 10, action 5: the same table init acts on (lib/batpolicy).
     d.warning_level = if d.state != 2 { 1 } else { crate::batpolicy::Level::from_pct(d.percentage.max(0.0) as u32) as u32 };
     let lvl = ((d.percentage / 10.0).round() as u32 * 10).min(100);
     d.icon_name = match d.state {

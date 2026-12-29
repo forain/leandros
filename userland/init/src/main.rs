@@ -507,7 +507,7 @@ unsafe fn request_pending(bit: u64) -> bool {
 
 // ── Critical battery ─────────────────────────────────────────────────────────
 //
-// What upower does with its defaults (low 20 %, critical 5 %, action 2 %), done here because init is the one
+// What upower does (low 20 %, critical 10 %, action 5 %), done here because init is the one
 // process that is always up: with nobody logged in, without a desktop, with sysbus dead. `batpolicy` (lib/batpolicy,
 // host-tested) decides; the `leandros-sysbus upower` service runs the same policy to report WarningLevel over D-Bus
 // (that is what COSMIC shows its notification for). At the action level the grace period is `batpolicy::GRACE_MS`; a
