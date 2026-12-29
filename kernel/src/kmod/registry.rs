@@ -175,12 +175,12 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         // Idempotent: a normal unload already removed the netif in unbind_upper.
         RegKind::NETDEV => { super::exports::netdev_unregister(handle); true }
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
-        RegKind::HEVC => true, // permanent: the table is never withdrawn
+        RegKind::HEVC => false, // permanent: the table is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::VIRTIO_GPU => false, // permanent: the ops table is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
-        RegKind::WIFI_STACK => true, // permanent: the class table is never withdrawn
+        RegKind::WIFI_STACK => false, // permanent: the class table is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::THERMAL => super::exports::thermal_release(handle),
-        RegKind::THERMAL_CLASS => true, // permanent: the thermal core is never withdrawn
+        RegKind::THERMAL_CLASS => false, // permanent: the thermal core is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::ACPI_NOTIFY => super::exports::acpi_notify_release(handle),
         RegKind::POWERCAP => super::exports::powercap_release(handle),
         RegKind::WORKQ => { super::exports::wq_release(handle); true }

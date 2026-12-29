@@ -3161,6 +3161,7 @@ BY_HAND = {
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
+    "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
