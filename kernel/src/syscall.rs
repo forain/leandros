@@ -12135,7 +12135,7 @@ fn open_kernel_path(path: &str, flags: usize, mode: usize) -> isize {
     if sched::current_mntns() == 0 {
         let pid = current_pid();
         if let Some(cx) = vfs::mnt::callctx_of_path(pid, path.as_bytes()).filter(|c| c.out.is_none() && c.hidden_flags.is_some() && vfs::alias::is_gen(c.mnt_id)) {
-            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), via: None, ..cx });
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), via: None, parked: false, ..cx });
             kp.ctx_pid = pid;
         }
     }

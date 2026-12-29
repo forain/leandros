@@ -9068,7 +9068,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None, parked: false });
     // The mount of namespace 0 the path is still in: its flags, and the descriptor belongs to it.
     } else if let Some(c) = mnt::callctx_look(pid, ptr).filter(|c| !left && c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id) && mnt::ns0::holds_landed(c.mnt_id, path, &buf[..buf.len() - 1])) {
-        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ..(*c).clone() });
+        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, parked: false, ..(*c).clone() });
     }
     msg.data[idx * 8..idx * 8 + 8]
         .copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
