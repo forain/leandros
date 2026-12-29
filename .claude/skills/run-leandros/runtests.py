@@ -1636,6 +1636,9 @@ SUITES = {
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
     "usbunplug": [*PARTS["host:usbunplugtest.py"]],
+    # kmod.helper=1 with usb_storage as a module (fleet run --kcfg usbfsmod or usbfsy): modprobe.d counts for a stick plugged in,
+    # the hot-plug scan does not wait for modprobe, and what happens without one.
+    "usbhelper": ["host:usbhelpertest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -3204,7 +3207,7 @@ KCFG = {
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
     "kvmgen": "kvmmod",
     "nfs": "nfs",
-    "usbfs": "usbfsmod",
+    "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
 _SPEED = "a speed test without a verdict: run it with `fleet perf`"

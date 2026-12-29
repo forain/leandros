@@ -23,7 +23,8 @@ const PAGE: usize = 4096;
 const CODE: usize = 64 + 56;
 const DATA: usize = CODE + 128;
 
-/// A static ELF program of one read-only page that does `execve(argv[0], argv, envp)` and, when that fails, exits with 127.
+/// A static ELF program of one read-only page that does `execve(argv[0], argv, envp)` and, when that fails, exits with the
+/// errno.
 /// None: too long for the page, or a string with a NUL.
 pub fn starter(arch: Arch, argv: &[&str], envp: &[&str]) -> Option<Vec<u8>> {
     if argv.is_empty() || argv.iter().chain(envp).any(|s| s.as_bytes().contains(&0)) { return None; }
@@ -72,7 +73,7 @@ fn code_x86(args: [u64; 3]) -> Vec<u8> {
     // mov edi/esi/edx, imm32 (every address is below 4 GiB)
     for (op, a) in [0xbfu8, 0xbe, 0xba].into_iter().zip(args) { c.push(op); c.extend_from_slice(&(a as u32).to_le_bytes()); }
     c.extend_from_slice(&[0xb8, 59, 0, 0, 0, 0x0f, 0x05]); // execve
-    c.extend_from_slice(&[0xbf, 127, 0, 0, 0, 0xb8, 231, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]); // exit_group(127); ud2
+    c.extend_from_slice(&[0xf7, 0xd8, 0x89, 0xc7, 0xb8, 231, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]); // exit_group(-eax); ud2
     c
 }
 
@@ -83,7 +84,8 @@ fn code_arm(args: [u64; 3]) -> Vec<u8> {
         c.push(movz(r as u32, a as u32));
         c.push(0xf2a0_0000 | (a as u32 >> 16) << 5 | r as u32); // movk, lsl 16
     }
-    c.extend_from_slice(&[movz(8, 221), 0xd400_0001, movz(0, 127), movz(8, 94), 0xd400_0001, 0xd420_0000]); // execve, exit_group, brk
+    // execve; neg x0, x0; exit_group; brk
+    c.extend_from_slice(&[movz(8, 221), 0xd400_0001, 0xcb00_03e0, movz(8, 94), 0xd400_0001, 0xd420_0000]);
     c.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
@@ -150,6 +152,6 @@ mod tests {
             (o.status.code(), String::from_utf8(o.stdout).unwrap())
         };
         assert_eq!(run("ok", &["/bin/sh", "-c", "echo $A.$LEAK.$1", "x", "y z"]), (Some(0), "b..y z\n".into()));
-        assert_eq!(run("no", &["/nonexistent/x"]), (Some(127), String::new()));
+        assert_eq!(run("no", &["/nonexistent/x"]), (Some(2), String::new()));
     }
 }

@@ -11893,6 +11893,8 @@ pub fn exit(code: i32) -> ! {
     // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
     let end_comm = last.then(|| { let mut b = [0u8; 15]; let n = comm_of(tgid, &mut b) as u8; (b, n) });
 
+    // Exit code and signal of the process, for the kernel's helpers.
+    let mut ends = None;
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         // The process can have been ended as a whole since the look above.
@@ -11912,6 +11914,7 @@ pub fn exit(code: i32) -> ! {
             None => (0, false),
         };
         if had_vfork { rq.unblock_port(VFORK_WAIT_CHANNEL); }
+        if last && helper::any() { ends = Some(rq.find_pid(tgid).map_or((code, 0), |l| (l.exit_code, l.term_signal as u32))); }
         // Lane proclife: the process is reported when its last thread is
         // done — this one (`mm_released`, set above for the group's last
         // thread), or a sibling's CPU removing the last other member (the
@@ -11962,6 +11965,7 @@ pub fn exit(code: i32) -> ! {
     // Hand this process's children to init. `exit_group` already did this
     // with the whole group live; a second pass finds nothing and is harmless.
     if last { reparent_children(tgid); }
+    if let Some((code, signal)) = ends { helper::note_end(tgid, code, signal); }
     // A process leaving can orphan a stopped job: POSIX says that job gets
     // SIGHUP + SIGCONT rather than staying stopped with no shell left to
     // continue it. Must run after the zombie marking above so the scan does

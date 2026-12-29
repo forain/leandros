@@ -236,6 +236,18 @@ def main():
                 f"for i in $(seq 1 53); do {mnt % 'khslow'} & done; wait; echo SLOW=$(grep -c x /root/kh/slow); "
                 f"echo FULL=$(dmesg | grep -a -c '[f]s-khslow: not asked for: too many'); {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; echo H8_END", 240)
         check("helper: at most 50 at once, and usable afterwards", has(o, "SLOW=50", "FULL=3", "M_RC=0"), o.strip()[-250:])
+        # A caller that is killed leaves its helper running, and that keeps its place: still 50, not 100.
+        o = run(f"echo 'alias fs-khhold khhold' > {conf}; echo 'install khhold echo x >> /root/kh/hold; sleep 25' >> {conf}; p=; "
+                f"for i in $(seq 1 50); do {mnt % 'khhold'} & p=\"$p $!\"; done; "
+                "i=0; while [ $(grep -c x /root/kh/hold) -lt 50 ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; kill -9 $p; wait; "
+                f"a=$(dmesg | grep -a -c '[f]s-khhold: not asked for'); {mnt % 'khhold'}; b=$(dmesg | grep -a -c '[f]s-khhold: not asked for'); "
+                f"echo REFUSED=$((b-a)); echo HELD=$(grep -c x /root/kh/hold); sleep 27; {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; echo H10_END", 240)
+        check("helper: a killed caller's helper keeps its place until it ends", has(o, "REFUSED=1", "HELD=50", "M_RC=0"), o.strip()[-250:])
+        # A program that is there and cannot run: nothing is loaded past the configuration.
+        o = run(f"echo 'blacklist hellofs' > {conf}; echo x > /root/kh/noexec; chmod 644 /root/kh/noexec; echo /root/kh/noexec > /proc/sys/kernel/modprobe; "
+                f"{mnt % 'hellofs'}; echo M_RC=$?; echo LISTED=$(grep -c '^hellofs ' /proc/modules); echo SAID=$(dmesg | grep -a -c '[k]h/noexec did not run'); "
+                f"echo /usr/sbin/modprobe > /proc/sys/kernel/modprobe; rm {conf}; echo H11_END")
+        check("helper: a program that cannot run -> no direct loading", has(o, "LISTED=0", "SAID=1") and not has(o, "M_RC=0"), o.strip()[-300:])
         # No such program: the kernel loads directly, as without the option. An empty path: it loads nothing.
         o = run(f"echo 'blacklist hellofs' > {conf}; echo /usr/sbin/kh-no-modprobe > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo M_RC=$?; umount /mnt/kh; kmodctl rmmod hellofs; "
                 f"echo SAID=$(dmesg | grep -a -c '[k]h-no-modprobe cannot be executed'); rm {conf}; echo '' > /proc/sys/kernel/modprobe; {mnt % 'hellofs'}; echo E_RC=$?; "
