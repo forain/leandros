@@ -108,6 +108,7 @@ Options:
                              vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
                              tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
+                             execroot /bin/killmt 5 exec_root (page tables a CPU has loaded while execve changes the address space)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -849,6 +850,7 @@ NIGHT_FIRST = [
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py",
+                "/bin/killmt 5 exec_root",
                 "host:virglsessiontest.py coreutils",
 ]
 
@@ -1678,6 +1680,7 @@ SUITES = {
     "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "tlbirepeat": ["host:tlbirepeattest.py"],  # ktest=tlbirepeat (aarch64), the errata workaround of arch/aarch64/src/tlbi.rs forced on. Opt-in.
+    "execroot": ["/bin/killmt 5 exec_root"],  # an execve between two address spaces while the last sharer of the old one exits
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.

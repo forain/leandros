@@ -51,6 +51,16 @@
 //!                           the window in which nothing that looks for address
 //!                           spaces by pid can find the child's; once,
 //!                           auto-disarms after 10 s;
+//!   `exechold <tgid> <us>`  the next execve of `tgid` stays `us` (<= 2 s) between
+//!                           giving up its old address space and loading the new
+//!                           page tables: half of it on the CPU, then asleep, so
+//!                           that it is switched out and in there. `exec_open` is 1
+//!                           meanwhile; `exec_windows` counts them,
+//!                           `exec_old_live` those in which the CPU still had
+//!                           the old tables loaded (counted before `exec_open`
+//!                           when it is so from the begin), `exec_freed` those in
+//!                           which the old space was torn down; once, auto-disarms
+//!                           after 10 s;
 //!   `dropdelay <tgid> <us>` (us <= 2000) the dispatch loop holds the drop of a
 //!                           removed member of `tgid` open for `us` after it
 //!                           released RUN_QUEUE (the window in which
@@ -107,6 +117,14 @@ static HOLD_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static FORK_PID: AtomicU32 = AtomicU32::new(0);
 static FORK_US: AtomicU64 = AtomicU64::new(0);
 static FORK_DEADLINE: AtomicU64 = AtomicU64::new(0);
+// `exechold`: one exec of EXEC_PID stays between two address spaces.
+static EXEC_PID: AtomicU32 = AtomicU32::new(0);
+static EXEC_US: AtomicU64 = AtomicU64::new(0);
+static EXEC_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static EXEC_OPEN: AtomicBool = AtomicBool::new(false);
+static EXEC_WINDOWS: AtomicU64 = AtomicU64::new(0);
+static EXEC_OLD_LIVE: AtomicU64 = AtomicU64::new(0);
+static EXEC_FREED: AtomicU64 = AtomicU64::new(0);
 // Lane lateleader knobs.
 static RACE_PID: AtomicU32 = AtomicU32::new(0);
 static RACE_N: AtomicU32 = AtomicU32::new(0);
@@ -144,7 +162,10 @@ fn refresh_any() {
     if FORK_PID.load(Ordering::Relaxed) != 0 && now >= FORK_DEADLINE.load(Ordering::Relaxed) {
         FORK_PID.store(0, Ordering::Relaxed);
     }
-    ANY.store(RACE_PID.load(Ordering::Relaxed) != 0 || HOLD_PID.load(Ordering::Relaxed) != 0 || FORK_PID.load(Ordering::Relaxed) != 0 || DELAY_PID.load(Ordering::Relaxed) != 0
+    if EXEC_PID.load(Ordering::Relaxed) != 0 && now >= EXEC_DEADLINE.load(Ordering::Relaxed) {
+        EXEC_PID.store(0, Ordering::Relaxed);
+    }
+    ANY.store(EXEC_PID.load(Ordering::Relaxed) != 0 || RACE_PID.load(Ordering::Relaxed) != 0 || HOLD_PID.load(Ordering::Relaxed) != 0 || FORK_PID.load(Ordering::Relaxed) != 0 || DELAY_PID.load(Ordering::Relaxed) != 0
         || LEGACY_PID.load(Ordering::Relaxed) != 0 || PAUSE_PID.load(Ordering::Relaxed) != 0
         || GATE_PID.load(Ordering::Relaxed) != 0 || ARMED_SPACE.load(Ordering::Relaxed) != 0 || crate::killcheck::armed(), Ordering::Relaxed);
 }
@@ -242,6 +263,38 @@ pub fn fork_hold(tgid: Pid) {
     }
 }
 
+/// `exechold`: the exec'ing thread of `tgid`, its slot has the new space and nobody has loaded the new tables; `old` is the
+/// root of the space it gave up. Task context, no lock held. Call only after `any_armed()`.
+pub fn exec_hold(tgid: Pid, old: usize) {
+    if EXEC_PID.load(Ordering::Relaxed) != tgid { return; }
+    let t0 = crate::monotonic_ns();
+    if EXEC_PID.compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+    let live = t0 < EXEC_DEADLINE.load(Ordering::Relaxed);
+    let ns = EXEC_US.load(Ordering::Relaxed) * 1000;
+    refresh_any();
+    if !live { return; }
+    let mut ring = alloc::vec::Vec::with_capacity(mm::vmm::ASFREE_RING); // bounded: a constant number of entries
+    let from = mm::vmm::asfree_snapshot(&mut ring);
+    let from_begin = mm::paging::get_current_root() == old;
+    let mut on_old = from_begin;
+    // Before the window opens: who shares the old space must then keep it until the window is over.
+    if from_begin { EXEC_OLD_LIVE.fetch_add(1, Ordering::Relaxed); }
+    EXEC_OPEN.store(true, Ordering::Release);
+    loop {
+        let gone = crate::monotonic_ns().saturating_sub(t0);
+        on_old |= mm::paging::get_current_root() == old;
+        if gone >= ns { break; }
+        if gone * 2 >= ns && crate::irqctx::can_sleep() { crate::kthread::msleep(1); }
+        else { mm::paging::tlb_service_pending(); crate::irq_window(); core::hint::spin_loop(); }
+    }
+    EXEC_OPEN.store(false, Ordering::Release);
+    ring.clear();
+    mm::vmm::asfree_snapshot(&mut ring);
+    if ring.iter().any(|e| e.0 >= from && e.1 == tgid as usize) { EXEC_FREED.fetch_add(1, Ordering::Relaxed); }
+    if on_old && !from_begin { EXEC_OLD_LIVE.fetch_add(1, Ordering::Relaxed); }
+    EXEC_WINDOWS.fetch_add(1, Ordering::Release);
+}
+
 /// `dropdelay`: the dispatch loop, with a removed member of `tgid` whose drop
 /// is pending (`AS_DROP_TGID` set, RUN_QUEUE released). Call only after
 /// `any_armed()`.
@@ -330,6 +383,10 @@ pub fn render(s: &mut alloc::string::String) {
     let _ = writeln!(s, "ll_exit_reaps {}", LL_EXIT_REAPS.load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_reprotected {}", crate::aswalk::FORKS_REDONE[0].load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_rezapped {}", crate::aswalk::FORKS_REDONE[1].load(Ordering::Relaxed));
+    let _ = writeln!(s, "exec_open {}", EXEC_OPEN.load(Ordering::Acquire) as u8);
+    let _ = writeln!(s, "exec_windows {}", EXEC_WINDOWS.load(Ordering::Acquire));
+    let _ = writeln!(s, "exec_old_live {}", EXEC_OLD_LIVE.load(Ordering::Relaxed));
+    let _ = writeln!(s, "exec_freed {}", EXEC_FREED.load(Ordering::Relaxed));
     crate::killcheck::render(s);
     for (n, t, p, q) in v { let _ = writeln!(s, "{} {} {} {}", n, t, p, q); }
 }
@@ -392,6 +449,15 @@ pub fn control(cmd: &str) -> i32 {
             FORK_US.store(us, Ordering::Relaxed);
             FORK_DEADLINE.store(crate::monotonic_ns().saturating_add(AUTO_RELEASE_NS), Ordering::Relaxed);
             FORK_PID.store(pid, Ordering::Release);
+            ANY.store(true, Ordering::Relaxed);
+            0
+        }
+        Some("exechold") => {
+            if crate::task_as(pid).is_none() { return -3; }
+            let us = match num(it.next()) { Some(u) if u >= 1 && u <= 2_000_000 => u, _ => return -22 };
+            EXEC_US.store(us, Ordering::Relaxed);
+            EXEC_DEADLINE.store(crate::monotonic_ns().saturating_add(AUTO_RELEASE_NS), Ordering::Relaxed);
+            EXEC_PID.store(pid, Ordering::Release);
             ANY.store(true, Ordering::Relaxed);
             0
         }

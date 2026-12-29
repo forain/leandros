@@ -54,6 +54,8 @@
 //!
 //! src/selfkill.rs, with them: self_kill, self_kill_sh.
 //!
+//! src/execroot.rs, by name: exec_root.
+//!
 //! cgroup modes (src/cgroups.rs, by name; all three as `killmt N cgroup`): cg_owner, cg_move, cg_kill.
 //!
 //! Extra modes (by name only): single_sleep / single_spin / single_pipe (one
@@ -78,6 +80,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod execroot;
 mod fsmark;
 mod proclife;
 mod selfkill;
@@ -790,6 +793,11 @@ fn main() {
     if args.get(2).map(|s| s.as_str()) == Some("fsmark") {
         let r = fsmark::run(iters, args.get(3).map_or("/mnt/a", |s| s.as_str()));
         match &r { Ok(s) => println!("fsmark: PASS ({})", s), Err(e) => println!("fsmark: FAIL {}", e) }
+        unsafe { _exit(r.is_err() as i32); }
+    }
+    if args.get(2).map(|s| s.as_str()) == Some("exec_root") {
+        let r = execroot::run(iters);
+        match &r { Ok(s) => println!("exec_root: PASS ({})", s), Err(e) => println!("exec_root: FAIL {}", e) }
         unsafe { _exit(r.is_err() as i32); }
     }
     // Lane proclife's modes run by name, or all three as `proclife`; the

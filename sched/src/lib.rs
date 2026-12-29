@@ -12475,6 +12475,12 @@ pub fn replace_address_space(
             }
             t.mm_borrowed = false;
             new_as.owner_tgid.store(t.tgid as usize, Ordering::Relaxed);
+            // Off the old root before the slot gives it up: from then on the last
+            // task that shares it (CLONE_VM) can free it on another CPU, and this
+            // one loads the new root only below. Nothing in between uses user
+            // memory; a switch away and back loads the new root from the slot.
+            // aarch64: this does nothing (see `reap_close_space`).
+            unsafe { arch_load_kernel_page_table(); }
             let displaced = t.address_space.replace(alloc::sync::Arc::new(new_as));
             // Re-publish before the displaced one can be dropped (below).
             let cur = t.address_space.as_ref()
@@ -12519,6 +12525,7 @@ pub fn replace_address_space(
     };
     // The process is the new image in all its parts.
     exec_change_end(current_tgid());
+    if asfree::any_armed() { asfree::exec_hold(current_tgid(), old_as.as_ref().map_or(0, |a| a.page_table_root)); }
 
     unsafe {
         // Switch to the new root BEFORE dropping the old address space:
