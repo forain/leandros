@@ -124,6 +124,9 @@ pub trait InodeOps {
     /// `cookie` 0 starts; each `push` carries the cookie to resume after it.
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
+    /// `readlink` of the link that a walk found with generation `gen`: ESTALE when its number is another file's by now. Default:
+    /// ignore the generation.
+    fn readlink_gen(&self, ino: Ino, _gen: u32, out: &mut Vec<u8>) -> R<()> { self.readlink(ino, out) }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry>;
     /// `open(O_CREAT)` of a missing regular file: create it and (remote filesystems, one round trip)
     /// open it with the caller's `flags` (O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND as sent by the

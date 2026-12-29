@@ -850,7 +850,7 @@ impl Serve {
                 if let Ok(l) = self.lookup_child(host, p.ino, &name, cx) {
                     if l.v.attr.kind() == S_IFLNK {
                         let mut t = Vec::new();
-                        self.link_target(l.ino, &mut t).inspect_err(|e| lost.set(*e == ESTALE))?;
+                        self.link_target(&l, &mut t).inspect_err(|e| lost.set(*e == ESTALE))?;
                         if t.first() == Some(&b'/') { host.redirect(&normalize(full), &t); return Err(Wr::Redirect); }
                         let mut nf = full[..full.len() - name.len()].to_vec();
                         nf.extend_from_slice(&t);
@@ -884,6 +884,8 @@ impl Serve {
                 // (the new name may be removed already, and its number another file's)
                 None => match self.fs.open_gen(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), Some(e.attr.gen), cx) {
                     Err(er) if er == ESTALE && flags & O_EXCL == 0 && budget > 0 => { self.inval_entry(p.ino, &name); return Ok(None); }
+                    // With O_EXCL the caller wants a file of its own: another one is made (Linux opens the removed one, which it holds).
+                    Err(er) if er == ESTALE && self.stale_tries() > 0 => { self.inval_entry(p.ino, &name); lost.set(true); return Err(Wr::E(er)); }
                     r => r?,
                 },
             };

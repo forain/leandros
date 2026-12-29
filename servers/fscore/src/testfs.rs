@@ -225,6 +225,10 @@ impl InodeOps for RamFs {
         out.extend_from_slice(&n.link);
         Ok(())
     }
+    fn readlink_gen(&self, ino: Ino, gen: u32, out: &mut Vec<u8>) -> R<()> {
+        if self.getattr(ino)?.gen != gen { return Err(ESTALE); }
+        self.readlink(ino, out)
+    }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         // An unnamed file comes with an empty name.
         if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }

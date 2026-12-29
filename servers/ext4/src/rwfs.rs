@@ -564,6 +564,15 @@ impl fscore::InodeOps for ExtRw {
         *out = self.run(|st| st.fs.fs().readlink(&st.fs.stat(ino)?))?;
         Ok(())
     }
+    fn readlink_gen(&self, ino: Ino, gen: u32, out: &mut Vec<u8>) -> R<()> {
+        let ino = num(ino)?;
+        *out = self.run(|st| {
+            let ip = st.fs.stat(ino)?;
+            if ip.generation != gen { return Err(Error::Stale); }
+            st.fs.fs().readlink(&ip)
+        })?;
+        Ok(())
+    }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         let dir = num(dir)?;
         let (fmt, dev) = match &n {

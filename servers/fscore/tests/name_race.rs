@@ -28,17 +28,24 @@ type Step = Box<dyn FnOnce() + Send>;
 /// A RamFs that waits in the middle of four calls: before it makes a name, after it removed one, before it reads a link, and after
 /// it renamed. Each once.
 struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>>, reading: Mutex<Option<Step>>, renamed: Mutex<Option<Step>>,
+    /// The same for a read of an ACL, before and after which the file may be gone, and for the open of a file that was just made.
+    acl: Mutex<Option<Step>>, opening: Mutex<Option<Step>>,
     /// The number of a removed link that a regular file has by now.
-    reused: Arc<AtomicU64> }
+    reused: Arc<AtomicU64>,
+    /// The number of a removed link, and the link that has it by now.
+    other: Arc<(AtomicU64, AtomicU64)> }
 impl Late {
     fn new() -> Late {
         let none = || Mutex::new(None);
-        Late { ram: RamFs::new(), making: none(), removed: none(), reading: none(), renamed: none(), reused: Default::default() }
+        Late { ram: RamFs::new(), making: none(), removed: none(), reading: none(), renamed: none(), acl: none(), opening: none(), reused: Default::default(), other: Default::default() }
     }
+}
+impl Late {
+    fn now(&self, i: Ino) -> Ino { if i.0 == self.other.0.load(SeqCst) { Ino(self.other.1.load(SeqCst)) } else { i } }
 }
 fn step(s: &Mutex<Option<Step>>) { let f = s.lock().unwrap().take(); if let Some(f) = f { f(); } }
 impl SuperOps for Late {
-    fn info(&self) -> FsInfo { self.ram.info() }
+    fn info(&self) -> FsInfo { let mut i = self.ram.info(); i.features = FsFeatures(i.features.0 | FsFeatures::ACL); i }
     fn root(&self) -> Ino { self.ram.root() }
     fn statfs(&self) -> R<StatFs> { self.ram.statfs() }
     fn sync_fs(&self, w: bool) -> R<()> { self.ram.sync_fs(w) }
@@ -56,7 +63,16 @@ impl InodeOps for Late {
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> {
         step(&self.reading);
         if i.0 == self.reused.load(SeqCst) { return Err(EINVAL); }
-        self.ram.readlink(i, o)
+        self.ram.readlink(self.now(i), o)
+    }
+    fn readlink_gen(&self, i: Ino, gen: u32, o: &mut Vec<u8>) -> R<()> {
+        step(&self.reading);
+        if i.0 == self.reused.load(SeqCst) { return Err(EINVAL); }
+        self.ram.readlink_gen(self.now(i), gen, o)
+    }
+    fn xattr_get(&self, i: Ino, _: XattrNs, _: &[u8], _: &mut Vec<u8>) -> R<usize> {
+        step(&self.acl);
+        self.ram.getattr(i).and(Err(ENODATA))
     }
     fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { step(&self.making); self.ram.create(d, n, k, m, cx) }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { step(&self.making); self.ram.link(i, d, n, cx) }
@@ -71,7 +87,13 @@ impl InodeOps for Late {
         Ok(())
     }
 }
-impl FileOps for Late { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.ram.fsync(i, f, d) } }
+impl FileOps for Late {
+    fn open_gen(&self, i: Ino, _: u32, _: Option<u32>, _: &Cx) -> R<(Fh, OpenFlags)> {
+        step(&self.opening);
+        self.ram.getattr(i).map(|_| Default::default())
+    }
+    fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.ram.fsync(i, f, d) }
+}
 impl AddressSpaceOps for Late {}
 
 #[test]
@@ -159,6 +181,70 @@ fn a_link_whose_number_went_to_another_file_is_looked_up_again() {
         // (stat follows the new link, whose target is not there)
         let want = match (tag, link) { (VFS_STAT, _) => -2, (_, true) => 5, _ => -22 };
         assert_eq!(call(&sv, tag, &[xp, bp, 16]), want);
+    }
+}
+
+#[test]
+fn a_link_whose_number_went_to_another_link_is_looked_up_again() {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (x, y, z, old, new, wrong, dir) = (c("/mnt/x"), c("/mnt/y"), c("/mnt/z"), c("old"), c("newer"), c("wrong-one"), c("/mnt/newer"));
+    let [xp, yp, zp] = [&x, &y, &z].map(|s| s.as_ptr() as u64);
+    let mut b = [0u8; 256];
+    let bp = b.as_mut_ptr() as u64;
+    for (tag, want) in [(VFS_READLINK, 5), (VFS_STAT, 0)] {
+        let fs = Arc::new(Late::new());
+        let sv = Serve::new(fs.clone(), "/mnt");
+        for (t, p) in [(&old, xp), (&new, yp), (&wrong, zp)] { assert_eq!(call(&sv, VFS_SYMLINK, &[t.as_ptr() as u64, p]), 0); }
+        assert_eq!(call(&sv, VFS_MKDIR, &[dir.as_ptr() as u64, 0o755]), 0);
+        let ino = |n: &[u8]| fs.ram.lookup(fs.ram.root(), n, &Cx::root()).unwrap().ino.0;
+        let (was, is) = (ino(b"x"), ino(b"z"));
+        let (sv2, other) = (sv.clone(), fs.other.clone());
+        *fs.reading.lock().unwrap() = Some(Box::new(move || {
+            let (x, y) = (std::ffi::CString::new("/mnt/x").unwrap(), std::ffi::CString::new("/mnt/y").unwrap());
+            assert_eq!(call(&sv2, VFS_RENAME, &[y.as_ptr() as u64, x.as_ptr() as u64]), 0);
+            other.1.store(is, SeqCst);
+            other.0.store(was, SeqCst);
+        }));
+        assert_eq!(call(&sv, tag, &[xp, bp, 16]), want);
+    }
+}
+
+#[test]
+fn a_file_replaced_before_its_acl_is_read_is_looked_up_again() {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (x, y) = (c("/mnt/x"), c("/mnt/y"));
+    let mut st = [0u8; 256];
+    for (left, want) in [(true, 0), (false, -2)] {
+        let fs = Arc::new(Late::new());
+        for n in [b"x", b"y"] { fs.ram.create(fs.ram.root(), n, NewNode::Reg, 0o644, &Cx::root()).unwrap(); }
+        let sv = Serve::new(fs.clone(), "/mnt");
+        // (the ACL of the root is not the one that waits)
+        assert_eq!(call(&sv, VFS_STAT, &[y.as_ptr() as u64, st.as_mut_ptr() as u64]), 0);
+        let ram = fs.ram.clone();
+        *fs.acl.lock().unwrap() = Some(Box::new(move || {
+            let (r, cx) = (ram.root(), Cx::root());
+            if left { ram.rename(r, b"y", r, b"x", RenameFlags(0), &cx).unwrap(); } else { ram.unlink(r, b"x", false, &cx).unwrap(); }
+        }));
+        assert_eq!(call(&sv, VFS_STAT, &[x.as_ptr() as u64, st.as_mut_ptr() as u64]), want);
+    }
+}
+
+/// open(O_CREAT|O_EXCL) of a name that is removed between the two steps of the call: the caller has a new file, not ESTALE.
+#[test]
+fn a_new_file_removed_before_it_is_opened_is_made_again() {
+    let x = std::ffi::CString::new("/mnt/x").unwrap();
+    for flags in [0o302u64, 0o102] {
+        let fs = Arc::new(Late::new());
+        let sv = Serve::new(fs.clone(), "/mnt");
+        let sv2 = sv.clone();
+        *fs.opening.lock().unwrap() = Some(Box::new(move || {
+            let x = std::ffi::CString::new("/mnt/x").unwrap();
+            assert_eq!(call(&sv2, VFS_UNLINK, &[x.as_ptr() as u64]), 0);
+        }));
+        assert!(call(&sv, VFS_OPEN, &[x.as_ptr() as u64, flags, 0o644]) >= 0, "{flags:#o}");
+        let mut st = [0u8; 256];
+        assert_eq!(call(&sv, VFS_LSTAT, &[x.as_ptr() as u64, st.as_mut_ptr() as u64]), 0);
+        assert_eq!(call(&sv, VFS_OPEN, &[x.as_ptr() as u64, 0o302, 0o644]), -17);
     }
 }
 
