@@ -1,11 +1,11 @@
 //! Boot-time module policy: `kmod=0`, `modules.load=`, `modules.blacklist=`, and the
 //! initrd lookup `lib/modules/<build-id>/<name>.kmod`.
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 use super::helper::{self, Answer};
 use super::load::{load_image, KmodErr, Source};
 use alloc::vec::Vec;
-use kmod_abi::{KmodId, BUS_USB};
+use kmod_abi::{helper::{Join, UsbKind, UsbRequests}, KmodId, BUS_USB};
 
 pub(super) fn log(s: &str) { drivers::pci::serial_debug(s); }
 
@@ -203,7 +203,8 @@ fn autoload_aliases() {
 /// (task context, before the device is configured). `ifs`: class, subclass, protocol of each interface.
 /// Without the modprobe helper the modules are loaded here: they register their class drivers from `init`, so the
 /// enumerator's next `wants` succeeds (false is returned). With it, the enumerator does not wait: a thread of its own asks
-/// modprobe and then reports `ticket` done, and the kept functions are bound by then or at that point (true).
+/// modprobe and then reports `ticket` done, and the kept functions are bound by then or at that point (true). A device of a kind
+/// that is being asked for joins that request.
 pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
     if super::disabled() || opt("kmod") == Some("0") { return false; }
@@ -211,22 +212,52 @@ pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
         for &i in ifs { usb_direct(vid, pid, i); }
         return false;
     }
-    let mut own = Vec::new();
-    if own.try_reserve_exact(ifs.len()).is_err() {
-        log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: no memory\n", vid, pid));
-        return false;
+    let say = |what: &str| log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: {}\n", vid, pid, what));
+    let Some(kind) = UsbKind::new(vid, pid, ifs).map(Arc::new) else { say("no memory"); return false };
+    let joined = USB_ASKED.lock().join(&kind, ticket);
+    match joined {
+        Join::New => {}
+        Join::Joined => return true,
+        Join::Over => { say("an earlier request still runs"); return false; }
+        Join::NoMemory => { say("no memory"); return false; }
     }
-    own.extend_from_slice(ifs);
-    let asked = sched::kthread::spawn("usb-modprobe", move || {
-        // A helper may run longer than the usual wait. The function is kept until all of them have ended: given back
-        // earlier it would be dropped, and the module that comes at last would find nothing.
-        let mut late = Vec::new();
-        for &i in &own { if let Some(r) = usb_interface(vid, pid, i) { late.push((i, r)); } } // bounded: interfaces of a device
-        for (i, r) in late { if let Answer::Direct = r.answer() { usb_direct(vid, pid, i); } }
-        usb::class::request_done(ticket);
-    }).is_some();
-    if !asked { log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: no thread\n", vid, pid)); }
-    asked
+    let k = kind.clone();
+    if sched::kthread::spawn("usb-modprobe", move || usb_ask(&k)).is_some() { return true; }
+    say("no thread");
+    let t = USB_ASKED.lock().end(&kind);
+    usb_report(t);
+    false
+}
+
+static USB_ASKED: spin::Mutex<UsbRequests> = spin::Mutex::new(UsbRequests::new());
+/// So long the functions of a device are kept for its modules (udev gives its programs the same time).
+const USB_LIMIT_NS: u64 = 180_000_000_000;
+
+fn usb_report(tickets: Vec<u32>) { for t in tickets { usb::class::request_done(t); } }
+
+/// Ask modprobe for the modules of a kind of device, and stay until its helpers have ended: while one runs, no other is started
+/// for such a device.
+fn usb_ask(k: &UsbKind) {
+    // A helper may run longer than the usual wait. The functions are kept until all of them have ended: given back earlier they
+    // would be dropped, and the module that comes at last would find nothing. An `install` line that never ends must not keep
+    // them from the catch-all drivers for ever, though.
+    let limit = sched::ksync::deadline_after(USB_LIMIT_NS);
+    let over = || {
+        let Some(t) = USB_ASKED.lock().over(k) else { return };
+        log(&alloc::format!("[kmod] usb {:04x}:{:04x}: modprobe takes too long, any driver may have the device now\n", k.vid, k.pid));
+        usb_report(t);
+    };
+    let mut late = Vec::new();
+    for &i in &k.ifs { // bounded: interfaces of a device
+        if let Some(r) = usb_interface(k.vid, k.pid, i) { late.push((i, r)); }
+        if sched::monotonic_ns() >= limit { over(); }
+    }
+    for (i, r) in late {
+        let a = match r.answer_by(limit) { Ok(a) => a, Err(r) => { over(); r.answer() } };
+        if let Answer::Direct = a { usb_direct(k.vid, k.pid, i); }
+    }
+    let t = USB_ASKED.lock().end(k);
+    usb_report(t);
 }
 
 /// Load what an interface needs. Some: modprobe was asked and has not answered yet.

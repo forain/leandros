@@ -8,7 +8,5 @@ pub use crate::transport::UsbErr;
 pub use crate::usb_log;
 pub use crate::xhci::isoch::{IsochPipe, Poll, StreamFormat, UsbFunction};
 
-/// The device on (`hc`, `slot`) left.
-pub fn class_detach(hc: &crate::xhci::Hc, slot: u8, _ctx: usize) {
-    crate::uvc::detach_where(|f| core::ptr::eq(&*f.hc, hc) && f.slot == slot);
-}
+/// The device `l` left.
+pub fn class_detach(l: &crate::binding::Left, _ctx: usize) { crate::uvc::detach_where(|f| f.is_on(l)); }

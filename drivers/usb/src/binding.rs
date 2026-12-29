@@ -1,4 +1,4 @@
-//! Who still refers to a device: two small state machines without any
+//! Who still refers to a device: small state machines without any
 //! controller or kernel state, also built by the host tests.
 
 /// Device slot ids that must not go to another device yet: their slot was
@@ -13,6 +13,25 @@ impl HeldSlots {
         if held { self.0[w] |= b } else { self.0[w] &= !b }
     }
     pub fn has(&self, slot: u8) -> bool { self.0[slot as usize / 64] >> (slot % 64) & 1 != 0 }
+}
+
+/// A device that left, as the class drivers are told. Slot ids are used again,
+/// so a report that may come late also names the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// Address of the controller.
+    pub hc: usize,
+    pub slot: u8,
+    /// `Slot::serial` of the device. None: whatever has the slot; only while
+    /// the slot cannot go to another device.
+    pub serial: Option<u32>,
+}
+
+impl Left {
+    /// Whether a function of the device `serial` on (`hc`, `slot`) left.
+    pub fn is(&self, hc: usize, slot: u8, serial: u32) -> bool {
+        self.hc == hc && self.slot == slot && self.serial.is_none_or(|s| s == serial)
+    }
 }
 
 /// Where a function is between its driver's `probe` and `detach`. The two can

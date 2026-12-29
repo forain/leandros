@@ -60,6 +60,11 @@ pub struct Request {
 impl Request {
     fn path(&self) -> &str { core::str::from_utf8(&self.path.0[..self.path.1]).unwrap_or("") }
 
+    /// Wait until `deadline` (`monotonic_ns`). Err: the helper still runs.
+    pub fn answer_by(self, deadline: u64) -> Result<Answer, Request> {
+        match sched::helper::wait(&self.slot, deadline) { End::Left => Err(self), end => Ok(self.finish(end)) }
+    }
+
     /// Wait until the helper has ended, however long that takes.
     pub fn answer(self) -> Answer {
         let end = sched::helper::wait(&self.slot, u64::MAX);

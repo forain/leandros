@@ -1811,6 +1811,9 @@ pub fn mark_slot_gone(hc: &Hc, slot: u8) {
     if let Some(s) = hc.lock().slot_mut(slot) { s.gone = true; }
 }
 
+/// Whether the device `serial` still has `slot` and is connected.
+pub(crate) fn device_there(hc: &Hc, slot: u8, serial: u32) -> bool { hc.lock().alive(slot, serial) }
+
 /// Disable and free one device slot (after [`mark_slot_gone`] and once no
 /// class driver issues transfers on it). False when it was not allocated.
 pub fn release_slot(hc: &Hc, slot: u8) -> bool {

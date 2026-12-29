@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use kmod_abi::KmodId;
 use spin::Mutex;
 
+use crate::binding::Left;
 use crate::xhci::isoch::UsbFunction;
 
 /// One id-table entry. `vid`/`pid` 0xffff match anything. `class` is class<<16|sub<<8|proto,
@@ -52,8 +53,8 @@ pub struct Match {
 
 /// Claim the function (`Ok`) or give it back (`Err`).
 pub type ProbeFn = fn(UsbFunction, &Match, usize) -> Result<(), UsbFunction>;
-/// The device on (`hc`, `slot`) is gone.
-pub type DetachFn = fn(&crate::xhci::Hc, u8, usize);
+/// The device is gone. The driver must compare its functions with [`UsbFunction::is_on`]: another device may have the slot.
+pub type DetachFn = fn(&Left, usize);
 
 #[derive(Clone, Copy)]
 pub struct Driver {
@@ -169,7 +170,7 @@ static CHANGES: AtomicU32 = AtomicU32::new(0);
 /// Lock order: GONE, UNCLAIMED, then MODULES or ASKING. No probe runs under any of them.
 fn place(m0: Match, mut f: UsbFunction, mut only: Option<Driver>, mut seen: u32, keep: bool) -> Offer {
     let key = key_of(&f);
-    let hc = f.hc.clone();
+    let (hc, serial) = (f.hc.clone(), f.serial);
     loop {
         let asking = ASKING.lock().iter().any(|a| a.0 == key);
         let mut drv = match only.take() { Some(d) => alloc::vec![d], None => drivers() };
@@ -177,8 +178,10 @@ fn place(m0: Match, mut f: UsbFunction, mut only: Option<Driver>, mut seen: u32,
         let (back, matched) = match try_drivers(&drv, f, m0) {
             Ok(d) => {
                 // The device left while no list had it: `detach` may have told the drivers before this one owned the function.
-                let left = GONE.lock().contains(&key);
-                if let Some(h) = d.detach.filter(|_| left) { h(&hc, key.1, d.ctx); }
+                // Its slot, and with it the entry in GONE, may belong to the next device by now.
+                if !crate::xhci::device_there(&hc, key.1, serial) {
+                    if let Some(h) = d.detach { h(&Left { hc: key.0, slot: key.1, serial: Some(serial) }, d.ctx); }
+                }
                 return Offer::Claimed;
             }
             Err(e) => e,
@@ -308,8 +311,10 @@ pub fn detach(hc: &crate::xhci::Hc, slot: u8) {
         ASKING.lock().retain(|a| a.0 != key);
         UNCLAIMED.lock().retain(|(_, f)| !(core::ptr::eq(&*f.hc, hc) && f.slot == slot));
     }
+    // Every function on the slot: it goes to no other device before this returns (`release_slot`).
+    let left = Left { hc: hc as *const _ as usize, slot, serial: None };
     for d in drivers() {
-        if let Some(h) = d.detach { h(hc, slot, d.ctx); }
+        if let Some(h) = d.detach { h(&left, d.ctx); }
     }
 }
 

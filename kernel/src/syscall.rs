@@ -13347,8 +13347,8 @@ fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usi
 }
 
 /// With the modprobe helper: load the type of a new mount before the mount point is held, since others who want to rename
-/// there wait only for a short time. Only for a call that would come to ask. Some: the type that modprobe did not bring.
-fn mount_ask(target_m: MStr, fstype_m: MStr, flags: usize) -> Option<Vec<u8>> {
+/// there wait only for a short time. Only for a call that would come to ask. Some: the type was looked for, found or not.
+fn mount_ask(target_m: MStr, fstype_m: MStr, flags: usize) -> Option<()> {
     if !crate::kmod::helper::on() || fstype_m.is_null() { return None; }
     let flags = if flags & 0xffff_0000 == 0xc0ed_0000 { flags & 0xffff } else { flags };
     // MS_REMOUNT, MS_BIND, MS_MOVE, MS_UNBINDABLE to MS_SHARED: no new file system.
@@ -13358,13 +13358,14 @@ fn mount_ask(target_m: MStr, fstype_m: MStr, flags: usize) -> Option<Vec<u8>> {
     let name = fstype_m.short().ok()?;
     let dir = kpath_is_dir(&mount_target_kpath(target_m).ok()?).ok()?;
     if mns != 0 && !dir { return None; }
-    if crate::fstype::get_or_load(core::str::from_utf8(&name).ok()?).is_some() { return None; }
-    Some(name)
+    crate::fstype::get_or_load(core::str::from_utf8(&name).ok()?);
+    Some(())
 }
 
-/// The type of a new mount. `missing`: from [`mount_ask`]; modprobe is not asked for it again.
-fn mount_type(name: &str, missing: &Option<Vec<u8>>) -> Option<crate::fstype::TypeRef> {
-    if missing.as_deref() == Some(name.as_bytes()) { crate::fstype::get(name) } else { crate::fstype::get_or_load(name) }
+/// The type of a new mount. `asked`: [`mount_ask`] looked for it. The mount point is held now, so modprobe is not asked again, also
+/// not for a type that was there and has been unloaded since.
+fn mount_type(name: &str, asked: bool) -> Option<crate::fstype::TypeRef> {
+    if asked { crate::fstype::get(name) } else { crate::fstype::get_or_load(name) }
 }
 
 /// mount(2) proper. Each string is a user pointer or a kernel-held slice: the mount API
@@ -13394,18 +13395,18 @@ fn do_mount(
             Ok(v)
         })
     };
-    let missing = mount_ask(target_m, fstype_m, flags);
+    let asked = mount_ask(target_m, fstype_m, flags).is_some();
     let _here = match places(flags & 4096 != 0) { Ok(p) => p, Err(e) => return e };
     // A task in a mount namespace of its own mounts into that namespace's
     // tree only (and needs CAP_SYS_ADMIN over the namespace's owner).
     let mns = sched::current_mntns();
     if mns != 0 {
-        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex, &missing);
+        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex, asked);
         if r != vfs::mnt::moves::VFS_EMOVED as isize { return r; }
         // Another directory has the name of one that is being renamed: after that rename.
         drop(_here);
         let _here = match places(false) { Ok(p) => p, Err(e) => return e };
-        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex, &missing);
+        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex, asked);
         return if r == vfs::mnt::moves::VFS_EMOVED as isize { -16 } else { r };
     }
     // Every form of mount(2) needs CAP_SYS_ADMIN (Linux `may_mount`).
@@ -13667,7 +13668,7 @@ fn do_mount(
     // Resolve the type in the registry; each type mounts itself. The device's "being mounted" mark, the pin of the type and a
     // half-built mount are undone, or completed, by this thread only: also when the process is killed.
     let _stay = sched::ksync::must_finish();
-    let ty = match mount_type(fstype_str, &missing) { Some(t) => t, None => return -19 }; // ENODEV
+    let ty = match mount_type(fstype_str, asked) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     let _loops = crate::loopdisk::Mounting;
     let on = vfs::alias::ground_of(target_path.ns_bytes());
@@ -15495,7 +15496,7 @@ fn tmpfs_at(mns: sched::ns::NsId, target: &[u8]) -> Option<u32> {
     if fs == "tmpfs" { vfs::mnt::ns0::tmpfs_inst_of(&root) } else { None }
 }
 
-fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: MStr, flags: usize, data_m: MStr, ex: &MountExtra, missing: &Option<Vec<u8>>) -> isize {
+fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: MStr, flags: usize, data_m: MStr, ex: &MountExtra, asked: bool) -> isize {
     const MS_BIND: usize = 4096;
     const MS_REC: usize = 0x4000;
     const MS_REMOUNT: usize = 32;
@@ -15612,7 +15613,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     let fstype = match fstype_m.short() { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
     // An unregistered type loads its module, as in the initial namespace: `mnt_may_mount` passed above.
-    let Some(ty) = core::str::from_utf8(&fstype).ok().and_then(|n| mount_type(n, missing)) else { return -19 }; // ENODEV
+    let Some(ty) = core::str::from_utf8(&fstype).ok().and_then(|n| mount_type(n, asked)) else { return -19 }; // ENODEV
     if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
     let mflags0 = vfs::ms_to_mnt(0, flags, false);

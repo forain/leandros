@@ -80,6 +80,8 @@ fn find_probe(compat: &str) -> Option<(Probe, u16)> {
 
 /// Announce a device. Returns true if a registered driver claimed it; otherwise the autoload
 /// hook runs (a module that registers from its init then claims it through the replay).
+/// The caller holds no lock: with `kmod.helper=1` the hook may wait 30 s for modprobe once init's root is in place. (Today every
+/// caller runs before that.)
 pub fn announce(compat: &str, dev: PlatDev) -> bool {
     let idx = {
         let mut g = DEVS.lock();

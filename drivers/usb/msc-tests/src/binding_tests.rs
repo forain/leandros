@@ -1,6 +1,6 @@
 //! Slot ids that wait for their device to be forgotten; probe against detach.
 
-use crate::binding::{Bind, HeldSlots, Unload};
+use crate::binding::{Bind, HeldSlots, Left, Unload};
 
 #[test]
 fn held_slots_are_independent() {
@@ -13,6 +13,19 @@ fn held_slots_are_independent() {
         h.set(s, false);
         assert!(!h.has(s));
     }
+}
+
+/// The device of a claim left and its slot went to another one, which the same driver has: a late report takes only
+/// the first.
+#[test]
+fn a_late_departure_spares_the_next_device_on_the_slot() {
+    let (old, new) = ((0x1000, 3, 7), (0x1000, 3, 8));
+    let is = |l: Left, f: (usize, u8, u32)| l.is(f.0, f.1, f.2);
+    let late = Left { hc: 0x1000, slot: 3, serial: Some(7) };
+    assert!(is(late, old) && !is(late, new));
+    let scan = Left { serial: None, ..late };
+    assert!(is(scan, old) && is(scan, new));
+    for l in [late, scan] { assert!(!l.is(0x2000, 3, 7) && !l.is(0x1000, 4, 7)); }
 }
 
 /// Every order of "probe done" and the hot-plug scan's steps (the device is

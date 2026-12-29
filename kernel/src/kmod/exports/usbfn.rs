@@ -242,12 +242,12 @@ fn run_detach(b: &UsbCls, h: u64) {
     drop_func(h);
 }
 
-/// The device on (`hc`, `slot`) left: tell the driver, then drop its handles. With the gate closed the
+/// The device `l` left: tell the driver, then drop its handles. With the gate closed the
 /// handle is parked instead (detach must not be skipped while the handle is dropped).
-pub(super) fn usb_detach_tramp(hc: &usb::xhci::Hc, slot: u8, p: usize) {
+pub(super) fn usb_detach_tramp(l: &usb::binding::Left, p: usize) {
     let b = unsafe { &*(p as *const UsbCls) };
     let hs: alloc::vec::Vec<u64> = FUNCS.lock().iter()
-        .filter(|e| e.1 == p && core::ptr::eq(&*e.2.hc, hc) && e.2.slot == slot).map(|e| e.0).collect();
+        .filter(|e| e.1 == p && e.2.is_on(l)).map(|e| e.0).collect();
     for h in hs { if claim_detach(h) { detach_handle(b, h); } }
 }
 

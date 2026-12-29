@@ -5,7 +5,8 @@ Needs a kernel with USB_STORAGE=m (fleet run --kcfg usbfsmod or usbfsy). Boots a
 kmod.helper=1 and plugs a QEMU usb-storage stick into the running guest, with usbfs (the driver that takes anything)
 present. Checked: `install` and `blacklist` lines count; the hot-plug scan does not wait for modprobe (another device is
 there while an install line still sleeps) and the stick gets usb_storage afterwards, also when that takes longer than the
-30 s of a request; the usbfs line of modules.alias takes interfaces of every class; without a modprobe program the
+30 s of a request; an install line that does not end is started once however often the stick is plugged in, and is given up
+after 180 s; the usbfs line of modules.alias takes interfaces of every class; without a modprobe program the
 kernel loads by itself; with one that is there and cannot run it loads nothing.
 
 Usage: LEANDROS_RUN_ID=<id> usbhelpertest.py [x86_64|aarch64]
@@ -134,6 +135,30 @@ def main():
         check("the request is late", until(late, lambda v: v >= 1, 60) >= 1 and num("ls /root/uh | grep -c '^done$'") == 0)
         check("a late helper loads the module", until(loaded, lambda v: v == 1) == 1)
         check("and the stick is bound without a replug", until(disks, lambda v: v == 1) == 1, sh("dmesg | grep -a -i 'usb\\|kmod' | tail -n 20")[-900:])
+        unplug()
+
+        # An install line that does not end (until the file `stop` is there).
+        sh("{ echo 'echo hung >> /root/uh/hung'; echo 'while [ ! -e /root/uh/stop ]; do sleep 1; done'; echo ': > /root/uh/left'; } > /root/uh/hang.sh; "
+           f": > /root/uh/hung; echo 'install usb_storage /bin/sh /root/uh/hang.sh' > {CONF}")
+        hung = "grep -c hung /root/uh/hung"
+        gaveup = "dmesg | grep -a -c '46f4:0001: [m]odprobe takes too long'"
+        refused = "dmesg | grep -a -c '46f4:0001: [n]ot asked for: an earlier request still runs'"
+        for i in range(3):
+            n = plug()
+            check(f"the stick is listed ({i + 1})", until(seen, lambda v: v > n) > n)
+            check(f"one helper hangs ({i + 1})", until(hung, lambda v: v >= 1) == 1)
+            if i < 2:
+                unplug()
+        check("the request is given up", until(gaveup, lambda v: v >= 1, 240) == 1)
+        unplug()
+        n = plug()
+        check("a stick is listed after that", until(seen, lambda v: v > n) > n)
+        check("and waits for no helper", until(refused, lambda v: v >= 1) == 1 and num(hung) == 1)
+        unplug()
+        sh(f"rm {CONF}; : > /root/uh/stop")
+        check("the helper ends", until("ls /root/uh | grep -c '^left$'", lambda v: v == 1) == 1)
+        plug()
+        check("then modprobe is asked again", until(disks, lambda v: v == 1) == 1, sh("dmesg | grep -a -i 'usb\\|kmod' | tail -n 20")[-900:])
         unplug()
 
         if num("ls /lib/modules/*/usbfs.kmod /run/modules/*/usbfs.kmod 2>/dev/null | grep -c .") > 0:
