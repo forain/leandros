@@ -760,3 +760,29 @@ fn sticky_directories_guard_links_and_creating_opens() {
         assert_eq!(go(0, "/s/ul", 0), EACCES.0);
     }
 }
+
+/// What was found behind a gate is not remembered: the gate may refuse the same caller the next time.
+#[test]
+fn a_walk_through_a_gate_is_not_remembered() {
+    use fscore::synth::{Gate, Spec, Synth, ROOT};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let s = Synth::new("proc");
+    let may = Arc::new(AtomicBool::new(true));
+    let m = may.clone();
+    let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
+    let d = s.add(ROOT, b"d", Spec::dir(0o555).gated(gate)).unwrap();
+    s.add(d, b"f", Spec::text("x")).unwrap();
+    let sv = Serve::new(s, "/proc");
+    sv.canon.store(true, SeqCst);
+    sv.walk_memo_ns.store(1 << 40, SeqCst);
+    let h = FakeHost::new("");
+    let go = || match sv.walk_inner(&h, b"/d/f", b"/proc/d/f", true, &xattr::Cred::ROOT, &Cx { pid: 1, ..Cx::root() }, None, Some(&mut Vec::new())) {
+        Ok(_) => 0, Err(Wr::E(e)) => e.0, Err(_) => -1,
+    };
+    for _ in 0..2 {
+        may.store(true, SeqCst);
+        for _ in 0..3 { assert_eq!(go(), 0); }
+        may.store(false, SeqCst);
+        assert_eq!(go(), EACCES.0);
+    }
+}

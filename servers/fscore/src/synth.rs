@@ -1123,7 +1123,8 @@ impl InodeOps for Synth {
             (Self::provider(&st, dir.0), n.and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()), n.and_then(|n| n.kids.as_ref()).map_or(false, |k| !k.by_seq.is_empty()))
         };
         let lkey = prov.as_ref().and_then(|p| p.listing_key());
-        let lst = lst.filter(|l| Some(l.0) == lkey);
+        // A listing with attributes shows those of now, so it is not replayed where the provider gives them with the names.
+        let lst = lst.filter(|l| Some(l.0) == lkey && !(plus && prov.as_ref().map_or(false, |p| p.full_batches())));
         // At the end of a cached complete listing (its key names the task table generation, so the directory is still alive and
         // the same object): nothing more to list, no revalidation needed.
         if cookie > DYN_COOKIE {

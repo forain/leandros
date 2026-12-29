@@ -772,6 +772,8 @@ pub struct LazyCred<'a> {
     linked: core::cell::Cell<bool>,
     /// The open asks [`Host::may_open`].
     ask: core::cell::Cell<bool>,
+    /// The short walk went through a gate: its result is for this moment.
+    gated: core::cell::Cell<bool>,
 }
 /// Which inode of a mount a device was opened through. `ino` 0: not known.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -792,10 +794,10 @@ impl DevNode {
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default(), gated: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default(), gated: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -1734,6 +1736,7 @@ impl Serve {
             // The gate's answer is for this caller and this moment: nothing found behind it is kept.
             if cur.v.attr.attributes & ATTR_GATED != 0 {
                 clean = false;
+                lc.gated.set(true);
                 match self.fs.gate(Ino(cur.ino), Access::Search, lc.cx()) {
                     Ok(_) => {}
                     Err(e) if e == ESTALE => return None,
@@ -1894,8 +1897,10 @@ impl Serve {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
             let at0 = (self.cgen.load(SeqCst), self.epoch());
-            if let Some(r) = self.walk_fast(host, rel, follow, &LazyCred::built(host, cx.pid, c, cx), canon.as_deref_mut()) {
-                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
+            let lc = LazyCred::built(host, cx.pid, c, cx);
+            if let Some(r) = self.walk_fast(host, rel, follow, &lc, canon.as_deref_mut()) {
+                // A gate may answer the same caller differently the next time, and nothing here would show it.
+                if memo && !lc.gated.get() { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
                 return r;
             }
         }

@@ -531,7 +531,7 @@ fn second_provider_is_refused() {
 }
 
 /// Numbered gated directories whose token and owner the test sets; counts how often one is built.
-struct Nums { n: AtomicU64, tok: AtomicU64, uid: AtomicU64, built: AtomicU64, asked: AtomicU64, gone: AtomicU64 }
+struct Nums { n: AtomicU64, tok: AtomicU64, uid: AtomicU64, built: AtomicU64, asked: AtomicU64, gone: AtomicU64, key: AtomicU64 }
 struct NumDir(Arc<Nums>);
 impl NumDir {
     fn num(name: &[u8]) -> Option<u64> { std::str::from_utf8(name).ok()?.parse().ok() }
@@ -551,6 +551,7 @@ impl DirProvider for NumDir {
     }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { let n = idx.to_string().into_bytes(); let s = self.lookup(&n)?; Some((n, s)) }
     fn full_batches(&self) -> bool { true }
+    fn listing_key(&self) -> Option<u64> { Some(self.0.key.load(Ordering::SeqCst)).filter(|k| *k != 0) }
     fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
         self.0.asked.fetch_add(1, Ordering::SeqCst);
         let tok = self.0.tok.load(Ordering::SeqCst);
@@ -563,7 +564,7 @@ impl DirProvider for NumDir {
 }
 fn nums(n: u64) -> (Arc<Synth>, u64, Arc<Nums>) {
     let a = |v| AtomicU64::new(v);
-    let c = Arc::new(Nums { n: a(n), tok: a(1), uid: a(5), built: a(0), asked: a(0), gone: a(u64::MAX) });
+    let c = Arc::new(Nums { n: a(n), tok: a(1), uid: a(5), built: a(0), asked: a(0), gone: a(u64::MAX), key: a(0) });
     let s = Synth::new("proc");
     let d = s.add_path("d", Spec::dir_with(Arc::new(NumDir(c.clone())))).unwrap();
     (s, d, c)
@@ -614,5 +615,29 @@ fn a_listing_in_full_batches_is_complete() {
         let b = c.built.load(Ordering::SeqCst);
         assert_eq!(names(&s), want, "{n}");
         assert_eq!(c.built.load(Ordering::SeqCst), b, "{n}");
+    }
+}
+
+/// A remembered listing gives the names again without asking; one with attributes asks, for an owner may have changed.
+#[test]
+fn a_listing_with_attributes_shows_those_of_now() {
+    struct Uids(Vec<u32>);
+    impl DirSink for Uids {
+        fn push(&mut self, name: &[u8], _: Ino, _: DirKind, _: u64, e: Option<Entry>) -> bool {
+            if name[0] != b'.' { self.0.push(e.unwrap().attr.uid); }
+            true
+        }
+    }
+    let (s, d, c) = nums(3);
+    c.key.store(1, Ordering::SeqCst);
+    list(&s, d);
+    let asked = c.asked.load(Ordering::SeqCst);
+    assert_eq!(list(&s, d).len(), 3);
+    assert_eq!(c.asked.load(Ordering::SeqCst), asked);
+    for uid in [5, 6, 7] {
+        c.uid.store(uid, Ordering::SeqCst);
+        let mut u = Uids(vec![]);
+        s.readdir(Ino(d), 0, true, &mut u).unwrap();
+        assert_eq!(u.0, [uid as u32; 3]);
     }
 }
