@@ -110,7 +110,7 @@ Existing order (`mm/src/cow.rs`): address space `busy` → `COW_LOCK` → `pager
 ```
 busy → COW_LOCK → pageref → slot LOCK
 busy → COW_LOCK → free bitmap
-SWAPON (sleeping: swapon, swapoff, hibernation) → RUN_QUEUE / busy (via aswalk) → …
+SWAPON (sleeping: swapon, swapoff) → RUN_QUEUE / busy (via aswalk) → …
 ```
 
 - LOCK and the bitmap lock are never held together, nor while a frame is freed.
@@ -322,7 +322,7 @@ All callers of `prefault_user`, `prefault_user_ro` and `prefault_current_range`.
 | Block device; not stacked; not read-only | ENOTBLK, EINVAL, EROFS |
 | `mm.prefarr=1` | EINVAL, reason in the log |
 | Signature, version 1, `last_page` ≥ 1 and inside the partition, bad pages ≤ 637 and each in 1..=`last_page` | EINVAL |
-| A hibernation image, ours or foreign (section 12) | EINVAL, reason in the log |
+| A hibernation image of another system (section 12) | EINVAL, reason in the log |
 | A header made for another page size (signature at the end of a 16 or 64 KiB page) or byte-swapped | EINVAL, reason in the log |
 | Mounted, fenced, claimed, or already swap, also through the whole disk | EBUSY |
 | An area is already active (first version) | EPERM (as Linux at its limit) |
@@ -333,37 +333,21 @@ The partition is claimed with `fence_owned` and against eject; nobody else can w
 
 - Swapped pages are other processes' secrets in the clear on disk, also after swapoff and power-off. Reading the raw partition needs what reading any disk needs (`0660 root:disk`, `servers/vfs/src/devtmpfs.rs:125`). `swapon` warns when others may read it, as Linux does.
 - A slot is read only through an entry, and an entry is created only by swap-out. No user value is ever interpreted as an entry. A slot's page is overwritten as a whole, never partly.
-- **Encryption** (user decision): AES-XTS with a random key per boot, tweak = area and slot, in `swapd` between page and bounce page. The format on disk stays valid. It does not exclude hibernation: the key is in memory, so it is in the image, and the *image* then needs protection of its own.
+- **Encryption** (user decision): AES-XTS with a random key per boot, tweak = area and slot, in `swapd` between page and bounce page. The format on disk stays valid.
 - A damaged or malicious slot can only damage the page's owner: contents are never trusted by the kernel.
 
-## 12. Interface for hibernation
+## 12. No hibernation
 
-This page owns the functions; section 3 of `docs/design/hibernate.md` says how they are used, and that page owns marker, image states and phases. Swap implements them for the active area; with `vm.swap=0` hibernation brings a small version of its own.
+LeandrOS does not support hibernation (user decision, 29 December 2026): it writes no memory image and swap has no interface for one. On a low battery the machine shuts down normally.
+
+An image of *another* system must still survive, because a Linux in dual boot may be sleeping in its swap partition:
 
 ```rust
-/// By partition identity. Busy, NoHeader, ForeignImage, OtherArea, TooManyBad (> 600: the list would come too near to bytes 4054-4095).
-fn claim(part: PartId) -> Result<ImageStore, StoreErr>;
-impl ImageStore {
-    fn free_slots(&self) -> u64;
-    /// All or nothing. Stops swap-out, reads from disk and the *reuse* of slots, waits for I/O in progress, then lists free runs in `out`.
-    fn reserve(&mut self, slots: u64, out: &mut ExtentTable) -> Result<(), StoreErr>;
-    fn extent(&self, slot: u64) -> (u64, u64);                  // byte offset on the partition, length
-    fn owner(&self) -> &FenceOwner;                             // the area's owner: raw writes go through this
-}   // drop: swap runs again
-/// Part of the first `swapon`; also for partscan, the installer and the resume code.
-pub fn header_state(page: &[u8; 4096]) -> Header; // Swap{uuid,last_page} | ImageOurs | ImageForeign | Damaged | NotSwap
+/// Part of `swapon`; also for partscan and the installer.
+pub fn header_state(page: &[u8; 4096]) -> Header; // Swap{uuid,last_page} | Image | Damaged | NotSwap
 ```
 
-- **`reserve` changes no slot word** and takes nothing: a list of free runs is enough while nothing can be allocated. The snapshot shows these slots as free and contains only the "stopped" flag. `drop` clears it after a failure, `resumed()` after a resume.
-- **Release goes on while stopped.** munmap, exit and failed forks release under `busy` and may not wait. They lower the count as always; a slot that reaches 0 keeps its bitmap bit, so it is not handed out. `drop` and `resumed()` collect such slots: bit set, word 0. A fault that needs the disk waits for `drop` with nothing held.
-- **`swapd` is not frozen** with the other kernel threads. It runs until `reserve`, because hibernation frees memory by swapping out. The write gate closes after `reserve`; in its state "owner only" it lets the owner of the active area through.
-- **One area.** Hibernation is refused while an area other than the `resume=` partition is active.
-- **Space**: used swap + image ≤ area. Slots in use belong to the sleeping system and stay where they are. Cached frames and words are ordinary memory in the snapshot.
-- **Page 0**: hibernation may change bytes 4054-4095 only, between `claim` and `drop`, or in boot before `swapon`. UUID, label and bad pages stay. The signature says who owns the partition: with anything but `SWAPSPACE2` swap must not touch it. Ours is `LEANHIBER1`, which Linux refuses for swap and does not resume from.
-- **The resume path is the only automatic consumer of the marker.** It runs before any `swapon` and turns the marker back into `SWAPSPACE2`, whether it then uses or refuses the image. It may also overwrite the image's header and table pages and discard the image's slots: these are free in the saved system, and nobody else uses the partition yet.
-- **`swapon`, `partscan` and the installer never remove an image.** `swapon` recognises one from its first version on and fails with EINVAL and a log line. If the disk appears too late for the resume path, the marker stays and `swapon` keeps failing with that message until the next start with the disk present, or until an administrator writes `discard` to `/sys/power/resume` (our own marker only). If the resume path cannot make an image invalid, swap stays off on that partition.
-- `mkswap` by an administrator on an unused partition destroys an image, as it destroys anything else; the resume path then finds plain swap.
-- `hibernated()` in `userland/leandros-install/src/shrink.rs:319` must learn the marker.
+`swapon`, `partscan` and the installer never remove or overwrite an image: `swapon` fails with EINVAL and a log line. `mkswap` by an administrator destroys it, as it destroys anything else.
 
 ## 13. Counters and tools
 
@@ -406,13 +390,12 @@ Each step merges on its own, with `vm.swap` off by default and nothing to pay fo
 | 1 | Typed `PageVec`, `swap_count`; no entries exist yet | On the host: split at every offset around a chunk border with frames, entries and holes mixed; the same for join, move, take, clone, `set_run`; `failinj::PAGEVEC` | Off cost: fork and exit of a large process, all benchmarks |
 | 2 | Audit of prefault and spin locks: rules 1 to 4 and the table of section 9, `pin_user_pages` per page, aio retry | A debug check names every faulting copy made where sleeping is not allowed. Injection: the PTE of a touched page is dropped at random before a copy, and the fault answers "not now" where it may not sleep; sockets, files, pipes, aio, clone with content checks | UNIX socket and pipe throughput and latency |
 | 3 | Slot words, bitmap, cache, `FaultPlan::Swap`, all sites of section 9, flush answers and flag, against a **test store in memory** (`vm.swap=test`); swap-out by `MADV_PAGEOUT` only, with a delay on reads; check "no cached frame is writable" | Each race of section 5 with content checks; fork trees; count at its limits; each site by name. FUTEX_WAIT on a swapped word with a wake during the read; a JIT page out and in on aarch64. Injection: read error, no frame, flush not answered (also in mremap) | Off cost again: fork, exit, fault; time per slot operation |
-| 4a | `swapon`, `swapoff`, `header_state` with all image states, claim, counters, fstab; the area takes no pages yet | Bad headers of each kind, images ours and foreign, other page size; area used twice; mounted or stacked device; no rights; a header made by Linux accepted | Nothing allocated or started without `swapon` |
+| 4a | `swapon`, `swapoff`, `header_state`, claim, counters, fstab; the area takes no pages yet | Bad headers of each kind, an image of another system, other page size; area used twice; mounted or stacked device; no rights; a header made by Linux accepted | Nothing allocated or started without `swapon` |
 | 4b | The writer: `rw_pages_owned`, virtio path, `swapd` for `MADV_PAGEOUT` | Write, read and hung-request errors in both directions; partition removed in use; swapoff with full memory, with EINTR, during a fork storm; mlocked pages stay; `swapd` with every allocation refused | MiB/s out and in by batch size, against Linux on the same disk |
 | 5a | `mm::marks()`, single reclaimer with its fallback, init reads `/proc/leandros_swap`. The guard steps back only once 5c is in | Marks equal to today's with swap inactive; a stalled `swapd` does not stop cache reclaim; guard with and without the file | Cache-heavy load with swap off and on |
 | 5b | Hands, background ageing, balance | Memory use of 2 × RAM with checksums, also with fork and threads; a KVM guest keeps running | Minor faults due to ageing; round time with 1000 processes; longest `busy` hold and fault latency with many threads; `COW_LOCK` contention; work set 1.5 × RAM against Linux |
 | 5c | `swapd` in `wb`, `behind`, emergency drop, the guard's new rule | Frozen disk: bounded wait, then a kill; no sleep under `PICKING`; one victim per shortage; **with a graphical login**, since the guard runs only there; the hog runs in a child | Time to the kill; longest stall |
 | 6 | cgroup files, limits, walk by group | Limit handled inside the group, neighbour untouched; small group on a large machine; rmdir with pages in swap, number used again at once; `swap.max` 0 | cgroup charge path, off and on |
-| 7 | `claim`, `reserve`, `drop` for hibernation; before step 16 of `hibernate.md` | Failure at each point; munmap and exit while stopped; no slot lost | – |
 
 Later, each on its own evidence: private file copies (the `written` bit must then stay set for an entry), tmpfs, memfd and shm (entries in the object's own `PageVec`, `mm/src/shmem.rs:182`), more areas with priorities, discard, CLEAN slots, a table from frame to slot, read-ahead. Read-ahead checks count > 0 and sets READING in *one* hold of LOCK, and runs when a frame is available above the reserve and `swapd` is not behind.
 
@@ -433,7 +416,7 @@ Decided on 29 December 2026:
 5. **One swap partition only** at first. Several with priorities come later.
 6. **No swap on SD cards** for now: wear, speed, and no safe write path in the driver. Later by hand only, never set up by the installer. Compressed swap in memory would be a later project.
 7. **Linux's swap partition in dual boot:** only when the user chooses it.
-8. **The installer** sets the partition up by itself: 4 GiB, at most the size of RAM; the size of RAM if hibernation is wanted.
+8. **The installer** sets the partition up by itself: 4 GiB, at most the size of RAM.
 9. **Memory of virtual machines stays in RAM.** Making it swappable would be a project of its own.
 
 ## 17. Weakest points
