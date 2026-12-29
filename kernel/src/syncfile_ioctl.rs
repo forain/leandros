@@ -59,12 +59,20 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
 pub(super) const DRM_MAJOR: u32 = 226;
 
 // Ioctl args are user memory: every access goes through `sched::uaccess`
-// (PAN-safe, fault-tolerant). Callers validate the range first, so a failed
-// read yields 0 and a failed write is dropped.
-fn read_u32(addr: usize) -> u32 { sched::uaccess::read_user::<u32>(addr).unwrap_or(0) }
-fn read_i32(addr: usize) -> i32 { sched::uaccess::read_user::<i32>(addr).unwrap_or(0) }
-fn write_i32(addr: usize, v: i32) { let _ = sched::uaccess::write_user::<i32>(addr, v); }
-fn write_u32(addr: usize, v: u32) { let _ = sched::uaccess::write_user::<u32>(addr, v); }
+// (PAN-safe, fault-tolerant), and one that fails is EFAULT.
+/// Read a `$t` of the caller, or leave the ioctl with EFAULT.
+macro_rules! rd {
+    ($t:ty, $addr:expr) => { match sched::uaccess::read_user::<$t>($addr) { Some(v) => v, None => return Some(EFAULT) } };
+}
+#[must_use]
+fn put<T: Copy>(addr: usize, v: T) -> Option<isize> { Some(if sched::uaccess::write_user::<T>(addr, v) { 0 } else { EFAULT }) }
+
+/// Hand the new descriptor `sfd` to the caller at `addr`; one it cannot learn about is closed again.
+fn put_fd(addr: usize, sfd: isize) -> Option<isize> {
+    let r = put(addr, sfd as i32);
+    if r != Some(0) { let _ = super::sys_close(sfd as usize); }
+    r
+}
 
 /// The fence a sync-file fd holds; `None` if `fd` is not a sync file.
 fn fence_of_fd(pid: u32, fd: i32) -> Option<Fence> {
@@ -112,8 +120,8 @@ fn mint(pid: u32, fence: Fence) -> isize {
 fn syncobj_export(pid: u32, fd: usize, arg: usize) -> Option<isize> {
     if !sync_file::enabled() { return None; }
     if arg == 0 || !validate_user_buf(arg, 16) { return Some(EFAULT); }
-    let handle = read_u32(arg);
-    let flags = read_u32(arg + 4);
+    let handle = rd!(u32, arg);
+    let flags = rd!(u32, arg + 4);
     if flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE == 0 {
         return None; // an opaque syncobj fd: still ENOSYS
     }
@@ -126,22 +134,21 @@ fn syncobj_export(pid: u32, fd: usize, arg: usize) -> Option<isize> {
     };
     let sfd = mint(pid, fence);
     if sfd < 0 { return Some(sfd); }
-    write_i32(arg + 8, sfd as i32);
-    Some(0)
+    put_fd(arg + 8, sfd)
 }
 
 fn syncobj_import(pid: u32, fd: usize, arg: usize) -> Option<isize> {
     if !sync_file::enabled() { return None; }
     if arg == 0 || !validate_user_buf(arg, 16) { return Some(EFAULT); }
-    let handle = read_u32(arg);
-    let flags = read_u32(arg + 4);
+    let handle = rd!(u32, arg);
+    let flags = rd!(u32, arg + 4);
     if flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE == 0 {
         return None; // an opaque syncobj fd: still ENOSYS
     }
     if flags != DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE { return Some(EINVAL); }
     let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return Some(e) };
     let open_id = drm.open_id();
-    let fence = match fence_of_fd(pid, read_i32(arg + 8)) {
+    let fence = match fence_of_fd(pid, rd!(i32, arg + 8)) {
         Some(f) => f,
         None => return Some(EINVAL), // not a sync file (upstream: sync_file_get_fence fails)
     };
@@ -166,19 +173,18 @@ fn dmabuf_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
         DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Some(0),
         DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
             if arg == 0 || !validate_user_buf(arg, 8) { return Some(EFAULT); }
-            let flags = read_u32(arg);
+            let flags = rd!(u32, arg);
             if !drivers::sync_file_core::resv_flags_valid(flags) { return Some(EINVAL); }
             let fence = sync_file::resv_export(obj, flags);
             let sfd = mint(pid, fence);
             if sfd < 0 { return Some(sfd); }
-            write_i32(arg + 4, sfd as i32);
-            Some(0)
+            put_fd(arg + 4, sfd)
         }
         DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
             if arg == 0 || !validate_user_buf(arg, 8) { return Some(EFAULT); }
-            let flags = read_u32(arg);
+            let flags = rd!(u32, arg);
             if !drivers::sync_file_core::resv_flags_valid(flags) { return Some(EINVAL); }
-            let fence = match fence_of_fd(pid, read_i32(arg + 4)) {
+            let fence = match fence_of_fd(pid, rd!(i32, arg + 4)) {
                 Some(f) => f,
                 None => return Some(EINVAL),
             };
@@ -202,19 +208,18 @@ fn sync_file_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize>
         SYNC_IOC_SET_DEADLINE => Some(0),
         SYNC_IOC_MERGE => {
             if arg == 0 || !validate_user_buf(arg, 48) { return Some(EFAULT); }
-            if read_u32(arg + 40) != 0 || read_u32(arg + 44) != 0 { return Some(EINVAL); }
-            let other = match fence_of_fd(pid, read_i32(arg + 32)) {
+            if rd!(u32, arg + 40) != 0 || rd!(u32, arg + 44) != 0 { return Some(EINVAL); }
+            let other = match fence_of_fd(pid, rd!(i32, arg + 32)) {
                 Some(f) => f,
                 None => return Some(EINVAL),
             };
             let sfd = mint(pid, sync_file::merge(&fence, &other));
             if sfd < 0 { return Some(sfd); }
-            write_i32(arg + 36, sfd as i32);
-            Some(0)
+            put_fd(arg + 36, sfd)
         }
         SYNC_IOC_FILE_INFO => {
             if arg == 0 || !validate_user_buf(arg, 56) { return Some(EFAULT); }
-            if read_u32(arg + 36) != 0 || read_u32(arg + 44) != 0 { return Some(EINVAL); }
+            if rd!(u32, arg + 36) != 0 || rd!(u32, arg + 44) != 0 { return Some(EINVAL); }
             let signaled = sync_file::is_signaled(&fence);
             let ids: alloc::vec::Vec<u64> = match &fence {
                 Fence::Signaled => alloc::vec![0],
@@ -226,14 +231,13 @@ fn sync_file_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize>
             let mut nb = [0u8; 32];
             nb[..name.len()].copy_from_slice(name);
             if !sched::uaccess::write_user::<[u8; 32]>(arg, nb) { return Some(EFAULT); }
-            write_i32(arg + 32, signaled as i32);
-            let want = read_u32(arg + 40);
+            if put(arg + 32, signaled as i32) != Some(0) { return Some(EFAULT); }
+            let want = rd!(u32, arg + 40);
             if want == 0 {
-                write_u32(arg + 40, n);
-                return Some(0);
+                return put(arg + 40, n);
             }
             if want < n { return Some(EINVAL); }
-            let p = sched::uaccess::read_user::<u64>(arg + 48).unwrap_or(0) as usize;
+            let p = rd!(u64, arg + 48) as usize;
             if p == 0 || !validate_user_buf(p, 80 * n as usize) { return Some(EFAULT); }
             for (i, &f) in ids.iter().enumerate() {
                 let e = p + 80 * i;
@@ -244,8 +248,7 @@ fn sync_file_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize>
                 eb[64..68].copy_from_slice(&(done as i32).to_ne_bytes());
                 if !sched::uaccess::write_user::<[u8; 80]>(e, eb) { return Some(EFAULT); }
             }
-            write_u32(arg + 40, n);
-            Some(0)
+            put(arg + 40, n)
         }
         _ => None,
     }

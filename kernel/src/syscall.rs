@@ -5313,10 +5313,12 @@ fn sys_rt_sigtimedwait(set_ptr: usize, info_ptr: usize, timeout_ptr: usize, _sz:
             // builder's own writer, so each class (SI_QUEUE's pid/uid/sigval,
             // SI_TIMER's tid/overrun/sigval, a child's status, a fault's
             // address) has one layout. SI_QUEUE's si_value used to be dropped.
-            if info_ptr != 0 && validate_user_buf(info_ptr, 128) {
+            // EFAULT when it cannot be stored, as on Linux: the signal is taken all the same.
+            if info_ptr != 0 {
+                if !validate_user_buf(info_ptr, 128) { return -14; }
                 let mut buf = [0u8; 128];
                 sched::signal::write_siginfo(&mut buf, 0, signo, info);
-                unsafe { ua::copy_to_user(info_ptr, buf.as_ptr(), 128); }
+                if unsafe { ua::copy_to_user(info_ptr, buf.as_ptr(), 128) } != 0 { return -14; }
             }
             return signo as isize;
         }
@@ -6380,9 +6382,10 @@ fn user_fdset_bit(set: usize, fd: usize) -> bool {
 #[inline]
 fn ur<T: Copy + Default>(p: usize) -> T { ua::read_user::<T>(p).unwrap_or_default() }
 
-/// Write a `T` to user memory; a fault is ignored (see [`ur`]).
+/// Write a `T` to user memory. False: it cannot be stored to, which the caller reports as EFAULT.
 #[inline]
-fn uw<T: Copy>(p: usize, v: T) { let _ = ua::write_user::<T>(p, v); }
+#[must_use]
+fn uw<T: Copy>(p: usize, v: T) -> bool { ua::write_user::<T>(p, v) }
 
 /// Whether all of `[ptr, ptr+len)` is readable user memory (EFAULT check
 /// before a loop that works through the buffer in place).
@@ -6430,7 +6433,7 @@ fn poll_wait(fds_ptr: usize, nfds: usize, deadline: u64, mask: u64, wb: u64) -> 
     let mut nready = 0isize;
     let mut named = false;
     for i in 0..nfds {
-        let (ready, fd) = poll_probe_entry(pid, fds_ptr, i, if pre { Some(&mut tags[i]) } else { None });
+        let Some((ready, fd)) = poll_probe_entry(pid, fds_ptr, i, if pre { Some(&mut tags[i]) } else { None }) else { return -14 };
         if ready { nready += 1; }
         named |= fd >= 0;
     }
@@ -6459,7 +6462,8 @@ pub static POLL_READY: AtomicBool = AtomicBool::new(true);
 /// Probe pollfd `i` of the array at `fds_ptr` and write its revents. With
 /// `tag`, the probe's wake tag is stored there. Returns (counts as ready, fd).
 /// A negative fd reads as not ready and contributes nothing.
-fn poll_probe_entry(pid: u32, fds_ptr: usize, i: usize, tag: Option<&mut sched::PollTag>) -> (bool, i32) {
+/// None: the revents cannot be stored (EFAULT; Linux finds that out only when it returns).
+fn poll_probe_entry(pid: u32, fds_ptr: usize, i: usize, tag: Option<&mut sched::PollTag>) -> Option<(bool, i32)> {
     const POLLNVAL: i16 = 0x0020;
     let pfd = fds_ptr + i * 8;
     let fd     = ur::<i32>(pfd      );
@@ -6481,8 +6485,8 @@ fn poll_probe_entry(pid: u32, fds_ptr: usize, i: usize, tag: Option<&mut sched::
             None => probe_fd_events(pid, fd as usize, events as u16 as u32) as i16,
         }
     };
-    uw::<i16>(pfd + 6, revents);
-    (revents != 0, fd)
+    if !uw::<i16>(pfd + 6, revents) { return None; }
+    Some((revents != 0, fd))
 }
 
 /// The park half of poll/ppoll on the epoll ready-list machinery (lane
@@ -6549,14 +6553,15 @@ fn poll_wait_listen(pid: u32, fds_ptr: usize, nfds: usize, deadline: u64, mask: 
         None => sched::poll_listen_begin(None),
     };
     let mut woke = false;
-    let r = loop {
+    let r = 'wait: loop {
         let mut nready = 0isize;
         if full {
             ctl0 = epoll_ctl_gen();
             retag0 = sched::poll_retag_gen();
             nested = false;
             for i in 0..nfds {
-                if poll_probe_entry(pid, fds_ptr, i, Some(&mut tags[i])).0 { nready += 1; }
+                let Some((ready, _)) = poll_probe_entry(pid, fds_ptr, i, Some(&mut tags[i])) else { break 'wait -14 };
+                if ready { nready += 1; }
                 nested |= tags[i].nested != 0;
             }
             if nready > 0 { break nready; }
@@ -6574,7 +6579,8 @@ fn poll_wait_listen(pid: u32, fds_ptr: usize, nfds: usize, deadline: u64, mask: 
                 let t = tags[i];
                 if t.bits == 0 || !(ep_always(&t) || ep_hit(&t, &ring)) { continue; }
                 let mut nt = t;
-                if poll_probe_entry(pid, fds_ptr, i, Some(&mut nt)).0 { nready += 1; }
+                let Some((ready, _)) = poll_probe_entry(pid, fds_ptr, i, Some(&mut nt)) else { break 'wait -14 };
+                if ready { nready += 1; }
                 if nt != t { changed = true; }
             }
             ring = sched::WakeRing::EMPTY;
@@ -6656,12 +6662,12 @@ fn poll_wait_legacy(pid: u32, fds_ptr: usize, nfds: usize, deadline: u64, mask: 
             let events = ur::<i16>(pfd + 4);
 
             if fd < 0 {
-                uw::<i16>(pfd + 6, 0);
+                if !uw::<i16>(pfd + 6, 0) { return -14; }
                 continue;
             }
             let revents = if vfs::is_handle(fd as usize) { POLLNVAL }
                 else { probe_fd_events(pid, fd as usize, events as u16 as u32) as i16 };
-            uw::<i16>(pfd + 6, revents);
+            if !uw::<i16>(pfd + 6, revents) { return -14; }
             if revents != 0 {
                 nready += 1;
                 if gd_stats() { gd_fd(fd as usize, 1); }
@@ -6872,13 +6878,10 @@ fn sys_gettimeofday(tv_ptr: usize, tz_ptr: usize) -> isize {
         let ns = realtime_ns();
         let tv_sec  = (ns / 1_000_000_000) as i64;
         let tv_usec = ((ns % 1_000_000_000) / 1_000) as i64;
-        uw::<i64>(tv_ptr, tv_sec);
-        uw::<i64>(tv_ptr + 8, tv_usec);
+        if !uw::<[i64; 2]>(tv_ptr, [tv_sec, tv_usec]) { return -14; }
     }
     // struct timezone { tz_minuteswest: i32, tz_dsttime: i32 }
-    if tz_ptr != 0 && validate_user_buf(tz_ptr, 8) {
-        uw::<u64>(tz_ptr, 0);
-    }
+    if tz_ptr != 0 && !(validate_user_buf(tz_ptr, 8) && uw::<u64>(tz_ptr, 0)) { return -14; }
     0
 }
 
@@ -6888,9 +6891,7 @@ fn sys_gettimeofday(tv_ptr: usize, tz_ptr: usize) -> isize {
 #[cfg(not(target_arch = "aarch64"))]
 fn sys_time(tloc: usize) -> isize {
     let t = (realtime_ns() / 1_000_000_000) as i64;
-    if tloc != 0 && validate_user_buf(tloc, 8) {
-        let _ = sched::uaccess::write_user::<i64>(tloc, t);
-    }
+    if tloc != 0 && !(validate_user_buf(tloc, 8) && uw::<i64>(tloc, t)) { return -14; }
     t as isize
 }
 
@@ -11432,16 +11433,11 @@ fn linux_hwcap() -> u64 {
 
 /// on Linux, possibly stale by the time the caller looks), NUMA node 0.
 fn sys_getcpu(cpu_ptr: usize, node_ptr: usize, _tcache: usize) -> isize {
-    if cpu_ptr != 0 {
-        if !validate_user_buf(cpu_ptr, 4) { return -14; }
-        let cpu = unsafe { sched::cpu_id() } as u32;
-        let _ = sched::uaccess::write_user::<u32>(cpu_ptr, cpu);
-    }
-    if node_ptr != 0 {
-        if !validate_user_buf(node_ptr, 4) { return -14; }
-        let _ = sched::uaccess::write_user::<u32>(node_ptr, 0);
-    }
-    0
+    // Both are tried, as on Linux.
+    let put = |p: usize, v: u32| p == 0 || (validate_user_buf(p, 4) && uw::<u32>(p, v));
+    let cpu = put(cpu_ptr, unsafe { sched::cpu_id() } as u32);
+    let node = put(node_ptr, 0);
+    if cpu && node { 0 } else { -14 }
 }
 
 // ── NUMA memory policy (single node) ─────────────────────────────────────────
@@ -11493,8 +11489,7 @@ fn sys_get_mempolicy(mode_ptr: usize, nmask: usize, maxnode: usize, addr: usize,
     if flags & MPOL_F_ADDR == 0 && addr != 0 { return -22; }
     let mode: i32 = 0; // MPOL_DEFAULT, or node 0 for MPOL_F_NODE
     if mode_ptr != 0 {
-        if !validate_user_buf(mode_ptr, 4) { return -14; }
-        uw::<i32>(mode_ptr, mode);
+        if !validate_user_buf(mode_ptr, 4) || !uw::<i32>(mode_ptr, mode) { return -14; }
     }
     // MEMS_ALLOWED reports the allowed set (node 0); the default policy's own
     // mask is empty.
@@ -16595,15 +16590,15 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
         Some(i) => i,
         None => return -19, // ENODEV
     };
-    let _ = sched::uaccess::write_user::<u64>(out_ptr, info.total_blocks);
-    let _ = sched::uaccess::write_user::<u32>(out_ptr + 8, info.block_size);
+    let mut ok = uw::<u64>(out_ptr, info.total_blocks);
+    ok &= uw::<u32>(out_ptr + 8, info.block_size);
     let fstype = info.fstype.unwrap_or("");
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 12, if fstype.is_empty() { 0 } else { 1 });
+    ok &= uw::<u8>(out_ptr + 12, if fstype.is_empty() { 0 } else { 1 });
     let mut name_buf = [0u8; 8];
     let n = fstype.len().min(8);
     name_buf[..n].copy_from_slice(&fstype.as_bytes()[..n]);
-    let _ = sched::uaccess::write_user::<[u8; 8]>(out_ptr + 13, name_buf);
-    0
+    ok &= uw::<[u8; 8]>(out_ptr + 13, name_buf);
+    if ok { 0 } else { -14 }
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
@@ -16628,15 +16623,15 @@ fn sys_pcidev_info(index: usize, out_ptr: usize) -> isize {
         Some(d) => d,
         None => return -19, // ENODEV
     };
-    let _ = sched::uaccess::write_user::<u8>(out_ptr, dev.bus);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 1, dev.dev);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 2, dev.func);
-    let _ = sched::uaccess::write_user::<u16>(out_ptr + 4, dev.vendor_id);
-    let _ = sched::uaccess::write_user::<u16>(out_ptr + 6, dev.device_id);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 8, dev.class);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 9, dev.subclass);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 10, dev.prog_if);
-    0
+    let mut ok = uw::<u8>(out_ptr, dev.bus);
+    ok &= uw::<u8>(out_ptr + 1, dev.dev);
+    ok &= uw::<u8>(out_ptr + 2, dev.func);
+    ok &= uw::<u16>(out_ptr + 4, dev.vendor_id);
+    ok &= uw::<u16>(out_ptr + 6, dev.device_id);
+    ok &= uw::<u8>(out_ptr + 8, dev.class);
+    ok &= uw::<u8>(out_ptr + 9, dev.subclass);
+    ok &= uw::<u8>(out_ptr + 10, dev.prog_if);
+    if ok { 0 } else { -14 }
 }
 
 /// out layout: bus:u8@0, address:u8@1, vendor_id:u16@4, product_id:u16@6, class:u8@8,
@@ -16649,15 +16644,15 @@ fn sys_usbdev_info(index: usize, out_ptr: usize) -> isize {
         Some(i) => i,
         None => return -19, // ENODEV
     };
-    let _ = sched::uaccess::write_user::<u8>(out_ptr, info.bus);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 1, info.address);
-    let _ = sched::uaccess::write_user::<u16>(out_ptr + 4, info.vendor_id);
-    let _ = sched::uaccess::write_user::<u16>(out_ptr + 6, info.product_id);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 8, info.class);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 9, info.role);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 10, info.port);
-    let _ = sched::uaccess::write_user::<u8>(out_ptr + 11, info.speed);
-    0
+    let mut ok = uw::<u8>(out_ptr, info.bus);
+    ok &= uw::<u8>(out_ptr + 1, info.address);
+    ok &= uw::<u16>(out_ptr + 4, info.vendor_id);
+    ok &= uw::<u16>(out_ptr + 6, info.product_id);
+    ok &= uw::<u8>(out_ptr + 8, info.class);
+    ok &= uw::<u8>(out_ptr + 9, info.role);
+    ok &= uw::<u8>(out_ptr + 10, info.port);
+    ok &= uw::<u8>(out_ptr + 11, info.speed);
+    if ok { 0 } else { -14 }
 }
 
 /// out layout: mountpoint:[u8;32]@0, device:[u8;16]@32, fstype:[u8;8]@48 (56 bytes)
@@ -25285,14 +25280,14 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
     let gone = if id.is_none() && !raw.is_empty() { vfs::fh_gone(&host) } else { 0 };
     sched::set_strict_links(was);
     let id = match id { Some(i) => i, None => return if gone != 0 { gone as isize } else { -95 } };
-    if cap < 12 { uw::<u32>(fh_ptr, 12); return -75; }
+    if cap < 12 { return if uw::<u32>(fh_ptr, 12) { -75 } else { -14 }; }
     vfs::fh_remember(id, &host);
-    uw::<u32>(fh_ptr, 12);
-    uw::<i32>(fh_ptr + 4, 0x4c);
-    uw::<u64>(fh_ptr + 8, id.1);
-    uw::<u32>(fh_ptr + 16, vfs::fh_gen(&host, id));
-    if mnt_ptr != 0 { uw::<u32>(mnt_ptr, (id.0 as u32) ^ ((id.0 >> 32) as u32)); }
-    0
+    let ok = uw::<u32>(fh_ptr, 12)
+        && uw::<i32>(fh_ptr + 4, 0x4c)
+        && uw::<u64>(fh_ptr + 8, id.1)
+        && uw::<u32>(fh_ptr + 16, vfs::fh_gen(&host, id))
+        && (mnt_ptr == 0 || uw::<u32>(mnt_ptr, (id.0 as u32) ^ ((id.0 >> 32) as u32)));
+    if ok { 0 } else { -14 }
 }
 
 /// open_by_handle_at(mount_fd, handle, flags): CAP_DAC_READ_SEARCH; the
@@ -25973,7 +25968,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     if let Some(ring) = out_pipe {
         let r = sendfile_to_pipe(ring, count, nonblock, fin, read, unread);
         if r == -32 { let _ = sched::deliver_signal(pid, 13, sched::task::SigInfo::KERNEL); } // SIGPIPE
-        if offset_ptr != 0 { let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + r.max(0) as u64); }
+        if offset_ptr != 0 && !uw::<u64>(offset_ptr, pos + r.max(0) as u64) { return -14; }
         return r;
     }
     if out_console {
@@ -26047,9 +26042,8 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         transferred += w as usize;
     }
 
-    if offset_ptr != 0 {
-        let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + transferred as u64);
-    }
+    // What was sent is sent; that the caller cannot learn how far is EFAULT, as on Linux.
+    if offset_ptr != 0 && !uw::<u64>(offset_ptr, pos + transferred as u64) { return -14; }
     if err != 0 { return err; }
     transferred as isize
 }
@@ -26899,7 +26893,9 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
 
     let pidfd = if flags & CLONE_PIDFD != 0 {
         if !validate_user_buf(req.pidfd, 4) { return -14; }
-        prefault_user(req.pidfd, 4);
+        // Linux stores the number before the child exists and fails with EFAULT. Here it is stored after the clone, or the
+        // child would see it in its copy: so make sure now that it can be.
+        if !(sched::prefault_user_page_for(req.pidfd, true) && sched::prefault_user_page_for(req.pidfd + 3, true)) { return -14; }
         // Placeholder: names no process until the child exists (pid 0 is
         // never a live process, so the window cannot signal anything).
         let fd = vfs::install_pidfd(current_pid(), 0, 0);
@@ -26926,6 +26922,7 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     if let Some(fd) = pidfd {
         if ret > 0 {
             vfs::pidfd_retarget(current_pid(), fd, ret as u32);
+            // Can fail only if another thread took the memory away since the check above: its own doing, and the child runs.
             let _ = ua::write_user(req.pidfd, fd as i32);
         } else {
             let _ = sys_close(fd);

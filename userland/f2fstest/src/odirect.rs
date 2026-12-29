@@ -181,6 +181,44 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let n = pread(fd, ro, P, 0); if n != EFAULT { ok &= fail(b"PROT_READ buffer", n); }
     munmap(ro, P);
 
+    // 7b. The same for bytes that no device puts there: a hole, a block the file system has in memory, inline data. And a
+    // buffer whose second page is bad: a direct read is all or nothing.
+    let two = abuf(2 * P);
+    let hole = sz + 8 * P as u64;
+    for (prot, what) in [(1usize, &b"hole into PROT_READ"[..]), (0, &b"hole into PROT_NONE"[..])] {
+        syscall3(nr::MPROTECT, two as usize, 2 * P, prot);
+        let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(what, n); }
+    }
+    syscall3(nr::MPROTECT, two as usize, 2 * P, 3);
+    munmap(two.add(P), P);
+    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"hole, second page unmapped", n); }
+    let n = pread(fd, two, 2 * P, 0); if n != EFAULT { ok &= fail(b"data, second page unmapped", n); }
+    // Written without a sync: the block may still be only in the block cache.
+    fill(w, 2 * P, 61);
+    let n = pwrite(bfd, w, 2 * P, hole);
+    if n != (2 * P) as isize { ok &= fail(b"write before a bad read", n); }
+    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"new data, second page unmapped", n); }
+    let n = pread(fd, r, 2 * P, hole);
+    if n != (2 * P) as isize || !check(r, 2 * P, 61) { ok &= fail(b"read after the bad ones", n); }
+    // Inline data goes through the page cache on Linux: what fitted counts, EFAULT when nothing did.
+    let mut pb2 = [0u8; 256];
+    let ip = path(&mut pb2, dir, b"odinline", None);
+    unlink(ip);
+    let ifd = open(ip, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    fill(w, 1000, 5);
+    let n = pwrite(ifd, w, 1000, 0);
+    if n != 1000 { ok &= fail(b"small file", n); }
+    fsync(ifd);
+    let idfd = open(ip, O_RDWR | O_DIRECT, 0);
+    let n = pread(idfd, r, P, 0);
+    if n != 1000 || !check(r, 1000, 5) { ok &= fail(b"small file read", n); }
+    let n = pread(idfd, two.add(P), P, 0); if n != EFAULT { ok &= fail(b"small file, buffer unmapped", n); }
+    for i in 0..P { *two.add(i) = 0; }
+    let n = pread(idfd, two.add(P - 512), P, 0);
+    if n != EFAULT && !(n > 0 && n <= 512 && check(two.add(P - 512), n as usize, 5)) { ok &= fail(b"small file, buffer ends early", n); }
+    close(idfd); close(ifd); unlink(ip);
+    munmap(two, P);
+
     // 8. O_APPEND | O_DIRECT.
     let afd = open(p, O_RDWR | O_APPEND | O_DIRECT, 0);
     fill(w, P, 77);

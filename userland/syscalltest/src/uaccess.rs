@@ -187,13 +187,83 @@ fn ua_survivor(m: c_int) -> c_int {
     0
 }
 
+/// Results stored to a page the caller may only read: a valid address, so only the store itself can find it out. Linux gives
+/// EFAULT for each of these; what the call did besides (bytes sent, a signal taken) stays done.
+fn ua_readonly() -> c_int {
+    let mut bad = 0;
+    let pg = 4096usize;
+    let m = unsafe { libc::mmap(std::ptr::null_mut(), pg, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    let Some(pp) = pipe() else { return 99; };
+    let tmp = open("/tmp/ua_readonly", libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o600);
+    if m == libc::MAP_FAILED || tmp < 0 || write_fd(tmp, b"0123456789") != 10 { return 98; }
+    unsafe { libc::unlink(c"/tmp/ua_readonly".as_ptr()); }
+    let ro = m as usize;
+    // At 0: zeros (an offset, a mode). At 64: a pollfd. At 128: a file_handle with room for 128 bytes.
+    let pfd = libc::pollfd { fd: pp[0], events: libc::POLLIN, revents: 0 };
+    unsafe {
+        std::ptr::write((ro + 64) as *mut libc::pollfd, pfd);
+        std::ptr::write((ro + 128) as *mut u32, 128);
+        if libc::mprotect(m, pg, libc::PROT_READ) != 0 { return 97; }
+    }
+    let k = "readonly";
+    want_efault!(bad, "gettimeofday tv", k, sc(libc::SYS_gettimeofday, &[ro, 0]));
+    want_efault!(bad, "gettimeofday tz", k, sc(libc::SYS_gettimeofday, &[0, ro]));
+    #[cfg(target_arch = "x86_64")]
+    want_efault!(bad, "time", k, sc(libc::SYS_time, &[ro]));
+    want_efault!(bad, "getcpu cpu", k, sc(libc::SYS_getcpu, &[ro, 0, 0]));
+    want_efault!(bad, "getcpu node", k, sc(libc::SYS_getcpu, &[0, ro, 0]));
+    want_efault!(bad, "get_mempolicy", k, sc(libc::SYS_get_mempolicy, &[ro, 0, 0, 0, 0]));
+    // Nothing ready, without and with a wait; then ready.
+    for (what, ns) in [("poll at once", 0i64), ("poll with a wait", 20_000_000)] {
+        let ts = [0i64, ns];
+        want_efault!(bad, what, k, sc(libc::SYS_ppoll, &[ro + 64, 1, ts.as_ptr() as usize, 0, 8]));
+    }
+    want_efault!(bad, "sendfile offset, pipe", k, sc(libc::SYS_sendfile, &[pp[1] as usize, tmp as usize, ro, 10]));
+    let mut b = [0u8; 10];
+    if read_fd(pp[0], &mut b) != 10 || &b != b"0123456789" { say!("  sendfile: the bytes did not arrive\n"); bad += 1; }
+    write_fd(pp[1], b"x");
+    let ts = [0i64, 0];
+    want_efault!(bad, "poll ready", k, sc(libc::SYS_ppoll, &[ro + 64, 1, ts.as_ptr() as usize, 0, 8]));
+    let out = open("/tmp/ua_readonly2", libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o600);
+    unsafe { libc::unlink(c"/tmp/ua_readonly2".as_ptr()); }
+    want_efault!(bad, "sendfile offset, file", k, sc(libc::SYS_sendfile, &[out as usize, tmp as usize, ro, 10]));
+    // name_to_handle_at: only where the file system has handles at all.
+    let mut fh = [0u32; 40];
+    fh[0] = 128;
+    let mut mnt = 0i32;
+    let at = libc::AT_FDCWD as isize as usize;
+    let name = c"/etc".as_ptr() as usize;
+    if sc(libc::SYS_name_to_handle_at, &[at, name, fh.as_mut_ptr() as usize, &mut mnt as *mut i32 as usize, 0]) == 0 {
+        want_efault!(bad, "name_to_handle_at handle", k, sc(libc::SYS_name_to_handle_at, &[at, name, ro + 128, &mut mnt as *mut i32 as usize, 0]));
+        fh[0] = 128;
+        want_efault!(bad, "name_to_handle_at mount id", k, sc(libc::SYS_name_to_handle_at, &[at, name, fh.as_mut_ptr() as usize, ro, 0]));
+    }
+    // The signal is taken although its siginfo has nowhere to go.
+    let set = 1u64 << (libc::SIGUSR1 - 1);
+    sc(libc::SYS_rt_sigprocmask, &[libc::SIG_BLOCK as usize, &set as *const u64 as usize, 0, 8]);
+    unsafe { libc::kill(getpid(), libc::SIGUSR1); }
+    want_efault!(bad, "rt_sigtimedwait info", k, sc(libc::SYS_rt_sigtimedwait, &[&set as *const u64 as usize, ro, ts.as_ptr() as usize, 8]));
+    let mut pend = u64::MAX;
+    sc(libc::SYS_rt_sigpending, &[&mut pend as *mut u64 as usize, 8]);
+    if pend & set != 0 { say!("  rt_sigtimedwait: the signal is still pending\n"); bad += 1; }
+    // No child may come of a clone that cannot say its pidfd.
+    set_errno(0);
+    let c = sc(libc::SYS_clone, &[libc::CLONE_PIDFD as usize | libc::SIGCHLD as usize, 0, ro, 0, 0]);
+    if c == 0 { exit_(0); }
+    if c != -1 || errno() != EFAULT { say!("  clone pidfd/{}: r={} errno={} (want EFAULT)\n", k, c, errno()); bad += 1; }
+    if c > 0 { waitpid(c as libc::pid_t, None, 0); }
+    // Nothing of it may have reached the page.
+    if unsafe { std::slice::from_raw_parts(m as *const u8, 64) }.iter().any(|&v| v != 0) { say!("  the read-only page changed\n"); bad += 1; }
+    bad
+}
+
 pub fn uaccess_cases() {
     let mut m = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     if m < 0 || unsafe { libc::grantpt(m) } != 0 || unsafe { libc::unlockpt(m) } != 0 { if m >= 0 { close(m); } m = -1; }
-    let cases: [(&str, u8); 3] = [("uaccess_signal", 0), ("uaccess_fs", 1), ("uaccess_pty", 2)];
+    let cases: [(&str, u8); 4] = [("uaccess_signal", 0), ("uaccess_fs", 1), ("uaccess_pty", 2), ("uaccess_readonly", 3)];
     for (name, which) in cases {
         if which == 2 && m < 0 { skip(name, "no pty"); continue; }
-        let st = in_child(|| match which { 0 => ua_sigaction(), 1 => ua_fs(), _ => ua_pty(m) }, 10000);
+        let st = in_child(|| match which { 0 => ua_sigaction(), 1 => ua_fs(), 2 => ua_pty(m), _ => ua_readonly() }, 10000);
         if st == -1 { fail!(name, "timed out (a syscall hung)"); }
         else if wifsignaled(st) { fail!(name, "killed by signal {}", wtermsig(st)); }
         else if wexitstatus(st) != 0 { fail!(name, "{} case(s) not EFAULT", wexitstatus(st)); }

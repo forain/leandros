@@ -170,16 +170,15 @@ fn render_node_version(arg: usize) -> Message {
 
     // Two-pass contract (upstream drm_copy_field): always report strlen;
     // copy min(user_len, strlen) into a buffer that exists.
-    fn field(p: u64, len: &mut usize, s: &str) {
+    // False: the buffer cannot be stored to (EFAULT).
+    fn field(p: u64, len: &mut usize, s: &str) -> bool {
         let n = core::cmp::min(*len, s.len());
-        if p != 0 && n != 0 {
-            unsafe { sched::uaccess::copy_to_user(p as usize, s.as_ptr(), n); }
-        }
         *len = s.len();
+        p == 0 || n == 0 || unsafe { sched::uaccess::copy_to_user(p as usize, s.as_ptr(), n) } == 0
     }
-    field(v.name as u64, &mut v.name_len, name);
-    field(v.date as u64, &mut v.date_len, date);
-    field(v.desc as u64, &mut v.desc_len, desc);
+    if !(field(v.name as u64, &mut v.name_len, name)
+        && field(v.date as u64, &mut v.date_len, date)
+        && field(v.desc as u64, &mut v.desc_len, desc)) { return err_reply(-14); }
     if unsafe { sched::uaccess::copy_to_user(arg, &kv as *const drm_version as *const u8, core::mem::size_of::<drm_version>()) } != 0 {
         return err_reply(-14);
     }

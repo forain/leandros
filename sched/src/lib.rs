@@ -11873,10 +11873,10 @@ pub fn exit(code: i32) -> ! {
         }).unwrap_or(false);
         // Not at once: the page is absent, or a clean page of a file that its filesystem prepares first. Both sleep, so
         // they are done with the address space unlocked.
-        let written = clear() || { uaccess::prefault(clear_addr, 4, false); clear() };
-        if written {
-            futex_wake(clear_addr, 1);
-        }
+        // Still not there (no memory, or gone again): a store that faults and waits like the thread's own. What fails then is
+        // an address that cannot be stored to; as on Linux that is ignored and a waiter is woken all the same.
+        let _ = clear() || { uaccess::prefault(clear_addr, 4, false); clear() } || uaccess::write_user::<u32>(clear_addr, 0);
+        futex_wake(clear_addr, 1);
     }
 
     // Last use of user memory is above: release the address space now, before

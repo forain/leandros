@@ -346,16 +346,77 @@ impl TidWords {
         for w in self.words.iter_mut().filter(|w| w.0 != 0) {
             if crate::uaccess::write_user_u32_nofault(w.0, w.1) { w.0 = 0; }
         }
-        self.tries >= 8 || self.words.iter().all(|w| w.0 == 0)
+        self.words.iter().all(|w| w.0 == 0)
     }
     /// Make the pages present and writable, as the caller's own store would; forget a word whose memory may not be written.
-    fn page_in(&mut self) {
+    /// False: there is no memory for a page, or it went away again each time. A store that would have worked is never left
+    /// out without a word: the clone fails with ENOMEM.
+    #[must_use]
+    fn page_in(&mut self) -> bool {
         // Reading a file may sleep, and a thread killed meanwhile has a half made child to give back.
         let _finish = crate::ksync::MustFinish::new();
         self.tries += 1;
         for &(va, _) in &self.words { super::prefault_current_range(va, 4, false); }
+        if self.tries > 1 {
+            // Not there after an ordinary prefault: now like a real store, which waits for memory.
+            for w in self.words.iter_mut().filter(|w| w.0 != 0) {
+                if super::prefault_user_page_for(w.0, true) && super::prefault_user_page_for(w.0.saturating_add(3), true) { continue; }
+                if mm::buddy::below_reserve(64) { return false; }
+                // A page past the end of its file, a read error: Linux ignores the failed store.
+                w.0 = 0;
+            }
+        }
         self.keep_writable();
+        self.tries < 64
     }
+}
+
+/// Store `bytes` at `va` in memory of the child's own (CLONE_CHILD_SETTID). Linux does it as the child's first user access:
+/// that brings the page in and waits for memory, and only an address the child may not store to is ignored. True: stored, or
+/// ignored for that reason. False: no memory for the page; the fork fails.
+#[must_use]
+fn store_in_child(walks: &mut crate::aswalk::ForkMark, child: &alloc::sync::Arc<mm::vmm::AddressSpace>, va: usize, bytes: &[u8; 4]) -> bool {
+    use mm::vmm::{Fault, FaultPlan};
+    const PAGE: usize = mm::buddy::PAGE_SIZE;
+    // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
+    let space = || unsafe { &mut *(alloc::sync::Arc::as_ptr(child) as *mut mm::vmm::AddressSpace) };
+    for _ in 0..8 {
+        if !mm::failinj::fail(mm::failinj::CHILD_TID) && space().write_user_buf(va, bytes) { return true; }
+        if !space().range_writable(va, bytes.len()) { return true; }
+        // Reading a file may sleep, and a thread killed meanwhile has a half made child to give back.
+        let _finish = crate::ksync::MustFinish::new();
+        let (first, last) = (va & !(PAGE - 1), (va + 3) & !(PAGE - 1));
+        for page in (first..=last).step_by(PAGE) {
+            match space().plan_user_page_fault(page, true) {
+                FaultPlan::Done(Fault::Segv | Fault::Bus) => return true,
+                FaultPlan::Done(Fault::Handled) => {}
+                FaultPlan::Done(Fault::Oom) => super::yield_now("child_tid"),
+                FaultPlan::Read(mut p) => {
+                    mm::vmm::file_retain(p.cap);
+                    let mut read = None;
+                    walks.paused(child, || {
+                        read = match mm::vmm::file_fill(&p) {
+                            Some(n) => Some((alloc::vec::Vec::new(), n)),
+                            None => p.bounce().map(|mut b| {
+                                let n = if p.len == 0 { 0 } else { mm::vmm::file_read(p.cap, p.pos, b.as_mut_ptr(), p.len) };
+                                (b, n)
+                            }),
+                        };
+                    });
+                    let f = read.map(|(b, n)| space().install_file_fault(&p, &b, n));
+                    mm::vmm::file_release(p.cap);
+                    match f {
+                        Some(Fault::Segv | Fault::Bus) => return true,
+                        Some(Fault::Handled) => {}
+                        Some(Fault::Oom) | None => super::yield_now("child_tid"),
+                    }
+                }
+                // Only for shared memory, which is stored to through the parent.
+                FaultPlan::Vmo(_) | FaultPlan::Mkwrite(_) => {}
+            }
+        }
+    }
+    false
 }
 
 /// Will the hold of RUN_QUEUE that was to enqueue a child of `parent` refuse it?
@@ -801,16 +862,20 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if opts.set_ctid != 0 {
             // The child's own view: 1 when it is about to become a namespace init.
             let v = if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid };
+            let mut stored = true;
             if let Some(a) = child.address_space.as_ref() {
-                // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
-                let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
                 // Shared memory is stored to through the parent: a file's page may need its filesystem first, and the
                 // walks over all address spaces do not find the child yet.
                 match a.find(opts.set_ctid).map(|r| r.map_flags & mm::vmm::MAP_SHARED != 0) {
                     Some(true) => shared = (opts.set_ctid, v),
-                    Some(false) => { let _ = a.write_user_buf(opts.set_ctid, &v.to_ne_bytes()); }
+                    Some(false) => stored = store_in_child(&mut walks, a, opts.set_ctid, &v.to_ne_bytes()),
                     None => {}
                 }
+            }
+            if !stored {
+                drop(child);
+                super::free_kstack(stack_base_virt);
+                return -12;
             }
         }
         child.clear_child_tid = opts.clear_ctid;
@@ -827,9 +892,15 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             if !(protect || zap) {
                 if refused_locked(&rq, parent_pid, true, pidns_target) || words.store() { break rq; }
                 drop(rq);
+                let mut ready = false;
                 match child.address_space.as_ref() {
-                    Some(a) => walks.paused(a, || words.page_in()),
-                    None => words.page_in(),
+                    Some(a) => walks.paused(a, || ready = words.page_in()),
+                    None => ready = words.page_in(),
+                }
+                if !ready {
+                    drop(child);
+                    super::free_kstack(stack_base_virt);
+                    return -12;
                 }
                 continue;
             }
@@ -1259,7 +1330,11 @@ pub fn clone_thread(
             let rq = super::lock_rq_room(1);
             if refused_locked(&rq, parent_pid, flags & CLONE_THREAD == 0, pidns_target) || words.store() { break rq; }
             drop(rq);
-            words.page_in();
+            if !words.page_in() {
+                drop(child);
+                super::free_kstack(stack_base_virt);
+                return -12;
+            }
         };
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
         if let Some(p) = rq.find_pid(parent_pid) {
