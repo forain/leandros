@@ -8,10 +8,14 @@
 
 core::arch::global_asm!(include_str!("exception_asm.s"));
 
-/// `a64.retflush=1` on the kernel cmdline: `ret_to_user` rewrites TTBR0 and
-/// flushes the local TLB on every return (the pre-F1 behaviour). Read by asm.
+/// What `ret_to_user` does beyond the return, 0 by default. Read by asm.
 #[no_mangle]
-pub static mut A64_RETFLUSH: u8 = 0;
+static A64_RET_OPT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// `a64.retflush=1` on the kernel cmdline: rewrite TTBR0 and flush the local TLB on every return (the pre-F1 behaviour).
+pub const RET_FLUSH: u8 = 1;
+/// `sched.tickcyc=1`: note the time of every return (`timer::a64_note_return`).
+pub const RET_NOTE: u8 = 2;
+pub fn ret_opt(bit: u8) { A64_RET_OPT.fetch_or(bit, core::sync::atomic::Ordering::Relaxed); }
 
 /// 1 = `gic::stop_fiq_init` succeeded: the EL0 entries open the FIQ. Read by asm.
 #[no_mangle]
@@ -185,6 +189,7 @@ fn handle_irq(frame: *mut UserFrame) {
         let now: u64;
         unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack)); }
         let cpu = unsafe { super::smp::arch_cpu_id() };
+        super::timer::irq_open(cpu, irq_id, now, f.elr_el1, f.spsr_el1);
         // The trail is always kept; the storm detector only when armed.
         sched::wedge::irq_note(cpu, irq_id, f.elr_el1, now, super::timer::freq())
     };

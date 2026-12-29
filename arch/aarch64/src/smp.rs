@@ -513,8 +513,9 @@ pub unsafe extern "C" fn arch_send_resched_ipi(cpu: usize) {
 /// Idle the CPU until an interrupt: `wfi`, IRQs masked on entry and exit
 /// (the x86_64 counterpart picks HLT/POLL/MWAIT).
 #[no_mangle]
-pub unsafe extern "C" fn arch_cpu_idle(_cpu: usize) {
-    core::arch::asm!("msr daifclr, #2; wfi; msr daifset, #2");
+pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
+    super::timer::note_halt(cpu);
+    super::timer::a64_halt();
 }
 
 // ── AP-side Rust wrappers ─────────────────────────────────────────────────────

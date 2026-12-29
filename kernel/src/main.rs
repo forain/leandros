@@ -779,12 +779,14 @@ pub fn console_staging_enable() {
             serial_print_str("[uart] no cycle counter, gapcyc is off\n");
         }
     }
-    // `sched.tickcyc=1`: a late timer tick also says how long its CPU executed meanwhile (`sched::wedge::LateTick::ran_ms`).
+    // `sched.tickcyc=1`: a late timer tick also says how long its CPU executed meanwhile and how long it waited with interrupts
+    // open (`sched::wedge::LateTick::ran_ms`, `open_ms`).
     #[cfg(target_arch = "aarch64")]
     if cmdline_knob("sched.tickcyc") == Some("1") {
+        arch_aarch64::timer::open_enable();
         match arch_aarch64::uart::tickcyc_enable() {
             Some(r) => serial_print_str(&alloc::format!("[sched] tickcyc: {} cycles per ms\n", r)),
-            None => serial_print_str("[sched] no cycle counter, tickcyc is off\n"),
+            None => serial_print_str("[sched] tickcyc: no cycle counter, ran_ms is not known\n"),
         }
     }
     STAGING_ON.store(true, core::sync::atomic::Ordering::Release);
