@@ -6,7 +6,7 @@ set -u
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ $# -gt 0 ]; then DIRS=$(printf '%s\n' "$@")
 elif [ -e .git ]; then DIRS=$(git ls-files 'Cargo.lock' '*/Cargo.lock' | xargs -n1 dirname)
-else DIRS=$(find . -name target -prune -o -name Cargo.lock -printf '%h\n'); fi
+else DIRS=$(find . \( -name target -o -name .work \) -prune -o -name Cargo.lock -printf '%h\n'); fi  # .work: downloaded sources
 bad=0; skipped=0; n=0
 while read -r d; do
   # A vendored crate brings the lock file of its authors; the workspace it is built in has its own.
