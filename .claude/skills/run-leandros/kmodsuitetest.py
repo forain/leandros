@@ -138,6 +138,8 @@ def main():
         o = d("run", cmd, str(to), timeout=to + 60)[1]
         # kernel [FORK]/diag lines land in the middle of the serial capture and glue onto the next echo: drop them
         # before matching, and keep the cleaned text in the log so a failure can be read.
+        # One that is printed between a command's text and its newline ("1[   62.347416] [kmod nvme] ...\n\n") goes with its own newline.
+        o = re.sub(r"(?<=[^\n])\[ *\d+\.\d{6}\] \[[^\n]*\n", "", o)
         o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
         o = re.sub(r"(?<=\d)(?=(RM_RC|LD_RC|BUSY_RC)=)", "\n", o)
         print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
