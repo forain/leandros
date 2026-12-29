@@ -6140,8 +6140,28 @@ pub fn fd_mount_flags(pid: u32, fd: usize) -> u8 {
 
 /// mmap(PROT_EXEC) / mprotect(PROT_EXEC) of `file` is refused
 /// (EPERM) when the mount it is on is noexec.
-pub fn file_on_noexec_mount(file: &FileRef) -> bool {
-    file.e.as_ref().map_or(false, |e| desc_mount_flags(&e.kind, e.ofd) & mnt::MNT_NOEXEC != 0)
+pub fn file_on_noexec_mount(file: &FileRef) -> bool { file_noexec_and_mnt(file).0 }
+
+/// [`file_on_noexec_mount`], and the mount the file was opened through ([`FileRef::mnt`]): one look at the description for both.
+/// The noexec bit of [`desc_mount_flags`], by the same rule. Every mmap of a file asks, so the file system is asked only where it
+/// counts, and whether a pool file on no mount is a memfd is not (neither is noexec).
+pub fn file_noexec_and_mnt(file: &FileRef) -> (bool, Option<(u16, u32)>) {
+    let Some(e) = file.e.as_ref() else { return (false, None) };
+    let rec = ofd::mnt_rec(e.ofd);
+    let own = || match e.kind {
+        VnodeKind::TmpFile { idx, .. } => {
+            let on = TMP_FILES.lock()[idx].on;
+            tmp_mnt_flags(on)
+        }
+        ref k => own_mount_flags(k),
+    };
+    let f = match rec {
+        Some(m) if stands_on_mount(&e.kind, m).is_some() => own(),
+        Some(m) if m.0 == u16::MAX && alias::is_gen(m.1) => mnt_rec_flags(m),
+        Some(m) => mnt_rec_flags(m) | own(),
+        None => own(),
+    };
+    (f & mnt::MNT_NOEXEC != 0, rec.map(|m| (m.0, m.1)))
 }
 
 /// The same for a memfd of the file system (`fscore::fast::anon_map`), whose own mount has no flags but nosuid.

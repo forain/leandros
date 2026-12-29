@@ -3713,12 +3713,12 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     };
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && if anon.is_some() { vfs::memfd_on_noexec_mount(file) } else { vfs::file_on_noexec_mount(file) };
+    let (noexec_file, mnt) = if anon.is_some() { (vfs::memfd_on_noexec_mount(file), None) } else { vfs::file_noexec_and_mnt(file) };
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
         && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind(), anon)));
     let via = match file.kind() {
-        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().map_or(0, |m| via_word(mapped_mnt(Some(m)))),
+        Some(vfs::VnodeKind::TmpFile { .. }) => mnt.map_or(0, |m| via_word(mapped_mnt(Some(m)))),
         _ => 0,
     };
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
