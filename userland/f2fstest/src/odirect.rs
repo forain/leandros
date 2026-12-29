@@ -11,9 +11,9 @@ use crate::churn::{out, out_dec, path};
 use crate::odreuse::{extents, shared_blocks};
 
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MPROTECT: usize = 226; pub const STATX: usize = 291; pub const FSYNC: usize = 82; pub const FTRUNC: usize = 46; pub const FCNTL: usize = 25; }
+mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MPROTECT: usize = 226; pub const STATX: usize = 291; pub const FSYNC: usize = 82; pub const FTRUNC: usize = 46; pub const FCNTL: usize = 25; pub const MEMFD: usize = 279; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const MPROTECT: usize = 10; pub const STATX: usize = 332; pub const FSYNC: usize = 74; pub const FTRUNC: usize = 77; pub const FCNTL: usize = 72; }
+mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const MPROTECT: usize = 10; pub const STATX: usize = 332; pub const FSYNC: usize = 74; pub const FTRUNC: usize = 77; pub const FCNTL: usize = 72; pub const MEMFD: usize = 319; }
 #[cfg(target_arch = "aarch64")]
 pub(crate) const O_DIRECT: i32 = 0o200000;
 #[cfg(target_arch = "x86_64")]
@@ -181,25 +181,29 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let n = pread(fd, ro, P, 0); if n != EFAULT { ok &= fail(b"PROT_READ buffer", n); }
     munmap(ro, P);
 
-    // 7b. The same for bytes that no device puts there: a hole, a block the file system has in memory, inline data. And a
-    // buffer whose second page is bad: a direct read is all or nothing.
-    let two = abuf(2 * P);
+    // 7b. The same for bytes that no device puts there: a hole, a block the file system has in memory, inline data. The
+    // second page of the buffer is one whose store fails though its mapping is writable: it lies past the end of a memfd.
+    // Only that gets as far as the file system, and there a direct read is all or nothing.
+    let mfd = syscall3(nr::MEMFD, c"odirect".as_ptr() as usize, 0, 0) as i32;
+    let sized = mfd >= 0 && crate::ftruncate(mfd, 2 * P as off_t);
+    let two = mmap(core::ptr::null_mut(), 2 * P, 3, 1, mfd, 0);
+    if !sized || two as isize == -1 || !crate::ftruncate(mfd, P as off_t) { return fail(b"memfd", mfd as isize) as i32 + 1; }
     let hole = sz + 8 * P as u64;
-    for (prot, what) in [(1usize, &b"hole into PROT_READ"[..]), (0, &b"hole into PROT_NONE"[..])] {
-        syscall3(nr::MPROTECT, two as usize, 2 * P, prot);
-        let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(what, n); }
-    }
-    syscall3(nr::MPROTECT, two as usize, 2 * P, 3);
-    munmap(two.add(P), P);
-    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"hole, second page unmapped", n); }
-    let n = pread(fd, two, 2 * P, 0); if n != EFAULT { ok &= fail(b"data, second page unmapped", n); }
+    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"hole, second page past the end", n); }
+    let n = pread(fd, two, 2 * P, 0); if n != EFAULT { ok &= fail(b"data, second page past the end", n); }
     // Written without a sync: the block may still be only in the block cache.
     fill(w, 2 * P, 61);
     let n = pwrite(bfd, w, 2 * P, hole);
     if n != (2 * P) as isize { ok &= fail(b"write before a bad read", n); }
-    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"new data, second page unmapped", n); }
+    let n = pread(fd, two, 2 * P, hole); if n != EFAULT { ok &= fail(b"new data, second page past the end", n); }
     let n = pread(fd, r, 2 * P, hole);
     if n != (2 * P) as isize || !check(r, 2 * P, 61) { ok &= fail(b"read after the bad ones", n); }
+    // No mapping at all behind the first page: EFAULT on Linux; the first page and its count here, as for other reads.
+    let half = abuf(2 * P);
+    munmap(half.add(P), P);
+    let n = pread(fd, half, 2 * P, hole);
+    if n != EFAULT && !(n == P as isize && check(half, P, 61)) { ok &= fail(b"second page unmapped", n); }
+    munmap(half, P);
     // Inline data goes through the page cache on Linux: what fitted counts, EFAULT when nothing did.
     let mut pb2 = [0u8; 256];
     let ip = path(&mut pb2, dir, b"odinline", None);
@@ -212,12 +216,12 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let idfd = open(ip, O_RDWR | O_DIRECT, 0);
     let n = pread(idfd, r, P, 0);
     if n != 1000 || !check(r, 1000, 5) { ok &= fail(b"small file read", n); }
-    let n = pread(idfd, two.add(P), P, 0); if n != EFAULT { ok &= fail(b"small file, buffer unmapped", n); }
+    let n = pread(idfd, two.add(P), P, 0); if n != EFAULT { ok &= fail(b"small file, buffer past the end", n); }
     for i in 0..P { *two.add(i) = 0; }
     let n = pread(idfd, two.add(P - 512), P, 0);
     if n != EFAULT && !(n > 0 && n <= 512 && check(two.add(P - 512), n as usize, 5)) { ok &= fail(b"small file, buffer ends early", n); }
     close(idfd); close(ifd); unlink(ip);
-    munmap(two, P);
+    munmap(two, 2 * P); close(mfd);
 
     // 8. O_APPEND | O_DIRECT.
     let afd = open(p, O_RDWR | O_APPEND | O_DIRECT, 0);
