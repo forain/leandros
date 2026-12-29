@@ -17,6 +17,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use crate::words::Words;
 use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_local_page};
 use crate::vmaindex::{Entry, VmaIndex};
 use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, free as buddy_free};
@@ -97,7 +98,7 @@ pub struct VmaRegion {
     /// such page is mapped read-only even in a writable VMA, so its first
     /// write faults here (`plan_user_page_fault`) and sets the bit. Only
     /// meaningful where `lazy_pages[i] != 0`: every install clears it.
-    pub written:   Vec<u64>,
+    pub written:   Words,
     /// Shared anonymous VMAs only: the object every mapping of this memory
     /// (across fork and VMA splits) resolves absent pages through, and the
     /// object page of this VMA's first page. See [`crate::shmem`].
@@ -131,6 +132,8 @@ pub struct FaState {
     /// Shared mapping of a memory file that wants this many pages a fault ([`file_fault_window`], asked once when the mapping is
     /// made); its faults take the faulting page and the neighbours as one run. 0: no wish.
     pub wide: u8,
+    /// With `wide`: the file's page-cache key, which its faults need not ask for. 0: not noted.
+    pub key: u64,
 }
 pub const FA_RANDOM: u8 = 1;
 pub const FA_SEQ: u8 = 2;
@@ -1654,7 +1657,7 @@ impl AddressSpace {
             file_off:  0,
             file_len:  0,
             cow:       false,
-            written:   Vec::new(),
+            written:   Words::new(),
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
@@ -1734,7 +1737,7 @@ impl AddressSpace {
             file_off:  0,
             file_len:  0,
             cow:       false,
-            written:   Vec::new(),
+            written:   Words::new(),
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
@@ -1803,7 +1806,7 @@ impl AddressSpace {
             file_off:  0,
             file_len:  0,
             cow:       false,
-            written:   Vec::new(),
+            written:   Words::new(),
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
@@ -1877,7 +1880,7 @@ impl AddressSpace {
             file_off:  0,
             file_len:  0,
             cow:       false,
-            written:   Vec::new(),
+            written:   Words::new(),
             // Shared: one object for every mapping this VMA will ever be
             // forked or split into (see `crate::shmem`).
             shm:       if obj.is_some() { obj } else if is_shared { Some(crate::shmem::ShmMap::new(crate::shmem::ShmObj::new())) } else { None },
@@ -1990,7 +1993,7 @@ impl AddressSpace {
             file_off:  0,
             file_len:  0,
             cow:       private,
-            written:   Vec::new(),
+            written:   Words::new(),
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
@@ -2058,11 +2061,19 @@ impl AddressSpace {
         file_cap: usize,
         file_off: u64,
     ) -> bool {
-        let span = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
-        if !self.map_lazy_file_with(virt, size, flags, file_cap, file_off, span,
-                                    MAP_SHARED | MAP_EOF_SIGBUS) { return false; }
-        if let Some(r) = self.starting_at(virt) { r.fa.wide = file_fault_window(file_cap) as u8; }
+        if !self.map_shared_file_held(virt, size, flags, file_cap, file_off, file_fault_window(file_cap), 0) { return false; }
+        file_retain(file_cap);
         true
+    }
+
+    /// [`map_shared_file`](Self::map_shared_file) by a caller that has a reference to `file_cap` and knows the pages the file wants a
+    /// fault (`wide`) and its page-cache key (0: not known). If this returns true the reference is the mapping's, which gives it back when it goes.
+    pub fn map_shared_file_held(&mut self, virt: usize, size: usize, flags: PageFlags, file_cap: usize, file_off: u64, wide: usize, key: u64)
+        -> bool
+    {
+        let span = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
+        let fa = FaState { wide: wide as u8, key: if wide != 0 { key } else { 0 }, ..Default::default() };
+        self.map_lazy_file_held(virt, size, flags, file_cap, file_off, span, MAP_SHARED | MAP_EOF_SIGBUS, fa)
     }
 
     fn map_lazy_file_with(
@@ -2074,6 +2085,24 @@ impl AddressSpace {
         file_off: u64,
         file_len: u64,
         map_flags: u32,
+    ) -> bool {
+        // The caller has a reference of its own meanwhile.
+        let ok = self.map_lazy_file_held(virt, size, flags, file_cap, file_off, file_len, map_flags, FaState::default());
+        if ok { file_retain(file_cap); }
+        ok
+    }
+
+    /// The mapping takes over a reference of the caller's if this returns true.
+    fn map_lazy_file_held(
+        &mut self,
+        virt: usize,
+        size: usize,
+        flags: PageFlags,
+        file_cap: usize,
+        file_off: u64,
+        file_len: u64,
+        map_flags: u32,
+        fa: FaState,
     ) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
         if !is_file_backed(file_cap) { return note_fail(FAIL_BAD_FILECAP); }
@@ -2094,7 +2123,6 @@ impl AddressSpace {
         if flags.contains(PageFlags::WRITABLE) { prot |= PROT_WRITE; }
         if flags.contains(PageFlags::EXECUTE)  { prot |= PROT_EXEC; }
 
-        file_retain(file_cap);
         self.put_vma(slot, VmaRegion {
             start: virt,
             end,
@@ -2109,12 +2137,12 @@ impl AddressSpace {
             file_off,
             file_len,
             cow:       false,
-            written:   Vec::new(),
+            written:   Words::new(),
             shm:       None,
             shm_pgoff: 0,
             vmo: 0,
             via: 0,
-            fa: FaState::default(),
+            fa,
         });
         true
     }
@@ -2377,7 +2405,8 @@ impl AddressSpace {
         // FAULT_AROUND_PAGES separate fault round trips.
         if is_file_backed(region.file_cap) {
             let region_pages = (region.end - region.start) / PAGE_SIZE;
-            let key = if region.cache_pgoff(page_idx).is_some() { file_key(region.file_cap) } else { 0 };
+            let key = if region.cache_pgoff(page_idx).is_none() { 0 }
+                else if region.fa.key != 0 { region.fa.key } else { file_key(region.file_cap) };
             // Page cache hit: map the shared frame (and the cached pages
             // that follow it in the fault-around window) without any read.
             if key != 0 {
@@ -3203,14 +3232,13 @@ impl AddressSpace {
             // Same cut through the written bitmap: bit `split_idx + k` of
             // the left half becomes bit `k` of the right one. Built before
             // the (fallible) page-table cut so nothing is half done.
-            let mut tail_w: Vec<u64> = Vec::new();
+            let mut tail_w = Words::new();
             let w_bits = r.written.len() * 64;
             if split_idx < w_bits
-                && (crate::failinj::fail(crate::failinj::SPLIT) || tail_w.try_reserve_exact((w_bits - split_idx + 63) / 64).is_err()) { return Err(()); }
+                && (crate::failinj::fail(crate::failinj::SPLIT) || !tail_w.grow((w_bits - split_idx + 63) / 64)) { return Err(()); }
             for i in split_idx..w_bits {
                 if r.is_written(i) {
                     let k = i - split_idx;
-                    if tail_w.len() <= k / 64 { tail_w.resize(k / 64 + 1, 0); }
                     tail_w[k / 64] |= 1u64 << (k % 64);
                 }
             }
@@ -3273,7 +3301,7 @@ impl AddressSpace {
             shm_pgoff: tail_shm_pgoff,
             vmo: tail_vmo,
             via: tail_via,
-            fa: FaState { adv: head_fa.adv, wide: head_fa.wide, ..Default::default() },
+            fa: FaState { adv: head_fa.adv, wide: head_fa.wide, key: head_fa.key, ..Default::default() },
         };
 
         self.put_vma(tail_slot, new_region);
@@ -5048,7 +5076,7 @@ impl AddressSpace {
             let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
             if r.start >= addr && r.end <= end {
                 covered += r.end - r.start;
-                if is_file(r) { r.fa = FaState { adv, wide: r.fa.wide, ..Default::default() }; }
+                if is_file(r) { r.fa = FaState { adv, wide: r.fa.wide, key: r.fa.key, ..Default::default() }; }
             }
         }
         if covered != end - addr { -12 } else { 0 }
@@ -5504,8 +5532,7 @@ impl VmaRegion {
         if !self.written_applies(idx) { return true; }
         let need = idx / 64 + 1;
         if self.written.len() >= need { return true; }
-        if crate::failinj::fail(crate::failinj::WRITTEN) || (self.written.try_reserve(need - self.written.len()).is_err() && !crate::spare::grow(&mut self.written, need)) { return false; }
-        self.written.resize(need, 0);
+        if crate::failinj::fail(crate::failinj::WRITTEN) || !self.written.grow(need) { return false; }
         true
     }
 
@@ -5576,11 +5603,11 @@ impl VmaRegion {
     }
 
     /// [`install_cached`](Self::install_cached) of the absent pages from `idx` on, those with a bit in `written` (only the
-    /// first 64 can have one) as written; returns how many were mapped. With `mm.farun=1` the page tables, the frame table and
-    /// the written bits are each touched once for the run.
+    /// first 64 can have one) as written; returns how many were mapped. With `mm.farun=1`, and always for a file that asks for
+    /// wide faults (a memfd on memfs), the page tables, the frame table and the written bits are each touched once for the run.
     fn install_cached_run(&mut self, root: usize, idx: usize, frames: &[usize], written: u64) -> usize {
         let is_w = |k: usize| k < 64 && written >> k & 1 != 0;
-        if !FARUN.load(Ordering::Relaxed) {
+        if self.fa.wide == 0 && !FARUN.load(Ordering::Relaxed) {
             let mut k = 0usize;
             while k < frames.len() && self.install_cached(root, idx + k, frames[k], is_w(k)) { k += 1; }
             return k;
@@ -5629,10 +5656,15 @@ impl VmaRegion {
         while idx + m < end && self.lazy_pages.get(idx + m).copied().unwrap_or(0) == 0
             && self.cache_pgoff(idx + m) == Some(pg + m as u64)
         { m += 1; }
-        let mut run = [0usize; FA_MAX];
-        let got = crate::pagecache::lookup_run(key, pg, self.flags.contains(PageFlags::EXECUTE), &mut run[..m]);
-        let mut w = 0u64;
-        if write && got != 0 {
+        // Most mappings are small: no need to clear a big array for them.
+        let (mut small, mut big);
+        let run: &mut [usize] = if m <= 8 { small = [0usize; 8]; &mut small } else { big = [0usize; FA_MAX]; &mut big };
+        let exec = self.flags.contains(PageFlags::EXECUTE);
+        // Pages that are dirty already were allowed and charged when they became so, and a memory file's page stays dirty until it
+        // is dropped (which takes it out of this mapping too); no seal against writes lands while this mapping exists.
+        let (got, mut w) = if write { crate::pagecache::lookup_run_store(key, pg, exec, &mut run[..m]) }
+            else { (crate::pagecache::lookup_run(key, pg, exec, &mut run[..m]), 0) };
+        if write && got != 0 && w == 0 {
             let may = file_wnear(self.file_cap, pg, got);
             if may & 1 != 0 {
                 mkw_stall();
@@ -5693,7 +5725,7 @@ impl VmaRegion {
         VmaRegion {
             start: self.start, end: self.end, phys: 0, flags: anon_flags(prot), lazy: true,
             lazy_pages: crate::pagevec::PageVec::new(), lazy_count: 0, prot, map_flags, file_cap: 0, file_off: 0, file_len: 0,
-            cow: false, written: Vec::new(), shm: None, shm_pgoff: 0, vmo: 0, via: 0, fa: self.fa,
+            cow: false, written: Words::new(), shm: None, shm_pgoff: 0, vmo: 0, via: 0, fa: self.fa,
         }
     }
 
@@ -5800,7 +5832,7 @@ impl AddressSpace {
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             let span = r.pages();
             c.size += span;
-            lists += r.lazy_pages.bytes() + r.written.capacity() * 8;
+            lists += r.lazy_pages.bytes() + r.written.bytes();
             let stack = self.is_stack_vma(r);
             // Memory under a guard counts as before: the guard goes without a check of the limits.
             let prot = r.without_guard().0;

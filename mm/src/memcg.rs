@@ -184,20 +184,45 @@ fn alloc_charged(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>)
 /// Take a run of up to `want` page-cache pages of `kind` ([`FILE`], or [`SHMEM`] for a file in memory) with `get` (asked for a number of pages, it answers the address and how many it
 /// got), charged to the running task's cgroup: as many as its limit has room for. (0, 0): none.
 pub fn alloc_run(kind: usize, want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usize, usize) {
-    if !on() || want == 0 { return get(want); }
-    let Some(h) = hooks() else { return get(want) };
-    let cg = (h.current)() as usize % NODES;
-    if cg == 0 { return get(want); }
-    let mut n = want;
-    while let Err(full) = charge(cg, n, false) {
-        if n == 1 { if last_page(h, cg, full, kind) { break; } return (0, 0); }
-        n /= 2;
-    }
+    let Some((cg, n)) = charge_run(kind, want) else { return get(want) };
+    if n == 0 { return (0, 0); }
     let (p, got) = get(n);
     let got = got.min(n);
     if got < n { uncharge(cg, n - got); }
     if got != 0 { set_tags(p, got, cg, kind); }
     (p, got)
+}
+
+/// [`alloc_run`] of single pages, each from `get`, into `out`: how many.
+pub fn alloc_pages(kind: usize, out: &mut [usize], mut get: impl FnMut() -> Option<usize>) -> usize {
+    let (cg, n) = charge_run(kind, out.len()).unwrap_or((0, out.len()));
+    let mut got = 0;
+    while got < n {
+        let Some(p) = get() else { break };
+        out[got] = p;
+        got += 1;
+    }
+    if cg != 0 {
+        if got < n { uncharge(cg, n - got); }
+        for &p in &out[..got] { set_tags(p, 1, cg, kind); }
+    }
+    got
+}
+
+/// Charge up to `want` pages of `kind` to the running task's cgroup: which it is, and how many its limit has room for. None:
+/// nothing is charged for this task.
+#[inline]
+fn charge_run(kind: usize, want: usize) -> Option<(usize, usize)> {
+    if !on() || want == 0 { return None; }
+    let h = hooks()?;
+    let cg = (h.current)() as usize % NODES;
+    if cg == 0 { return None; }
+    let mut n = want;
+    while let Err(full) = charge(cg, n, false) {
+        if n == 1 { if last_page(h, cg, full, kind) { break; } return Some((cg, 0)); }
+        n /= 2;
+    }
+    Some((cg, n))
 }
 
 /// Before the running task puts `n` more pages into the page cache: if they would pass a limit, take clean pages of that cgroup

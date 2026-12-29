@@ -1007,13 +1007,24 @@ pub fn frames_from(key: u64, from: &mut u64, out: &mut [usize]) -> usize {
 /// [`lookup`] for up to `out.len()` consecutive pages from `pgoff`: one cache-lock hold and one
 /// reference-table hold for the whole run. Returns how many frames were taken (each with a
 /// reference for the caller's mapping); stops at the first page that is not cached and up to date.
-pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize {
-    if key == 0 || out.is_empty() { return 0; }
+pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize { run_of(key, pgoff, exec, false, out).0 }
+
+/// [`lookup_run`] for a store into at most 64 pages: if every page found is dirty already, they are marked written again
+/// ([`mark_dirty_run`]) and each has its bit in the second value. Otherwise that is 0, and the file system has to be asked.
+pub fn lookup_run_store(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> (usize, u64) {
+    let (n, dirty) = run_of(key, pgoff, exec, true, out);
+    (n, if dirty && n != 0 && n <= 64 { u64::MAX >> (64 - n) } else { 0 })
+}
+
+#[inline(always)]
+fn run_of(key: u64, pgoff: u64, exec: bool, store: bool, out: &mut [usize]) -> (usize, bool) {
+    if key == 0 || out.is_empty() { return (0, false); }
     let t = crate::lockprof::t0();
     let mut c = cache_lock();
-    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return (0, false) };
     let mut n = 0usize;
     let mut stale = false;
+    let mut dirty = store;
     let mut mapped = 0usize;
     let hint = fe.mapped_hint();
     for (&pg, p) in fe.pages.range_mut(pgoff..) {
@@ -1023,6 +1034,14 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
         p.flags |= F_REF | hint;
         if exec { mark_exec(p); }
         if exec { stale |= clean_first_exec(p); }
+        if store {
+            // For a page that is not dirty the caller asks first, and then marks the whole run.
+            if p.flags & F_DIRTY != 0 {
+                p.seq = p.seq.wrapping_add(1);
+                p.flags &= !F_ICLEAN;
+                sync_if_exec(p, 0, PAGE_SIZE);
+            } else { dirty = false; }
+        }
         out[n] = p.phys;
         n += 1;
     }
@@ -1033,7 +1052,7 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     crate::lockprof::done(crate::lockprof::S_CACHE_HOLD, t, n);
     crate::lockprof::done(crate::lockprof::S_LOOKUP_RUN, t, n);
     if n != 0 { bump(&COUNTERS.hits, n); }
-    n
+    (n, dirty)
 }
 
 /// A shared mapping is about to write (`key`, `pgoff`), or the kernel wrote into its pinned frame: it must be written

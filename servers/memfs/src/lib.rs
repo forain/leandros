@@ -160,6 +160,10 @@ impl Ext {
         self.m.insert(a2, b2);
         self.n += b - a + 1;
     }
+    /// Add what `[a, b]` lacks.
+    fn cover(&mut self, a: u64, b: u64) {
+        while let Some((x, y)) = self.hole_from(a, b) { self.insert(x, y); }
+    }
     /// Remove `[a, b]`; returns the pages that were charged.
     fn remove(&mut self, a: u64, b: u64) -> u64 {
         let hits: Vec<(u64, u64)> = self.m.range(..=b).rev().take_while(|(_, &e)| e >= a).map(|(&s, &e)| (s, e)).collect();
@@ -184,6 +188,9 @@ struct Node {
     ubytes: usize,
     /// Pages charged against the size limit (written, mmap-stored or fallocated; the holes are free).
     ext: Ext,
+    /// While a write runs: the pages that stores through a mapping were let into meanwhile. They stay charged when the write
+    /// is cut off before them.
+    stored: Option<Ext>,
     /// Inode-space bytes held by this inode's xattrs and symlink target.
     ibytes: u64,
     /// Serialises data writes, size changes, punch and fallocate of this inode (reads are lock-free).
@@ -252,7 +259,7 @@ impl St {
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: FIRST_SEQ, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false });
+                                      ext: Ext::default(), stored: None, ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: None, kmade: false });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
@@ -537,7 +544,9 @@ impl MemFs {
         if self.ro.load(Ordering::Relaxed) { return false; }
         let mut s = self.st.lock_keyed(&ST);
         match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
-        s.charge_all(ino, pg, pg).is_ok()
+        if s.charge_all(ino, pg, pg).is_err() { return false; }
+        if let Some(t) = s.nodes.get_mut(&ino).and_then(|n| n.stored.as_mut()) { t.cover(pg, pg); }
+        true
     }
     /// Which of the `n` pages from `pg` on may a write fault next to them map writable (bit 0: `pg`)? Those already charged.
     /// A memfd's whole window is charged at once, as far as the limit allows: its pages are in the cache already, nobody
@@ -549,18 +558,22 @@ impl MemFs {
         let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
         if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
         let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
+        if nd.stored.is_none() && nd.ext.hole_from(pg, last).is_none() { return (bits(0, last - pg), false); }
         let before = s.used;
         if self.anon.load(Ordering::Relaxed) { let _ = s.charge_all(ino, pg, last); } // ENOSPC charges nothing
-        let ext = &s.nodes[&ino].ext;
+        let charged = s.used != before;
+        let Some(nd) = s.nodes.get_mut(&ino) else { return (0, charged) };
         let mut may = 0u64;
         let mut p = pg;
         while p <= last {
-            match ext.hole_from(p, last) {
-                None => { may |= bits(p - pg, last - pg); break; }
-                Some((a, b)) => { if a > p { may |= bits(p - pg, a - 1 - pg); } p = b + 1; }
+            let (to, next) = match nd.ext.hole_from(p, last) { None => (last + 1, last + 1), Some((a, b)) => (a, b + 1) };
+            if to > p {
+                may |= bits(p - pg, to - 1 - pg);
+                if let Some(t) = nd.stored.as_mut() { t.cover(p, to - 1); }
             }
+            p = next;
         }
-        (may, s.used != before)
+        (may, charged)
     }
     /// Pages in use (statfs, tests).
     pub fn used_pages(&self) -> u64 { self.st.lock_keyed(&ST).used }
@@ -646,21 +659,43 @@ impl MemFs {
             if last < p1 { len = (((last + 1) * PG).saturating_sub(off)) as usize; }
             if len == 0 { s.uncharge_ranges(ino.0, &newly); return Err(ENOSPC); }
             let end = off + len as u64;
-            if append { s.nodes.get_mut(&ino.0).unwrap().attr.size = end.max(old); } // reserve the tail for racing appenders
+            if let Some(n) = s.nodes.get_mut(&ino.0) {
+                n.stored = Some(Ext::default());
+                if append { n.attr.size = end.max(old); } // reserve the tail for racing appenders
+            }
             (old, off, newly)
         };
-        let fm = match self.fm() { Some(f) => f, None => { self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &newly); return Err(EIO); } };
+        let fm = match self.fm() { Some(f) => f, None => {
+            let mut s = self.st.lock_keyed(&ST);
+            if let Some(n) = s.nodes.get_mut(&ino.0) { n.stored = None; }
+            s.uncharge_ranges(ino.0, &newly);
+            return Err(EIO);
+        } };
         let r = filemap::write(&fm, ino, cx, old, off, src, len);
         let done = if r > 0 { r as u64 } else { 0 };
         let mut rolled_back = false;
+        // The page where the copy stopped may be dirty though nothing of it counts (`pagecache::write_with`): it stays charged.
+        let stop = (off + done) / PG;
+        let stopped_dirty = done < len as u64 && fm.key(ino).and_then(|k| mm::pagecache::first_dirty(k, stop)) == Some(stop);
         let mut s = self.st.lock_keyed(&ST);
-        // Give back the pages past what landed.
-        let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
-        let back: Vec<(u64, u64)> = newly.iter().filter_map(|&(a, b)| match keep_last {
-            None => Some((a, b)),
-            Some(k) if b > k => Some((a.max(k + 1), b)),
-            _ => None,
-        }).collect();
+        // Give back the pages past what landed. Not those a store was let into meanwhile: it found its page charged by this
+        // write and asked for nothing, and a dirty page without a charge reads as a hole (SEEK_DATA) and escapes the size limit.
+        let mut stored = s.nodes.get_mut(&ino.0).and_then(|n| n.stored.take()).unwrap_or_default();
+        if stopped_dirty { stored.cover(stop, stop); }
+        // The pages of a reserved tail that never landed go, dirty or not.
+        let cut = append && done < len as u64 && s.nodes.get(&ino.0).is_some_and(|n| n.attr.size == off + len as u64);
+        let eof = if cut { old.max(off + done).div_ceil(PG) } else { u64::MAX };
+        let landed = if done == 0 { 0 } else { (off + done - 1) / PG + 1 }; // first page past it
+        let mut back: Vec<(u64, u64)> = Vec::new();
+        for &(a, b) in &newly {
+            let mut p = a.max(landed);
+            while p <= b {
+                if p >= eof { back.push((p, b)); break; }
+                let Some((x, y)) = stored.hole_from(p, b.min(eof - 1)) else { if b < eof { break; } p = eof; continue; };
+                back.push((x, y));
+                p = y + 1;
+            }
+        }
         s.uncharge_ranges(ino.0, &back);
         let reaped = !s.nodes.contains_key(&ino.0);
         if let Some(n) = s.nodes.get_mut(&ino.0) {
@@ -669,7 +704,7 @@ impl MemFs {
                 if off + done > n.attr.size { n.attr.size = off + done; }
                 n.attr.mtime_ns = t; n.attr.ctime_ns = t;
             }
-            if append && done < len as u64 && n.attr.size == off + len as u64 {
+            if cut {
                 n.attr.size = old.max(off + done); // the rest of the reserved tail never landed
                 rolled_back = true;
             }
@@ -731,9 +766,12 @@ impl MemFs {
             }
         }
         if last_full_excl > first_full {
-            MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1);
-            let mut s = self.st.lock_keyed(&ST);
-            s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
+            // A memfd's pages go last: a write fault takes a dirty page for charged and does not ask, so none may stay behind that
+            // came in between.
+            let anon = self.anon.load(Ordering::Relaxed);
+            if !anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
+            self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
+            if anon { MEMSTORE.invalidate_range(key, first_full, last_full_excl - 1); }
         }
         if let Some(n) = self.st.lock_keyed(&ST).nodes.get_mut(&ino.0) { let t = now(); n.attr.mtime_ns = t; n.attr.ctime_ns = t; }
         Ok(())
@@ -1076,12 +1114,14 @@ impl FileOps for MemFs {
     }
     fn release(&self, ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
-        let key = {
+        let (key, pinned) = {
             let mut s = self.st.lock_keyed(&ST);
-            if let Some(n) = s.nodes.get_mut(&ino.0) { n.opens = n.opens.saturating_sub(1); }
-            s.reap(ino.0)
+            let mut pinned = false;
+            if let Some(n) = s.nodes.get_mut(&ino.0) { n.opens = n.opens.saturating_sub(1); pinned = n.opens == 0 && n.pins != 0; }
+            (s.reap(ino.0), pinned)
         };
         if let Some(k) = key { self.drop_keys(&[k]); }
+        else if pinned && self.anon.load(Ordering::Relaxed) { fscore::fast::pinned_closed(self.port.load(Ordering::Relaxed), ino.0); }
     }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> { self.read_ino(ino, off, dst, len) }
@@ -1147,6 +1187,8 @@ impl AddressSpaceOps for MemFs {
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
     fn read_run(&self, _ino: Ino, _off: u64, _buf: &mut [u8]) -> R<usize> { Ok(0) }
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Ok(0) }
+    /// The anonymous files only: they are mapped to be filled at once, as the pool of the VFS does it.
+    fn only_zeros(&self) -> bool { self.anon.load(Ordering::Relaxed) }
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.size_and_reg(ino).map(|x| x.0)) }
 }
 
@@ -1599,6 +1641,9 @@ impl fscore::fast::FastFs for MemFast {
         let key = { let mut s = m.fs.st.lock_keyed(&ST); if let Some(n) = s.nodes.get_mut(&ino) { n.pins = n.pins.saturating_sub(1); } s.reap(ino) };
         if let Some(k) = key { m.fs.drop_keys(&[k]); }
         reap_detached();
+    }
+    fn keep_pin(&self, port: u32, ino: u64) -> bool {
+        anon_by_port(port).map_or(false, |m| m.fs.st.lock_keyed(&ST).nodes.get(&ino).map_or(false, |n| n.opens != 0))
     }
 }
 

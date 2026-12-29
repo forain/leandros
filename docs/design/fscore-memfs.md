@@ -270,6 +270,17 @@ Not measured yet, so both knobs below stay off by default.
   for reads and writes, whether they were cached or have just been filled: one cache lookup, one `pages_wnear`, one dirty mark. If
   the faulting page itself is refused (seal, read-only mount, truncated, no space), nothing is mapped and the single-page path gives the reason.
   Read faults of cached pages map 32 pages too, not `mm.fawin`; MADV_RANDOM still maps one. The mapping's `/memfd:` name is taken from the instance directly.
+* **Cheaper maps and first faults** (2026-12-28): with `memfd.memfs=1` a Pi 5 needed about 30 % more than the pool for the first
+  touch of a memfd and 24 to 33 % more for a map, touch and unmap of two pages. What changed:
+  * The page-table entries of such a mapping are always written as one run, whatever `mm.farun` says (26 -> 4 us for 32 pages).
+  * On aarch64 the zeros of a memory file are taken and zeroed page by page, not as one long run (88 -> 70 us for 32 pages). On
+    x86_64 the run is faster and stays (`PageStore::zero_singly`).
+  * The kernel's registration of a mapped memfd outlives its last mapping while the memfd is open (`FastFs::keep_pin`, at most
+    1024 without a mapping), so the next `mmap` finds it. The last close drops it (`fscore::fast::pinned_closed`).
+  * The mapping keeps the page-cache key (`FaState::key`), and a store to pages that are all dirty already does not ask memfs
+    again (`pagecache::lookup_run_store`). This rests on "a dirty page of a memfd is charged", so a punched hole gives its charge
+    back before its pages leave the cache.
+  * The bitmap of written pages of a VMA has its first word in place (`mm::words::Words`), without a heap allocation.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs

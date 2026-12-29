@@ -58,6 +58,9 @@ pub trait FastFs: Sync {
     /// Keep inode `ino` alive for a mapping / drop that pin.
     fn pin(&self, _port: u32, _ino: u64) {}
     fn unpin(&self, _port: u32, _ino: u64) {}
+    /// The last mapping of `ino` went. True: the pin may stay for the next one, the file is open still; when its last open file
+    /// closes, the file system says so ([`pinned_closed`]). Asked with the lock held that `pinned_closed` takes.
+    fn keep_pin(&self, _port: u32, _ino: u64) -> bool { false }
     /// A shared writable mapping stores into page `pgoff` of `ino` (`page_mkwrite`): false = SIGBUS.
     fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
     /// `MADV_REMOVE`: punch the bytes `[off, off+len)` (page aligned) out of the mapped inode `ino`. 0 or a negative errno;
@@ -141,6 +144,16 @@ pub const SEALS_MORE: isize = -4105;
 pub fn key_of(sb: SbId, ino: u64) -> Option<u64> {
     if ino >= 1u64 << 40 || sb.0 as u64 + 1 >= 1u64 << 24 { return None; }
     Some(((sb.0 as u64 + 1) << 40) | ino)
+}
+static PINNED_CLOSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Who hears that the last open file of a pinned inode closed (see `FastFs::keep_pin`).
+pub fn set_pinned_closed_hook(f: fn(port: u32, ino: u64)) { PINNED_CLOSED.store(f as usize, core::sync::atomic::Ordering::Release); }
+/// The last open file of `ino` closed and it is pinned: a pin that no mapping needs goes now. No lock held.
+pub fn pinned_closed(port: u32, ino: u64) {
+    let f = PINNED_CLOSED.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return; }
+    // SAFETY: only `set_pinned_closed_hook` stores here.
+    unsafe { core::mem::transmute::<usize, fn(u32, u64)>(f)(port, ino) }
 }
 #[cfg(any(feature = "kernel", test))]
 #[cfg_attr(not(feature = "kernel"), allow(dead_code))]

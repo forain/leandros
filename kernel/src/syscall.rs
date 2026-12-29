@@ -428,8 +428,13 @@ struct MmapFileEntry {
     hold_w: bool,
     /// `fscore::fast::fault_window` of the mount, asked once.
     win:  usize,
+    /// Counted in the page cache (`mm::pagecache::key_get`). Not a memfd on memfs: only its own file system frees its pages, and
+    /// the pin keeps that from happening.
+    counted: bool,
     /// Mapped as a memfd only: its name is asked for when somebody reads it, `FILE_NAMES` has none.
     anon: bool,
+    /// A memfd that was open when this was made and has not been closed since (`mmap_files_closed`).
+    open: bool,
 }
 
 struct MmapFiles {
@@ -438,7 +443,11 @@ struct MmapFiles {
     by_key: alloc::collections::BTreeMap<(u32, u64, MapVia), usize>,
     /// Indexes of `None` entries, for reuse.
     free:   alloc::vec::Vec<usize>,
+    /// Entries without a reference (see [`MmapFiles::keep`]).
+    idle:   usize,
 }
+/// Entries that may wait for the next mapping of their file.
+const MAX_IDLE_MMAP_FILES: usize = 1024;
 
 impl core::ops::Index<usize> for MmapFiles {
     type Output = Option<MmapFileEntry>;
@@ -454,31 +463,58 @@ impl MmapFiles {
             self.free.push(i);
         }
     }
+    /// Entry `i`, whose last reference went, stays with its pin while its memfd is open: a file that is mapped again and again (a
+    /// buffer passed around) is not registered each time. `mmap_files_closed` clears it. False: it has to go now.
+    fn keep(&mut self, i: usize) -> bool {
+        let Some(Some(e)) = self.v.get(i) else { return false };
+        if !e.anon || e.counted || e.hold != 0 || !e.open || self.idle >= MAX_IDLE_MMAP_FILES { return false; }
+        self.idle += 1;
+        true
+    }
+    /// The entries somebody maps.
+    fn mapped(&self) -> impl Iterator<Item = (usize, &MmapFileEntry)> + '_ {
+        self.v.iter().enumerate().filter_map(|(i, e)| e.as_ref().filter(|e| e.refs != 0).map(|e| (i, e)))
+    }
     /// The live entries of an inode, one for each mount it is mapped by way of.
     fn of_inode(&self, sb: u32, ino: u64) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.range(Self::keys_of(sb, ino)).map(|(_, &i)| i)
+    }
+    fn keys_of(sb: u32, ino: u64) -> core::ops::RangeInclusive<(u32, u64, MapVia)> {
         const LO: MapVia = MapVia { mnt: (0, 0), port: 0 };
         const HI: MapVia = MapVia { mnt: (u16::MAX, u32::MAX), port: u32::MAX };
-        self.by_key.range((sb, ino, LO)..=(sb, ino, HI)).map(|(_, &i)| i)
+        (sb, ino, LO)..=(sb, ino, HI)
     }
 }
 
 static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
-    v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(),
+    v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(), idle: 0,
 });
 
 /// Cap for (SbId, ino) on the mount at `port`, opened by way of `via`, taking one reference (the caller's creation ref).
 pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: MapVia) -> Option<usize> {
-    mmap_file_register_as(port, sb, ino, via, false).map(|x| x.0)
+    mmap_file_register_as(port, sb, ino, via, false).map(|x| x.cap)
 }
 
-/// [`mmap_file_register`]; `anon`: for mmap(2) of a memfd. Also says if the entry needs no name noted.
-fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, anon: bool) -> Option<(usize, bool)> {
+/// What [`mmap_file_register_as`] found or made.
+struct Registered {
+    cap:      usize,
+    /// It needs no name noted.
+    nameless: bool,
+    /// `MmapFileEntry::win`.
+    win:      usize,
+    key:      u64,
+}
+
+/// [`mmap_file_register`]; `anon`: for mmap(2) of a memfd.
+fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, anon: bool) -> Option<Registered> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
     if let Some(&i) = tbl.by_key.get(&(sb, ino, via)) {
-        let mut nameless = false;
-        if let Some(e) = tbl.v[i].as_mut() { e.refs += 1; e.anon &= anon; nameless = e.anon; }
-        return Some((MMAP_CAP_BASE + i, nameless));
+        let (mut nameless, mut win, mut key) = (false, 0, 0);
+        let mut woke = false;
+        if let Some(e) = tbl.v[i].as_mut() { woke = e.refs == 0; e.refs += 1; e.anon &= anon; nameless = e.anon; win = e.win; key = e.key; }
+        tbl.idle -= woke as usize;
+        return Some(Registered { cap: MMAP_CAP_BASE + i, nameless, win, key });
     }
     let i = match tbl.free.pop() {
         Some(i) => i,
@@ -489,12 +525,17 @@ fn mmap_file_register_as(port: u32, sb: fscore::SbId, ino: u64, via: MapVia, ano
         }
     };
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
-    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false, win: fscore::fast::fault_window(port), anon });
+    let win = fscore::fast::fault_window(port);
+    let counted = win == 0; // only the memfds' mount asks for a window
+    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false, win, counted, anon, open: false });
     tbl.by_key.insert((sb, ino, via), i);
     fscore::fast::pin(port, ino);
+    // With the pin: a last close from here on tells `mmap_files_closed`, which waits for this lock.
+    let open = anon && fscore::fast::keep_pin(port, ino);
+    if let Some(e) = tbl.v[i].as_mut() { e.open = open; }
     drop(tbl);
-    mm::pagecache::key_get(key);
-    Some((MMAP_CAP_BASE + i, anon))
+    if counted { mm::pagecache::key_get(key); }
+    Some(Registered { cap: MMAP_CAP_BASE + i, nameless: anon, win, key })
 }
 
 /// Open-file slots of REMOTE mounts whose mapping registry entry went away, to be closed from a sleepable context.
@@ -680,18 +721,18 @@ fn mapped_for_write(sel: impl Fn(&MmapFileEntry) -> bool) -> bool {
 
 /// True when a live mapping (or one being set up) still names a file of the mount on `port`, or one an overlay on `port` opened.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port || e.via.port == port)
+    MMAP_FILES.lock().mapped().any(|(_, e)| e.port == port || e.via.port == port)
 }
 
 /// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
 /// Takes address spaces: no filesystem lock held.
 pub(crate) fn mapped_through(ns: u16, mnt: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
+    MMAP_FILES.lock().mapped().any(|(_, e)| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
 }
 /// Is a file mapped that was opened through a mount with an id in `first..first + n` of any namespace but the first?
 pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
     let is = |ns: u16, id: u32| ns != 0 && ns != u16::MAX && id.wrapping_sub(first) < n;
-    MMAP_FILES.lock().v.iter().flatten().any(|e| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
+    MMAP_FILES.lock().mapped().any(|(_, e)| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
 }
 /// The mount in [`MapVia`] and [`via_word`] for a file whose open recorded `rec`: the one way for mmap(2) and for exec.
 /// (0, 0): none, or a record without a mount of its own, which is the file system's first one, as `ofd::writer_on_first` takes
@@ -709,7 +750,7 @@ fn port_word(port: u32) -> u64 { 1 << 63 | port as u64 }
 
 /// Is a file of the volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
 fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
+    MMAP_FILES.lock().mapped().any(|(_, e)| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
 
 pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
@@ -722,7 +763,9 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
         } else {
             e.refs -= 1;
             if e.refs == 0 {
-                let (port, ino, key, hold, anon) = (e.port, e.ino, e.key, e.hold, e.anon);
+                if tbl.keep(i) { return; }
+                let Some(Some(e)) = tbl.v.get(i) else { return };
+                let (port, ino, key, hold, anon, counted) = (e.port, e.ino, e.key, e.hold, e.anon, e.counted);
                 tbl.remove(i);
                 drop(tbl);
                 // Not under the table's lock, which every file fault takes: the last pin of a deleted file or a closed memfd
@@ -731,11 +774,31 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
                 // Releasing the held handle sleeps for the daemon: queue it for the flusher (see `drain_map_holds`).
                 if hold != 0 { drop_later(port, hold - 1); }
                 if !anon { file_name_forget(cap); }
-                mm::pagecache::key_put(key);
+                if counted { mm::pagecache::key_put(key); }
                 crate::fsdetach::released(port); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
+    }
+}
+
+/// The last open file of the memfd `ino` closed: its entries that nobody maps go, and their pins with them. An entry whose last
+/// mapping goes from here on finds the file closed (`MmapFiles::keep`).
+pub(crate) fn mmap_files_closed(port: u32, ino: u64) {
+    let Some(sb) = fscore::fast::sb_of(port) else { return };
+    loop {
+        {
+            let mut tbl = MMAP_FILES.lock();
+            let tbl = &mut *tbl;
+            let mut idle = None;
+            for (_, &i) in tbl.by_key.range(MmapFiles::keys_of(sb.0, ino)) {
+                if let Some(Some(e)) = tbl.v.get_mut(i) { e.open = false; if e.refs == 0 { idle = Some(i); } }
+            }
+            let Some(i) = idle else { return };
+            tbl.idle -= 1;
+            tbl.remove(i);
+        }
+        fscore::fast::unpin(port, ino);
     }
 }
 
@@ -809,7 +872,7 @@ fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
 /// anything maps it (`mmap_file_ref(cap, false)` releases it). There may be more of them: see [`mmap_zap`].
 fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let mut tbl = MMAP_FILES.lock();
-    let i = tbl.of_inode(sb.0, ino).next()?;
+    let i = tbl.of_inode(sb.0, ino).find(|&i| tbl[i].as_ref().map_or(false, |e| e.refs != 0))?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
 }
@@ -4289,7 +4352,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
                 None => (port, fscore::fast::ino_of(port, file_id as u64)),
             };
-            if let Some((cap, nameless)) = cap_src.and_then(|(sb, ino)| mmap_file_register_as(port, sb, ino, via, anon.is_some()))
+            if let Some(Registered { cap, nameless, win, key: fkey }) = cap_src.and_then(|(sb, ino)| mmap_file_register_as(port, sb, ino, via, anon.is_some()))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -4300,9 +4363,16 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     }
                 }
                 tr.kind = 5;
-                let tm = monotonic_ns();
-                let map = |as_: &mut mm::vmm::AddressSpace, at: usize| {
-                    if shared_cached { as_.map_shared_file(at, len, page_flags, cap, off as u64) }
+                // A memfd's mapping takes over the creation reference: nothing below needs it.
+                let give = nameless && shared_cached;
+                // Two clock reads are a good part of mapping one, and it never waits for a disk.
+                let tm = if give { 0 } else { monotonic_ns() };
+                let mut given = false;
+                let mut map = |as_: &mut mm::vmm::AddressSpace, at: usize| {
+                    if give {
+                        given = as_.map_shared_file_held(at, len, page_flags, cap, off as u64, win, fkey);
+                        given
+                    } else if shared_cached { as_.map_shared_file(at, len, page_flags, cap, off as u64) }
                     else { as_.map_private_file(at, len, page_flags, cap, off as u64) }
                 };
                 // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
@@ -4318,9 +4388,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     let ok = map(as_, at);
                     Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
                 });
-                tr.map_ns = monotonic_ns().wrapping_sub(tm);
+                if !give { tr.map_ns = monotonic_ns().wrapping_sub(tm); }
                 if !nameless && matches!(mapped, Some(Some((true, _)))) { file_name_from_fd(cap, pid, fd, file); }
-                mmap_file_ref(cap, false); // drop the creation reference
+                if !given { mmap_file_ref(cap, false); } // drop the creation reference
                 return match mapped {
                     Some(Some((true, at))) => at as isize,
                     _ => enomem_map_site("mmap/file-private"),
@@ -16194,7 +16264,7 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
             }
         }
         MountHolder::Mapping => {
-            let m = MMAP_FILES.lock().v.iter().enumerate().find_map(|(i, e)| e.as_ref().filter(|e| e.port == port).map(|e| (i, e.ino, e.refs)));
+            let m = MMAP_FILES.lock().mapped().find(|(_, e)| e.port == port).map(|(i, e)| (i, e.ino, e.refs));
             match m {
                 Some((i, ino, refs)) => {
                     let mut b = [0u8; 128];

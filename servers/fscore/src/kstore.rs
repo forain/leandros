@@ -50,6 +50,18 @@ impl PageStore for KStore {
         }
         })
     }
+    fn zero_singly(&self) -> bool { cfg!(target_arch = "aarch64") }
+    fn alloc_zeroed(&self, out: &mut [usize]) -> usize {
+        // As `alloc_run`; only the first page is worth taking pages from the cache for, the others are read ahead.
+        let n = mm::buddy::user_budget(out.len());
+        let mut first = true;
+        mm::memcg::alloc_pages(if self.mem { mm::memcg::SHMEM } else { mm::memcg::FILE }, &mut out[..n], || {
+            let p = if core::mem::take(&mut first) { mm::buddy::alloc(0) } else { mm::buddy::try_alloc(0) }?;
+            // SAFETY: the frame was just taken, nobody else has it.
+            unsafe { core::ptr::write_bytes(self.page_ptr(p), 0, PG); }
+            Some(p)
+        })
+    }
     fn free_run(&self, base: usize, n: usize) { for i in 0..n { mm::buddy::free(base + i * PG, 0); } }
     fn end_fill(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
         pc::end_fill(key, token, pg, frames, valid)
