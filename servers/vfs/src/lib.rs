@@ -15215,6 +15215,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // drops its pages after the open, with no VFS lock held.
     let mut trunc_zap: Option<u64> = None;
     let mut fifo_ino: Option<(u64, xattr::FileMeta)> = None;
+    // An object of the tmpfs pool: is it a directory?
+    let mut pooled: Option<bool> = None;
     let mut fifo_pending: Option<FifoWait> = None;
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
@@ -15341,7 +15343,9 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             let mount_dir = if foreign { file_mount_dir(path) } else { None };
 
             let mut tmp = TMP_FILES.lock();
-            if !(if tmp_find(&tmp, path).is_some() { tmp_walked(&tmp, path, true) } else { !create || tmp_walked_to_parent(&tmp, path) }) {
+            // One lookup: the pool stays locked for as long as this is used.
+            let found = tmp_find(&tmp, path);
+            if !(if found.is_some() { tmp_walked(&tmp, path, true) } else { !create || tmp_walked_to_parent(&tmp, path) }) {
                 return err_reply(VFS_ELINKRACE);
             }
             // A mkdir'd tmpfs directory opens as a directory vnode — the
@@ -15349,7 +15353,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             // getdents64 cursor. Before this, the file lookup below skipped
             // is_dir entries entirely, so opendir("/tmp/sub") was ENOENT and
             // O_CREAT on it would have shadowed the directory with a file.
-            if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
+            if let Some(idx) = found.filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
                 if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
@@ -15366,13 +15370,15 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                     let (serial, mut held) = (tmp[idx].serial, Some(tmp));
                     if let Some(m) = ask_pool(rm, &mut held, serial, path, true) { return m; }
                 }
+                pooled = Some(true);
                 VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 }
             } else {
+            pooled = Some(false);
             // Look for an existing entry. A hard-link alias carries no bytes,
             // so the fd must be bound to the slot that owns them — do that
             // once, here, and every downstream read/write/lseek/ftruncate/
             // fstat keeps working on a bare pool index unchanged.
-            let existing = tmp_find(&tmp, path).map(|i| tmp_owner(&tmp, i));
+            let existing = found.map(|i| tmp_owner(&tmp, i));
             match existing {
                 Some(idx) => {
                     // O_CREAT|O_EXCL on an existing file: EEXIST, checked
@@ -16003,7 +16009,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // dup/fork copy of this fd shares one offset (see `tmpofd`).
     let mut kind = kind;
     if let VnodeKind::TmpFile { idx, pos, ofd, .. } = &mut kind {
-        if !TMP_FILES.lock()[*idx].is_dir {
+        if !pooled.unwrap_or_else(|| TMP_FILES.lock()[*idx].is_dir) {
             let Some(n) = tmpofd::alloc(*pos) else {
                 tmp_release_ephemeral(*idx);
                 return err_reply(-23); // ENFILE
@@ -16017,7 +16023,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // Only a raw-console fd 0-2 yields a console proxy. The proxy used to
     // follow the slot forever, so `exec 3>/dev/stdout; exec >FILE` sent fd 3
     // into FILE as well.
-    let std_alias = match should_lookup_ramfs(path) {
+    // (A path of the pool is none of them.)
+    let std_alias = match if pooled.is_some() { None } else { should_lookup_ramfs(path) } {
         Some(b"/dev/stdin")  => Some(0usize),
         Some(b"/dev/stdout") => Some(1usize),
         Some(b"/dev/stderr") => Some(2usize),
