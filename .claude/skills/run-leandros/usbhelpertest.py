@@ -156,7 +156,10 @@ def main():
         check("and waits for no helper", until(refused, lambda v: v >= 1) == 1 and num(hung) == 1)
         unplug()
         sh(f"rm {CONF}; : > /root/uh/stop")
-        check("the helper ends", until("ls /root/uh | grep -c '^left$'", lambda v: v == 1) == 1)
+        # `left` is written before the shell and modprobe have ended, and the kernel only then forgets the request.
+        check("the helper ends", until("ls /root/uh | grep -c '^left$'", lambda v: v == 1) == 1
+              and until("cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^modprobe$'", lambda v: v < 1) < 1)
+        time.sleep(3)
         plug()
         check("then modprobe is asked again", until(disks, lambda v: v == 1) == 1, sh("dmesg | grep -a -i 'usb\\|kmod' | tail -n 20")[-900:])
         unplug()
