@@ -641,3 +641,181 @@ fn a_listing_with_attributes_shows_those_of_now() {
         assert_eq!(u.0, [uid as u32; 3]);
     }
 }
+
+/// One process directory `1` with a gated `ns` in it: counts the questions, and the test ends the process or changes its owner.
+struct Proc { alive: AtomicU64, uid: AtomicU64, asked: AtomicU64, gate: AtomicU64, lasting: bool }
+impl Proc {
+    fn ask(&self, uid: u32) -> Option<bool> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Some(self.alive.load(Ordering::SeqCst) == 1 && self.uid.load(Ordering::SeqCst) == uid as u64)
+    }
+    fn own(&self, s: Spec) -> Option<Spec> { let u = self.uid.load(Ordering::SeqCst) as u32; (self.alive.load(Ordering::SeqCst) == 1).then(|| s.owned(u, u)) }
+}
+struct ProcDir(Arc<Proc>);
+impl DirProvider for ProcDir {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        let p = self.0.clone();
+        let gate: Gate = Arc::new(move |_a, cx| { p.gate.fetch_add(1, Ordering::SeqCst); if cx.pid == 7 { Ok(0) } else { Err(EACCES) } });
+        if name != b"ns" { return None; }
+        self.0.own(Spec::dir_with(Arc::new(ProcLinks(self.0.clone()))).with_mode(0o511).gated(gate).gate_decides())
+    }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { if i == 0 { Some((b"ns".to_vec(), self.lookup(b"ns")?)) } else { None } }
+    fn fresh(&self, _n: &[u8], _t: u64, uid: u32, _g: u32) -> Option<bool> { self.0.ask(uid) }
+}
+struct ProcLinks(Arc<Proc>);
+impl DirProvider for ProcLinks {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { if name == b"net" { self.0.own(Spec::text("x")) } else { None } }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { if i == 0 { Some((b"net".to_vec(), self.lookup(b"net")?)) } else { None } }
+    fn fresh(&self, _n: &[u8], _t: u64, uid: u32, _g: u32) -> Option<bool> { self.0.ask(uid) }
+    fn lasting(&self) -> bool { self.0.lasting }
+}
+fn proc_tree(lasting: bool, key: fn() -> Option<u64>) -> (Arc<Synth>, u64, Arc<Proc>) {
+    let a = |v| AtomicU64::new(v);
+    let p = Arc::new(Proc { alive: a(1), uid: a(5), asked: a(0), gate: a(0), lasting });
+    let s = Synth::new("proc");
+    s.set_memo_key(key);
+    let d = s.add_path("1", Spec::dir_with(Arc::new(ProcDir(p.clone())))).unwrap();
+    (s, d, p)
+}
+
+/// A directory with a gate is checked once per key, not at every step of a listing; its gate is asked at every open, for whoever
+/// opens; and a new key asks for the directory again.
+#[test]
+fn a_gated_directory_is_checked_once_per_key_and_its_gate_every_time() {
+    static K: AtomicU64 = AtomicU64::new(1);
+    let (s, d, p) = proc_tree(false, || Some(K.load(Ordering::SeqCst)));
+    let (mut me, mut other) = (Cx::root(), Cx::root());
+    (me.pid, other.pid) = (7, 9);
+    let ns = s.lookup(Ino(d), b"ns", &me).unwrap().ino;
+    let round = || {
+        assert_eq!(s.lookup(Ino(d), b"ns", &me).unwrap().ino, ns);
+        assert!(s.open_dir_fast(ns).is_none()); // the short way asks no gate, so it is not for this directory
+        let (h, _) = s.open(ns, 0, &me).unwrap();
+        for _ in 0..2 { assert_eq!(list(&s, ns.0).len(), 1); }
+        s.release(ns, h);
+    };
+    round();
+    let (asked, gate) = (p.asked.load(Ordering::SeqCst), p.gate.load(Ordering::SeqCst));
+    for i in 1..4 {
+        round();
+        assert_eq!(s.open(ns, 0, &other).err(), Some(EACCES));
+        assert_eq!(p.gate.load(Ordering::SeqCst), gate + 2 * i);
+    }
+    assert_eq!(p.asked.load(Ordering::SeqCst), asked);
+    // The owner changes: seen at the next key.
+    p.uid.store(6, Ordering::SeqCst);
+    K.store(2, Ordering::SeqCst);
+    assert_eq!(s.lookup(Ino(d), b"ns", &me).unwrap().attr.uid, 6);
+    assert_eq!(s.getattr(ns).unwrap().uid, 6);
+    // The process ends.
+    round();
+    p.alive.store(0, Ordering::SeqCst);
+    K.store(3, Ordering::SeqCst);
+    assert!(s.open(ns, 0, &me).is_err());
+    assert!(s.readdir(ns, 0, false, &mut Collect { v: vec![] }).is_err());
+    assert_eq!(s.lookup(Ino(d), b"ns", &me).err(), Some(ENOENT));
+}
+
+/// A child behind a gated directory is current with it only where the provider says so, and only at the same key.
+#[test]
+fn a_child_lasts_with_its_gated_directory_only_when_told() {
+    static K: AtomicU64 = AtomicU64::new(1);
+    for lasting in [true, false] {
+        let (s, d, p) = proc_tree(lasting, || Some(K.load(Ordering::SeqCst)));
+        let cx = Cx::root();
+        let ns = s.lookup(Ino(d), b"ns", &cx).unwrap().ino;
+        let net = s.lookup(ns, b"net", &cx).unwrap().ino;
+        s.lookup(Ino(d), b"ns", &cx).unwrap();
+        let asked = p.asked.load(Ordering::SeqCst);
+        assert_eq!(s.lookup(ns, b"net", &cx).unwrap().ino, net);
+        let looked = p.asked.load(Ordering::SeqCst);
+        s.getattr(net).unwrap();
+        assert_eq!((looked == asked, p.asked.load(Ordering::SeqCst) == looked), (lasting, lasting));
+        p.alive.store(0, Ordering::SeqCst);
+        K.fetch_add(1, Ordering::SeqCst);
+        assert!(s.getattr(net).is_err());
+        assert!(s.lookup(ns, b"net", &cx).is_err());
+    }
+}
+
+/// Descriptors: links called by the numbers in the set, and how often a listing had to go the long way.
+struct Fds { open: Mutex<std::collections::BTreeSet<usize>>, long: AtomicU64, looks: AtomicU64 }
+struct FdDir(Arc<Fds>);
+impl DirProvider for FdDir {
+    fn per_caller(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        let n: usize = std::str::from_utf8(name).ok()?.parse().ok()?;
+        self.0.open.lock().unwrap().contains(&n).then(|| Spec::text("x").per_caller())
+    }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { let n = *self.0.open.lock().unwrap().iter().nth(i)?; Some((n.to_string().into(), Spec::text("x"))) }
+    fn full_batches(&self) -> bool { true }
+    fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> {
+        self.0.looks.fetch_add(1, Ordering::SeqCst);
+        let o = self.0.open.lock().unwrap();
+        Some(out[..NUMBERS_FULL].iter_mut().zip(o.range(cursor as usize..)).map(|(o, n)| *o = *n).count())
+    }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        self.0.long.fetch_add(1, Ordering::SeqCst);
+        let o: Vec<usize> = self.0.open.lock().unwrap().range(cursor as usize..).take(max).copied().collect();
+        for n in o {
+            let name = n.to_string().into_bytes();
+            let spec = if known(&name).is_some() { None } else { self.lookup(&name) };
+            out.push(DirEnt { next: n as u64 + 1, name: name.into(), spec, tok: 0, ino: 0 });
+        }
+    }
+}
+
+/// A directory of numbers whose children are all known is listed from the numbers alone: names in order, each with the inode number
+/// that a lookup gives, also at the edges of a batch.
+#[test]
+fn known_numbers_are_listed_without_the_long_way() {
+    for n in [0usize, 1, 60, 61, 62, 122, 130] {
+        let f = Arc::new(Fds { open: Mutex::new((0..n).map(|i| i * 3).collect()), long: AtomicU64::new(0), looks: AtomicU64::new(0) });
+        let s = Synth::new("proc");
+        let d = s.add_path("fd", Spec::dir_with(Arc::new(FdDir(f.clone())))).unwrap();
+        let first = list(&s, d);
+        let long = f.long.swap(0, Ordering::SeqCst);
+        assert_eq!(long > 0, n > 0, "{n}");
+        f.looks.store(0, Ordering::SeqCst);
+        assert_eq!(list(&s, d), first, "{n}");
+        assert_eq!((f.long.load(Ordering::SeqCst), f.looks.load(Ordering::SeqCst)), (0, n as u64 / 61 + 1), "{n}");
+        let names: Vec<Vec<u8>> = first.iter().filter(|e| e.0[0] != b'.').map(|e| e.0.clone()).collect();
+        assert_eq!(names, (0..n).map(|i| (i * 3).to_string().into_bytes()).collect::<Vec<_>>());
+        for (name, ino, ..) in first.iter().filter(|e| e.0[0] != b'.') { assert_eq!(s.lookup(Ino(d), name, &Cx::root()).unwrap().ino.0, *ino); }
+    }
+}
+
+/// Descriptors that are opened and closed between two reads of the directory: the next read goes on after the last name given, with
+/// what is open then; a number that comes back has the inode number that a lookup gives.
+#[test]
+fn numbers_that_come_and_go_between_two_reads() {
+    struct Two(Vec<(Vec<u8>, u64)>, u64, usize);
+    impl DirSink for Two {
+        fn push(&mut self, name: &[u8], ino: Ino, _: DirKind, next: u64, _: Option<Entry>) -> bool {
+            if self.2 == 0 { return false; }
+            if name[0] != b'.' { self.0.push((name.to_vec(), ino.0)); self.2 -= 1; }
+            self.1 = next;
+            true
+        }
+    }
+    let f = Arc::new(Fds { open: Mutex::new((0..6).collect()), long: AtomicU64::new(0), looks: AtomicU64::new(0) });
+    let s = Synth::new("proc");
+    let d = s.add_path("fd", Spec::dir_with(Arc::new(FdDir(f.clone())))).unwrap();
+    list(&s, d);
+    for _ in 0..2 {
+        f.open.lock().unwrap().extend([0, 1, 2, 3, 4, 5]);
+        f.open.lock().unwrap().remove(&9);
+        let mut t = Two(vec![], 0, 3);
+        s.readdir(Ino(d), 0, false, &mut t).unwrap();
+        { let mut o = f.open.lock().unwrap(); o.remove(&1); o.remove(&3); o.insert(9); }
+        assert!(s.lookup(Ino(d), b"3", &Cx::root()).is_err());
+        t.2 = 10;
+        s.readdir(Ino(d), t.1, false, &mut t).unwrap();
+        let names: Vec<&[u8]> = t.0.iter().map(|e| &e.0[..]).collect();
+        assert_eq!(names, [b"0", b"1", b"2", b"4", b"5", b"9"]);
+        for n in [&b"0"[..], b"2", b"4", b"5", b"9"] {
+            let ino = t.0.iter().find(|e| e.0 == n).unwrap().1;
+            assert_eq!(s.lookup(Ino(d), n, &Cx::root()).unwrap().ino.0, ino);
+        }
+    }
+}

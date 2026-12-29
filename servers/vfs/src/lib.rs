@@ -4964,8 +4964,8 @@ pub fn proc_fdinfo_has(vname: &[u8], tname: Option<&[u8]>, fd: usize) -> bool {
     fdinfo_tbl(vname, tname, |t| t.fds.used(fd) || t.fds.implicit_console(fd)).unwrap_or(false)
 }
 /// The descriptors at or above `from` in that directory, ascending, as many as fit; how many.
-pub fn proc_fdinfo_fds(vname: &[u8], tname: Option<&[u8]>, from: usize, out: &mut [usize; 64]) -> usize {
-    fdinfo_tbl(vname, tname, |t| {
+pub fn proc_fd_nums(tid: u32, from: usize, out: &mut [usize; 64]) -> usize {
+    task_fd_tbl(tid, |t| {
         let mut n = t.fds.used_fds_from(from, &mut out[..61]);
         for c in from..3 { if t.fds.implicit_console(c) { out[n] = c; n += 1; } }
         out[..n].sort_unstable();
