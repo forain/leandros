@@ -26,6 +26,11 @@ Driven by `scripts/remote.py pi-sync [--dry-run] [--list]`.
    owner that an older sync copied as a bare number (it is the build's id, has no
    name on the target, and the name has another id there) is put right, also on
    "keep" files.
+   What the user added stays: packages from `apk add` (world list, package
+   database, scripts, triggers) are merged into the image's, and finger login
+   that is on stays on. A package leaves the database only if the image shipped
+   it before (/lib/apk/db/leandros-image on the target says what it shipped),
+   does not now, and nothing of the user's needs it.
    Files on the target that the build does not have are left alone.
 4. Upload: changed contents are concatenated into <=64 MiB bundles, each sent
    with remote.py's resumable sha256-verified uploader to /tmp/pisync, then an
@@ -33,15 +38,21 @@ Driven by `scripts/remote.py pi-sync [--dry-run] [--list]`.
    sha256, sets mode/owner and renames it over <dest> (atomic per file).
 """
 import fnmatch
+import gzip
 import hashlib
+import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+
+import apkdb
 
 REQUIRED_BINS = "rg,grep,dmesg,coreutils"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -387,6 +398,190 @@ def translate_owners(t, R, man):
     return dict(man, files=[conv(e) for e in man["files"]], dirs=[conv(d) for d in man["dirs"]]), ids, build, remote
 
 
+# ── what the user added on the target ───────────────────────────────────────
+# The image's apk database, world list and finger login switch are not the whole truth of a machine in use: `apk add` and
+# `fprint-login enable` changed the target's copies, and the sync keeps those changes.
+
+APK_DB = "/lib/apk/db/"
+APK_WORLD = "/etc/apk/world"
+APK_INSTALLED = APK_DB + "installed"
+APK_SCRIPTS = APK_DB + "scripts.tar.gz"
+APK_TRIGGERS = APK_DB + "triggers"
+APK_RECORD = APK_DB + "leandros-image"    # what the image itself asked for and shipped (mkfs-f2fs-populated.py)
+FPRINT = "/etc/pam.d/leandros-fprint"
+
+
+def dep_name(dep):
+    return re.split(r"[=<>~@]", dep, maxsplit=1)[0]
+
+
+def image_record(data):
+    """(world lines, package names) of an APK_RECORD; (None, None) without one: then nothing counts as dropped."""
+    lines = data.decode(errors="replace").splitlines()
+    if not lines:
+        return None, None
+    return {l[2:] for l in lines if l.startswith("w ")}, {l[2:] for l in lines if l.startswith("p ")}
+
+
+def merge_world(image, target, old_world):
+    """The image's world list plus the target's own lines. A line the previous image had and this one has not is removed."""
+    out = image.split()
+    have = {dep_name(l) for l in out}
+    for line in target.split():
+        if dep_name(line) not in have and line not in (old_world or ()):
+            out.append(line)
+            have.add(dep_name(line))
+    return "".join(l + "\n" for l in out)
+
+
+def merge_installed(image_db, target_db, world, old_world, old_names):
+    """-> (database, [kept stanza texts], notes). The image's records, then the target's records of packages the image
+    does not ship. Of those, only a package the previous image shipped, and that nothing of the user's needs, is left out."""
+    def records(data):
+        return [(apkdb.parse_db(s.encode() + b"\n")[0], s) for s in data.decode(errors="surrogateescape").split("\n\n") if s.strip()]
+    image, target = records(image_db), records(target_db)
+    image_names = {d["P"] for d, _ in image}
+    base = {p.partition("=")[0] for d, _ in image if d["P"] == apkdb.PKG for p in d["p"]}
+    notes, own = [], {}
+    for d, s in target:
+        name = d["P"]
+        if name in image_names or name == apkdb.PKG:
+            continue
+        if name in base:
+            notes.append(f"apk: {name} is part of the image's base system now; its own record is dropped")
+            continue
+        own[name] = (d, s)
+    provides = {}
+    for d, _ in list(own.values()) + image:
+        for p in [d["P"]] + d["p"]:
+            provides.setdefault(p.partition("=")[0], []).append(d["P"])
+    mine = [dep_name(l) for l in world.split() if l not in (old_world or ())]
+    todo = mine + [n for n in own if old_names is None or n not in old_names]
+    kept = set()
+    records_by = {d["P"]: d for d, _ in image}
+    records_by.update({n: d for n, (d, _) in own.items()})
+    seen = set()
+    while todo:
+        want = todo.pop()
+        for name in [want] if want in records_by else provides.get(want, []):
+            if name in seen:
+                continue
+            seen.add(name)
+            if name in own:
+                kept.add(name)
+            todo += [dep_name(x) for x in records_by[name]["D"] if not x.startswith("!")]
+    for name in sorted(own):
+        if name not in kept:
+            notes.append(f"apk: {name} left the image and nothing needs it: removed from the package database")
+    stanzas = [s for n, (_, s) in own.items() if n in kept]
+    if kept:
+        notes.append(f"apk: keeping {len(kept)} package(s) added on the target: {' '.join(sorted(kept))}")
+    data = image_db + "".join(s + "\n\n" for s in stanzas).encode(errors="surrogateescape")
+    bad = [f"{n} needs {d}" for n, d in apkdb.check_deps(apkdb.parse_db(data), []) if n in kept]
+    if bad:
+        notes.append("apk: WARNING: not satisfied after the sync: " + "; ".join(bad[:8]))
+    return data, stanzas, notes
+
+
+def merge_scripts(image_tar, target_tar, stanzas):
+    """scripts.tar.gz of the image plus the target's members of the kept packages."""
+    kept = [apkdb.parse_db(s.encode(errors="surrogateescape") + b"\n")[0] for s in stanzas]
+    prefixes = tuple(f"{d['P']}-{d['V']}." for d in kept)
+    if not prefixes or not target_tar:
+        return image_tar
+    out = io.BytesIO()
+    added = 0
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as new:
+        for data, mine in ((image_tar, False), (target_tar, True)):
+            if not data:
+                continue
+            with tarfile.open(fileobj=io.BytesIO(data)) as old:
+                for m in old:
+                    if not mine or m.name.startswith(prefixes):
+                        new.addfile(m, old.extractfile(m) if m.isreg() else None)
+                        added += mine
+    return gzip.compress(out.getvalue(), mtime=0) if added else image_tar
+
+
+def merge_triggers(image, target, stanzas):
+    sums = set()
+    for s in stanzas:
+        chk = apkdb.parse_db(s.encode(errors="surrogateescape") + b"\n")[0].get("C")
+        if chk:
+            sums |= {chk, apkdb._x1(chk)}
+    return image + b"".join(l + b"\n" for l in target.splitlines() if l.split() and l.split()[0].decode(errors="replace") in sums)
+
+
+def merge_fprint(image, target):
+    """The image's slot file, switched on if the target's is (the rewrite `fprint-login enable` does)."""
+    uses = lambda l: "pam_fprintd.so" in l.partition("#")[0]
+    on = [l for l in target.splitlines() if uses(l)]
+    if not on:
+        return image
+    rest = [l for l in image.splitlines() if not uses(l) and not (l.startswith("#-auth") and "pam_fprintd.so" in l)]
+    return "".join(l + "\n" for l in rest + on)
+
+
+def keep_user_state(t, R, man, blobdir):
+    """-> (manifest with the user's changes merged into the image's files, paths owned by kept packages, notes)."""
+    where = {p: e for e in man["files"] for p in e["paths"]}
+
+    def target(path):
+        p = R.rrun(t, f"sh -c {q(f'if [ -e {path} ]; then cat {path}; fi')}", what=path)
+        if p.returncode != 0:
+            sys.exit(f"cannot read {path} on the target: what the user added is not known, nothing changed")
+        return p.stdout
+
+    def image(path):
+        if path not in where:
+            return b""
+        with open(where[path]["src"], "rb") as f:
+            return f.read()
+
+    merged, owned, notes = {}, set(), []
+    if APK_WORLD in where and APK_INSTALLED in where:
+        old_world, old_names = image_record(target(APK_RECORD))
+        target_world = target(APK_WORLD).decode(errors="replace")
+        world = merge_world(image(APK_WORLD).decode(), target_world, old_world)
+        have = {dep_name(l) for l in world.split()}
+        gone = sorted(l for l in target_world.split() if dep_name(l) not in have)
+        if gone:
+            notes.append(f"apk: left the image, removed from world: {' '.join(gone)}")
+        db, stanzas, more = merge_installed(image(APK_INSTALLED), target(APK_INSTALLED), world, old_world, old_names)
+        notes += more
+        owned = set(apk_owned("\n".join(stanzas)))
+        # An untouched list stays byte for byte the image's.
+        merged[APK_WORLD] = image(APK_WORLD) if world.split() == image(APK_WORLD).decode().split() else world.encode()
+        merged[APK_INSTALLED] = db
+        if APK_SCRIPTS in where:
+            merged[APK_SCRIPTS] = merge_scripts(image(APK_SCRIPTS), target(APK_SCRIPTS), stanzas)
+        if APK_TRIGGERS in where:
+            merged[APK_TRIGGERS] = merge_triggers(image(APK_TRIGGERS), target(APK_TRIGGERS), stanzas)
+    if FPRINT in where:
+        text = image(FPRINT).decode()
+        new = merge_fprint(text, target(FPRINT).decode(errors="replace"))
+        if new != text:
+            merged[FPRINT] = new.encode()
+            notes.append("finger login: on at the target, stays on")
+
+    changed = {p: d for p, d in merged.items() if d != image(p)}
+    if not changed:
+        return man, owned, notes
+    files = []
+    for e in man["files"]:
+        rest = [p for p in e["paths"] if p not in changed]
+        if rest:
+            files.append(dict(e, paths=rest))
+        for p in e["paths"]:
+            if p in changed:
+                sha = hashlib.sha256(changed[p]).hexdigest()
+                blob = os.path.join(blobdir, "keep-" + sha)
+                with open(blob, "wb") as f:
+                    f.write(changed[p])
+                files.append(dict(e, paths=[p], src=blob, sha256=sha, size=len(changed[p])))
+    return dict(man, files=files), owned, notes
+
+
 # ── 3. plan ─────────────────────────────────────────────────────────────────
 
 def plan(t, R, man, blobdir):
@@ -496,10 +691,10 @@ def apk_owned(text):
     return own
 
 
-def plan_prune(t, R, man, old_db=None, only=None):
+def plan_prune(t, R, man, old_db=None, only=None, keep=()):
     """Files the target's CURRENT apk db owns that the new image no longer ships:
     old-owned paths, not in the new manifest, in sync class (never skip/keep/merge),
-    and present on the target. Returns [(path, package)]."""
+    not in `keep` (files of packages the user added), and present on the target. Returns [(path, package)]."""
     newdb = None
     inman = set()
     for e in man["files"]:
@@ -515,7 +710,7 @@ def plan_prune(t, R, man, old_db=None, only=None):
     if not old:
         sys.exit("--prune-owned: the target's /lib/apk/db/installed is empty or unreadable")
     cand = [(f, pk) for f, pk in sorted(old.items())
-            if f not in inman and classify(f) == "sync"
+            if f not in inman and f not in keep and classify(f) == "sync"
             and (not only or any(fnmatch.fnmatchcase(f, g) for g in only))]
     if not cand:
         return []
@@ -695,8 +890,10 @@ def main(t, R, a):
         print(f"manifest: {len(man['files'])} inodes, {len(man['dirs'])} dirs; probing {t.label()} ...",
               flush=True)
         R.rrun(t, f"mkdir -p {RTMP}", what="mkdir")
+        man, user_files, user_notes = keep_user_state(t, R, man, work)
         acts, notes = plan(t, R, man, work)
-        prune = plan_prune(t, R, man, getattr(a, "old_db", None), getattr(a, "prune_only", None)) if getattr(a, "prune_owned", False) else []
+        notes += user_notes
+        prune = plan_prune(t, R, man, getattr(a, "old_db", None), getattr(a, "prune_only", None), user_files) if getattr(a, "prune_owned", False) else []
         if prune:
             acts["prune"] = prune
         lines, by_top = describe(acts, a.list)
