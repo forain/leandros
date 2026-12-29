@@ -155,7 +155,7 @@ So the per-exit IBPB adds about 17k cycles (3.9 us, +29 %) to an exit that costs
 | `kvm` / `kvmv2` | `/bin/kvmtest all` in a `virtualization=on` TCG guest, GICv3 / GICv2 machine: ioctls, memslots, MMIO/WFI/PSCI exits, vtimer, SGI, signal kick, dirty logging and ring, ITS, S1PTW (read-only tables and hardware dirty state), VMIDs, two vCPUs with one ASID on one CPU, host-owned registers, vCPU ids against the vGIC size, `fork` with `MADV_DONTFORK` guest RAM |
 | `kvmmte` | `kvmtest excmte`: guest tags, tag-check fault, `TCO`, `COPY_TAGS`, CoW tag follow; `kvmtest mteslots`: enabling MTE while slot memory is unmapped (`-cpu max`, `mte=on`) |
 | `kvmvhe` | boots a `KVM=y` kernel on the Limine and direct paths and checks `[el] running at EL2 (VHE)` |
-| `kvmgen` | `KVM=m` only (`--kcfg kvmmod`), both architectures: the module's hooks called from inside another module, as in write-back of a file system that is a module; no unpin or TLB flush may be refused |
+| `kvmgen` | `KVM=m` only (`--kcfg kvmmod`), both architectures: the module's hooks called from inside another module, as in write-back of a file system that is a module, while a guest loses its RAM and closes its VM; no call of the module may be refused |
 | `kvmgate` | meta-suite: `kvm`, `kvmv2`, `kvmmte`, `kvmvhe`, each in its own `runtests` process; it fails fast when the kernel was built without `CONFIG_KVM` |
 | `kvmqemu`, `kvmqemuv2`, `kvmqemumig` | Alpine's QEMU `-accel kvm` boots a nested guest (GICv3 / GICv2), and the migration case saves it to a file and restores it; these need network for `apk` and are opt-in, not in `regress` |
 | `kexecel2` | EL2 hand-over across kexec chains (see boot.md) |

@@ -79,7 +79,7 @@ Options:
                              kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmx86opt the same with kvm.irqchip, kvm.tsc_scaling, kvm.smm and kvm.large_pages on; what cannot be tested fails (AMD host only)
-                             kvmgen   host:kvmgentest.py alone (CONFIG_KVM=m kernel, farm: --kcfg kvmmod): the kvm module's hooks called from inside another module: no unpin or TLB flush refused
+                             kvmgen   host:kvmgentest.py alone (CONFIG_KVM=m kernel, farm: --kcfg kvmmod): the kvm module's hooks called from inside another module: no call of the module refused
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: fleet run <sha> --kcfg kvm)
                                       --list boots nothing; not applicable (skip) off aarch64 and with KVM as a module

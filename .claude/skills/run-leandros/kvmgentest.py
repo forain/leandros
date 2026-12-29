@@ -2,7 +2,7 @@
 """ktest=kvmgen with a real guest: the KVM hooks called from inside another module (CONFIG_KVM=m).
 
 The kernel test (kernel/src/ktest.rs t_kvmgen) puts itself between the kernel and the kvm module's range-invalidate hook
-and calls it under a foreign module generation, as write-back of a file system that is a module does. This script boots
+and the object-put hook and calls them under a foreign module generation, as write-back of a file system that is a module does. This script boots
 with that test and `modules.load=kvm`, logs in, runs the phase of `/bin/kvmtest` that takes guest RAM away under a running
 vCPU once the test says it is ready (pages are unpinned and the stage-2 TLB is flushed in that call) and requires
 `[KTEST] kvmgen PASS`. A guest that does not answer is a failed check with the end of its serial log.

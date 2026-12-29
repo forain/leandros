@@ -2962,7 +2962,40 @@ fn t_kmodkapi() -> T {
     kmodkapi_kms_abi(&mut t);
     kmodkapi_k2b(&mut t);
     kmodkapi_nv(&mut t);
+    kmodkapi_failed_keep(&mut t);
     t
+}
+
+static FAILED_KEEP_INITS: AtomicU32 = AtomicU32::new(0);
+/// Stands for the init of a module that hands the kernel a permanent table and then fails.
+extern "C" fn failed_keep_init(cx: *const kmod_abi::KmodCtx) -> i32 {
+    FAILED_KEEP_INITS.fetch_add(1, Ordering::SeqCst);
+    crate::kmod::registry::note_registration(unsafe { (*cx).owner }, kmod_abi::RegKind::THERMAL_CLASS, 0);
+    -5
+}
+
+/// A failed init that leaves a permanent registration: the module stays, and a second load says so instead of
+/// "already loaded" (which `kmodload` covers for the other case: nothing left, the retry runs init again).
+/// Last in the test: the entry and its pages stay until reboot.
+fn kmodkapi_failed_keep(t: &mut T) {
+    use crate::kmod::{self, KmodErr, Source};
+    use mm::kmodwin;
+    #[cfg(target_arch = "x86_64")]
+    const M: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const M: u16 = 183;
+    let slot = (kmodwin::BASE + kmodwin::TEST_SLOT_OFF) as u64 + kmodwin::SLOT_ALIGN as u64;
+    let text = kmod_elf::text_tailcall(M, failed_keep_init as *const () as u64);
+    let img = kmod_elf::synth(M, kmod::buildid::build_id(), slot, "kt_keep", &text, b"kmodkapi", &[0; 8], 0);
+    let pages = kmodwin::present_pages();
+    let r = kmod::load_image(&img, Source::Ktest);
+    t.check(matches!(r, Err(KmodErr::Init(-5))), "failing init with a permanent registration -> Init(-5)");
+    let mut failed = false;
+    kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_keep" && m.state == kmod::State::Failed { failed = true; } });
+    t.check(failed && kmodwin::present_pages() > pages, "the module stays Failed, its pages mapped");
+    let r = kmod::load_image(&img, Source::Ktest);
+    t.check(matches!(r, Err(KmodErr::SlotBusy)), "a second load is EBUSY, not \"already loaded\"");
+    t.check(FAILED_KEEP_INITS.load(Ordering::SeqCst) == 1, "and init did not run again");
 }
 
 static KT_WAKES: AtomicU32 = AtomicU32::new(0);
@@ -4977,6 +5010,24 @@ static KVMGEN_UNPINNED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
 static KVMGEN_LOST: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+static KVMGEN_PUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// The object-put hook (an fd of a VM or vCPU closed; the last one tears the VM down), called the same way.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_put(id: u32) {
+    let _other = sched::kmodgen::Entered::enter(KVMGEN_FOREIGN);
+    crate::kvm_slot::obj_put_tramp(id);
+    KVMGEN_PUTS.fetch_add(1, Ordering::Relaxed);
+    if sched::kmodgen::get() != KVMGEN_FOREIGN { KVMGEN_LOST.store(true, Ordering::Relaxed); }
+}
+
+/// The vfs hooks for KVM objects with `put` as the middle one.
+#[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
+fn kvmgen_obj_hooks(put: fn(u32)) {
+    vfs_server::set_kvm_hooks(crate::kvm_slot::obj_get_tramp, put, crate::kvm_slot::obj_count_tramp);
+}
+
 /// The range-invalidate hook of the kvm module, called from inside another module.
 #[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
 fn kvmgen_hook(as_id: usize, va: usize, len: usize) {
@@ -4988,7 +5039,8 @@ fn kvmgen_hook(as_id: usize, va: usize, len: usize) {
 }
 
 /// The kernel calls the kvm module from inside another module: the module's own calls back must not be refused, or pins of
-/// guest RAM leak and stale stage-2 translations stay. kvmgentest.py runs a guest and takes its RAM away meanwhile.
+/// guest RAM leak and stale stage-2 translations stay. kvmgentest.py runs a guest and takes its RAM away meanwhile; the
+/// guest's process then exits, which puts its objects.
 #[cfg(all(feature = "mod-kvm", not(feature = "drv-kvm")))]
 fn t_kvmgen() -> T {
     use crate::kvm_slot;
@@ -5008,13 +5060,19 @@ fn t_kvmgen() -> T {
     let r1 = kvm_slot::refused();
     t.check(r1 == r0 + 1, "a call under a foreign generation is refused and counted");
     mm::vmm::set_range_invalidate_hook(kvmgen_hook);
+    kvmgen_obj_hooks(kvmgen_put);
     say!("kvmgen: ready");
     let end = now() + 300_000_000_000;
-    while KVMGEN_UNPINNED.load(Ordering::Relaxed) == 0 && kvm_slot::refused() == r1 && now() < end { kthread::msleep(100); }
+    // Until the guest RAM was taken away and the guest's process closed its last object.
+    let done = || KVMGEN_UNPINNED.load(Ordering::Relaxed) != 0 && KVMGEN_PUTS.load(Ordering::Relaxed) != 0 && kvm_slot::obj_count_tramp() == 0;
+    while !done() && kvm_slot::refused() == r1 && now() < end { kthread::msleep(100); }
     mm::vmm::set_range_invalidate_hook(kvm_slot::range_invalidate_tramp);
+    kvmgen_obj_hooks(kvm_slot::obj_put_tramp);
+    let puts = KVMGEN_PUTS.load(Ordering::Relaxed);
+    t.check(puts > 0 && kvm_slot::obj_count_tramp() == 0, &format!("the guest's objects put from inside another module ({} puts)", puts));
     let (n, r) = (KVMGEN_UNPINNED.load(Ordering::Relaxed), kvm_slot::refused() - r1);
     t.check(n > 0, &format!("guest RAM unpinned from inside another module ({} pages)", n));
-    t.check(r == 0, &format!("no unpin or TLB flush refused there ({} refused)", r));
+    t.check(r == 0, &format!("no call of the module refused there ({} refused)", r));
     t.check(!KVMGEN_LOST.load(Ordering::Relaxed), "the other module's generation is back after the call");
     t
 }

@@ -1,5 +1,5 @@
-//! Module registry and owner tags. Entries live as long as the module (no unload in v1)
-//! except a failed init that registered nothing, which is dropped so the load can be retried.
+//! Module registry and owner tags. Entries live as long as the module: an unload, or a failed init whose
+//! registrations were all taken back, drops it (and a load can be tried again); any other failed init stays `Failed`.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};

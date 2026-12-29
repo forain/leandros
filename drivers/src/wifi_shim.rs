@@ -7,42 +7,40 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicPtr, Ordering};
 use netctl_abi::{NcBss, NcScanInfo, NcSsid, NcWifiState};
 
+use crate::perm_table::PermTable;
 use crate::wifi_api::{ConnectParams, Secret, WifiBackend, WifiCmd, WifiEvent};
 use crate::wifi_ops_abi::*;
 
 pub mod wifi_class {
     use super::*;
 
-    static OPS: AtomicPtr<KWifiClassOps> = AtomicPtr::new(core::ptr::null_mut());
+    static OPS: PermTable<KWifiClassOps> = PermTable::new();
 
-    /// `kapi_wifi_class_register`: 0 ok, -17 already registered, -22 short table.
-    pub fn register(t: &'static KWifiClassOps) -> i32 {
+    /// `kapi_wifi_class_register`: 0 ok, -17 already registered, -22 short table. `gen`: the stack module's generation.
+    pub fn register(gen: u16, t: &'static KWifiClassOps) -> i32 {
         if t.size < core::mem::size_of::<KWifiClassOps>() { return -22; }
-        match OPS.compare_exchange(core::ptr::null_mut(), t as *const _ as *mut _, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => 0,
-            Err(_) => -17,
-        }
+        if OPS.register(gen, t) { 0 } else { -17 }
     }
-    fn ops() -> Option<&'static KWifiClassOps> { unsafe { OPS.load(Ordering::Acquire).as_ref() } }
 
-    /// -19 until the stack module is loaded.
+    /// -19 until the stack module is loaded. Stays under the caller's generation, unlike the calls below: the
+    /// manager thread it starts must belong to the radio driver (it runs the driver's callbacks, and unloading
+    /// the driver waits for it).
     pub fn register_raw(ops_p: *const u8, ctx: usize, legacy: *const u8) -> i32 {
-        match ops() { Some(o) => (o.register_raw)(ops_p, ctx, legacy), None => -19 }
+        match OPS.as_caller() { Some(o) => (o.register_raw)(ops_p, ctx, legacy), None => -19 }
     }
     pub fn attach(driver: &str, ifindex: u32, ifname: &str) -> bool {
-        match ops() { Some(o) => (o.attach)(driver.as_ptr(), driver.len(), ifindex, ifname.as_ptr(), ifname.len()), None => true }
+        match OPS.enter() { Some((o, _in)) => (o.attach)(driver.as_ptr(), driver.len(), ifindex, ifname.as_ptr(), ifname.len()), None => true }
     }
-    pub fn detach(ifindex: u32) { if let Some(o) = ops() { (o.detach)(ifindex) } }
+    pub fn detach(ifindex: u32) { if let Some((o, _in)) = OPS.enter() { (o.detach)(ifindex) } }
 
     extern "C" fn line_sink(v: usize, p: *const u8, n: usize) {
         let out = unsafe { &mut *(v as *mut String) };
         out.push_str(core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).unwrap_or(""));
     }
     pub fn scan_lines(out: &mut String) {
-        if let Some(o) = ops() { (o.scan_lines)(line_sink, out as *mut String as usize) }
+        if let Some((o, _in)) = OPS.enter() { (o.scan_lines)(line_sink, out as *mut String as usize) }
     }
 }
 

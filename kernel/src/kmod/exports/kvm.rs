@@ -251,7 +251,7 @@ mod imp {
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_ibpb(owner: KmodId, op: u32, arg: u64) -> u64 {
         use arch_x86_64::kvm::svm;
         match op {
-            0 => { if ok(owner) { svm::set_ibpb_exit(arg != 0) } 0 }
+            0 => { if ok_or_note(owner) { svm::set_ibpb_exit(arg != 0) } 0 }
             1 => svm::ibpb_exit() as u64,
             _ => svm::ibpb_exit_count(),
         }
@@ -288,9 +288,9 @@ mod imp {
         for (i, x) in v.iter().enumerate() { unsafe { out(o.add(i), *x) } }
     }
     #[cfg(target_arch = "aarch64")]
-    #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_ppi_enable(owner: KmodId, id: u32, on: bool) { if ok(owner) { arch_aarch64::gic::ppi_set_enabled(id, on) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_ppi_enable(owner: KmodId, id: u32, on: bool) { if ok_or_note(owner) { arch_aarch64::gic::ppi_set_enabled(id, on) } }
     #[cfg(target_arch = "aarch64")]
-    #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_send_sgi(owner: KmodId, cpu: usize, id: u32) { if ok(owner) { arch_aarch64::gic::send_sgi(cpu, id) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_send_sgi(owner: KmodId, cpu: usize, id: u32) { if ok_or_note(owner) { arch_aarch64::gic::send_sgi(cpu, id) } }
     /// GICv2 virtualization frames from the device tree (or the Pi 5 fallback) into `o` = `[gich, gicv, maint]`.
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_gicv2_dt(o: *mut u64) -> bool {
@@ -303,14 +303,14 @@ mod imp {
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_fpsimd(owner: KmodId, op: u32, buf: *mut u8) {
         extern "C" { fn fpsimd_save_live(buf: *mut u8); fn fpsimd_load_live(buf: *const u8); }
-        if !ok(owner) || buf.is_null() { return; }
+        if !ok_or_note(owner) || buf.is_null() { return; }
         unsafe { if op == 0 { fpsimd_save_live(buf) } else { fpsimd_load_live(buf) } }
     }
     /// Publish the GICv2 virtualization frames found by discovery.
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_gic_v2_frames(owner: KmodId, gich: usize, gicv: usize, maint: u32) {
         use arch_aarch64::gic;
-        if ok(owner) { gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich, gicv, maint }) }
+        if ok_or_note(owner) { gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich, gicv, maint }) }
     }
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_timer_freq() -> u64 { arch_aarch64::timer::freq() }
@@ -344,14 +344,14 @@ mod imp {
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_vgic(owner: KmodId, op: u32, arg: u64) -> u64 {
         use arch_aarch64::kvm::vgic_hw as v;
-        if !ok(owner) { return 0; }
+        if !ok_or_note(owner) { return 0; }
         match op { 0 => v::gich_va() as u64, 1 => { v::set_gich_va(arg as usize); 0 } 2 => v::v3_vtr(), 3 => { v::enable_v3_guest_access(); 0 } _ => 0 }
     }
     /// `st` is a `kvm::hw::IchState`.
     #[cfg(target_arch = "aarch64")]
-    #[no_mangle] pub extern "C" fn kapi_kvm_a64_vgic_restore_v3(owner: KmodId, st: *const u8) { if ok(owner) && !st.is_null() { arch_aarch64::kvm::vgic_hw::restore_v3(unsafe { &*(st as *const _) }) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_vgic_restore_v3(owner: KmodId, st: *const u8) { if ok_or_note(owner) && !st.is_null() { arch_aarch64::kvm::vgic_hw::restore_v3(unsafe { &*(st as *const _) }) } }
     #[cfg(target_arch = "aarch64")]
-    #[no_mangle] pub extern "C" fn kapi_kvm_a64_vgic_save_v3(owner: KmodId, st: *mut u8) { if ok(owner) && !st.is_null() { arch_aarch64::kvm::vgic_hw::save_v3(unsafe { &mut *(st as *mut _) }) } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_vgic_save_v3(owner: KmodId, st: *mut u8) { if ok_or_note(owner) && !st.is_null() { arch_aarch64::kvm::vgic_hw::save_v3(unsafe { &mut *(st as *mut _) }) } }
     /// Map the GICH frame uncached (`*va`); false = out of VA space.
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_ioremap_uncached(owner: KmodId, pa: u64, len: usize, va: *mut usize) -> bool {
@@ -365,7 +365,7 @@ mod imp {
         match mm::kva::vmap(&[pa], mm::kva::CacheMode::Tagged) { Some(v) => { unsafe { out(va, v) }; true } None => false }
     }
     #[cfg(target_arch = "aarch64")]
-    #[no_mangle] pub extern "C" fn kapi_kvm_a64_iounmap(owner: KmodId, va: usize) { if ok(owner) { mm::kva::iounmap(va); } }
+    #[no_mangle] pub extern "C" fn kapi_kvm_a64_iounmap(owner: KmodId, va: usize) { if ok_or_note(owner) { mm::kva::iounmap(va); } }
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_mtetag_is_marked(pa: usize) -> bool { mm::mtetag::is_marked(pa) }
     /// Run `write(ctx)` serialized with `prepare`; mark the frame tagged when it returned true.

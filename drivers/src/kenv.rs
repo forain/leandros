@@ -387,7 +387,7 @@ pub fn smn_read(_node: u32, _addr: u32) -> Option<u32> { None }
 /// Thermal / hwmon framework seam (lane thermcore): the module build re-exports `kmod_kapi::thermal` instead.
 pub mod thermal {
     use kmod_abi::thermal::*;
-    pub fn class_register(t: &KThermalClassOps) -> i32 { crate::thermal_shim::class_register(t) }
+    pub fn class_register(t: &KThermalClassOps) -> i32 { crate::thermal_shim::class_register(0, t) }
     pub fn zone_register(t: &KTzOps) -> i32 { crate::thermal_shim::zone_register(0, t) }
     pub fn zone_unregister(id: u32) -> i32 { crate::thermal_shim::zone_unregister(0, id) }
     pub fn hwmon_register(t: &KHwmonOps) -> i32 { crate::thermal_shim::hwmon_register(0, t) }

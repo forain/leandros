@@ -12,7 +12,7 @@ const CHIP_BIT: u64 = 1 << 32;
 #[no_mangle]
 pub extern "C" fn kapi_thermal_class_register(owner: KmodId, ops: *const u8, size: usize) -> i32 {
     if ops.is_null() || size < core::mem::size_of::<KThermalClassOps>() { return -22; }
-    let r = shim::class_register(unsafe { &*(ops as *const KThermalClassOps) });
+    let r = shim::class_register(crate::kmod::gate::owner(owner).0, unsafe { &*(ops as *const KThermalClassOps) });
     if r == 0 { crate::kmod::registry::note_registration(owner, RegKind::THERMAL_CLASS, 0); }
     r
 }
