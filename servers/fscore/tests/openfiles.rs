@@ -328,7 +328,9 @@ fn an_open_that_waits_holds_the_mount() {
             let o = s.spawn(|| t.sv.hold_open());
             let shut = t.sv.shut_unless(|| false);
             let p = o.join().unwrap();
-            assert_eq!((p.is_ok(), t.sv.open_files()), (!shut, !shut as usize));
+            // Both may lose: the opener sees the mount shut, the unmount sees the opener.
+            assert!(!(shut && p.is_ok()));
+            assert_eq!(t.sv.open_files(), p.is_ok() as usize);
         });
         assert_eq!(t.sv.open_files(), 0);
     }
