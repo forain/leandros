@@ -7,6 +7,9 @@
 //! and the round is only counted. x86_64 must have left them each time, and aarch64 with a64.zeroroot=1 or a64.asid=1. Without
 //! them aarch64 is known to stay on the old tables (its kernel does not run from the user root); there the test checks that
 //! the stay is noticed, which shows that the count works.
+//!
+//! What to expect goes by the mode the kernel is in (`user_root`), which must be the one the command line asks for. Only a
+//! CPU that cannot do a64.asid=1 may refuse it: the zero root is checked all the same, and the result says SKIP.
 
 use crate::{_exit, close, execve, fork, nanosleep, pipe, read, wait_bounded, Timespec};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -81,14 +84,19 @@ fn child(out: i32) -> ! {
     }
 }
 
-/// aarch64: the kernel leaves the old tables with one of these options.
-fn zero_root() -> Result<bool, String> {
+/// The mode the aarch64 kernel is in (`user_root`), which must be the one its command line asks for.
+fn user_root() -> Result<u64, String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").map_err(|e| format!("/proc/cmdline: {}", e))?;
-    Ok(cmdline.split_ascii_whitespace().any(|o| o == "a64.zeroroot=1" || o == "a64.asid=1"))
+    let has = |o: &str| cmdline.split_ascii_whitespace().any(|t| t == o);
+    let mode = field(&std::fs::read(CTL).map_err(|e| format!("{}: {}", CTL, e))?, b"user_root").ok_or(format!("{} has no user_root", CTL))?;
+    let good = if has("a64.asid=1") { mode == 2 || mode == 3 } else { mode == has("a64.zeroroot=1") as u64 };
+    if good { Ok(mode) } else { Err(format!("the kernel is in user_root mode {}, not in the one its command line asks for", mode)) }
 }
 
+/// The verdict: `PASS (what)`, or `SKIP (why; what)` if the ASID part could not run.
 pub fn run(rounds: usize) -> Result<String, String> {
-    let leaves = cfg!(target_arch = "x86_64") || zero_root()?;
+    let mode = if cfg!(target_arch = "x86_64") { None } else { Some(user_root()?) };
+    let (leaves, refused) = (mode != Some(0), mode == Some(3));
     let first = counters()?;
     for round in 0..rounds {
         let before = counters()?;
@@ -110,7 +118,9 @@ pub fn run(rounds: usize) -> Result<String, String> {
     }
     let now = counters()?;
     let (live, freed) = (now[1] - first[1], now[2] - first[2]);
-    let what = format!("{} windows, {} on the old tables, old space freed in {}", rounds, live, freed);
+    let how = match mode { None => "", Some(0) => ", root kept", Some(2) => ", zero root and flush by ASID", Some(_) => ", zero root" };
+    let what = format!("{} windows, {} on the old tables, old space freed in {}{}", rounds, live, freed, how);
     let good = if leaves { live == 0 && freed > 0 } else { live > 0 };
-    if good { Ok(what) } else { Err(what) }
+    if !good { return Err(what); }
+    Ok(if refused { format!("SKIP (a CPU here refuses a64.asid=1, see [MMU] in the boot log; checked without it: {})", what) } else { format!("PASS ({})", what) })
 }

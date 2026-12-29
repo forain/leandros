@@ -374,7 +374,10 @@ fn t_tlbirepeat() -> T { let mut t = T::new("tlbirepeat"); t.skip("aarch64 only"
 /// `ktest=userroot`: which user page tables a CPU walks (`arch_aarch64::userroot`). With `a64.zeroroot=1` a CPU that left a
 /// task finds nothing at a user address, whatever others do with the tables; with 0 it still sees their changes, which shows
 /// that the check can fail. In both, loading a root forgets what the CPU cached of the tables before. With `a64.asid=1` every
-/// user leaf has nG, and only then; a kernel leaf never.
+/// user leaf has nG, and only then; a kernel leaf never. If a CPU refuses that, the fallback is checked and a line says SKIP.
+///
+/// QEMU's own emulation (TCG) empties the whole TLB whenever the ASID in TTBR0 changes, and at every `tlbi aside1`. There the
+/// 2000 loads pass with a missing or wrong flush by ASID too; only a CPU's own TLB (KVM, HVF, a board) can fail them.
 #[cfg(target_arch = "aarch64")]
 fn t_userroot() -> T {
     use arch_aarch64::userroot;
@@ -416,6 +419,10 @@ fn t_userroot() -> T {
     let mut t = T::new("userroot");
     let asked = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.zeroroot") == Some("1") || opt(c, "a64.asid") == Some("1"));
     let on = userroot::on();
+    let wants = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.asid") == Some("1"));
+    let mode = userroot::mode();
+    if wants && mode == userroot::ASID_REFUSED { say!("userroot: SKIP the part with a64.asid=1: a CPU refuses it, see [MMU] above"); }
+    else { t.check((mode == userroot::ASID) == wants, &format!("the kernel is in mode {}", mode)); }
     t.check(on == asked, &format!("the zero root is {}", if on { "on" } else { "off" }));
 
     // Every CPU, the later started ones too: a kernel thread after whatever ran there.
@@ -493,8 +500,8 @@ fn t_userroot() -> T {
 
     // nG, by each of the three ways to map.
     let ng = userroot::ng();
-    let wants = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.asid") == Some("1"));
-    t.check(ng == wants, &format!("user leaves {} global", if ng { "are not" } else { "are" }));
+    // If only a later CPU refused, the leaves keep nG.
+    t.check(ng == wants || mode == userroot::ASID_REFUSED, &format!("user leaves {} global", if ng { "are not" } else { "are" }));
     const NG: u64 = 1 << 11;
     const RUN: usize = VA + 0x20_0000 - 0x1000; // over the end of a leaf table
     const BLOCK: usize = VA + 0x60_0000 - 0x1000;
@@ -506,10 +513,15 @@ fn t_userroot() -> T {
     t.check(made && leaves.iter().all(|&e| e & 1 != 0 && (e & NG != 0) == ng), &format!("map_page, map_run and map_block: {:x?}", leaves));
     unsafe { for v in [VA, RUN, RUN + 0x1000, BLOCK, BLOCK + 0x1000] { paging::unmap_page(root, v); } }
     paging::tlb_flush_as(root);
-    // The kernel's: a leaf that a ktest maps, and one of a stack.
+    // The kernel's: one of this stack, and one that is mapped now.
     let mark = 0u64;
-    let here = paging::leaf_pte(paging::get_kernel_root(), core::ptr::addr_of!(mark) as usize);
-    t.check(here & 1 != 0 && here & NG == 0, &format!("a kernel leaf is global ({:x})", here));
+    let kernel_leaf = |va: usize| paging::leaf_pte(paging::get_kernel_root(), va);
+    let stack = kernel_leaf(core::ptr::addr_of!(mark) as usize);
+    let mapped = mm::buddy::alloc(0).map_or(0, |f| match mm::kva::vmap(&[f as u64], mm::kva::CacheMode::WriteBack) {
+        Some(va) => { let e = kernel_leaf(va); mm::kva::unmap_and_free(va, &[(f, 0)]); e }
+        None => { mm::buddy::free(f, 0); 0 }
+    });
+    t.check([stack, mapped].iter().all(|&e| e & 1 != 0 && e & NG == 0), &format!("kernel leaves are global: stack {:x}, vmap {:x}", stack, mapped));
 
     // The registers: the ASID of a loaded root, and where the CPU takes it from.
     let (tcr, ttbr0): (u64, u64);

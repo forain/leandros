@@ -101,7 +101,7 @@ The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU 
 
 ### User roots between tasks
 
-`arch/aarch64/src/userroot.rs` is the one place that writes `TTBR0_EL1` for a user task, with every interrupt masked. By default `ret_to_user` writes the root, `TTBR0` keeps the last task's root while the kernel runs other things, and the full local flush at the next user dispatch removes what the CPU may have cached from it meanwhile.
+`userroot::load` (`arch/aarch64/src/userroot.rs`) writes a user task's root to `TTBR0_EL1`. By default it writes and flushes without masking interrupts, `ret_to_user` writes and flushes as well if the frame names another root, `TTBR0` keeps the last task's root while the kernel runs other things, and the full local flush at the next user dispatch removes what the CPU may have cached from it meanwhile.
 
 `a64.zeroroot=1` puts a permanent page of zeroes into `TTBR0` whenever a CPU leaves a user task:
 
@@ -109,7 +109,7 @@ The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU 
 - in `execve`, before the task's slot names the new space, inside the same `RUN_QUEUE` hold; and in `exit()`, before the space is given up;
 - when a secondary CPU starts, with a full local flush.
 
-So no CPU can walk a table that another CPU frees. The scheduler loads the task's root at dispatch (`userroot::load`, with the full local flush), and `ret_to_user` writes nothing. With `ksync.atomic_sleep=strict` a return to EL0 on another root than the task's panics. The boot line `[MMU] user root: …` names the mode. Test: `runtests.py aarch64 <tag> userroot`, which also runs the checks with the option off as the control.
+So no CPU can walk a table that another CPU frees. The scheduler loads the task's root at dispatch (`userroot::load`, now with every interrupt masked and the full local flush), and `ret_to_user` writes nothing. Boot, CPU start and kexec write roots of their own in both modes. With `ksync.atomic_sleep=strict` two things panic: a return to EL0 on another root than the task's, and a kernel access to a user address on the zero root (its page would be brought in and the access fault again, for ever). The boot line `[MMU] user root: …` names the mode, and `user_root` in `/proc/leandros_asfree` gives the one in use: 0 root kept, 1 zero root, 2 zero root and flush by ASID, 3 the same as 1 because a CPU refused `a64.asid=1`. An option value other than 0 or 1 is logged and ignored. Test: `runtests.py aarch64 <tag> userroot`, which also runs the checks with the option off as the control.
 
 ### User ASID
 
@@ -119,9 +119,10 @@ So no CPU can walk a table that another CPU frees. The scheduler loads the task'
 - **Order.** The flush runs on the zero root, before the new root is written. Nothing uses ASID 1 at that time. After the write, a walk could still pass through a cached table entry of the old space.
 - **`TCR_EL1`.** The kernel sets A1 = 0 (the ASID comes from `TTBR0`) and AS = 0 (8 bits) before the other CPUs copy the register. CnP stays 0.
 - **Other flushes.** The broadcast forms and the local `vaale1` reach every ASID and global entries, so they did not change. A kernel mapping that is removed needs its own broadcast flush: no dispatch cleans up after it any more (`paging::tlb_flush_probe` for the probes at boot).
-- **Refused** with a boot line, falling back to `a64.zeroroot=1`: Falkor v1 and Kryo 2xx (E1003), ThunderX (27456), and an instruction cache tagged by ASID (`CTR_EL0.L1Ip` = 0b01). If only a secondary CPU is of that kind, all CPUs go back to the full flush.
+- **Refused** with a boot line, falling back to `a64.zeroroot=1`: Falkor v1 and Kryo 2xx (E1003), ThunderX (27456), and an instruction cache tagged by ASID (`CTR_EL0.L1Ip` = 0b01). If only a secondary CPU is of that kind, all CPUs go back to the full flush. The tests then check the zero root and print SKIP for the rest.
+- **Barrier.** `tlbi aside1` acts on the CPU that executes it and also removes the cached table entries of the ASID (Arm ARM, TLBI ASIDE1), so `dsb nsh` completes it. `membarrier` asks nothing of a dispatch: it interrupts every online CPU. Linux skips CPUs by what they run, and so needs a full barrier in its switch.
 
-A later step can give each space an ASID of its own: `userroot::enter` takes it as an argument. Tests: `runtests.py aarch64 <tag> userroot` and `a64asid`.
+A later step can give each space an ASID of its own: `userroot::enter` takes it as an argument. Tests: `runtests.py aarch64 <tag> userroot` and `a64asid`. **Under QEMU's own emulation (TCG) they cannot find a missing or wrong flush by ASID**: it empties the whole TLB whenever the ASID in `TTBR0` changes, and at every `tlbi aside1`. Run them where a CPU's own TLB is used as well: under KVM or HVF (`fleet run <sha> --arch aarch64 --machine <host> --suite userroot --suite a64asid`) or on a board.
 
 ### PSCI and secondary CPUs
 

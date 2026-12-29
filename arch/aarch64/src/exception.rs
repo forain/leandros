@@ -53,23 +53,30 @@ extern "C" {
     fn exc_vector_table();
 }
 
-/// Initialize the exception vector table by setting `VBAR_EL1`.
+/// What an EL1 synchronous exception does besides the usual; one byte, so
+/// that a normal boot pays for one load.
+static EL1_SYNC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// Set by `init_early` (first thing in `kernel_main`), cleared by `init`
 /// (`arch_aarch64::init`): while set, an EL1 synchronous exception is
 /// reported and halts instead of reaching the scheduler's fault paths.
-static EARLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const EARLY: u8 = 1;
+/// Test boots with `a64.zeroroot=1`: a serviced fault on the zero root panics.
+const CHECK_ROOT: u8 = 2;
+/// Boot CPU, before the others start.
+pub(crate) fn check_user_root() { EL1_SYNC.fetch_or(CHECK_ROOT, core::sync::atomic::Ordering::Relaxed); }
 
 /// Install the vector table before anything else can fault (L8.12).
 pub fn init_early() {
-    EARLY.store(true, core::sync::atomic::Ordering::Relaxed);
+    EL1_SYNC.fetch_or(EARLY, core::sync::atomic::Ordering::Relaxed);
     unsafe {
         let table_addr = exc_vector_table_ptr();
         core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) table_addr);
     }
 }
 
+/// Initialize the exception vector table by setting `VBAR_EL1`.
 pub fn init() {
-    EARLY.store(false, core::sync::atomic::Ordering::Relaxed);
+    EL1_SYNC.fetch_and(!EARLY, core::sync::atomic::Ordering::Relaxed);
     unsafe {
         let table_addr = exc_vector_table_ptr();
         core::arch::asm!("msr vbar_el1, {}", in(reg) table_addr);
@@ -347,7 +354,8 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
     //
     //   EC 0x25 = data abort from the current EL (kernel mode).
     //   DFSC 0x04..=0x07 translation fault, 0x0D..=0x0F permission fault.
-    if EARLY.load(core::sync::atomic::Ordering::Relaxed) {
+    let extra = EL1_SYNC.load(core::sync::atomic::Ordering::Relaxed);
+    if extra & EARLY != 0 {
         serial_print_str("\n[EXC] early EL1 fault ESR=");
         print_hex(esr as usize);
         serial_print_str(" ELR=");
@@ -423,6 +431,11 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
         } else if (is_translation || is_permission)
             && sched::handle_page_fault(far as usize, is_write)
         {
+            // The page is in the task's tables, but this CPU does not walk
+            // them: the access would fault for ever.
+            if extra & CHECK_ROOT != 0 && super::userroot::detached() {
+                panic!("kernel access to user address {:#x} on the zero root, pc={:#x}", far, elr);
+            }
             return; // fault serviced — resume the interrupted kernel code
         }
         // A bad user pointer met inside the fault-tolerant copy: resume at

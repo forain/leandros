@@ -1,11 +1,12 @@
 //! Which user page tables this CPU walks (`TTBR0_EL1`).
 //!
 //! `a64.zeroroot=0` (the default): a CPU keeps the root of the last user task until the next user dispatch, which writes
-//! the new one and flushes the whole local TLB; `ret_to_user` writes the root again if the frame names another.
+//! the new one and flushes the whole local TLB; `ret_to_user` writes and flushes too if the frame names another root.
 //!
 //! `a64.zeroroot=1`: a CPU that leaves a user task walks [`ZERO_ROOT`], a page that is zero for ever, before anybody can
 //! free the task's tables (dispatch loop, exec, exit). So the hardware never walks a freed table, not even speculatively:
-//! such a walk could leave any entry behind. `TTBR0_EL1` is written only here, and `ret_to_user` leaves it alone.
+//! such a walk could leave any entry behind. While tasks run, `TTBR0_EL1` is then written only here, with interrupts masked;
+//! `ret_to_user` leaves it alone. In both modes the boot code, the start of a CPU and kexec write roots of their own.
 //!
 //! `a64.asid=1` (includes the above): user leaves are not global (nG) and user spaces run under [`SHARED_ASID`], the zero
 //! root under ASID 0. A dispatch flushes that one ASID and the kernel's entries stay. The zero root is what makes this safe: an
@@ -30,6 +31,8 @@ const SHARED_ASID: u64 = 1;
 static NG: AtomicBool = AtomicBool::new(false);
 /// Dispatch flushes by ASID. Off as well if a CPU that started later cannot do it; then all flush everything, nG or not.
 static BY_ASID: AtomicBool = AtomicBool::new(false);
+/// `a64.asid=1` was asked for and a CPU cannot do it.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 /// Test boots: a way out of a task that kept its root is a panic at the next load.
 static CHECK: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +58,23 @@ pub fn leaf_ng(va: usize) -> bool { ng() && va & (1 << 55) == 0 }
 #[inline(always)]
 pub fn by_asid() -> bool { BY_ASID.load(Relaxed) }
 
+/// [`mode`]: a CPU keeps the root of the last user task.
+pub const KEPT: u8 = 0;
+/// [`mode`]: zero root, full local flush at dispatch.
+pub const ZERO: u8 = 1;
+/// [`mode`]: zero root, flush by ASID at dispatch.
+pub const ASID: u8 = 2;
+/// [`mode`]: as [`ZERO`], because a CPU refused `a64.asid=1`.
+pub const ASID_REFUSED: u8 = 3;
+
+/// What this kernel does, whatever the command line asked for. `user_root` in `/proc/leandros_asfree`.
+pub fn mode() -> u8 {
+    if !on() { KEPT } else if by_asid() { ASID } else if REFUSED.load(Relaxed) { ASID_REFUSED } else { ZERO }
+}
+
+#[no_mangle]
+extern "C" fn arch_user_root_mode() -> u8 { mode() }
+
 /// An ASID where `TTBR0_EL1` and the operand of `tlbi aside1` have it.
 const fn field(asid: u64) -> u64 { asid << 48 }
 
@@ -72,6 +92,10 @@ pub fn detached() -> bool { on() && live() & ROOT == ZERO_PA.load(Relaxed) }
 pub fn init(cmdline: Option<&str>) {
     let has = |o: &str| cmdline.map_or(false, |c| c.split_ascii_whitespace().any(|t| t == o));
     let p = crate::uart::serial_print_str;
+    for t in cmdline.unwrap_or("").split_ascii_whitespace() {
+        let v = t.strip_prefix("a64.asid=").or_else(|| t.strip_prefix("a64.zeroroot="));
+        if v.map_or(false, |v| v != "0" && v != "1") { p("[MMU] unknown value ignored (0 or 1): "); p(t); p("\n"); }
+    }
     let asid = has("a64.asid=1");
     if asid || has("a64.zeroroot=1") {
         if let Some(pa) = unsafe { crate::smp::kvirt_to_phys(core::ptr::addr_of!(ZERO_ROOT) as usize) } {
@@ -81,6 +105,7 @@ pub fn init(cmdline: Option<&str>) {
             if has("ksync.atomic_sleep=strict") {
                 CHECK.store(true, Relaxed);
                 crate::exception::ret_opt(crate::exception::RET_CHECK);
+                crate::exception::check_user_root();
             }
             if asid {
                 match no_asid() {
@@ -92,7 +117,7 @@ pub fn init(cmdline: Option<&str>) {
                         NG.store(true, Relaxed);
                         BY_ASID.store(true, Relaxed);
                     }
-                    Some(why) => { p("[MMU] a64.asid=1 refused on this core: "); p(why); p("\n"); }
+                    Some(why) => { REFUSED.store(true, Relaxed); p("[MMU] a64.asid=1 refused on this core: "); p(why); p("\n"); }
                 }
             }
             unsafe { init_cpu(); }
@@ -111,6 +136,7 @@ pub unsafe fn init_cpu() {
     if !on() { return; }
     if by_asid() {
         if let Some(why) = no_asid() {
+            REFUSED.store(true, Relaxed);
             BY_ASID.store(false, Relaxed);
             let p = crate::uart::serial_print_str;
             p("[MMU] a64.asid=1: a CPU cannot do it ("); p(why); p("), full local flush at dispatch on all\n");
@@ -139,8 +165,9 @@ pub unsafe fn leave() {
 #[inline(always)]
 unsafe fn enter(root: usize, asid: u64) {
     let a = field(asid);
-    // `dsb ish`, not `nsh`: membarrier(2) counts on a full barrier in every switch.
-    asm!("tlbi aside1, {a}", "dsb ish", "isb", "msr ttbr0_el1, {r}", "isb",
+    // `tlbi aside1` acts on this CPU only, and also on the table entries cached for the ASID (Arm ARM, TLBI ASIDE1), so `dsb nsh`
+    // completes it. membarrier(2) needs no barrier here: it interrupts every online CPU, whatever that one runs.
+    asm!("tlbi aside1, {a}", "dsb nsh", "isb", "msr ttbr0_el1, {r}", "isb",
          a = in(reg) a, r = in(reg) root as u64 | a, options(nostack, preserves_flags));
 }
 
@@ -169,8 +196,7 @@ pub unsafe fn load(root: usize) {
     if root != 0 && by_asid() {
         enter(root, SHARED_ASID);
     } else if root != 0 {
-        // `dsb ish`: as in `enter`.
-        asm!("msr ttbr0_el1, {r}", "isb", "tlbi vmalle1", "dsb ish", "isb", r = in(reg) root as u64, options(nostack));
+        asm!("msr ttbr0_el1, {r}", "isb", "tlbi vmalle1", "dsb nsh", "isb", r = in(reg) root as u64, options(nostack));
     }
     asm!("msr daif, {}", in(reg) daif, options(nostack));
 }
