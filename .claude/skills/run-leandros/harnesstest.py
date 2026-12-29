@@ -962,10 +962,19 @@ with mock.patch.object(sys, "argv", ["mamesession.py", "x86_64", "t"]), tempfile
     import mamesession
 _keep = ["TRACE cosmic_comp::shell::focus: No previous window, focus fixup", "DEBUG cosmic_comp::shell::focus: Restoring focus to None",
          "[1.2] wl_seat#7.get_keyboard(new id wl_keyboard#9)", "[1.3] -> wl_keyboard#9.enter(4, wl_surface#3, array)",
-         "[1.4] zwlr_layer_surface_v1#12.destroy()", "[1.5] xdg_toplevel#8.set_app_id(\"mame\")"]
+         "[1.4] zwlr_layer_surface_v1#12.destroy()", "[1.5] xdg_toplevel#8.set_app_id(\"mame\")",
+         "WARN smithay::wayland::seat::keyboard: Failed write keymap to client in a tempfile", "[1.6]  -> wl_keyboard@9.keymap(1, 44, 60000)",
+         "[1.7]  -> xdg_toplevel@8.configure(0, 0, array)"]
 _drop = ["[1.6] -> wl_keyboard#9.key(5, 1, 6, 1)", "[1.7] wl_surface#3.commit()", "[1.8] wl_buffer#5.destroy()"]
 check("mamesession_keeps_the_focus_lines", mamesession.focus_trace("\n".join(_drop + _keep + _drop)) == _keep
       and "'" not in mamesession.COMP_WRAP + mamesession.GUEST_FILTER)
+# A run without focus says at which step the keyboard was lost.
+_way = ["[1.1]  <- wl_seat@7.get_keyboard, (9)", "[1.2]  -> wl_keyboard@9.keymap(1, 44, 60000)", "[1.3]  -> xdg_toplevel@8.configure(0, 0, array)",
+        "[1.4]  -> wl_keyboard@9.enter(4, wl_surface@3, array)"]
+check("mamesession_says_where_the_keyboard_was_lost",
+      [mamesession.lost_at(mamesession.focus_trace("\n".join(_way[:n]))).split(":")[0] for n in range(5)]
+      == ["get_keyboard", "keymap", "configure", "enter", "after enter"]
+      and "could not hand it over" in mamesession.lost_at(mamesession.focus_trace("\n".join(_way + [_keep[6]]))))
 check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRITE_WRAP
       and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True, errors="replace").stdout == mamesession.COMP_WRAP)
 
