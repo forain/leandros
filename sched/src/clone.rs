@@ -380,7 +380,9 @@ fn store_in_child(walks: &mut crate::aswalk::ForkMark, child: &alloc::sync::Arc<
     const PAGE: usize = mm::buddy::PAGE_SIZE;
     // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
     let space = || unsafe { &mut *(alloc::sync::Arc::as_ptr(child) as *mut mm::vmm::AddressSpace) };
-    for _ in 0..8 {
+    let (mut tries, mut end) = (0, 0);
+    while tries < 8 {
+        let mut short = false;
         if !mm::failinj::fail(mm::failinj::CHILD_TID) && space().write_user_buf(va, bytes) { return true; }
         if !space().range_writable(va, bytes.len()) { return true; }
         // Reading a file may sleep, and a thread killed meanwhile has a half made child to give back.
@@ -390,7 +392,7 @@ fn store_in_child(walks: &mut crate::aswalk::ForkMark, child: &alloc::sync::Arc<
             match space().plan_user_page_fault(page, true) {
                 FaultPlan::Done(Fault::Segv | Fault::Bus) => return true,
                 FaultPlan::Done(Fault::Handled) => {}
-                FaultPlan::Done(Fault::Oom) => super::yield_now("child_tid"),
+                FaultPlan::Done(Fault::Oom) => short = true,
                 FaultPlan::Read(mut p) => {
                     mm::vmm::file_retain(p.cap);
                     let mut read = None;
@@ -408,13 +410,25 @@ fn store_in_child(walks: &mut crate::aswalk::ForkMark, child: &alloc::sync::Arc<
                     match f {
                         Some(Fault::Segv | Fault::Bus) => return true,
                         Some(Fault::Handled) => {}
-                        Some(Fault::Oom) | None => super::yield_now("child_tid"),
+                        Some(Fault::Oom) | None => short = true,
                     }
                 }
                 // Only for shared memory, which is stored to through the parent.
                 FaultPlan::Vmo(_) | FaultPlan::Mkwrite(_) => {}
             }
+            if short { break; }
         }
+        if !short { tries += 1; continue; }
+        // What a fault of the child would do: room in the cgroup at its limit first, then in the machine; at most 5 s.
+        let now = super::monotonic_ns();
+        if end == 0 { end = now + 5_000_000_000; }
+        if now > end || crate::signal::fatal_signal_pending() { return false; }
+        let mut again = false;
+        walks.paused(child, || {
+            again = crate::oom::refused_by_limit().unwrap_or_else(crate::oom::on_fault_oom);
+            if again { crate::kthread::msleep(1); }
+        });
+        if !again { return false; }
     }
     false
 }
