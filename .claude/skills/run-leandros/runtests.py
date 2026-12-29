@@ -2786,11 +2786,7 @@ def kvmgate_na(arch):
 
 def kernel_has(arch, sym):
     """True if the build's resolved Kconfig (build-all.sh: target/kconfig-<arch>/.config) sets CONFIG_<sym>=y."""
-    try:
-        with open(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")) as f:
-            return f"CONFIG_{sym}=y" in f.read().split()
-    except OSError:
-        return False
+    return kernel_cfg(arch, sym) == "y"
 
 
 def kernel_cfg(arch, sym):
