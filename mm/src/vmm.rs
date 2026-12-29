@@ -1742,7 +1742,10 @@ impl AddressSpace {
     /// so it must never be written through the direct map afterwards
     /// without the address-space lock.
     fn map_prefilled(&mut self, virt: usize, size: usize, flags: PageFlags, phys: usize) -> Result<(), crate::paging::FlushTicket> {
-        self.map_prefilled_prot(virt, size, flags, phys, PROT_READ | PROT_WRITE)
+        let mut prot = PROT_READ;
+        if flags.contains(PageFlags::WRITABLE) { prot |= PROT_WRITE; }
+        if flags.contains(PageFlags::EXECUTE)  { prot |= PROT_EXEC; }
+        self.map_prefilled_prot(virt, size, flags, phys, prot)
     }
 
     /// [`map_prefilled`](Self::map_prefilled) recording POSIX protection
@@ -3080,7 +3083,8 @@ impl AddressSpace {
     pub fn page_ready(&self, va: usize, write: bool) -> bool {
         if self.virt_to_phys(va).is_none() || (write && self.is_clean_writable_file_page(va)) { return false; }
         match self.find(va) {
-            Some(r) if write && r.lazy && r.cow && r.prot & PROT_WRITE != 0 => {
+            // By the page flags, as they are what a write fault installs: without the right there is nothing to wait for.
+            Some(r) if write && r.lazy && r.cow && r.flags.contains(PageFlags::WRITABLE) => {
                 let phys = r.lazy_pages.get((va - r.start) / PAGE_SIZE).copied().unwrap_or(0);
                 // The last owner left keeps the read-only entry of the fork until its next write fault.
                 phys == 0 || (crate::pageref::sharers(phys) <= 1 && crate::paging::user_writable(self.page_table_root, va))

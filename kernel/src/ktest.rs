@@ -5420,6 +5420,10 @@ fn t_kvmmem() -> T {
             t.check(as_.page_ready(ro, false) && !as_.page_ready(ro, true), "the last owner's read-only page is not ready to write");
             t.check(as_.handle_user_page_fault(ro, true) && as_.page_ready(ro, true) && as_.virt_to_phys(ro) == Some(f), "a write fault makes it writable in place");
             as_.unmap_range(ro, 4096);
+            // Without the right to write no fault makes it writable: whoever waits for that would wait for ever.
+            t.check(as_.map(ro, 4096, PageFlags::PRESENT | PageFlags::USER | PageFlags::EXECUTE), "map a page to read and execute");
+            t.check(as_.find(ro).map_or(false, |r| r.prot == mm::vmm::PROT_READ | mm::vmm::PROT_EXEC), "it is recorded without the right to write");
+            as_.unmap_range(ro, 4096);
         }
         Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
         None => t.check(false, "a frame for the failed copy"),
