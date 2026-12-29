@@ -109,7 +109,7 @@ A new `static mut` must fit one of those categories and say which in a comment; 
 
 ## Detach a task's page table before it can be freed
 
-**Rule.** After every switch back to the scheduler, the CPU reloads the kernel page table (x86-64: the boot CR3; AArch64: TTBR0 cleared) before the task can be reaped. An exiting thread's address space is released only when no CPU can have it loaded and its `busy` flag is clear; `execve` waits for `busy` before dropping the displaced address space.
+**Rule.** After every switch back to the scheduler, the CPU reloads the kernel page table (x86-64: the boot CR3; AArch64: TTBR0 cleared) before the task can be reaped. An exiting thread's address space is released only when no CPU can have it loaded and its `busy` flag is clear; `execve` loads the kernel page table before its slot names the new address space (x86-64; the AArch64 kernel does not run from the user root), and waits for `busy` before dropping the displaced one.
 
 **Why.** A CPU that still holds freed page tables in CR3/TTBR0 faults on its next TLB miss — or worse, walks tables that now belong to someone else. The worst instances were group-teardown bugs: `execve` that did not first terminate sibling threads, and fault handlers that killed one thread with `exit(1)`, each freed shared page tables under siblings still running on other CPUs.
 
