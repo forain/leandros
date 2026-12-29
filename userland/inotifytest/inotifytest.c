@@ -2671,6 +2671,44 @@ static void t_fanperm_no_answer(void)
     report("t_fanperm_no_answer", ok);
 }
 
+/* The first byte of the file that event `e` came with, '-' without a descriptor. */
+static char fan_first(const struct fev *e) { char c = '?'; if (e->fd < 0) return '-'; return pread(e->fd, &c, 1, 0) == 1 ? c : '?'; }
+
+/* A queued event is about its file, whatever happens to the name before it is read: a renamed file (or directory above it) comes with a
+ * descriptor, and a file that was replaced or deleted never with one of the next file of its name (Linux still opens the old file). */
+static void t_fan_follow(void)
+{
+    char d[128], d2[128], f[128], s[8] = ""; struct fev g[8]; int ok = 1;
+    path(d, "fo_d"); path(d2, "fo_e"); path(f, "fo_d/f"); mkd("fo_d");
+    int ffd = fan_new(), mr = fanotify_mark(ffd, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d);
+#define FO_GET(want, ...) do { \
+        int n = fan_drain(ffd, g, 8); memset(s, 0, sizeof s); \
+        for (int i = 0; i < n && i < 7; i++) s[i] = fan_first(&g[i]); \
+        fan_closeall(g, n); \
+        const char *w[] = { __VA_ARGS__ }; int good = 0; \
+        for (unsigned i = 0; i < sizeof w / sizeof *w; i++) good |= !strcmp(s, w[i]); \
+        if (!good || mr) printf("  fan_follow%s: %s: mr=%d got '%s'\n", tg, want, mr, s); \
+        ok &= good && !mr; } while (0)
+    wr("fo_d/f", "old"); wr("fo_d/t", "new"); ren("fo_d/t", "fo_d/f");
+    FO_GET("replaced, renamed", "on", "-n");
+    int fd = open(f, O_WRONLY);
+    wr("fo_d/t", "third"); ren("fo_d/t", "fo_d/f"); close(fd);
+    FO_GET("renamed, closed after it was replaced", "tn", "t-");
+    rm("fo_d/f"); wr("fo_d/f", "old"); rm("fo_d/f"); wr("fo_d/f", "new");
+    FO_GET("deleted, new file of the name", "on", "-n");
+    wr("fo_d/f", "x"); int r = rename(d, d2);
+    FO_GET("directory renamed", "n");
+    ok &= r == 0;
+    wr("fo_e/f", "x"); r = fanotify_mark(ffd, FAN_MARK_REMOVE, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d2);
+    wr("fo_e/t", "third"); ren("fo_e/t", "fo_e/f");
+    FO_GET("replaced after the mark was removed", "n", "-");
+    ok &= r == 0;
+#undef FO_GET
+    close(ffd);
+    rm("fo_e/f"); rm("fo_d/f"); rmdir(d2); rmdir(d);
+    report("t_fan_follow", ok);
+}
+
 static void t_fan_fs_fid(void)
 {
     char d[128], p[160]; path(d, "ffs"); mkdir(d, 0755); snprintf(p, sizeof p, "%s/f1", d);
@@ -2699,7 +2737,7 @@ static void t_hl_cases(void)
     t_fan_hardlink();
     t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno(); t_fanperm_answer_close();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
-    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read(); t_fanperm_no_answer();
+    t_fan_exec_hardlink(); t_fan_no_fd(); t_fanperm_not_read(); t_fanperm_no_answer(); t_fan_follow();
 }
 
 /* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an

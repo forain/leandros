@@ -137,6 +137,14 @@ pub const FAN_REPORT_DIR_FID: u32 = 0x400;
 pub const FAN_REPORT_NAME: u32 = 0x800;
 pub const FAN_MARK_IGNORED_MASK: u32 = 0x20;
 pub const FAN_MARK_IGNORED_SURV_MODIFY: u32 = 0x40;
+/// fanotify groups alive whose events come with a descriptor (no FAN_REPORT_FID, whose records tell the name of the time of the event).
+static FANFD: AtomicU32 = AtomicU32::new(0);
+/// Numbers the events of fanotify groups and the open-file notes.
+static STAMP: AtomicU32 = AtomicU32::new(0);
+/// Taken before a name is removed or renamed: what has an older number was about the file that had the name until then. What comes
+/// during the operation may be about the next file of that name already and is left alone.
+pub fn stamp() -> u32 { STAMP.load(SeqCst) }
+fn older(n: u32, at: u32) -> bool { at.wrapping_sub(n) as i32 > 0 }
 /// Permission-class fanotify groups alive (gates every permission check).
 static PERMG: AtomicU32 = AtomicU32::new(0);
 static PERM_ID: AtomicU32 = AtomicU32::new(1);
@@ -152,7 +160,9 @@ struct Watch { gen: u32, wd: i32, mask: u32, ignore: u32, surv: bool, ino: Id, i
 struct Wk { hash: u64, ino: Id, multi: bool, mount: bool }
 impl Watch { fn k(&self) -> Wk { Wk { hash: self.hash, ino: self.ino, multi: self.multi, mount: self.mount } } }
 /// `gen` (of `ino`) is what the mark recorded, 0 where it did not: the inode may be gone when the event is read.
-struct Ev { gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
+/// `n`: from [`STAMP`], for fanotify. `name` of a fanotify event without FAN_REPORT_FID is the one its file has now, empty when it
+/// has lost it ([`names_gone`], [`queued_renamed`]).
+struct Ev { n: u32, gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
 /// `verdict`: 0 while open, 1 allowed, else the errno as a negative number. The waiter has it too: an answer holds although the group is
 /// closed right after it. Changed under the lock only.
 struct Pend { id: u32, fd: i32, verdict: Arc<AtomicI32> }
@@ -208,7 +218,7 @@ pub fn enabled(cmdline: Option<&str>) -> bool {
     }
 }
 
-/// True iff at least one watch exists.
+/// True iff at least one watch exists, or a group of [`FANFD`]: its queue may have events after its last mark went.
 #[inline]
 pub fn armed() -> bool { ARMED.load(Relaxed) != 0 }
 
@@ -278,8 +288,9 @@ fn wake(keys: &[u64]) {
 fn push(i: &mut Instance, mut ev: Ev) -> bool {
     if !i.fan { ev.name.truncate(crate::NAME_MAX); } // no longer event than EV_MAX: a reader could never take it
     if i.fan && ev.mask & (FAN_EVENTS | FAN_FID_EVENTS | FAN_PERM | FAN_OPEN_EXEC | FAN_RENAME | IN_Q_OVERFLOW) == 0 { return false; }
-    if let Some(t) = i.queue.back() {
-        if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { EV_COALESCED.fetch_add(1, Relaxed); return false; }
+    if i.fan { ev.n = STAMP.fetch_add(1, SeqCst); }
+    if let Some(t) = i.queue.back_mut() {
+        if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { t.n = ev.n; EV_COALESCED.fetch_add(1, Relaxed); return false; }
     }
     // This runs under a spin lock, where a large block may be refused at once. A queue that cannot grow is a full queue, as on Linux
     // when an event cannot be allocated. The second slot is the one the overflow event then takes: without one in the queue, a slot is
@@ -299,7 +310,7 @@ fn overflow(i: &mut Instance) -> bool {
     EV_OVERFLOW.fetch_add(1, Relaxed);
     i.over = true;
     i.bytes += if i.fan { 24 } else { 16 };
-    i.queue.push_back(Ev { gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+    i.queue.push_back(Ev { n: 0, gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
     i.seq += 1;
     true
 }
@@ -382,6 +393,7 @@ pub fn released(ofd: u32) {
     let st = &mut *st;
     let Some(inst) = st.by_ofd.remove(&ofd) else { return };
     if let Some(i) = st.insts.remove(&inst) {
+        if i.fan && i.fid == 0 { FANFD.fetch_sub(1, Relaxed); ARMED.fetch_sub(1, Relaxed); }
         if i.perm { PERMG.fetch_sub(1, Relaxed); sched::wake_poll_key(pkey(inst)); }
         let n = i.watches.len();
         for w in &i.watches { track(w.mask, 0); index_del(&mut st.ix, inst, w.wd, w.k()); }
@@ -442,7 +454,7 @@ pub const FAN_MARK_FLUSH: u32 = 0x80;
 
 /// Turn the fresh instance `inst` into a fanotify group. `perm`: it has permission events; `pre`: it is of FAN_CLASS_PRE_CONTENT.
 pub fn fan_set(inst: u32, evflags: u32, (perm, pre): (bool, bool), owner: u32, fid: u32) {
-    if let Some(i) = STATE.lock().insts.get_mut(&inst) { i.fid = fid; i.fan = true; i.evflags = evflags; i.perm = perm; i.pre = pre; i.owner = owner; if perm { PERMG.fetch_add(1, Relaxed); } }
+    if let Some(i) = STATE.lock().insts.get_mut(&inst) { i.fid = fid; i.fan = true; i.evflags = evflags; i.perm = perm; i.pre = pre; i.owner = owner; if perm { PERMG.fetch_add(1, Relaxed); } if fid == 0 { FANFD.fetch_add(1, Relaxed); ARMED.fetch_add(1, Relaxed); } }
 }
 pub fn is_perm_group(inst: u32) -> bool { STATE.lock().insts.get(&inst).map_or(false, |i| i.perm) }
 pub fn perm_watched() -> bool { PERMG.load(Relaxed) != 0 }
@@ -588,8 +600,8 @@ fn hears(w: &Watch, path: &[u8], parent: Option<&[u8]>, id: Id, dev: Option<u64>
 }
 
 /// Mount marks: an event on `path` reaches every mark whose mount root is a
-/// prefix of it.
-fn fan_mount(path: &[u8], mask: u32, named: bool) {
+/// prefix of it. `gone`: the file no longer has the name `path`.
+fn fan_mount(path: &[u8], mask: u32, named: bool, gone: bool) {
     let (root, dev) = crate::fan_mount_of(path);
     let own = crate::own_path(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
@@ -600,8 +612,8 @@ fn fan_mount(path: &[u8], mask: u32, named: bool) {
             if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
             if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
             if !mnt_match(w, &root, dev) { continue; }
-            let ev = Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: (0, 0), named };
-            return push_named(i, path, b"", ev);
+            let ev = Ev { n: 0, gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: (0, 0), named };
+            return push_named(i, if gone && i.fid == 0 { b"" } else { path }, b"", ev);
         }
         false
     });
@@ -632,7 +644,7 @@ pub fn rm(inst: u32, wd: i32) -> Result<(), i32> {
         let p = match i.watches.iter().position(|w| w.wd == wd) { Some(p) => p, None => return Err(-22) };
         let w = i.watches.remove(p);
         track(w.mask, 0);
-        push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+        push(i, Ev { n: 0, gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         index_del(&mut st.ix, inst, wd, w.k());
         st.nwatches -= 1;
         ARMED.fetch_sub(1, Relaxed);
@@ -718,13 +730,16 @@ fn candidates(h: u64, id: Option<Id>) -> Option<(MutexGuard<'static, State>, Vec
 
 /// Same, with the inode identity of a name-less (self) event: a watch matches
 /// by (dev, ino) when it was made on a multiply-linked inode, by path otherwise.
-pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<Id>) {
+pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<Id>) { dirent_of(parent, name, mask, cookie, id, false); }
+
+/// `gone`: the file no longer has that name, which serves only to find the watches.
+fn dirent_of(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<Id>, gone: bool) {
     if !armed() { return; }
     if !name.is_empty() && FANM.load(Relaxed) != 0 && mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) != 0 {
         let mut full = parent.to_vec();
         if full != b"/" { full.push(b'/'); }
         full.extend_from_slice(name);
-        fan_mount(&full, mask, true);
+        fan_mount(&full, mask, true, false);
     }
     let parent = &*crate::own_path(parent);
     let h = fnv(parent);
@@ -755,17 +770,18 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
             let (w_ino, w_gen) = (w.ino, w.gen);
             let wk = w.k();
             let changed = if i.fan {
-                push_named(i, parent, name, Ev { gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: w_ino, named: !is_self })
+                let (dir, name): (&[u8], &[u8]) = if gone && i.fid == 0 { (b"", b"") } else { (parent, name) };
+                push_named(i, dir, name, Ev { n: 0, gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: w_ino, named: !is_self })
             } else {
                 // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
                 let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
-                push_named(i, b"", name, Ev { gen: 0, wd, mask, cookie, name: Vec::new(), ino: (0, 0), named: false })
+                push_named(i, b"", name, Ev { n: 0, gen: 0, wd, mask, cookie, name: Vec::new(), ino: (0, 0), named: false })
             };
             if changed || oneshot { keys.push(key(inst)); }
             if oneshot {
                 track(wmask, 0);
                 i.watches.retain(|w| w.wd != wd);
-                push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { n: 0, gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 uc_adj(&mut st.uc, &i.charge, 0, -1);
                 index_del(&mut st.ix, inst, wd, wk);
                 st.nwatches -= 1;
@@ -800,8 +816,8 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             track(w.mask, 0);
             let ifan = i.fan;
             // As with IN_MOVE_SELF only fanotify hears that it was a directory (Linux `inotify_handle_inode_event`).
-            if w.mask & IN_DELETE_SELF != 0 { push_named(i, if ifan { path } else { b"" }, b"", Ev { gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { pid } else { 0 }, name: Vec::new(), ino: w.ino, named: false }); }
-            push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+            if w.mask & IN_DELETE_SELF != 0 { push_named(i, if ifan { path } else { b"" }, b"", Ev { n: 0, gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { pid } else { 0 }, name: Vec::new(), ino: w.ino, named: false }); }
+            push(i, Ev { n: 0, gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             uc_adj(&mut st.uc, &i.charge, 0, -1);
             index_del(&mut st.ix, inst, wd, w.k());
@@ -928,6 +944,39 @@ pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
 }
 
 
+/// The files that had the name `path` when `at` ([`stamp`]) was taken have lost it (`below`: with all names below it, at an unmount).
+/// Their queued events, and those still to come from their open descriptions, must not lead to the next file of that name.
+pub fn names_gone(path: &[u8], below: bool, at: u32) {
+    if FANFD.load(Relaxed) == 0 { return; }
+    let own = &*crate::own_path(path);
+    let under = |p: &[u8], top: &[u8]| p.strip_prefix(top).is_some_and(|r| r.is_empty() || below && r[0] == b'/');
+    let hit = |p: &[u8]| under(p, own) || under(p, path);
+    // An open in the VFS's own tmpfs asks again when the name has got another file: its question is about the name.
+    let again = if crate::builtin_tmpfs_path(path) { FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM } else { 0 };
+    NOTES.lock().each_mut(|_, n| if older(n.n, at) && hit(&n.path) { n.gone = true; });
+    let mut st = STATE.lock();
+    for (_, i) in st.insts.iter_mut().filter(|(_, i)| i.fan && i.fid == 0) {
+        for e in i.queue.iter_mut() { if older(e.n, at) && e.mask & again == 0 && hit(&e.name) { e.name = Vec::new(); } }
+    }
+}
+
+/// The queued events from before `at` ([`stamp`]) follow the rename of `old` to `new` ([`renamed`]).
+pub fn queued_renamed(old: &[u8], new: &[u8], exchange: bool, at: u32) {
+    if FANFD.load(Relaxed) == 0 { return; }
+    let go = |old: &[u8], new: &[u8]| {
+        let names = |st: &mut MutexGuard<'static, State>, f: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>| {
+            for (_, i) in st.insts.iter_mut().filter(|(_, i)| i.fan && i.fid == 0) {
+                for e in i.queue.iter_mut().filter(|e| older(e.n, at)) { if let Some(p) = f(&e.name) { e.name = p; } }
+            }
+        };
+        Move { old, new, exchange }.all(|| STATE.lock(), names, Vec::with_capacity, |v| v); // bounded: PATH_MAX
+    };
+    // An event has the name it came by, which can be another one than the volume's own.
+    let (o, n) = (&*crate::own_path(old), &*crate::own_path(new));
+    go(o, n);
+    if o != old && n != new { go(old, new); }
+}
+
 /// Directory component split: ("/a/b/c") -> ("/a/b", "c"); None for "/".
 fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
     if path.len() < 2 { return None; }
@@ -968,17 +1017,21 @@ pub fn inode(path: &[u8], mask: u32) {
 
 /// Same, with the inode identity already resolved (it cannot be once the name
 /// is gone).
-pub fn inode_id(path: &[u8], id: Option<Id>, mask: u32) {
+pub fn inode_id(path: &[u8], id: Option<Id>, mask: u32) { inode_of(path, id, mask, false); }
+
+/// `gone` as in [`dirent_of`].
+fn inode_of(path: &[u8], id: Option<Id>, mask: u32, gone: bool) {
     if !armed() { return; }
-    dirent_id(path, b"", mask, 0, id);
-    if let Some((par, name)) = split(path) { dirent(par, name, mask, 0); }
-    if FANM.load(Relaxed) != 0 { fan_mount(path, mask, false); }
+    dirent_of(path, b"", mask, 0, id, gone);
+    if let Some((par, name)) = split(path) { dirent_of(par, name, mask, 0, None, gone); }
+    if FANM.load(Relaxed) != 0 { fan_mount(path, mask, false, gone); }
 }
 
 /// The superblock/mount whose backing root is `prefix` went away: UNMOUNT +
 /// IGNORED for every watch on or below it, and those watches die.
 pub fn unmounted(prefix: &[u8]) {
     if !armed() { return; }
+    names_gone(prefix, true, stamp());
     let below = |w: &Watch| w.path.strip_prefix(prefix).is_some_and(|r| r.is_empty() || r[0] == b'/');
     // One instance at a time, so that no list of them is needed.
     let mut last = 0;
@@ -995,7 +1048,7 @@ fn unmounted_next(last: u32, below: &impl Fn(&Watch) -> bool) -> Option<u32> {
     while let Some(p) = i.watches.iter().position(below) {
         let w = i.watches.remove(p);
         track(w.mask, 0);
-        for mask in [IN_UNMOUNT, IN_IGNORED] { push(i, Ev { gen: 0, wd: w.wd, mask, cookie: 0, name: Vec::new(), ino: (0, 0), named: false }); }
+        for mask in [IN_UNMOUNT, IN_IGNORED] { push(i, Ev { n: 0, gen: 0, wd: w.wd, mask, cookie: 0, name: Vec::new(), ino: (0, 0), named: false }); }
         uc_adj(&mut st.uc, &i.charge, 0, -1);
         index_del(&mut st.ix, inst, w.wd, w.k());
         st.nwatches -= 1;
@@ -1008,7 +1061,8 @@ fn unmounted_next(last: u32, below: &impl Fn(&Watch) -> bool) -> Option<u32> {
 
 /// What an armed open file description remembers: the backing path it was
 /// opened by (kept current across renames), for MODIFY/CLOSE/ACCESS events.
-struct Note { path: Arc<Vec<u8>>, id: Id, hash: u64, phash: u64, writable: bool, isdir: bool, unlinked: bool }
+/// `n`: from [`STAMP`]; `gone`: the name now belongs to another file, or to none ([`names_gone`]).
+struct Note { n: u32, gone: bool, path: Arc<Vec<u8>>, id: Id, hash: u64, phash: u64, writable: bool, isdir: bool, unlinked: bool }
 static NOTES: Mutex<mm::hmap::HMap<u32, Note, 256>> = Mutex::new(mm::hmap::HMap::new());
 
 /// Without memory there is no note. The next read or write asks for the path again (`note_event` is false), but nothing can tell
@@ -1020,8 +1074,8 @@ pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
     // An entry that is there is changed in place (that its file was removed stays), a new one is made before the lock.
     let noted = fscore::room::copy(path).and_then(fscore::room::arc).is_ok_and(|path| {
-        let mut note = Note { path, id, hash, phash, writable, isdir, unlinked: false };
-        let there = NOTES.lock().get_mut(ofd).map(|n| { note.unlinked = n.unlinked; core::mem::swap(n, &mut note); }).is_some();
+        let mut note = Note { n: STAMP.fetch_add(1, SeqCst), gone: false, path, id, hash, phash, writable, isdir, unlinked: false };
+        let there = NOTES.lock().get_mut(ofd).map(|n| { note.unlinked = n.unlinked; note.gone = n.gone && n.path == note.path; core::mem::swap(n, &mut note); }).is_some();
         there || mm::hmap::try_put(&NOTES, ofd, note).is_ok()
     });
     if !noted { lost(path, id, IN_DELETE_SELF | if writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }); }
@@ -1034,9 +1088,9 @@ pub fn note_event(ofd: u32, mask: u32) -> bool {
         let Some(note) = n.get(ofd) else { return false };
         if MULTI.load(Relaxed) == 0 && FANM.load(Relaxed) == 0
             && !(bloom_hit(note.hash) || (note.phash != 0 && bloom_hit(note.phash))) { return true; }
-        (note.path.clone(), if note.isdir { IN_ISDIR } else { 0 }, note.id)
+        (note.path.clone(), if note.isdir { IN_ISDIR } else { 0 }, note.id, note.gone)
     };
-    inode_id(&path.0, if path.2 != (0, 0) { Some(path.2) } else { None }, mask | path.1);
+    inode_of(&path.0, if path.2 != (0, 0) { Some(path.2) } else { None }, mask | path.1, path.3);
     true
 }
 
@@ -1074,7 +1128,7 @@ pub fn note_closed(ofd: u32) {
     };
     let d = if note.isdir { IN_ISDIR } else { 0 };
     let id = if note.id != (0, 0) { Some(note.id) } else { None };
-    inode_id(&note.path, id, d | if note.writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE });
+    inode_of(&note.path, id, d | if note.writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }, note.gone);
     if note.unlinked && !still { removed_id(&note.path, note.isdir, id); }
 }
 
@@ -1144,7 +1198,7 @@ fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<(u32
         if i.queue.capacity() >= want && fscore::room::fits(&mut i.pend, &mut pend, 1) {
             let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
             i.pend.push(Pend { id, fd: -1, verdict: verdict.clone() });
-            i.queue.push_back(Ev { gen: 0, wd: -(id as i32), mask, cookie: pid, name, ino: (0, 0), named: false });
+            i.queue.push_back(Ev { n: STAMP.fetch_add(1, SeqCst), gen: 0, wd: -(id as i32), mask, cookie: pid, name, ino: (0, 0), named: false });
             i.bytes += 24;
             i.seq += 1;
             return Ok(Some((id, verdict)));
@@ -1246,7 +1300,7 @@ pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
         });
         if !hit { return false; }
         let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
-        push_named(i, &name, b"", Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: Vec::new(), ino: (0, 0), named: true })
+        push_named(i, &name, b"", Ev { n: 0, gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: Vec::new(), ino: (0, 0), named: true })
     });
 }
 
@@ -1267,7 +1321,7 @@ pub fn fan_open_exec(path: &[u8]) {
             on_file(w) || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
         }).map(|w| w.wd);
         let Some(wd) = wd else { return false };
-        push_named(i, path, b"", Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })
+        push_named(i, path, b"", Ev { n: 0, gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })
     });
 }
 
@@ -1282,6 +1336,14 @@ mod tests {
             assert!(is_joined(full, dir, name));
             assert!(!is_joined(b"/a/c", dir, name) && !is_joined(b"/ab", dir, name));
         }
+    }
+
+    /// The numbers of events and notes are compared across their wrap.
+    #[test]
+    fn stamps() {
+        use super::older;
+        assert!(older(4, 5) && !older(5, 5) && !older(6, 5));
+        assert!(older(u32::MAX, 0) && older(u32::MAX - 1, 1) && !older(0, u32::MAX));
     }
 
     /// The queues of the watches that an event would have reached say once that it is lost.

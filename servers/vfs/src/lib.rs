@@ -9915,12 +9915,14 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             r
         }
         VFS_UNLINK | VFS_RMDIR => {
+            let at = stamp();
             // (Before the entry goes: its directory can go right after it.)
             let path = inotify_arg(msg, 0).map(|p| inotify_entry_name(p, pid));
             let pre = match &path { Some(p) if msg.tag == VFS_UNLINK && may_watch(p) => inotify_ident(p), _ => None };
             let r = dispatch_inner(msg, pid, h);
             if let Some(p) = path {
                 if reply_val(&r) >= 0 {
+                    names_gone(&p, false, at);
                     let isdir = msg.tag == VFS_RMDIR;
                     if let Some((par, nm)) = inotify_split(&p) {
                         dirent(par, nm, IN_DELETE | if isdir { IN_ISDIR } else { 0 }, 0);
@@ -9941,6 +9943,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             r
         }
         VFS_RENAME => {
+            let at = stamp();
             let [old, new] = [0, 1].map(|i| inotify_arg(msg, i).map(|p| inotify_entry_name(p, pid)));
             let looked = old.as_deref().map_or(false, |o| may_watch(o)) || new.as_deref().map_or(false, |n| may_watch(n));
             let src = if looked { old.as_deref().and_then(inotify_ident) } else { None };
@@ -9948,9 +9951,9 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let r = dispatch_inner(msg, pid, h);
             if let (Some(o), Some(n)) = (old, new) {
                 let ex = arg(msg, 2) as usize & RENAME_EXCHANGE != 0;
+                let same = matches!((&src, &dst), (Some(a), Some(b)) if a.id == b.id);
                 if ex {
                     // Linux tells of two moves; nothing is replaced. Two names of one file: nothing happened.
-                    let same = matches!((&src, &dst), (Some(a), Some(b)) if a.id == b.id);
                     if o != n && reply_val(&r) >= 0 && !same {
                         for (from, to, it) in [(&o, &n, &src), (&n, &o, &dst)] {
                             let Some(it) = it else { continue };
@@ -9964,6 +9967,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                             dirent_id(from, b"", IN_MOVE_SELF | dir, 0, Some(it.id));
                         }
                         renamed(&o, &n, true);
+                        queued_renamed(&o, &n, true, at);
                     }
                 } else if o != n && reply_val(&r) >= 0 {
                     if let Some(si) = src {
@@ -9980,7 +9984,10 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         }
                         dirent_id(&o, b"", IN_MOVE_SELF | dir, 0, Some(si.id));
                     }
+                    // First the file that was replaced, then the one that has its name now. (Two names of one file: both are still there.)
+                    if !same { names_gone(&n, false, at); }
                     renamed(&o, &n, false);
+                    if !same { queued_renamed(&o, &n, false, at); }
                 }
             }
             r
@@ -10024,7 +10031,10 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
 pub fn inotify_unmounted(prefix: &[u8]) { inotify::unmounted(prefix); }
 /// A volume that stays mounted elsewhere left the mount point `old`: its watches and open-file notes follow it to `new`
 /// (Linux sends IN_UNMOUNT when the superblock goes, not when one of its mounts does).
-pub fn inotify_mount_moved(old: &[u8], new: &[u8]) { inotify::renamed(old, new, false); }
+pub fn inotify_mount_moved(old: &[u8], new: &[u8]) {
+    inotify::renamed(old, new, false);
+    inotify::queued_renamed(old, new, false, inotify::stamp());
+}
 
 fn dispatch(msg: &Message, caller_pid: u32) -> Message {
     if inotify::armed() { return inotify_hooks(msg, caller_pid, None); }
@@ -20021,14 +20031,15 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         }
         if gfid != 0 && !inotify::fan_take(inst, &ev) { continue; } // another reader has it
         let permid = ev.permid();
-        if gfid == 0 && !ev.path.is_empty() {
+        if gfid == 0 && ev.mask & inotify::IN_Q_OVERFLOW == 0 {
             let mut z = ev.path.clone();
             z.push(0);
-            let r = reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0));
+            // (No name: the file has lost it, and another one may have it now.)
+            let r = if ev.path.is_empty() { -2 } else { reply_val(&handle_open(pid, z.as_ptr() as usize, evflags, 0)) };
             if r >= 0 { efd = r as i32; }
             // No descriptor for the event: the read fails with the errno, the event is gone and its question refused, as on Linux.
-            // An event here holds a name, not the file: when only that name does not open (any more), an event that asks nothing
-            // comes with FAN_NOFD. A question without a descriptor could not be answered.
+            // An event here holds the file's name, which follows renames, not the file: when only that name does not open (any more), an
+            // event that asks nothing comes with FAN_NOFD. A question without a descriptor could not be answered.
             else if permid != 0 || !matches!(r, -2 | -20 | -21) {
                 if permid != 0 { inotify::fan_refuse(inst, permid); }
                 if done == 0 { return err_reply(r as i32); }
