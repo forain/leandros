@@ -111,6 +111,18 @@ The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU 
 
 So no CPU can walk a table that another CPU frees. The scheduler loads the task's root at dispatch (`userroot::load`, with the full local flush), and `ret_to_user` writes nothing. With `ksync.atomic_sleep=strict` a return to EL0 on another root than the task's panics. The boot line `[MMU] user root: …` names the mode. Test: `runtests.py aarch64 <tag> userroot`, which also runs the checks with the option off as the control.
 
+### User ASID
+
+`a64.asid=1` (default 0) includes `a64.zeroroot=1`. Every user leaf gets nG (all three map entry points, `translate_flags`), kernel leaves stay global, every user space runs under ASID 1 and the zero root under ASID 0. A dispatch then does `tlbi aside1` for ASID 1 in place of `tlbi vmalle1`, so the kernel's TLB entries survive it.
+
+- **Why the zero root is required.** A CPU that walks a freed table can cache a leaf without nG. It matches under every ASID, and `aside1` does not remove it; the full flush did.
+- **Order.** The flush runs on the zero root, before the new root is written. Nothing uses ASID 1 at that time. After the write, a walk could still pass through a cached table entry of the old space.
+- **`TCR_EL1`.** The kernel sets A1 = 0 (the ASID comes from `TTBR0`) and AS = 0 (8 bits) before the other CPUs copy the register. CnP stays 0.
+- **Other flushes.** The broadcast forms and the local `vaale1` reach every ASID and global entries, so they did not change. A kernel mapping that is removed needs its own broadcast flush: no dispatch cleans up after it any more (`paging::tlb_flush_probe` for the probes at boot).
+- **Refused** with a boot line, falling back to `a64.zeroroot=1`: Falkor v1 and Kryo 2xx (E1003), ThunderX (27456), and an instruction cache tagged by ASID (`CTR_EL0.L1Ip` = 0b01). If only a secondary CPU is of that kind, all CPUs go back to the full flush.
+
+A later step can give each space an ASID of its own: `userroot::enter` takes it as an argument. Tests: `runtests.py aarch64 <tag> userroot` and `a64asid`.
+
 ### PSCI and secondary CPUs
 
 Secondary CPUs are enumerated from the ACPI MADT GICC entries, else the device tree's `/cpus/cpu@*` (`device_type = "cpu"`, status okay), else the legacy guess of Aff0 1..7, and started **one at a time** with PSCI `CPU_ON` (`0xC400_0003`). PSCI delivers an AP with the MMU off at the stub's physical address, so the stub drops EL2→EL1 if needed, programs MAIR/TCR/TTBR0/TTBR1/SCTLR from the BSP's values (`AP_BOOT_PARAMS`, cleaned to the point of coherency first — QEMU does not care, real cores do), enables the MMU through a dedicated identity-mapped TTBR0 root, and jumps to its virtual continuation. Each AP gets a 64 KiB boot stack, initialises its banked GIC state and local timer, and parks until the scheduler opens. A failed `CPU_ON` (including `ALREADY_ON`, since that CPU never ran our stub) gives its index back.

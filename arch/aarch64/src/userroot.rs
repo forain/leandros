@@ -6,6 +6,10 @@
 //! `a64.zeroroot=1`: a CPU that leaves a user task walks [`ZERO_ROOT`], a page that is zero for ever, before anybody can
 //! free the task's tables (dispatch loop, exec, exit). So the hardware never walks a freed table, not even speculatively:
 //! such a walk could leave any entry behind. `TTBR0_EL1` is written only here, and `ret_to_user` leaves it alone.
+//!
+//! `a64.asid=1` (includes the above): user leaves are not global (nG) and user spaces run under [`SHARED_ASID`], the zero
+//! root under ASID 0. A dispatch flushes that one ASID and the kernel's entries stay. The zero root is what makes this safe: an
+//! entry walked from a freed table may lack nG, and a flush by ASID would leave it.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -19,6 +23,13 @@ struct Page([u64; 512]);
 static ZERO_ROOT: Page = Page([0; 512]);
 /// Physical address of [`ZERO_ROOT`]; 0 = `a64.zeroroot=0`.
 static ZERO_PA: AtomicU64 = AtomicU64::new(0);
+/// The ASID of all user spaces, so far. ASID 0 is the zero root's.
+const SHARED_ASID: u64 = 1;
+/// `a64.asid=1`: user leaves carry nG. Fixed before the first user space is made, and never taken back: a space with both
+/// kinds of leaves would be flushed by halves.
+static NG: AtomicBool = AtomicBool::new(false);
+/// Dispatch flushes by ASID. Off as well if a CPU that started later cannot do it; then all flush everything, nG or not.
+static BY_ASID: AtomicBool = AtomicBool::new(false);
 /// Test boots: a way out of a task that kept its root is a panic at the next load.
 static CHECK: AtomicBool = AtomicBool::new(false);
 
@@ -32,13 +43,37 @@ fn live() -> u64 {
 #[inline(always)]
 pub fn on() -> bool { ZERO_PA.load(Relaxed) != 0 }
 
+/// User leaves are made with nG (`a64.asid=1` on a core that can).
+#[inline(always)]
+pub fn ng() -> bool { NG.load(Relaxed) }
+
+/// Does a leaf at `va` get nG? Bit 55 selects the table: never one of the kernel's, below `TTBR1_EL1`.
+#[inline(always)]
+pub fn leaf_ng(va: usize) -> bool { ng() && va & (1 << 55) == 0 }
+
+/// Dispatch flushes one ASID, not the whole TLB.
+#[inline(always)]
+pub fn by_asid() -> bool { BY_ASID.load(Relaxed) }
+
+/// An ASID where `TTBR0_EL1` and the operand of `tlbi aside1` have it.
+const fn field(asid: u64) -> u64 { asid << 48 }
+
+/// Why this CPU cannot use ASIDs for user spaces, if it cannot.
+fn no_asid() -> Option<&'static str> {
+    let ctr: u64;
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)); }
+    boot::tlbi_errata::no_asid(crate::tlbi::midr(), ctr)
+}
+
 /// This CPU walks the zero root.
 pub fn detached() -> bool { on() && live() & ROOT == ZERO_PA.load(Relaxed) }
 
 /// Boot CPU, before the others start and before the first user root: read the option and leave the loader's root.
 pub fn init(cmdline: Option<&str>) {
     let has = |o: &str| cmdline.map_or(false, |c| c.split_ascii_whitespace().any(|t| t == o));
-    if has("a64.zeroroot=1") {
+    let p = crate::uart::serial_print_str;
+    let asid = has("a64.asid=1");
+    if asid || has("a64.zeroroot=1") {
         if let Some(pa) = unsafe { crate::smp::kvirt_to_phys(core::ptr::addr_of!(ZERO_ROOT) as usize) } {
             ZERO_PA.store(pa as u64, Relaxed);
             crate::exception::ret_opt(crate::exception::RET_KEEP);
@@ -47,10 +82,24 @@ pub fn init(cmdline: Option<&str>) {
                 CHECK.store(true, Relaxed);
                 crate::exception::ret_opt(crate::exception::RET_CHECK);
             }
+            if asid {
+                match no_asid() {
+                    None => {
+                        // The ASID comes from TTBR0 (A1 = 0) and has 8 bits (AS = 0). The other CPUs start with a copy of this
+                        // register; `init_cpu` flushes what was cached under the old value.
+                        unsafe { asm!("mrs {t}, tcr_el1", "bic {t}, {t}, #(1 << 22)", "bic {t}, {t}, #(1 << 36)", "msr tcr_el1, {t}", "isb",
+                                      t = out(reg) _, options(nostack, preserves_flags)); }
+                        NG.store(true, Relaxed);
+                        BY_ASID.store(true, Relaxed);
+                    }
+                    Some(why) => { p("[MMU] a64.asid=1 refused on this core: "); p(why); p("\n"); }
+                }
+            }
             unsafe { init_cpu(); }
         }
     }
-    crate::uart::serial_print_str(if on() { "[MMU] user root: zero root between tasks, full local flush at dispatch (a64.zeroroot=1)\n" }
+    p(if by_asid() { "[MMU] user root: zero root between tasks, flush by ASID at dispatch (a64.asid=1)\n" }
+        else if on() { "[MMU] user root: zero root between tasks, full local flush at dispatch (a64.zeroroot=1)\n" }
         else { "[MMU] user root: kept until the next task, full local flush at dispatch (a64.zeroroot=0)\n" });
 }
 
@@ -60,6 +109,13 @@ pub fn init(cmdline: Option<&str>) {
 /// Nothing on this CPU uses the lower half of the address space.
 pub unsafe fn init_cpu() {
     if !on() { return; }
+    if by_asid() {
+        if let Some(why) = no_asid() {
+            BY_ASID.store(false, Relaxed);
+            let p = crate::uart::serial_print_str;
+            p("[MMU] a64.asid=1: a CPU cannot do it ("); p(why); p("), full local flush at dispatch on all\n");
+        }
+    }
     leave();
     asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags));
 }
@@ -73,6 +129,19 @@ pub unsafe fn init_cpu() {
 pub unsafe fn leave() {
     let z = ZERO_PA.load(Relaxed);
     if z != 0 { asm!("msr ttbr0_el1, {}", "isb", in(reg) z, options(nostack, preserves_flags)); }
+}
+
+/// From the zero root to `root`, under `asid`, which another space may have used on this CPU.
+///
+/// The flush comes first. Nothing uses the ASID while the zero root is loaded, so it is empty when the new root arrives. The other
+/// way round, a walk from the new root could still go through a cached table entry of the old one, and a leaf found
+/// that way may be global: no flush by ASID removes it.
+#[inline(always)]
+unsafe fn enter(root: usize, asid: u64) {
+    let a = field(asid);
+    // `dsb ish`, not `nsh`: membarrier(2) counts on a full barrier in every switch.
+    asm!("tlbi aside1, {a}", "dsb ish", "isb", "msr ttbr0_el1, {r}", "isb",
+         a = in(reg) a, r = in(reg) root as u64 | a, options(nostack, preserves_flags));
 }
 
 /// Make `root` (0: none) the user page tables of this CPU, with nothing of an earlier space in its TLB.
@@ -97,8 +166,10 @@ pub unsafe fn load(root: usize) {
         }
         leave();
     }
-    if root != 0 {
-        // `dsb ish`, not `nsh`: membarrier(2) counts on a full barrier in every switch.
+    if root != 0 && by_asid() {
+        enter(root, SHARED_ASID);
+    } else if root != 0 {
+        // `dsb ish`: as in `enter`.
         asm!("msr ttbr0_el1, {r}", "isb", "tlbi vmalle1", "dsb ish", "isb", r = in(reg) root as u64, options(nostack));
     }
     asm!("msr daif, {}", in(reg) daif, options(nostack));

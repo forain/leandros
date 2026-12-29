@@ -373,7 +373,8 @@ fn t_tlbirepeat() -> T { let mut t = T::new("tlbirepeat"); t.skip("aarch64 only"
 // ── userroot ─────────────────────────────────────────────────────────────────
 /// `ktest=userroot`: which user page tables a CPU walks (`arch_aarch64::userroot`). With `a64.zeroroot=1` a CPU that left a
 /// task finds nothing at a user address, whatever others do with the tables; with 0 it still sees their changes, which shows
-/// that the check can fail. In both, loading a root forgets what the CPU cached of the tables before.
+/// that the check can fail. In both, loading a root forgets what the CPU cached of the tables before. With `a64.asid=1` every
+/// user leaf has nG, and only then; a kernel leaf never.
 #[cfg(target_arch = "aarch64")]
 fn t_userroot() -> T {
     use arch_aarch64::userroot;
@@ -489,6 +490,37 @@ fn t_userroot() -> T {
         paging::tlb_flush_range(root, VA, 1);
     }
     t.check(wrong == 0, &format!("2000 loads after a change of the tables: {} stale reads", wrong));
+
+    // nG, by each of the three ways to map.
+    let ng = userroot::ng();
+    let wants = crate::boot_cmdline().map_or(false, |c| opt(c, "a64.asid") == Some("1"));
+    t.check(ng == wants, &format!("user leaves {} global", if ng { "are not" } else { "are" }));
+    const NG: u64 = 1 << 11;
+    const RUN: usize = VA + 0x20_0000 - 0x1000; // over the end of a leaf table
+    const BLOCK: usize = VA + 0x60_0000 - 0x1000;
+    let frames = [fa, fb];
+    let made = unsafe {
+        paging::map_page(root, VA, fa, flags) && paging::map_run(root, RUN, &frames, flags) == 2 && paging::map_block(root, BLOCK, fa, 2, flags) == 2
+    };
+    let leaves = [VA, RUN, RUN + 0x1000, BLOCK, BLOCK + 0x1000].map(|v| paging::leaf_pte(root, v));
+    t.check(made && leaves.iter().all(|&e| e & 1 != 0 && (e & NG != 0) == ng), &format!("map_page, map_run and map_block: {:x?}", leaves));
+    unsafe { for v in [VA, RUN, RUN + 0x1000, BLOCK, BLOCK + 0x1000] { paging::unmap_page(root, v); } }
+    paging::tlb_flush_as(root);
+    // The kernel's: a leaf that a ktest maps, and one of a stack.
+    let mark = 0u64;
+    let here = paging::leaf_pte(paging::get_kernel_root(), core::ptr::addr_of!(mark) as usize);
+    t.check(here & 1 != 0 && here & NG == 0, &format!("a kernel leaf is global ({:x})", here));
+
+    // The registers: the ASID of a loaded root, and where the CPU takes it from.
+    let (tcr, ttbr0): (u64, u64);
+    unsafe {
+        arch_set_page_table(root);
+        core::arch::asm!("mrs {}, tcr_el1", "mrs {}, ttbr0_el1", out(reg) tcr, out(reg) ttbr0, options(nomem, nostack));
+        arch_load_kernel_page_table();
+        if !on { arch_set_page_table(0); }
+    }
+    t.check(ttbr0 & 0x0000_FFFF_FFFF_F000 == root as u64 && ttbr0 >> 48 == userroot::by_asid() as u64 && ttbr0 & 1 == 0, &format!("TTBR0 of a loaded root {:x}", ttbr0));
+    t.check(!ng || tcr & (1 << 22 | 1 << 36) == 0, &format!("TCR.A1 and TCR.AS ({:x})", tcr));
     let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
     drop(space);
     mm::buddy::free(fa, 0);

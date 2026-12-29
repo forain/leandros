@@ -142,7 +142,7 @@ pub fn init() -> bool {
     let ok = unsafe { crate::paging::map_page(root, KVA_BASE, probe, PageFlags::PRESENT | PageFlags::WRITABLE) };
     if ok {
         unsafe { crate::paging::unmap_page(root, KVA_BASE); }
-        crate::paging::tlb_flush_local_page(KVA_BASE);
+        crate::paging::tlb_flush_probe(KVA_BASE);
     }
     crate::buddy::free(probe, 0);
     let mut st = STATE.lock();

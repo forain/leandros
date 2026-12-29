@@ -346,6 +346,12 @@ pub fn tlb_flush_local_page(va: usize) {
     unsafe { arch_tlb_flush_local_page(va); }
 }
 
+/// After an `init` probed a kernel address and unmapped it again. The other CPUs may run already, and one of them may have cached
+/// it. aarch64 tells them: with `a64.asid=1` nothing else removes a kernel entry there. x86_64: this CPU only.
+pub fn tlb_flush_probe(va: usize) {
+    if cfg!(target_arch = "aarch64") { tlb_flush_range(get_kernel_root(), va, 1); } else { tlb_flush_local_page(va); }
+}
+
 /// Bits that switch the free shootdown acks / own-entry drain OFF (cmdline
 /// `tlb.off=N`, for A/B): 1 spin relax hook, 2 copy_raw entry, 4 dispatch CR3
 /// write, 8 munmap own-entry drain (back to waiting on the whole list).

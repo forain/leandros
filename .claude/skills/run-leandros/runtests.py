@@ -110,7 +110,8 @@ Options:
                              tlbirepeat host:tlbirepeattest.py alone (ktest=tlbirepeat, aarch64: unmap tests with the repeated TLBI + DSB forced on; opt-in)
                              execroot /bin/killmt 5 exec_root (page tables a CPU has loaded while execve changes the address space)
                              a64zeroroot fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=1 (aarch64: an all-zero user root between tasks)
-                             userroot host:userroottest.py 0 and 1, a64zeroroot, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
+                             a64asid  the same with a64.asid=1 (aarch64: user pages not global, dispatch flushes one ASID)
+                             userroot host:userroottest.py 0, 1 and asid, a64zeroroot, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -846,13 +847,13 @@ REGRESS2 = [
 NIGHT_FIRST = [
                 *[alone(x) for x in (
                     "aio", "uring", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
-                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc", "a64zeroroot")],
+                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc", "a64zeroroot", "a64asid")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py",
-                "host:userroottest.py 0", "host:userroottest.py 1", "/bin/killmt 5 exec_root",
+                "host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "/bin/killmt 5 exec_root",
                 "host:virglsessiontest.py coreutils",
 ]
 
@@ -1687,9 +1688,11 @@ SUITES = {
     "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "tlbirepeat": ["host:tlbirepeattest.py"],  # ktest=tlbirepeat (aarch64), the errata workaround of arch/aarch64/src/tlbi.rs forced on. Opt-in.
     "execroot": ["/bin/killmt 5 exec_root"],  # an execve between two address spaces while the last sharer of the old one exits
-    # aarch64: a64.zeroroot=1 (set below), and the same things checked with the option off, which is the control.
+    # aarch64: a64.zeroroot=1 or a64.asid=1 (set below), and the same things checked with the option off, which is the control.
     "a64zeroroot": A64_ROOT_CMDS,
-    "userroot": ["host:userroottest.py 0", "host:userroottest.py 1", "host:suitea64.py a64zeroroot", "/bin/killmt 5 exec_root"],
+    "a64asid": A64_ROOT_CMDS,
+    "userroot": ["host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "host:suitea64.py a64zeroroot", "host:suitea64.py a64asid",
+                 "/bin/killmt 5 exec_root"],
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
@@ -3487,6 +3490,8 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     if "a64zeroroot" in suites and "a64.zeroroot" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "a64.zeroroot=1") if x)
+    if "a64asid" in suites and "a64.asid" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "a64.asid=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
     # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).

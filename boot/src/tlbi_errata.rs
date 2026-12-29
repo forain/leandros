@@ -1,6 +1,7 @@
 //! Cores on which `TLBI ...IS; DSB ISH` may complete before every access that used the old translation has: a second
 //! TLBI + DSB is needed after the first (Linux `ARM64_WORKAROUND_REPEAT_TLBI_SYNC`, arch/arm64/kernel/cpu_errata.c).
 //! The users are in arch/aarch64/src/tlbi.rs.
+//! And cores on which user page tables cannot be told apart by ASID ([`no_asid`], for arch/aarch64/src/userroot.rs).
 
 /// `MIDR_EL1 & mask == val`, and variant:revision (one hex digit each) within `lo..=hi`.
 struct Entry { mask: u32, val: u32, lo: u8, hi: u8, erratum: &'static str }
@@ -15,6 +16,7 @@ const fn revs(implementer: u32, part: u32, lo: u8, hi: u8, erratum: &'static str
 }
 
 const ARM: u32 = 0x41;
+const CAVIUM: u32 = 0x43;
 const NVIDIA: u32 = 0x4E;
 const QCOM: u32 = 0x51;
 const MICROSOFT: u32 = 0x6D;
@@ -51,9 +53,30 @@ const TABLE: &[Entry] = &[
     Entry { mask: 0xFF00_F000, val: QCOM << 24 | 0x200 << 4, lo: 0x00, hi: 0xFF, erratum: "E1009" }, // Kryo 2xx
 ];
 
-/// The erratum that makes the CPU with this `MIDR_EL1` need the second TLBI + DSB, if any.
-pub fn repeat_tlbi(midr: u64) -> Option<&'static str> {
+/// `TTBR0_EL1` with an ASID can go wrong here (Linux arch/arm64/kernel/cpu_errata.c).
+const NO_ASID: &[Entry] = &[
+    // A new ASID may be used with the table of the old one.
+    revs(QCOM, 0x800, 0x00, 0x00, "E1003"), // Falkor v1
+    Entry { mask: 0xFF00_F000, val: QCOM << 24 | 0x200 << 4, lo: 0x00, hi: 0xFF, erratum: "E1003" }, // Kryo 2xx
+    // The instruction cache may keep lines of another ASID, or lose its own, with non-global entries.
+    revs(CAVIUM, 0x0A1, 0x00, 0x11, "27456"), // ThunderX
+    revs(CAVIUM, 0x0A2, 0x00, 0x00, "27456"), // ThunderX 81xx
+];
+
+fn find(table: &[Entry], midr: u64) -> Option<&'static str> {
     let m = midr as u32;
     let rv = ((m >> 16) & 0xF0) as u8 | (m & 0xF) as u8;
-    TABLE.iter().find(|e| m & e.mask == e.val && (e.lo..=e.hi).contains(&rv)).map(|e| e.erratum)
+    table.iter().find(|e| m & e.mask == e.val && (e.lo..=e.hi).contains(&rv)).map(|e| e.erratum)
+}
+
+/// Why the CPU with this `MIDR_EL1` and `CTR_EL0` must not use ASIDs for user page tables, if it must not.
+pub fn no_asid(midr: u64, ctr: u64) -> Option<&'static str> {
+    // L1Ip 0b01: instruction cache lines are tagged with the ASID, and nothing here flushes them when it changes its meaning.
+    if (ctr >> 14) & 0b11 == 0b01 { return Some("instruction cache tagged by ASID"); }
+    find(NO_ASID, midr)
+}
+
+/// The erratum that makes the CPU with this `MIDR_EL1` need the second TLBI + DSB, if any.
+pub fn repeat_tlbi(midr: u64) -> Option<&'static str> {
+    find(TABLE, midr)
 }
