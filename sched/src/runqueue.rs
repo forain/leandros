@@ -49,6 +49,8 @@ use alloc::boxed::Box;
 
 /// Words in the slot-occupancy bitmap.
 const OCC_WORDS: usize = MAX_TASKS / 64;
+/// A row of the wake index: a slot bitmap that knows its non-zero words.
+type WxRow = crate::slotbits::SlotBits<OCC_WORDS, { OCC_WORDS / 64 }>;
 const DL_CAP: usize = 2 * MAX_TASKS;
 // Slot indices are stored as u16 in `pick_next`'s candidate buffer.
 const _: () = assert!(MAX_TASKS <= 1 << 16 && MAX_TASKS % 64 == 0);
@@ -183,6 +185,9 @@ pub struct RunQueue {
     /// Bit `i` set ⇔ `tasks[i].is_some()`. Maintained by `enqueue`/`remove`
     /// (the only writers of `tasks`), so scans skip empty slots.
     occupied:  [u64; OCC_WORDS],
+    /// The full words of `occupied` (noted at its two writes, in `enqueue` and
+    /// `remove`): `free_slot` read every full word before the first free slot.
+    occ_full: crate::slotbits::FullWords<{ OCC_WORDS / 64 }>,
     /// Wake-scan candidate set: a SUPERSET of the tasks parked where a wake
     /// scan must find them — on a port or wait channel (`blocked_on`, whose
     /// only writer is `block_on_port_until`, which sets the bit) or in a timed
@@ -196,8 +201,9 @@ pub struct RunQueue {
     /// Summary of `parked | listening` (lane ctxsw): bit `w % 64` of word
     /// `w / 64` is set whenever word `w` of either may hold a bit. Set at
     /// every site that sets one, cleared lazily by the wake scan when it finds
-    /// both words empty, so a wake visits the few busy words instead of all
-    /// `OCC_WORDS` (512 at 32768 tasks, ~2k cycles of loads per wake).
+    /// both words empty (a word the wake index rules out keeps a stale bit
+    /// until a scan does visit it), so a wake looks at the few busy words
+    /// instead of all `OCC_WORDS` (512 at 32768 tasks).
     pw_sum: [u64; OCC_WORDS / 64],
     /// Set by a waker that places the wake itself (`sync_flush`): the unblock
     /// scan then leaves the woken task to the caller's `flush_woken_sync`,
@@ -268,8 +274,10 @@ pub struct RunQueue {
     /// slot the full scan would drop too. `sched.wakeidx=0` scans the old way;
     /// `sched.wakeidx=2` scans the old way and counts every slot the index
     /// would have wrongly dropped (`# wakeidx ... miss`, must stay 0).
-    wx_row: [[u64; OCC_WORDS]; 64],
-    wx_all: [u64; OCC_WORDS],
+    /// Each row has a summary of its non-zero words: a narrow wake skips the
+    /// words with no candidate (`cand_words`) without reading the rows there.
+    wx_row: [WxRow; 64],
+    wx_all: WxRow,
     wx_mask: [u64; MAX_TASKS],
     pk_kb: [u64; MAX_TASKS],
     ls_kb: [u64; MAX_TASKS],
@@ -286,9 +294,9 @@ pub struct RunQueue {
     /// indexed). Maintained by `wx_sync` with the rows; a superset of the
     /// mirror check (`pm_ok` / `lm_ok`), so it drops nothing the full scan
     /// wakes (`sched.wakeidx=2` counts misses). Bitmaps: no overflow.
-    ux_row: [[u64; OCC_WORDS]; 64],
+    ux_row: [WxRow; 64],
     wx_um: [u64; MAX_TASKS],
-    kx_row: [[u64; OCC_WORDS]; 256],
+    kx_row: [WxRow; 256],
     kx_bl: [[u64; 4]; MAX_TASKS],
     /// pid → slot index, packed `(pid << 32) | idx`, `0` = empty.
     ///
@@ -327,6 +335,7 @@ impl RunQueue {
             len: 0,
             nproc: 0,
             occupied: [0; OCC_WORDS],
+            occ_full: crate::slotbits::FullWords::NONE,
             parked: [0; OCC_WORDS],
             pw_sum: [0; OCC_WORDS / 64],
             defer_flush: false,
@@ -340,15 +349,15 @@ impl RunQueue {
             wd_mask: [0; OCC_WORDS],
             listening: [0; OCC_WORDS],
             ls_mask: [0; MAX_TASKS],
-            wx_row: [[0; OCC_WORDS]; 64],
-            wx_all: [0; OCC_WORDS],
+            wx_row: [WxRow::EMPTY; 64],
+            wx_all: WxRow::EMPTY,
             wx_mask: [0; MAX_TASKS],
             pk_kb: [0; MAX_TASKS],
             ls_kb: [0; MAX_TASKS],
             fpb: [[0; 4]; MAX_TASKS],
-            ux_row: [[0; OCC_WORDS]; 64],
+            ux_row: [WxRow::EMPTY; 64],
             wx_um: [0; MAX_TASKS],
-            kx_row: [[0; OCC_WORDS]; 256],
+            kx_row: [WxRow::EMPTY; 256],
             kx_bl: [[0; 4]; MAX_TASKS],
             pid_index: [0; PID_INDEX_SLOTS],
             rings: [const { crate::ring::Ring::new() }; RINGS],
@@ -536,7 +545,9 @@ impl RunQueue {
     /// First free slot, from the occupancy bitmap.
     #[inline]
     fn free_slot(&self) -> Option<usize> {
-        for w in 0..OCC_WORDS {
+        let mut from = 0;
+        while let Some(w) = self.occ_full.next(from) {
+            from = w + 1;
             let mut free = !self.occupied[w];
             while free != 0 {
                 let i = w * 64 + free.trailing_zeros() as usize;
@@ -593,6 +604,7 @@ impl RunQueue {
         self.ls_kb[i] = 0;
         self.wx_sync(i);
         self.occupied[i / 64] |= 1u64 << (i % 64);
+        self.occ_full.note(i / 64, self.occupied[i / 64]);
         crate::slot::SCHED[i].cpu.store(target as u32, Ordering::Relaxed);
         if crate::cpuq::held_here() != 0 { panic!("[SCHED] enqueue under an RQ lock"); }
         {
@@ -1110,14 +1122,14 @@ impl RunQueue {
             let oa = old == crate::POLL_TAG_ALL;
             let na = new == crate::POLL_TAG_ALL;
             if oa != na {
-                if na { self.wx_all[w] |= b } else { self.wx_all[w] &= !b }
+                if na { self.wx_all.set(w, b) } else { self.wx_all.clear(w, b) }
             }
             let ob = if oa { 0 } else { old };
             let nb = if na { 0 } else { new };
             let mut clr = ob & !nb;
-            while clr != 0 { let k = clr.trailing_zeros() as usize; clr &= clr - 1; self.wx_row[k][w] &= !b; }
+            while clr != 0 { let k = clr.trailing_zeros() as usize; clr &= clr - 1; self.wx_row[k].clear(w, b) }
             let mut set = nb & !ob;
-            while set != 0 { let k = set.trailing_zeros() as usize; set &= set - 1; self.wx_row[k][w] |= b; }
+            while set != 0 { let k = set.trailing_zeros() as usize; set &= set - 1; self.wx_row[k].set(w, b) }
         }
         // Keyed-wake index (see `ux_row`). A broadcast slot is in `wx_all`.
         let un = if new == crate::POLL_TAG_ALL { 0 } else { self.unref_mask(i) };
@@ -1127,7 +1139,7 @@ impl RunQueue {
             let mut d = un ^ ou;
             while d != 0 {
                 let k = d.trailing_zeros() as usize; d &= d - 1;
-                if un & (1u64 << k) != 0 { self.ux_row[k][w] |= b } else { self.ux_row[k][w] &= !b }
+                if un & (1u64 << k) != 0 { self.ux_row[k].set(w, b) } else { self.ux_row[k].clear(w, b) }
             }
         }
         let kb = if new != crate::POLL_TAG_ALL && new & !un != 0 { self.fpb[i] } else { [0; 4] };
@@ -1136,7 +1148,7 @@ impl RunQueue {
                 let mut d = kb[j] ^ self.kx_bl[i][j];
                 while d != 0 {
                     let k = d.trailing_zeros() as usize; d &= d - 1;
-                    if kb[j] & (1u64 << k) != 0 { self.kx_row[j * 64 + k][w] |= b } else { self.kx_row[j * 64 + k][w] &= !b }
+                    if kb[j] & (1u64 << k) != 0 { self.kx_row[j * 64 + k].set(w, b) } else { self.kx_row[j * 64 + k].clear(w, b) }
                 }
             }
             self.kx_bl[i] = kb;
@@ -1157,7 +1169,22 @@ impl RunQueue {
     /// index `k` and fingerprint `fp` (see `ux_row`).
     #[inline]
     fn kx_cand(&self, w: usize, k: usize, fp: u16) -> u64 {
-        self.wx_all[w] | self.ux_row[k][w] | (self.wx_row[k][w] & self.kx_row[(fp & 255) as usize][w])
+        self.wx_all.word(w) | self.ux_row[k].word(w) | (self.wx_row[k].word(w) & self.kx_row[(fp & 255) as usize].word(w))
+    }
+
+    /// The occupancy words `sw * 64 ..` that can hold a candidate of a narrow
+    /// wake (`tag`, or the keyed index `kidx`): what the wake walk computes per
+    /// word, on the summaries. A word left out has no candidate; one kept may
+    /// have none.
+    #[inline]
+    fn cand_words(&self, sw: usize, tag: u64, kidx: Option<(usize, u16)>) -> u64 {
+        let mut c = self.wx_all.sum(sw);
+        if let Some((k, fp)) = kidx {
+            return c | self.ux_row[k].sum(sw) | (self.wx_row[k].sum(sw) & self.kx_row[(fp & 255) as usize].sum(sw));
+        }
+        let mut t = tag;
+        while t != 0 { let k = t.trailing_zeros() as usize; t &= t - 1; c |= self.wx_row[k].sum(sw); }
+        c
     }
 
     fn listen_install(t: &mut Task, mask: u64, kbits: u64, fps: &[u16], fks: &[u64], xk: &[u64]) {
@@ -1385,6 +1412,12 @@ impl RunQueue {
         let (mut visited, mut derefs, mut mskip, mut misses) = (0u32, 0u32, 0u32, 0u32);
         for sw in 0..OCC_WORDS / 64 {
          let mut sm = self.pw_sum[sw];
+         if sm == 0 { continue; }
+         // Skip the words without a candidate; the check mode walks them and
+         // counts what the summaries would have lost.
+         // One busy word is looked at sooner than ruled out.
+         let near = if verify || (use_idx && sm & (sm - 1) != 0) { self.cand_words(sw, tag, kidx) } else { !0 };
+         if use_idx { sm &= near; }
          while sm != 0 {
           let w = sw * 64 + sm.trailing_zeros() as usize;
           sm &= sm - 1;
@@ -1394,12 +1427,12 @@ impl RunQueue {
               if self.parked[w] | self.listening[w] == 0 { self.pw_sum[sw] &= !(1u64 << (w % 64)); }
               continue;
           }
-          let cand = if !(use_idx || verify) { !0 } else if let Some((k, fp)) = kidx {
+          let cand = if !(use_idx || verify) { !0 } else if near & (1u64 << (w % 64)) == 0 { 0 } else if let Some((k, fp)) = kidx {
               self.kx_cand(w, k, fp)
           } else {
-              let mut c = self.wx_all[w];
+              let mut c = self.wx_all.word(w);
               let mut t = tag;
-              while t != 0 { let k = t.trailing_zeros() as usize; t &= t - 1; c |= self.wx_row[k][w]; }
+              while t != 0 { let k = t.trailing_zeros() as usize; t &= t - 1; c |= self.wx_row[k].word(w); }
               c
           };
           if use_idx { bits &= cand; }
@@ -1710,9 +1743,9 @@ impl RunQueue {
             let mut bits = (self.parked[w] | lwords) & self.occupied[w];
             if bits == 0 { continue; }
             let cand = if !(tidx || tverify) { !0u64 } else {
-                let mut c = self.wx_all[w];
+                let mut c = self.wx_all.word(w);
                 let mut t = timerfd_tags & !kcover;
-                while t != 0 { let k = t.trailing_zeros() as usize; t &= t - 1; c |= self.wx_row[k][w]; }
+                while t != 0 { let k = t.trailing_zeros() as usize; t &= t - 1; c |= self.wx_row[k].word(w); }
                 if let Some(ks) = keys {
                     for &k in ks {
                         let b = crate::poll_key_bit(k);
@@ -2008,6 +2041,7 @@ impl RunQueue {
             self.len = self.len.saturating_sub(1);
             if task.pid == task.tgid { self.nproc = self.nproc.saturating_sub(1); }
             self.occupied[idx / 64] &= !(1u64 << (idx % 64));
+            self.occ_full.note(idx / 64, self.occupied[idx / 64]);
             self.parked[idx / 64] &= !(1u64 << (idx % 64));
             self.listening[idx / 64] &= !(1u64 << (idx % 64));
             self.pk_port[idx] = u32::MAX;
