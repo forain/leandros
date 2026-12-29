@@ -13,6 +13,8 @@ pub mod hhdm_a64;
 pub mod dma_cache;
 #[path = "../../src/mpidr.rs"]
 pub mod mpidr;
+#[path = "../../src/tlbi_errata.rs"]
+pub mod tlbi_errata;
 
 #[cfg(test)]
 mod tests {
@@ -611,5 +613,72 @@ mod psci_ap_tests {
             assert!(!r.iter().any(|&(p, l)| p == 0x4000 && l > 0x100));
             assert!(collect(&m, 0x1000, 0x1800).iter().all(|&(p, _)| p < 0x1800));
         }
+    }
+}
+
+#[cfg(test)]
+mod tlbi_errata_tests {
+    use super::tlbi_errata::repeat_tlbi;
+
+    fn midr(implementer: u64, part: u64, variant: u64, revision: u64) -> u64 {
+        implementer << 24 | variant << 20 | 0xF << 16 | part << 4 | revision
+    }
+
+    #[test]
+    fn supported_machines() {
+        assert_eq!(repeat_tlbi(0x414F_D0B1), Some("4193800"), "Pi 5, Cortex-A76 r4p1");
+        for (part, erratum) in [(0xD0C, "4193800"), (0xD40, "4193790"), (0xD4F, "4193787"), (0xD84, "4193784")] {
+            for (v, r) in [(0, 0), (1, 1), (3, 1), (15, 15)] {
+                assert_eq!(repeat_tlbi(midr(0x41, part, v, r)), Some(erratum), "Graviton part {part:#x} r{v}p{r}");
+            }
+        }
+        assert_eq!(repeat_tlbi(0x410F_D083), None, "Cortex-A72 r0p3 (QEMU, Pi 4)");
+        assert_eq!(repeat_tlbi(0x000F_0510), None, "QEMU max");
+        for part in 0..0x1000 { assert_eq!(repeat_tlbi(midr(0x61, part, 1, 0)), None, "Apple {part:#x}"); }
+    }
+
+    #[test]
+    fn revision_ranges() {
+        assert!(repeat_tlbi(midr(0x41, 0xD46, 0, 0)).is_some());
+        assert!(repeat_tlbi(midr(0x41, 0xD46, 1, 1)).is_some());
+        assert!(repeat_tlbi(midr(0x41, 0xD46, 1, 2)).is_none(), "Cortex-A510 r1p2 is fixed");
+        assert!(repeat_tlbi(midr(0x51, 0x804, 0xC, 0xD)).is_none());
+        assert!(repeat_tlbi(midr(0x51, 0x804, 0xC, 0xE)).is_some());
+        assert!(repeat_tlbi(midr(0x51, 0x804, 0xF, 0xE)).is_some());
+        assert!(repeat_tlbi(midr(0x51, 0x804, 0xF, 0xF)).is_none());
+        assert!(repeat_tlbi(midr(0x51, 0x800, 0, 0)).is_some());
+        assert!(repeat_tlbi(midr(0x51, 0x800, 1, 0)).is_none());
+        assert!(repeat_tlbi(midr(0x51, 0x205, 10, 4)).is_some());
+        assert!(repeat_tlbi(midr(0x51, 0x305, 10, 4)).is_none());
+    }
+
+    /// A broadcast TLBI outside arch/aarch64/src/tlbi.rs would miss the workaround.
+    #[test]
+    fn broadcast_tlbi_only_in_the_helper() {
+        fn scan(dir: &std::path::Path, bad: &mut Vec<String>, seen: &mut usize) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if !p.ends_with("target") { scan(&p, bad, seen); }
+                    continue;
+                }
+                if !p.extension().is_some_and(|x| x == "rs" || x == "s" || x == "S") || p.ends_with("arch/aarch64/src/tlbi.rs") { continue; }
+                *seen += 1;
+                for (n, l) in std::fs::read_to_string(&p).unwrap().to_lowercase().lines().enumerate() {
+                    let code = l.split("//").next().unwrap();
+                    // The operation's name ends in IS or OS, also inside an address range form (`rvae1is`).
+                    let hit = code.split("tlbi").skip(1).any(|r| {
+                        let op: String = r.trim_start().chars().take_while(char::is_ascii_alphanumeric).collect();
+                        r.starts_with([' ', '\t']) && (op.ends_with("is") || op.ends_with("os"))
+                    });
+                    if hit { bad.push(format!("{}:{}", p.display(), n + 1)); }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut bad, mut seen) = (Vec::new(), 0);
+        for d in ["arch/aarch64", "kernel", "mm", "sched", "drivers", "boot/src", "modules"] { scan(&root.join(d), &mut bad, &mut seen); }
+        assert!(seen > 100, "only {seen} files scanned");
+        assert!(bad.is_empty(), "use arch_aarch64::tlbi: {bad:?}");
     }
 }

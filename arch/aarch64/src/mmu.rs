@@ -60,15 +60,8 @@ pub unsafe fn enable_identity(_boot_info: &BootInfo) {
     if (pfr1 >> 8) & 0xf >= 2 {
         mair = (mair & !(0xFFu64 << 32)) | (0xF0u64 << 32);
     }
-    core::arch::asm!(
-        "msr mair_el1, {}",
-        "dsb ish",
-        "tlbi vmalle1is",
-        "dsb ish",
-        "isb",
-        in(reg) mair,
-        options(nostack)
-    );
+    core::arch::asm!("msr mair_el1, {}", "dsb ish", in(reg) mair, options(nostack));
+    crate::tlbi::all();
     let mut readback: u64;
     core::arch::asm!("mrs {}, mair_el1", out(reg) readback, options(nomem, nostack));
     MAIR_AFTER = readback;

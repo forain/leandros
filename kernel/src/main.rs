@@ -3562,7 +3562,7 @@ fn early_hhdm_a64(hhdm: u64, reported: usize) {
             if !busy && unsafe { h::clear_at(root, bits, hhdm + a, 1, &table) } { cleared += 1; }
             a += 1 << 30;
         }
-        unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)); }
+        unsafe { arch_aarch64::tlbi::all(); }
     }
     const MAXR: usize = 256;
     let mut ranges = [(0u64, 0u64); MAXR];
@@ -3619,7 +3619,7 @@ fn early_hhdm_a64(hhdm: u64, reported: usize) {
                     None
                 };
                 st = unsafe { h::fill(root, bits, hhdm, &ranges[..nr], w.desc, knob != Some("2m"), &table, &mut alloc) };
-                unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)); }
+                unsafe { arch_aarch64::tlbi::all(); }
                 serial_print_str("[early] hhdm: bootloader HHDM had gaps; wrote ");
                 print_number(st.gib as u32);
                 serial_print_str(" x 1G, ");
@@ -4050,21 +4050,7 @@ fn a64_bbm(slot: *mut u64, d: u64, base: u64, size: u64) -> bool {
     if inside(sp) || inside(sp.wrapping_sub(256)) || inside(pc) || inside(pc + 0x400) || inside(slot as u64) {
         return false;
     }
-    unsafe {
-        core::arch::asm!(
-            "mrs {f}, daif",
-            "msr daifset, #0xf",
-            "str xzr, [{s}]",
-            "dsb ishst",
-            "tlbi vmalle1is",
-            "dsb ish",
-            "isb",
-            "str {d}, [{s}]",
-            "dsb ishst",
-            "isb",
-            "msr daif, {f}",
-            s = in(reg) slot, d = in(reg) d, f = out(reg) _, options(nostack));
-    }
+    unsafe { arch_aarch64::tlbi::break_before_make(slot, d); }
     true
 }
 
@@ -4160,7 +4146,7 @@ fn early_nomap_a64(hhdm: u64) {
             let mut alloc = || mm::buddy::alloc(0).map(|p| p as u64);
             let mut bbm = |slot: *mut u64, d: u64, b: u64, z: u64| a64_bbm(slot, d, b, z);
             let st = unsafe { boot::hhdm_a64::unmap(root, bits, hhdm, s, t, &table, &mut alloc, &mut bbm) };
-            unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)); }
+            unsafe { arch_aarch64::tlbi::all(); }
             serial_print_str(" cleared ");
             print_number(st.cleared);
             serial_print_str(" split ");

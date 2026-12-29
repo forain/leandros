@@ -92,6 +92,13 @@ The kernel does its own cache maintenance where it writes code for userspace: th
 
 Per page: `tlbi vaae1is` + `dsb ish`, broadcast to the inner-shareable domain; above 16 pages, `tlbi vmalle1is`. No IPIs. An in-place read-only → writable upgrade adds a local `tlbi vaale1`. See [memory.md](memory.md#tlb-shootdown).
 
+Every broadcast invalidation, stage 2 included, goes through `arch/aarch64/src/tlbi.rs`; a host test refuses one elsewhere. On some cores the `dsb ish` can complete while another CPU still accesses memory through the old translation, and one more TLBI + DSB per flush is needed (Linux `ARM64_WORKAROUND_REPEAT_TLBI_SYNC`). `boot/src/tlbi_errata.rs` lists them by MIDR:
+
+- affected in every revision: Cortex-A76 (Pi 5, r4p1) and Neoverse N1, V1, V2, V3 (Graviton 2 to 5), most other Arm cores from Cortex-A76 to C1, and Cortex-A55;
+- not affected: Cortex-A72 (Pi 4, the QEMU default), QEMU `max`, Apple cores.
+
+The boot CPU decides at the top of `arch_aarch64::init`, and each secondary CPU can still turn it on before it counts as online. Elsewhere it costs one load and an untaken branch. The boot line is `[tlbi] repeat on|off: MIDR 0x…`; `a64.tlbirepeat=1|0` forces it. Test: `runtests.py aarch64 <tag> tlbirepeat` (`ktest=tlbirepeat`).
+
 ### PSCI and secondary CPUs
 
 Secondary CPUs are enumerated from the ACPI MADT GICC entries, else the device tree's `/cpus/cpu@*` (`device_type = "cpu"`, status okay), else the legacy guess of Aff0 1..7, and started **one at a time** with PSCI `CPU_ON` (`0xC400_0003`). PSCI delivers an AP with the MMU off at the stub's physical address, so the stub drops EL2→EL1 if needed, programs MAIR/TCR/TTBR0/TTBR1/SCTLR from the BSP's values (`AP_BOOT_PARAMS`, cleaned to the point of coherency first — QEMU does not care, real cores do), enables the MMU through a dedicated identity-mapped TTBR0 root, and jumps to its virtual continuation. Each AP gets a 64 KiB boot stack, initialises its banked GIC state and local timer, and parks until the scheduler opens. A failed `CPU_ON` (including `ALREADY_ON`, since that CPU never ran our stub) gives its index back.
