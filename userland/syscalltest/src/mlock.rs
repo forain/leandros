@@ -605,7 +605,11 @@ fn race_brk() -> c_int {
     })
 }
 
-/// New mappings of 40 pages that are locked at once, made by `map`, against mlock of 40 others, with a limit of 64.
+/// How long a race goes on for what it has to see. A host that stops one of the CPUs lets the other thread use up its rounds alone.
+const RACE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// New mappings of 40 pages that are locked at once, made by `map`, against mlock of 40 others, with a limit of 64. 500 rounds each,
+/// and more until both got through.
 fn race_new(what: &str, future: bool, map: impl Fn() -> isize + Sync, unmap: impl Fn(usize) + Sync) -> c_int {
     let a = area(40);
     let ready = std::sync::Barrier::new(2);
@@ -614,7 +618,9 @@ fn race_new(what: &str, future: bool, map: impl Fn() -> isize + Sync, unmap: imp
         // Both threads have their stacks by now.
         if i == 0 && future && mlockall(libc::MCL_FUTURE) != 0 { return 1; }
         ready.wait();
-        for _ in 0..500 {
+        let (t, mut round) = (std::time::Instant::now(), 0);
+        while round < 500 || (made.load(Relaxed) == 0 || held.load(Relaxed) == 0) && t.elapsed() < RACE_AT_MOST {
+            round += 1;
             if i == 0 {
                 let r = map();
                 if above(what, 64) != 0 { return 1; }
@@ -661,7 +667,9 @@ fn race_madvise() -> c_int {
     let bad = together(2, |i| {
         let mut bad = 0;
         if i == 0 {
-            for _ in 0..60 {
+            let (t, mut round) = (std::time::Instant::now(), 0);
+            while round < 60 || refused.load(Relaxed) == 0 && t.elapsed() < RACE_AT_MOST {
+                round += 1;
                 for p in 0..FRONT { poke(a + p * PG, 1); }
                 let r = madvise(a, (FRONT + LAST) * PG, libc::MADV_DONTNEED as usize);
                 if r == e(libc::EINVAL) { refused.fetch_add(1, Relaxed); } else if r != 0 { say!("  madvise: {}\n", r); bad += 1; }
