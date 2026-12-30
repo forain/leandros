@@ -1325,6 +1325,53 @@ pub fn memfd_open(pid: u32, port: u32, mode: u32, name: fscore::fast::MemfdName,
     fd
 }
 
+/// memfd_create in the pool: the new descriptor. The file is made without a name, so no path is walked, nothing appears in
+/// /tmp for a moment, and neither the rights nor the watches of /tmp have a say, as on Linux. `mode` is taken as it is.
+/// None: it cannot be done, and nothing has been left behind; the open of a path (`sys_memfd_create`) then says why.
+pub fn memfd_new_pool(pid: u32, mode: u32, name: &fscore::fast::MemfdName, seals: u32, cloexec: bool) -> Option<usize> {
+    let cred = cred_of(pid);
+    if !cred.owner_mapped() { return None; }
+    let pid = sched::tgid_of(pid);
+    let flags = O_RDWR | if cloexec { O_CLOEXEC } else { 0 };
+    let pos = tmpofd::alloc(0)?;
+    let made = {
+        let mut tmp = TMP_FILES.lock();
+        // Its path is never shown: a memfd goes by `mname`.
+        tmp_free_slot(&mut tmp).filter(|&idx| tmp.claim_nameless(idx, b"/tmp/memfd:")).map(|idx| {
+            (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode) = (cred.euid, cred.egid, mode);
+            tmp_stamp_new(&mut tmp[idx]);
+            let mut v = TmpVmo::new_owned(true);
+            (v.seals, v.mname) = (seals, name.clone());
+            TMP_VMOS.lock()[idx] = Some(v);
+            // The descriptor's reference, before anybody can take the slot for one to collect.
+            let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
+            tmp_fdref_inc(&kind);
+            (idx, kind)
+        })
+    };
+    let Some((idx, kind)) = made else { tmpofd::put(pos); return None };
+    let desc = ofd::alloc_file(writer_port(&kind, flags));
+    // As in `memfd_open`: a path that nobody watches.
+    if inotify::files_watched() { inotify_note(desc, MEMFD_MOUNT.as_bytes(), true, false); }
+    let fd = {
+        let mut tbls = TblSlot::new();
+        get_or_create(open_table(pid), &mut tbls).and_then(|tbl| {
+            let fd = tbl.alloc_fd()?;
+            tbl.fds.set_counted(fd, FdEntry { kind, flags, in_use: true, ofd: desc });
+            Some(fd)
+        })
+    };
+    if fd.is_none() {
+        if desc != 0 { ofd::put(desc); }
+        tmpofd::put(pos);
+        let mut tmp = TMP_FILES.lock();
+        TMP_VMOS.lock()[idx] = None; // no page and no mapping yet
+        tmp_fdref_dec(&kind);
+        tmp.release(idx);
+    }
+    fd
+}
+
 // ── memfd as the running executable ─────────────────────────────────────────
 // fexecve(memfd) / execve("/proc/self/fd/N"): the nameless tmpfs inode keeps
 // living as the task's /proc/self/exe ("/memfd:<name> (deleted)"), so crun's

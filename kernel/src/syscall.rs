@@ -25416,7 +25416,8 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
-    // We back memfds with named tmpfs nodes "/tmp/memfd:<name>", so a reused name
+    // The fallback at the end of this function (the ways before it make a file without a name)
+    // backs a memfd with a named tmpfs node "/tmp/memfd:<name>", so a reused name
     // would otherwise reopen the SAME inode: smithay-client-toolkit creates every
     // wl_shm SlotPool with the one fixed name "smithay-client-toolkit", and once
     // the first pool sealed its inode (F_SEAL_SHRINK|F_SEAL_SEAL), the next
@@ -25460,6 +25461,21 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         }
         why = fd;
     }
+    // The count is in /proc/kobjcount; a line for each would fill the log.
+    let fell_back = || if memfs_server::memfd_wanted() && memfs_server::memfd_fell_back() {
+        // Without the heap: it may be memory that is short.
+        let mut line = *b"[MEMFD] memfs made no file (errno 000), so this memfd is in the pool; more are only counted in /proc/kobjcount\n";
+        let (at, e) = (34, why.unsigned_abs());
+        for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
+        crate::stat_line(&line);
+    };
+    // The pool, without a name from the start. The path below is for the trace, and for the errno when this cannot be done.
+    if !mm::gap2::ON {
+        if let Some(fd) = vfs::memfd_new_pool(pid, mode as u32, &Some(name.clone()), seals, flags & 1 != 0) {
+            fell_back();
+            return fd as isize;
+        }
+    }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {
         let mut path = [0u8; 80];
@@ -25495,14 +25511,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
             vfs::mark_memfd(pid, fd as usize, Some(name), &path[b"/tmp/".len()..plen], seals);
-            // The count is in /proc/kobjcount; a line for each would fill the log.
-            if memfs_server::memfd_wanted() && memfs_server::memfd_fell_back() {
-                // Without the heap: it may be memory that is short.
-                let mut line = *b"[MEMFD] memfs made no file (errno 000), so this memfd is in the pool; more are only counted in /proc/kobjcount\n";
-                let (at, e) = (34, why.unsigned_abs());
-                for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
-                crate::stat_line(&line);
-            }
+            fell_back();
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also
