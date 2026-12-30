@@ -86,19 +86,20 @@ def make_root():
 
 class Console:
     def __init__(self, cb):
-        self.cb, self.ser, self.at = cb, cb.Serial(), 0
+        self.cb, self.ser, self.at, self.used = cb, cb.Serial(), 0, 0
 
     def text(self):
-        return self.cb.driver._strip_ansi(self.ser.since(self.at)).decode(errors="replace")
+        return self.cb.driver._strip_ansi(self.ser.since(self.at)).decode(errors="replace")[self.used:]
 
     def expect(self, pat, secs):
-        """Wait for `pat` in what came since the last match; the text up to there, or None."""
+        """Wait for `pat` in what came after the last match; the text up to its end, or None."""
         end = time.time() + secs
         while time.time() < end:
-            if re.search(pat, self.text()):
-                got = self.text()
-                self.at = self.ser.mark()
-                return got
+            got = self.text()
+            m = re.search(pat, got)
+            if m:
+                self.used += m.end()
+                return got[:m.end()]
             time.sleep(0.2)
         print(f"    no /{pat}/ in {secs} s; the console says:\n" + self.text()[-1500:], flush=True)
         return None
@@ -108,6 +109,16 @@ class Console:
         for i in range(0, len(data), 8):
             self.ser.send(data[i:i + 8])
             time.sleep(0.02)
+
+    def prompt(self, secs):
+        """A fresh login prompt. The first one came before this program listened, and an empty name leads to the password."""
+        end = time.time() + secs
+        while time.time() < end:
+            self.type("")
+            got = self.expect(r"(login|Password): $", 20)
+            if got and got.rstrip().endswith("login:"):
+                return True
+        return False
 
     def login(self, user, password):
         """Name and password at a waiting prompt."""
@@ -121,7 +132,7 @@ class Console:
         """Output of a shell line. The marks are written so that the echo of the line does not hold them."""
         out = self.ser.cmd(f"echo BE''GIN; {cmd}; echo EN''D=$?", secs, wait=r"(?s)BEGIN\r?\n.*END=\d+")
         m = re.search(r"BEGIN\r?\n(.*?)END=(\d+)", out, re.S)
-        self.at = self.ser.mark()
+        self.at, self.used = self.ser.mark(), 0
         return (int(m[2]), m[1].replace("\r", "")) if m else (-1, out)
 
     def logout(self):
@@ -199,8 +210,7 @@ def main():
         out = cb.drv("start", ARCH)
         check("start", "ERROR" not in out, out[-300:] if "ERROR" in out else "")
         con = Console(cb)
-        con.type("")
-        if con.expect(r"login: ", 300) is None:
+        if not con.prompt(300):
             check("login_prompt", False)
             return 1
         check("login_prompt", True)
