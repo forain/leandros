@@ -335,6 +335,50 @@ fn records(n: u64) -> (SeqNext, Vec<u8>, Arc<AtomicU64>) {
     (next, all, calls)
 }
 
+/// A file of [`Kind::Live`]: who may open it is decided once, for reading too; every read and write goes to the place it names.
+#[test]
+fn a_live_file_is_read_and_written_in_place() {
+    // Pages 1 and 2 are there, page 3 fails, everything after is the end.
+    type Mem = Mutex<Vec<u8>>;
+    let s = Synth::new("proc");
+    let opens = Arc::new(AtomicU64::new(0));
+    let o2 = opens.clone();
+    let mem: Arc<Mem> = Arc::new(Mutex::new((0..8192u32).map(|i| (i / 7) as u8).collect()));
+    let m2 = mem.clone();
+    let open: OpenBy = Arc::new(move |_f, cx: &Cx| { o2.fetch_add(1, Ordering::SeqCst); if cx.pid == 7 { Ok(m2.clone() as Arc<dyn std::any::Any + Send + Sync>) } else { Err(EACCES) } });
+    fn at(off: u64, n: usize) -> R<Option<std::ops::Range<usize>>> {
+        assert!(off / 4096 == (off + n as u64 - 1) / 4096, "a piece stays within a page");
+        match off / 4096 { 1 | 2 => Ok(Some(off as usize - 4096..off as usize - 4096 + n)), 0 | 3 => Err(EIO), _ => Ok(None) }
+    }
+    let read: LiveRead = Arc::new(|by, off, b| { let m = by.downcast_ref::<Mem>().unwrap().lock().unwrap(); Ok(match at(off, b.len())? { Some(r) => { b.copy_from_slice(&m[r]); b.len() } None => 0 }) });
+    let write: LiveWrite = Arc::new(|by, off, b| { let mut m = by.downcast_ref::<Mem>().unwrap().lock().unwrap(); Ok(match at(off, b.len())? { Some(r) => { m[r].copy_from_slice(b); b.len() } None => 0 }) });
+    let ino = s.add(ROOT, b"mem", Spec::live(open, read, write)).unwrap();
+    assert_eq!(s.getattr(Ino(ino)).unwrap().mode & 0o7777, 0o600);
+    let mut cx = Cx::root(); cx.pid = 9;
+    assert!(matches!(s.open(Ino(ino), 0, &cx), Err(e) if e == EACCES), "reading is asked too");
+    cx.pid = 7;
+    let (ro, _) = s.open(Ino(ino), 0, &cx).unwrap();
+    let (rw, _) = s.open(Ino(ino), 2, &cx).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    let whole = mem.lock().unwrap().clone();
+    assert_eq!(rd(&s, ino, ro, 4096, 8192).unwrap(), whole);
+    assert_eq!(rd(&s, ino, ro, 5000, 6000).unwrap(), whole[904..6904]);
+    assert_eq!(rd(&s, ino, ro, 12000, 9000).unwrap(), whole[7904..], "up to the page that fails");
+    assert!(matches!(rd(&s, ino, ro, 12288, 1), Err(e) if e == EIO));
+    assert!(matches!(rd(&s, ino, ro, 0, 9000), Err(e) if e == EIO), "nothing before the first page");
+    assert_eq!(rd(&s, ino, ro, 1 << 46, 100).unwrap(), b"");
+    assert_eq!(rd(&s, ino, ro, u64::MAX, 100).unwrap(), b"");
+    let new = vec![0xa5u8; 5000];
+    assert!(matches!(s.write_file(Ino(ino), ro, 4096, new.as_ptr(), 5000, &cx), Err(e) if e == EBADF), "opened for reading");
+    assert_eq!(s.write_file(Ino(ino), rw, 8000, new.as_ptr(), 5000, &cx).unwrap(), 12288 - 8000);
+    assert!(mem.lock().unwrap()[3904..].iter().all(|&b| b == 0xa5));
+    assert_eq!(mem.lock().unwrap()[..3904], whole[..3904]);
+    assert_eq!(rd(&s, ino, ro, 8000, 1).unwrap(), [0xa5], "no snapshot");
+    assert_eq!(opens.load(Ordering::SeqCst), 3, "reads and writes do not ask again");
+    let mut b = [0u8; 4];
+    assert!(matches!(s.read_user(Ino(ino), 4096, b.as_mut_ptr(), 4), Err(e) if e == EACCES));
+}
+
 fn rd(s: &Synth, ino: u64, fh: Fh, off: u64, len: usize) -> R<Vec<u8>> {
     let mut b = vec![0u8; len];
     let n = s.read_file(Ino(ino), fh, off, b.as_mut_ptr(), len, &Cx::root())?;

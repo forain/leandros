@@ -71,6 +71,10 @@ pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
 pub type OpenBy = Arc<dyn Fn(u32, &Cx) -> R<Arc<dyn core::any::Any + Send + Sync>> + Send + Sync>;
 /// [`Store`] with what the [`OpenBy`] of the handle left.
 pub type StoreBy = Arc<dyn Fn(&[u8], &Cx, &(dyn core::any::Any + Send + Sync)) -> R<usize> + Send + Sync>;
+/// Fills the buffer from offset `off` of what the [`OpenBy`] of the handle found. Less than asked for ends the read.
+pub type LiveRead = Arc<dyn Fn(&(dyn core::any::Any + Send + Sync), u64, &mut [u8]) -> R<usize> + Send + Sync>;
+/// Stores the bytes at offset `off` of it. Less than given ends the write.
+pub type LiveWrite = Arc<dyn Fn(&(dyn core::any::Any + Send + Sync), u64, &[u8]) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
 pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 /// Like [`LinkFn`] with the reader (pid, credentials): `/proc/self` differs per task.
@@ -94,6 +98,8 @@ pub enum Kind {
     AttrTok { show: ShowTok, store: Option<StoreTok>, size: u64 },
     /// Attribute file whose `store` needs to know who opened it (see [`OpenBy`]).
     AttrBy { show: ShowCx, open: OpenBy, store: StoreBy },
+    /// What `open` finds, read and written in place at any offset: no snapshot, and the node is not asked again.
+    Live { open: OpenBy, read: LiveRead, write: LiveWrite },
     /// Read-only file made piece by piece while it is read (see [`SeqNext`]).
     Seq { next: SeqNext },
     /// Read-only file whose snapshot is kept in page-sized pieces.
@@ -129,6 +135,10 @@ impl Spec {
     /// Text for the caller, written with the rights `open` looked at: it alone decides who may open for writing.
     pub fn attr_by(show: ShowCx, open: OpenBy, store: StoreBy) -> Spec {
         Spec { kind: Kind::AttrBy { show, open, store }, mode: 0o644, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: true, gate_all: false, per_caller: false, mute: 0 }
+    }
+    /// See [`Kind::Live`]. The owner and the mode decide who may open it, and then `open`, for reading too.
+    pub fn live(open: OpenBy, read: LiveRead, write: LiveWrite) -> Spec {
+        Spec { kind: Kind::Live { open, read, write }, mode: 0o600, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: false, gate_all: false, per_caller: false, mute: 0 }
     }
     pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
     pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
@@ -700,6 +710,7 @@ impl Synth {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
             Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
             Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
+            Kind::Live { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             // The text is made at readlink, perhaps another one for each reader: Linux reports size 0 (/proc/self).
@@ -1077,6 +1088,7 @@ impl Synth {
             Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((Snap::Flat(v), ver)) }
             Kind::Pages { show: f } => { let mut t = Text::new(); f(&mut t, cx, tok)?; if t.oom() { return Err(ENOMEM); } Ok((Snap::Pages(t), ver)) }
             Kind::Seq { .. } => Err(EIO), // never read through a snapshot
+            Kind::Live { .. } => Err(EIO), // nor this
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((Snap::Bin(b), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -1093,6 +1105,26 @@ impl Synth {
             let left = (self.copy_out)(dst.wrapping_add(done), part.as_ptr(), n);
             done += n - left.min(n);
             if left != 0 { if done == 0 { return Err(EFAULT); } break; }
+        }
+        Ok(done)
+    }
+
+    /// `len` bytes at `off` through a buffer of one page; `step` moves a piece, `buf` and its place in the caller's memory, and
+    /// says how much of it went. An error counts only when nothing was moved before.
+    fn live_rw(off: u64, len: usize, mut step: impl FnMut(u64, &mut [u8], usize) -> R<usize>) -> R<usize> {
+        const PIECE: usize = 4096;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.try_reserve_exact(len.min(PIECE)).map_err(|_| ENOMEM)?;
+        buf.resize(len.min(PIECE), 0);
+        let mut done = 0usize;
+        while done < len {
+            let Some(at) = off.checked_add(done as u64) else { break };
+            // Pieces end where pages end: what is missing is missing by the page.
+            let n = (PIECE - at as usize % PIECE).min(len - done);
+            match step(at, &mut buf[..n], done) {
+                Ok(k) => { done += k; if k < n { break; } }
+                Err(e) => return if done == 0 { Err(e) } else { Ok(done) },
+            }
         }
         Ok(done)
     }
@@ -1415,6 +1447,11 @@ impl FileOps for Synth {
             drop(st); by = Some(f(flags, cx)?); st = self.st.lock();
             continue;
         }
+        if let (None, Kind::Live { open, .. }) = (&by, &n.spec.kind) {
+            let f = open.clone();
+            drop(st); by = Some(f(flags, cx)?); st = self.st.lock();
+            continue;
+        }
         if wr && n.spec.mute != 0 {
         } else if let Kind::Attr { store, show, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
@@ -1462,9 +1499,19 @@ impl FileOps for Synth {
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let (tok, hgen, hpar, hep, mut seq);
-        let cached = { let mut st = self.st.lock(); match st.handles.get_mut(&fh.0) {
+        let cached = { let mut guard = self.st.lock(); let st = &mut *guard; match st.handles.get_mut(&fh.0) {
+            Some(Handle { by: Some(by), .. }) if matches!(st.nodes.get(&ino.0), Some(Node { spec: Spec { kind: Kind::Live { .. }, .. }, .. })) => {
+                let by = by.clone();
+                let Some(Node { spec: Spec { kind: Kind::Live { read, .. }, .. }, .. }) = st.nodes.get(&ino.0) else { return Err(ESTALE) };
+                let read = read.clone();
+                drop(guard);
+                return Self::live_rw(off, len, |at, buf, done| {
+                    let k = read(&*by, at, buf)?;
+                    if (self.copy_out)(dst.wrapping_add(done), buf.as_ptr(), k) != 0 { Err(EFAULT) } else { Ok(k) }
+                });
+            }
             Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take(); if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
-            None => { drop(st); return self.read_user(ino, off, dst, len) } } };
+            None => { drop(guard); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
@@ -1515,7 +1562,8 @@ impl FileOps for Synth {
     fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
         self.read_file(ino, fh, off, dst.as_mut_ptr(), dst.len(), &Cx::root())
     }
-    fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let mut live = None;
         let mut bstore = None;
         let (store, tstore, tok) = {
             let st = self.st.lock();
@@ -1523,10 +1571,17 @@ impl FileOps for Synth {
             match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind {
                 Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => (Some(s.clone()), None, tok),
                 Kind::AttrTok { store: Some(s), .. } => (None, Some(s.clone()), tok),
+                Kind::Live { write, .. } => { live = Some((write.clone(), by.clone().ok_or(EBADF)?)); (None, None, tok) }
                 Kind::AttrBy { store: s, .. } => { bstore = Some((s.clone(), by.clone().ok_or(EBADF)?)); (None, None, tok) }
                 _ => return Err(match st.nodes.get(&ino.0) { Some(n) if n.spec.mute != 0 => Errno(n.spec.mute), _ => EACCES }),
             }
         };
+        if let Some((write, by)) = live {
+            return Self::live_rw(off, len, |at, buf, done| {
+                if (self.copy_in)(buf.as_mut_ptr(), src.wrapping_add(done), buf.len()) != 0 { return Err(EFAULT); }
+                write(&*by, at, buf)
+            });
+        }
         let len = len.min(4096);
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve_exact(len).map_err(|_| ENOMEM)?;
