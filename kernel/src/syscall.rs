@@ -4599,7 +4599,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     if flags & MS_ASYNC != 0 && flags & MS_SYNC != 0 { return -22; }
     if flags & MS_INVALIDATE != 0 {
         let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
-        if with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some() { return -16; } // EBUSY
+        if mlock::any_locked(addr, end) { return -16; } // EBUSY
     }
     let keys = match with_current_address_space(|as_| as_.shared_file_keys(addr, len)) {
         Some(Some(k)) => k,
@@ -4848,7 +4848,11 @@ fn sys_mremap(
     let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
     // RLIMIT_MEMLOCK, for an error before anything changes. The hold that moves or grows the mapping decides (`try_move`).
     let lock_limit = core::cell::Cell::new(if src.locked { Some(mlock::limit()) } else { None });
-    let lock_more = new_len.saturating_sub(old_len) + if fixed || dontunmap { src.lock_spare * PAGE } else { 0 };
+    // A smaller mapping is measured by its new size: the tail goes first.
+    let spare = if src.lock_spare == 0 || !(fixed || dontunmap) { 0 } else if new_len >= old_len { src.lock_spare } else {
+        match with_current_address_space(|a| a.mremap_source(old_addr, new_len)) { Some(Ok(s)) => s.lock_spare, _ => 0 }
+    };
+    let lock_more = new_len.saturating_sub(old_len) + spare * PAGE;
     if let Some(limit) = lock_limit.get().filter(|_| lock_more != 0) {
         if with_current_address_space(|a| mlock::over(a, lock_more, limit)) == Some(true) { return -11; } // EAGAIN
     }
@@ -7754,10 +7758,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_DONTNEED_LOCKED | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
         let r = abi_noop::madvise(advice);
         if r != 0 { return r as isize; }
-        let locked = || {
-            let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
-            with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some()
-        };
+        let locked = || mlock::any_locked(addr, addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF);
         return if addr & 0xFFF != 0 || (matches!(advice, MADV_COLD | MADV_PAGEOUT) && locked()) { -22 } else { 0 };
     }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
@@ -7796,20 +7797,19 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         _ => {}
     }
     // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
-    let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
-    // Locked pages stay: Linux drops what is before them and answers EINVAL.
+    let (mut at, mut width, mut hole, mut root) = (addr, usize::MAX, false, 0usize);
+    // Locked pages stay: Linux drops what is before them and answers EINVAL. Each hold looks for them in the part it drops:
+    // another thread may lock pages between two holds.
+    let keep_locked = matches!(advice, MADV_DONTNEED | MADV_FREE);
     let (mut end, mut locked) = (end, false);
     while at < end && advice != MADV_GUARD_REMOVE {
         let step = with_current_address_space_mut(|as_| {
             root = as_.root();
-            if covered.is_none() {
-                if as_.locked_pages() != 0 && matches!(advice, MADV_DONTNEED | MADV_FREE) {
-                    if let Some(l) = as_.first_locked(addr, end) { (end, locked) = (l, true); }
-                    if at >= end { return end; }
-                }
-                covered = Some(as_.covers(addr, end));
-            }
-            as_.drop_pages(at, end, &mut width, true)
+            let seen = as_.look(at, end, keep_locked);
+            hole |= seen.hole;
+            if seen.locked { (end, locked) = (seen.to, true); }
+            if at >= seen.to { return at; }
+            as_.drop_pages(at, seen.to, &mut width, true)
         });
         let Some(next) = step else { return -22 };
         at = next;
@@ -7824,8 +7824,9 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         (at, width) = (addr, usize::MAX);
         while at < end {
             let Some(next) = with_current_address_space_mut(|as_| {
-                covered = Some(as_.covers(addr, end));
-                as_.mprotect_pages(at, end, &mut width)
+                let seen = as_.look(at, end, false);
+                hole |= seen.hole;
+                as_.mprotect_pages(at, seen.to, &mut width)
             }) else { return -22 };
             at = next;
             if at < end { irq_window(); }
@@ -7833,7 +7834,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         join_vmas(addr, end);
     }
     if locked { return -22; }
-    if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
+    if hole { -12 } else { 0 } // ENOMEM: part of the range is not mapped
 }
 
 /// `MADV_POPULATE_READ` / `MADV_POPULATE_WRITE`: every page of the range is there when this returns 0, as if it had been touched.
