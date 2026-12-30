@@ -3287,9 +3287,10 @@ extern "C" fn w2_deaf(_: *mut u8) {
     W2_DEAF.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// After the stop, looks whether the object registered before it is still there: 1 yes, 2 no.
+/// After the stop, looks whether the object registered before it is still there: 3 = running, 1 yes, 2 no.
 static W2_SAW: AtomicU32 = AtomicU32::new(0);
 extern "C" fn w2_user(ticks_without: *mut u8) {
+    W2_SAW.store(3, Ordering::SeqCst);
     let end = now() + 20_000_000_000;
     while now() < end && !crate::kmod::exports::kapi_kthread_should_stop() { kthread::msleep(1); }
     kthread::msleep(20);
@@ -3463,6 +3464,10 @@ fn kmodkapi_w2(t: &mut T) {
         W2_SAW.store(0, Ordering::SeqCst);
         t.check(treg(uowner, kt_w2_tick, 5) == 0, "w2: tick_register before its user");
         t.check(spawn(nm.as_ptr(), nm.len(), w2_user, ticks as *mut u8, uowner) > 0, "w2: user thread spawned");
+        // Released before it has started, it would find the gate closed and never look.
+        let end = now() + 5_000_000_000;
+        while W2_SAW.load(Ordering::SeqCst) == 0 && now() < end { kthread::msleep(1); }
+        t.check(W2_SAW.load(Ordering::SeqCst) == 3, "w2: user thread runs");
         t.check(registry::release_all(uowner), "w2: failed init with an object and its user thread");
         t.check(W2_SAW.load(Ordering::SeqCst) == 1, "w2: the object was there while the thread stopped");
         t.check(usb::class::tick_count() == ticks, "w2: the object is gone afterwards");
