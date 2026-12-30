@@ -598,8 +598,7 @@ fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
         let mp = if body.len() >= 30 && flags & F_MAX_PAGES != 0 { u16::from_le_bytes([body[28], body[29]]) as u32 } else { 0 };
         let cap = if mp >= 256 { 1u32 << 20 } else { 1 << 17 };
         cn.max_write = if mw == 0 { 4096 } else { mw.min(cap) };
-        cn.init = transport::InitInfo { done: true, minor, flags, flags2, max_write: cn.max_write, max_pages: mp,
-                                        time_gran: if body.len() >= 28 { u32_at(&body, 24) } else { 0 } };
+        cn.init = transport::InitInfo { minor, flags, flags2, max_write: cn.max_write };
         cn.init_done = true;
         return Got::Wake;
     }
