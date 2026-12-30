@@ -72,14 +72,15 @@ def main(argv):
     def ping():
         """Answers to three pings of the gateway, and the output's end."""
         out = sh("ping -c 3 -W 5 10.0.2.2 2>&1", 40)[1]
-        m = re.search(r"(\d+) packets received", out)
+        m = re.search(r"(\d+) (?:packets )?received", out)
         return int(m.group(1)) if m else 0, out[-200:]
 
     try:
         for src, dst in ((f"leandros-limine-{arch}.img", img), (f"f2fs-data0-{arch}.img", root)):
             if subprocess.run([*imgclone.CPC, os.path.join(REPO, src), dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(os.path.join(REPO, src), dst)
-        add = "ip link add link eth0 name mv0 type macvlan 2>&1"
+        ip = "/bin/busybox.static ip"  # the image has no other
+        add = f"{ip} link add link eth0 name mv0 type macvlan 2>&1"
         err = boot("")
         if err:
             verdict("refused", False, err)
@@ -95,14 +96,14 @@ def main(argv):
         macs = re.findall(r"^((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s*$", sh("cat /sys/class/net/eth0/address /sys/class/net/mv0/address")[1], re.M)
         verdict("made", rc == 0 and len(macs) == 2 and macs[0] != macs[1], f"rc={rc} addresses {macs} {out}")
         # The gateway through the link only: a route to the one address, more exact than eth0's.
-        rc, out = sh("ip link set mv0 up && ip addr add 10.0.2.77/32 dev mv0 && ip route add 10.0.2.2/32 dev mv0 2>&1")
+        rc, out = sh(f"{ip} link set mv0 up && {ip} addr add 10.0.2.77/32 dev mv0 && {ip} route add 10.0.2.2/32 dev mv0 2>&1")
         n, pout = ping()
         got = sh("cat /sys/class/net/mv0/statistics/rx_packets")[1].strip()
         verdict("answers", rc == 0 and n == 3 and got.isdigit() and int(got) >= 3, f"route rc={rc} {out} {n}/3 answers, mv0 received {got} {pout if n != 3 else ''}")
-        sh("ip route del 10.0.2.2/32 dev mv0")
+        sh(f"{ip} route del 10.0.2.2/32 dev mv0")
         n, pout = ping()
         verdict("below", n == 3, f"{n}/3 answers through eth0 {pout if n != 3 else ''}")
-        rc, out = sh("ip link del mv0 2>&1")
+        rc, out = sh(f"{ip} link del mv0 2>&1")
         gone = sh("test -e /sys/class/net/mv0")[0]
         n, pout = ping()
         verdict("removed", rc == 0 and gone == 1 and n == 3, f"rc={rc} {out} {n}/3 answers through eth0 after it")

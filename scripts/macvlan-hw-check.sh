@@ -10,6 +10,7 @@
 #   removed   the link goes and the card works on
 # Exit 0 iff no step failed. Before a run without the option, `refused` is what is right (Operation not supported).
 [ $# -ge 3 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2; }
+command -v ip >/dev/null 2>&1 || ip() { /bin/busybox.static ip "$@"; }
 nic=$1 addr=$2 peer=$3 secs=${4:-30} link=mvcheck bad=0
 say() { echo "macvlan_$1: $2 $3"; [ "$2" = PASS ] || bad=1; }
 received() { cat /sys/class/net/$link/statistics/rx_packets 2>/dev/null || echo 0; }
