@@ -171,6 +171,8 @@ provides:
   very slow disk can be lost then, as in a power failure; that is intended, because the battery would
   do the same a little later. A critical temperature uses the same path
   ([drivers.md](drivers.md#temperature-sensors-and-emergency-power-off)). Suite `batlow`.
+  [`scripts/battery-trial.sh`](../../scripts/battery-trial.sh) tests this on a real laptop: it shows the values
+  to compare with Linux, records the run down to the power-off and judges it after the next start.
 
 | Option | Meaning |
 |---|---|
