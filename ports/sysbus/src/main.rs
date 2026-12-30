@@ -17,6 +17,7 @@
 //!   leandros-sysbus networkmanager  org.freedesktop.NetworkManager over /dev/netctl
 //!                            (or a scripted mock: LEANDROS_NM_MOCK, see nm/mock.rs)
 //!   leandros-sysbus packagekit  org.freedesktop.PackageKit (apk backend; sudo runs leandros-pk-helper for writes)
+//!   leandros-sysbus logrun FILE MAXBYTES -- PROGRAM...  run with its output kept in a file of limited size (src/logrun.rs)
 //!   leandros-sysbus pkcon <args>  PackageKit command-line client (/usr/bin/pkcon); pk-test = its self-test
 //!   leandros-sysbus pk-auth-test   the password question of package changes (as root)
 //!   leandros-sysbus seat-test  self-test of leandros-seat (src/bin/leandros-seat.rs), as root
@@ -50,6 +51,7 @@ mod fprint;
 mod locale1;
 mod login1;
 mod loginctl;
+mod logrun;
 mod nm;
 mod packagekit;
 mod pkresult;
@@ -126,6 +128,10 @@ fn main() -> ExitCode {
             None => seat_test::run(),
         };
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
+    // Before the runtime: it forks.
+    if which == "logrun" {
+        return logrun::main(std::env::args().skip(2).collect());
     }
     if which == "loginctl" {
         return loginctl::main(std::env::args().skip(2).collect());

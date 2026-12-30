@@ -240,20 +240,24 @@ fi
 
 if [ -d "${HOME:-/nonexistent}" ]; then _trace "home ok"; else _trace "home MISSING (${HOME:-unset})"; fi
 if [ -d "$XDG_RUNTIME_DIR" ]; then _trace "runtime dir ok"; else _trace "runtime dir MISSING"; fi
-# Capture cosmic-session's stderr, and that of every child that inherits it
-# (cosmic-comp, panel, applets, notifications...), in a log of the user's. Without
-# this it goes to pipes nobody reads. One generation is kept as .1 (rotation
-# at session start). No tee/FIFO on LeandrOS, so it is a plain redirect; the
-# tracing subscribers stamp their own lines.
+# What cosmic-session and every program that inherits its output write (cosmic-comp,
+# panel, applets, notifications, the lock screen...) is kept in a log of the user's.
+# cosmic-session logs to stdout, its children's lines included, so both streams are
+# kept. logrun (ports/sysbus) limits the size: the log and one .1 of at most
+# LEANDROS_SESSION_LOG_MAX bytes each, also rotated at session start.
 _slog="${XDG_RUNTIME_DIR:-$HOME}/cosmic-session.log" # a directory nobody else writes to
-[ -f "$_slog" ] && mv -f "$_slog" "$_slog.1" 2>/dev/null
-_trace "session stderr -> $_slog"
-exec 2>>"$_slog"
 
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
 	_trace "exec cosmic-session"
-	exec /bin/cosmic-session /bin/cosmic-comp --no-xwayland
+	set -- /bin/cosmic-session /bin/cosmic-comp --no-xwayland
 else
 	_trace "dbus-run-session + exec cosmic-session"
-	exec /bin/sh /usr/bin/dbus-run-session -- /bin/cosmic-session /bin/cosmic-comp --no-xwayland
+	set -- /bin/sh /usr/bin/dbus-run-session -- /bin/cosmic-session /bin/cosmic-comp --no-xwayland
 fi
+_trace "session output -> $_slog"
+if [ -x /usr/libexec/leandros-sysbus ]; then
+	exec /usr/libexec/leandros-sysbus logrun "$_slog" "${LEANDROS_SESSION_LOG_MAX:-4194304}" -- "$@"
+fi
+[ -f "$_slog" ] && mv -f "$_slog" "$_slog.1" 2>/dev/null
+exec >>"$_slog" 2>&1
+exec "$@"

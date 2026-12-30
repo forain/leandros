@@ -54,6 +54,8 @@ if "nvrm.desktop=0" in _rc.split() or _add:
 env = dict(os.environ, CS_REPO=REPO, CS_OUT=out, AV_REPO=REPO, AV_OUT=out, AV_ARCH=arch,
            LEANDROS_RUN_ID=f"{rid}-{name}", LEANDROS_TEST_ARCH=arch)
 py = sys.executable
+if name != "coreutils":   # every other suite has a desktop session: `driver.py stop` keeps the end of its log
+    env["LEANDROS_SESSION_LOG_OUT"] = os.path.join(out, "cosmic-session.log")
 
 
 def run(argv, **kw):

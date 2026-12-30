@@ -3007,7 +3007,24 @@ def _end_gl(pid):
     return True
 
 
+def keep_session_log():
+    """LEANDROS_SESSION_LOG_OUT=<file> (the session suites set it): before the VM ends, keep the end of the desktop
+    session's log there, as evidence. Best effort: a serial line that another program holds gives nothing."""
+    path = os.environ.get("LEANDROS_SESSION_LOG_OUT")
+    if not path or _qemu_pid() is None:
+        return
+    try:
+        r = serial_run('for f in /run/user/*/cosmic-session.log; do echo "== $f"; tail -c 40000 "$f"; done',
+                       timeout=40, echo_timeout=5)
+        if "== /run/user/" in r["output"]:
+            with open(path, "w", errors="replace") as out:
+                out.write(r["output"] + "\n")
+    except Exception as e:  # the stop must go on
+        print(f"session log not kept: {e}")
+
+
 def cmd_stop():
+    keep_session_log()
     pid = _qemu_pid()
     if pid is None:
         print("QEMU not running.")

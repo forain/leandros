@@ -75,17 +75,6 @@ def as_user(cmd, t=60):
     return ds.sh(f"su leandro -c '{env}; {cmd}; echo USER-RC=$?' 2>&1", t)
 
 
-def capture_stdout():
-    """cosmic-session writes its own log, the lock screen's lines in it, to stdout; the image keeps only stderr. Keep both
-    in this VM, before the login starts the session."""
-    # The image has no sed: rewrite the line with the shell alone.
-    out = ds.sh("""f=/bin/start-cosmic-leandros; while IFS= read -r l; do [ "$l" = 'exec 2>>"$_slog"' ] && """
-                """l='exec >>"$_slog" 2>&1'; printf '%s\\n' "$l"; done < $f > /tmp/start && cat /tmp/start > $f; """
-                "echo N=$(grep -c '^exec >>' $f)", 30)
-    if not re.search(r"^N=1\s*$", out, re.M):
-        sys.exit("start-cosmic-leandros: the line that opens the session log has changed")
-
-
 class Lock:
     """One lock and its way back, counted in the log: each lock must add one "session locked"."""
 
@@ -115,7 +104,6 @@ def main():
         sys.exit("serial login failed")
     ds.SER = driver._Serial()
     wait("greeter", ds.have("cosmic-greeter-login"), 180)
-    capture_stdout()
     ds.SER.pump(3 * ds.SCALE)
     ds.typ(PASSWORD)
     ds.key("ret")
@@ -188,6 +176,8 @@ if __name__ == "__main__":
             open(f"{ds.OUT}/session.log", "w").write(ds.sh(f"grep -a greeter {LOG} | tail -c 20000; echo ----; tail -c 25000 {LOG}", 120))
             json.dump({"verdict": VERDICT, "steps": ds.STEPS}, open(f"{ds.OUT}/analysis.json", "w"), indent=1)
         finally:
+            if ds.SER:
+                ds.SER.close()  # `stop` reads the session log over the serial line
             ds.drv("stop", t=120)
     wanted = 10
     sys.exit(0 if len(VERDICT) == wanted and all(VERDICT.values()) else 1)
