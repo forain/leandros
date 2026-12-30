@@ -335,7 +335,7 @@ pub struct Node { pub ino: u64, pub v: IView }
 /// The tries of one call by path that met ESTALE ([`Serve::retry`]); `at`: the epoch before this try, for a remote file system.
 struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
-/// A directory or a regular file (which ones: `Serve::file_memo`) of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
+/// A directory or a regular file of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
 /// system's `dir_key` is `key`, which covers the caller, the walk and the directory.
 pub struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, dir: bool, path: Vec<u8>, cx: Cx }
 impl DirMemo {
@@ -343,6 +343,10 @@ impl DirMemo {
     pub fn name(&self) -> &[u8] { &self.path }
 }
 const DIR_MEMOS: usize = 16;
+/// The length of `p` after its first name, with the slash. None: it has one name.
+fn below(p: &[u8]) -> Option<usize> { let p = p.strip_prefix(b"/").unwrap_or(p); Some(p.len() - p.iter().position(|&c| c == b'/')?) }
+/// Does `p` begin with a number, a process of /proc?
+fn by_number(p: &[u8]) -> bool { p.strip_prefix(b"/").unwrap_or(p).first().is_some_and(|c| c.is_ascii_digit()) }
 
 /// One remembered walk (see `Serve::walk_memo_ns`): the key is the path, the caller (pid and every credential field the permission
 /// checks read) and the walk flags; the value is the result with its canonical path.
@@ -350,8 +354,8 @@ struct WMemo {
     rel: Vec<u8>, pid: u32, follow: bool, strict: bool,
     euid: u32, egid: u32, ngroups: u8, groups: [u32; xattr::NGROUPS_MAX], caps: u64, host_root: bool, vns: u16,
     cgen: u64, epoch: u64, expires: u64, node: Node, canon: Vec<u8>,
-    /// `dir_key` before the walk, and whether the walk was used again since.
-    key: Option<(u64, u64)>, again: bool,
+    /// `dir_key` before the walk, until `open_direct_canon` takes it.
+    key: Option<(u64, u64)>,
 }
 const WMEMO_MAX: usize = 4;
 
@@ -1684,14 +1688,14 @@ impl Serve {
 
     /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
     /// `None`: the case needs the general walk (nothing observable happened except cache fills).
-    fn memo_get(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, canon: &mut Vec<u8>) -> Option<Node> {
+    fn memo_get(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, canon: &mut Vec<u8>, key: Option<&mut Option<(u64, u64)>>) -> Option<Node> {
         let mut m = self.walk_memo.lock();
         let e = m.iter_mut().find(|e| e.pid == pid && e.follow == follow && e.rel == rel && e.euid == c.euid && e.egid == c.egid
             && e.ngroups == c.ngroups && e.groups[..c.ngroups as usize] == c.groups[..c.ngroups as usize] && e.caps == c.caps
             && e.host_root == c.host_root && e.vns == c.view.ns)?;
         if e.cgen != self.cgen.load(SeqCst) || e.epoch != self.epoch() || e.strict != host.strict_links() || host.jailed() { return None; }
         if host.now_ns() >= e.expires { return None; }
-        e.again = true;
+        if let Some(k) = key { *k = e.key.take(); }
         canon.clear(); canon.extend_from_slice(&e.canon);
         Some(e.node.clone())
     }
@@ -1703,7 +1707,7 @@ impl Serve {
         g[..c.ngroups as usize].copy_from_slice(&c.groups[..c.ngroups as usize]);
         let e = WMemo { rel: rel.to_vec(), pid, follow, strict: host.strict_links(), euid: c.euid, egid: c.egid, ngroups: c.ngroups, groups: g, caps: c.caps,
             host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: ep0, expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec(),
-            key, again: false };
+            key };
         let mut m = self.walk_memo.lock();
         if let Some(i) = m.iter().position(|x| x.pid == pid && x.follow == follow && x.rel == rel) { m[i] = e; }
         else { if m.len() >= WMEMO_MAX { m.remove(0); } m.push(e); }
@@ -1915,7 +1919,7 @@ impl Serve {
                  mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
-            if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
+            if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap(), None) { return Ok(n); } }
             let at0 = (self.cgen.load(SeqCst), self.epoch());
             let key = if memo { self.fs.dir_key() } else { None };
             let lc = LazyCred::built(host, cx.pid, c, cx);
@@ -3040,19 +3044,15 @@ impl Serve {
         self.fs.dir_key()
     }
     fn dir_slot(&self, pid: u32, rel: &[u8]) -> &Mutex<Option<Arc<DirMemo>>> { &self.dir_memo[fnv(pid as u64, rel) % DIR_MEMOS] }
-    /// May the regular file `canon`, just opened as `rel`, take a slot? When a link led to it, yes. A file of a process by its number: when
-    /// `walk_memo` served this open, with a walk of the same `key`; so a program that reads a file of every process leaves the slots alone.
-    fn file_memo(&self, key: (u64, u64), pid: u32, rel: &[u8], follow: bool, canon: &[u8]) -> bool {
-        rel != canon || rel.strip_prefix(b"/").unwrap_or(rel).first().is_some_and(|c| c.is_ascii_digit())
-            && self.walk_memo.lock().iter().any(|e| e.again && e.key == Some(key) && e.pid == pid && e.follow == follow && e.rel == rel)
-    }
     /// Remember that `pid` opened `ino`, a directory or a regular file, as `rel`, whose real name is `canon`.
     fn dir_memo_put(&self, key: (u64, u64), cx: &Cx, rel: &[u8], follow: bool, ino: u64, dir: bool, full: &[u8], canon: &[u8]) {
         // A link may only be the first name (`self`): then every directory of the walk is the root or above `ino`.
-        let below = |p: &[u8]| -> Option<usize> { let p = p.strip_prefix(b"/").unwrap_or(p); Some(p.len() - p.iter().position(|&c| c == b'/')?) };
-        let (Some(a), Some(b)) = (below(rel), below(canon)) else { return };
-        let last = &rel[rel.len() - a..];
-        if last != &canon[canon.len() - b..] && (last[1..].contains(&b'/') || !canon.ends_with(last)) { return; }
+        let last = if rel == canon { rel } else {
+            let (Some(a), Some(b)) = (below(rel), below(canon)) else { return };
+            let last = &rel[rel.len() - a..];
+            if last != &canon[canon.len() - b..] && (last[1..].contains(&b'/') || !canon.ends_with(last)) { return; }
+            last
+        };
         if last.windows(2).any(|w| w == b"//" || w == b"/.") || last.len() < 2 || last.ends_with(b"/") || !self.fs.dir_lasting(Ino(ino)) { return; }
         let copy = |s: &[u8]| -> Option<Vec<u8>> { let mut v = Vec::new(); v.try_reserve_exact(s.len()).ok()?; v.extend_from_slice(s); Some(v) };
         let Some(rel_) = copy(rel) else { return };
@@ -3093,11 +3093,17 @@ impl Serve {
         if !self.walk_memo.lock().iter().any(|e| e.pid == pid && e.follow == follow && e.rel == rl) { return None; }
         let lc = LazyCred::new(host, pid);
         let mut canon_path: Vec<u8> = Vec::new();
-        let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
+        let mut key = None;
+        let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path, Some(&mut key))?;
         // Another name than the caller's: the remembered walk followed a link.
         if host.links_checked() && canon_path.strip_prefix(b"/").unwrap_or(&canon_path) != rl.strip_prefix(b"/").unwrap_or(rl) { return None; }
+        // The second open of a process's directory or file by number soon after the first, and nothing changed since: the next ones need no walk memory.
+        // Once for each walk, and not the first open, so a program that opens a path of every process once leaves the slots alone.
+        let (ino, dir, file) = (node.ino, node.v.attr.is_dir(), node.v.attr.kind() == S_IFREG);
+        let key = key.filter(|k| (dir || file) && by_number(rl) && canon_path == rl && self.dir_memo_key(host, full, flags) == Some(*k));
         let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, true, &canon_path));
         if v == ESTALE.neg() { return None; }
+        if let (Some(k), true) = (key, v >= 0) { self.dir_memo_put(k, lc.cx(), rl, follow, ino, dir, full, &canon_path); }
         Some(v)
     }
     /// `stat`/`lstat` of `full` (the host path) straight into the kernel buffer `out`, as `handle` would answer a
@@ -3223,10 +3229,10 @@ impl Serve {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
         lc.ask.set(a(3) & OPEN_ASK != 0 && flags & O_PATH == 0);
-        let (ino, dir) = (node.ino, node.v.attr.is_dir());
+        let (ino, dir, rel) = (node.ino, node.v.attr.is_dir(), self.rl(full));
         let known = known.filter(|_| dir || node.v.attr.kind() == S_IFREG);
         let m = self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget);
-        if let Some(key) = known { if arg(&m, 0) as i64 >= 0 && (dir || self.file_memo(key, cx.pid, self.rl(full), follow, &canon_path)) { self.dir_memo_put(key, cx, self.rl(full), follow, ino, dir, full, &canon_path); } }
+        if let Some(key) = known { if arg(&m, 0) as i64 >= 0 && (canon_path != rel || dir && below(rel).is_some()) { self.dir_memo_put(key, cx, rel, follow, ino, dir, full, &canon_path); } }
         m
     }
 

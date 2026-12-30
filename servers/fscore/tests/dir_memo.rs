@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 
 /// Counts the credentials asked for: an open from memory needs none.
-struct H { creds: AtomicU32, watch: AtomicBool }
+struct H { creds: AtomicU32, watch: AtomicBool, now: AtomicU64 }
 impl Host for H {
     fn cred(&self, _: u32) -> xattr::Cred { self.creds.fetch_add(1, SeqCst); xattr::Cred::ROOT }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { &*(p as *const Vec<u8>) } }
     fn put(&self, _: u64, _: &[u8]) -> bool { true }
     fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
     fn write_statfs(&self, _: u64, _: &StatFs) {}
-    fn now_ns(&self) -> u64 { 0 }
+    fn now_ns(&self) -> u64 { self.now.load(SeqCst) }
     fn strict_links(&self) -> bool { false }
     fn watched(&self) -> bool { self.watch.load(SeqCst) }
     fn redirect(&self, _: &[u8], _: &[u8]) {}
@@ -52,7 +52,7 @@ fn a_directory_opens_from_memory_only_while_nothing_changed() {
     sv.canon.store(true, SeqCst);
     sv.walk_memo_ns.store(1 << 40, SeqCst);
     sv.set_direct_open(true);
-    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false) };
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false), now: AtomicU64::new(0) };
     let shut = |v: i64| { if v >= 0 { sv.close_direct(v as u64); 0 } else { v } };
     let send = |path: &str, fl: u64| {
         let p = path.as_bytes().to_vec();
@@ -123,7 +123,7 @@ impl DirProvider for Files {
         if !self.up.load(SeqCst) { return None; }
         let next: fscore::synth::SeqNext = Arc::new(|c: &mut _, o: &mut _, _: &Cx, _| piece(c, o));
         match (self.at, name) {
-            (0, b"1") => Some(Spec::dir_with(Arc::new(Files { at: 1, ..self.clone() })).with_mode(0o555)),
+            (0, n) if n.iter().all(u8::is_ascii_digit) => Some(Spec::dir_with(Arc::new(Files { at: 1, ..self.clone() })).with_mode(0o555)),
             (1, b"text") => Some(Spec::seq(next).with_mode(0o444)),
             (1, b"shut") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone())),
             (1, b"in") => Some(Spec::dir_with(Arc::new(Files { at: 2, ..self.clone() })).with_mode(0o555).gated(self.gate.clone())),
@@ -153,7 +153,7 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
     sv.canon.store(true, SeqCst);
     sv.walk_memo_ns.store(1 << 40, SeqCst);
     sv.set_direct_open(true);
-    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false) };
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false), now: AtomicU64::new(0) };
     let send = |path: &str, fl: u64| {
         let p = path.as_bytes().to_vec();
         let mut m = Message::empty();
@@ -215,12 +215,13 @@ fn a_file_by_number_opens_from_memory_once_it_was_opened_again() {
     let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
     let s = Synth::new("proc");
     s.set_memo_key(|| Some(NOW.load(SeqCst)));
-    for d in ["7", "8", "sys"] { s.add_path(d, Spec::dir_with(Arc::new(Files { at: 1, up: up.clone(), gate: gate.clone() })).with_mode(0o555)).unwrap(); }
+    s.add_path("sys", Spec::dir_with(Arc::new(Files { at: 1, up: up.clone(), gate: gate.clone() })).with_mode(0o555)).unwrap();
+    s.set_provider(ROOT, Arc::new(Files { at: 0, up: up.clone(), gate })).unwrap();
     let sv = Serve::new(s.clone(), "/proc");
     sv.canon.store(true, SeqCst);
     sv.walk_memo_ns.store(1 << 40, SeqCst);
     sv.set_direct_open(true);
-    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false) };
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false), now: AtomicU64::new(0) };
     let send = |path: &str| {
         let p = path.as_bytes().to_vec();
         let mut m = Message::empty();
@@ -235,9 +236,13 @@ fn a_file_by_number_opens_from_memory_once_it_was_opened_again() {
     // The first walks fill the caches of names, which moves the count that a remembered walk is checked against.
     for p in ["/proc/7/text", "/proc/7/shut", "/proc/8/text", "/proc/sys/text"] { send(p); }
     NOW.store(2, SeqCst);
-    let opens = |path: &str| (1..=5).find(|_| { assert_eq!(send(path), 0); memo(path).is_some() });
-    let n = opens("/proc/7/text").expect("remembered in the end");
-    assert!(n >= 2, "one open does not take a slot");
+    // A message, then opens that the remembered walk answers.
+    let opens = |path: &str| {
+        assert_eq!(send(path), 0);
+        assert_eq!(memo(path), None, "{path}: one open does not take a slot");
+        (1..=5).find(|_| { if let Some(v) = sv.open_direct(&h, path.as_bytes(), 0, 1) { assert!(v >= 0); sv.close_direct(v as u64); } memo(path).is_some() })
+    };
+    assert_eq!(opens("/proc/7/text"), Some(1));
     assert_eq!(memo("/proc/7/text"), Some(0));
     assert_eq!(opens("/proc/sys/text"), None, "not a process");
     assert!(opens("/proc/7/shut").is_some());
@@ -250,5 +255,64 @@ fn a_file_by_number_opens_from_memory_once_it_was_opened_again() {
     up.store(false, SeqCst);
     assert_eq!(send("/proc/7/text"), ENOENT.neg());
     assert_eq!(memo("/proc/7/text"), None);
+    assert_eq!(sv.open_files(), 0);
+}
+
+/// A program that opens the same path of a process by its number over and over, in the order the kernel asks: how many opens each way
+/// answers, with the lifetime of a remembered walk that /proc has.
+#[test]
+fn a_path_by_number_opened_over_and_over_is_answered_from_memory() {
+    static NOW: AtomicU64 = AtomicU64::new(1);
+    let up = Arc::new(AtomicBool::new(true));
+    let gate: Gate = Arc::new(|_, _| Ok(1));
+    let s = Synth::new("proc");
+    s.set_memo_key(|| Some(NOW.load(SeqCst)));
+    s.set_provider(ROOT, Arc::new(Files { at: 0, up: up.clone(), gate })).unwrap();
+    let sv = Serve::new(s.clone(), "/proc");
+    sv.canon.store(true, SeqCst);
+    sv.walk_memo_ns.store(20_000_000, SeqCst);
+    sv.set_direct_open(true);
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false), now: AtomicU64::new(0) };
+    // 0: the open memory, 1: the walk memory, 2: a message.
+    let open = |path: &str, fl: u64| -> (usize, i64) {
+        h.now.fetch_add(15_000, SeqCst);
+        let (way, v) = if let Some((v, e)) = sv.open_dir_memo(&h, path.as_bytes(), fl, 1) { assert_eq!(e.name(), path.as_bytes()); (0, v) }
+            else if let Some(v) = sv.open_direct(&h, path.as_bytes(), fl, 1) { (1, v) }
+            else {
+                let p = path.as_bytes().to_vec();
+                let mut m = Message::empty();
+                m.tag = VFS_OPEN;
+                for (i, x) in [&p as *const Vec<u8> as u64, fl].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+                (2, i64::from_le_bytes(sv.handle(&h, &m, 1).data[0..8].try_into().unwrap()))
+            };
+        if v >= 0 { sv.close_direct(v as u64); }
+        (way, v.min(0))
+    };
+    for (path, fl) in [("/proc/7/text", 0), ("/proc/7", 0o200000)] {
+        let mut n = [0; 3];
+        for _ in 0..20_000 { let (way, v) = open(path, fl); assert_eq!(v, 0); n[way] += 1; }
+        println!("{path}: memory {} walk {} message {}", n[0], n[1], n[2]);
+        assert!(n[0] > 19_000, "{path}: {n:?}");
+        // A program that looks at every process once takes no slot from it.
+        for i in 100..400 { for (p, fl) in [(format!("/proc/{i}"), 0o200000), (format!("/proc/{i}/text"), 0)] { assert_ne!(open(&p, fl).0, 0); } }
+        // (Another directory may have taken the place of its stamp: then one walk, and what was remembered counts again.)
+        if fl != 0 { open(path, fl); }
+        assert_eq!(open(path, fl), (0, 0), "{path}: after a look at every process");
+        // The key moves when a task ends or rights change: what was remembered under the old one, by either memory, takes no slot.
+        assert_ne!(open("/proc/7/shut", 0).0, 0);
+        NOW.fetch_add(1, SeqCst);
+        assert_ne!(open(path, fl).0, 0, "{path}: another key");
+        open("/proc/7/shut", 0);
+        assert!(sv.open_dir_memo(&h, b"/proc/7/shut", 0, 1).is_none(), "walked under the old key");
+    }
+    // The process ends. (The walks remembered under the old key serve until their time is up.)
+    h.now.fetch_add(20_000_000, SeqCst);
+    for (path, fl) in [("/proc/7/text", 0), ("/proc/7", 0o200000)] {
+        for _ in 0..3 { open(path, fl); }
+        assert_eq!(open(path, fl), (0, 0));
+    }
+    up.store(false, SeqCst);
+    NOW.fetch_add(1, SeqCst);
+    for (path, fl) in [("/proc/7/text", 0), ("/proc/7", 0o200000)] { assert_eq!(open(path, fl).1, ENOENT.neg(), "{path}: it is gone"); }
     assert_eq!(sv.open_files(), 0);
 }
