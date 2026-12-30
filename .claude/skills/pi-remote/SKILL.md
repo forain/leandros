@@ -80,13 +80,12 @@ LeandrOS root.
 
 - Power cycle / plain `reboot` (either OS) / tryboot deadline / panic-watchdog
   reset -> firmware default = p3 = Linux.
-  This holds only while p1's `autoboot.txt` is intact. On the first Pi a plain
-  `reboot` came up in LeandrOS from both systems (2026-12-21), so name the
-  target: `reboot 3` for Linux. `remote.py pi-card status` prints what a plain
-  reboot boots (`autoboot.txt ... boot_partition=3`); "absent" explains it. If
-  it says 3 and a plain reboot still starts LeandrOS, look at
-  `[pifw] PM_RSTS=... boot-partition=` in that boot's dmesg: 1 = the request of
-  the last `reboot 1` was still in the register.
+  This holds only while p1's `autoboot.txt` says `boot_partition=3`. On the first Pi a plain `reboot` came up in LeandrOS
+  from both systems (2026-12-21) because the file said `boot_partition=1`; writing 3 back repaired it (2026-12-25).
+  `remote.py pi-card status` prints what a plain reboot boots; "absent" or 1 explains it. A test that needs a reset to
+  come straight back to LeandrOS may set 1, and must set 3 back afterwards. If the file says 3 and a plain reboot still
+  starts LeandrOS, look at `[pifw] PM_RSTS=... boot-partition=` in that boot's dmesg: 1 = the request of the last
+  `reboot 1` was still in the register.
   `[pifw] firmware boot: partition= tryboot= pm_rsts=` (not after a kexec) is
   the bootloader's own account; Raspberry Pi OS has the same values in
   `/proc/device-tree/chosen/bootloader/`.
