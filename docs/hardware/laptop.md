@@ -161,9 +161,8 @@ provides:
   so the session's brightness slider and keys work. The brightness keys arrive from the PS/2 keyboard
   (`E0 12`, `E0 17`), as do mute and volume.
 - **Lid and power button** as the evdev device "ACPI Power Buttons" (`SW_LID`, `KEY_POWER`).
-- **`/sys/class/leds/<vendor>::kbd_backlight`** when a driver registers one. This machine has none: its
-  keyboard backlight is switched by the firmware on the Fn key. UPower then exports no keyboard
-  backlight and the applet hides the slider.
+- **No keyboard backlight in `/sys/class/leds`.** The firmware switches it on the Fn key, so UPower exports
+  none and the applet hides the slider.
 - **Power-off on an empty battery.** The warning is critical from 10 %. At 5 % init shuts the system
   down. If init has not done so within 60 s, the kernel asks it once more and powers off itself 20 s
   later; 30 s after that the power is cut without waiting for a sync that hangs. The last writes of a
