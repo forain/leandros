@@ -84,4 +84,3 @@ Compositing is always on the GPU.
 - [Audio](../audio.md) and [Input](../input.md).
 - [TTY and VT](../servers/tty-and-vt.md): virtual terminals decide who may present.
 - [Desktop](../desktop/README.md), [Running](../getting-started/running.md).
-- [K4 DRM design record](../design/k4-drm-design.md).

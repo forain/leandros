@@ -218,6 +218,19 @@ Private `GETPARAM`s give diagnostic counters. `DRM_STATS` (off by default) print
 - An `EXECBUFFER` that finds no free descriptor for its out-fence kills a virgl client's context, as on Linux.
 - Variable refresh is not programmed.
 
+## Design decisions
+
+| Decision | Why | Alternative dropped |
+|---|---|---|
+| The interface is Linux's UAPI, in `drm_device_interface.rs` | Only Linux's ioctls are of use to libdrm and Mesa | The older `drm_driver.rs`, which has a wire format and command numbers of its own |
+| Request codes are computed from direction, type, number and structure size | Codes copied by hand were wrong more than once | Constants written down |
+| Arguments are copied before the device lock and results after it | A page fault under a spinlock stops the machine | Reading user memory under the lock |
+| State is kept per open, keyed by the VFS's cookie | It matches Linux's `drm_file` and survives descriptor passing | State per process; scanning descriptor tables |
+| Master gates exactly the calls that write the scanout | A list kept by hand once missed `MODE_ATOMIC` | A list of ioctl numbers |
+| Flip events come with the fence, the tick is the fallback | A steady rate, and no CPU use when idle | Delivery at submission |
+| Bad damage clips are clamped | A hint must not stall the compositor | Failing the commit |
+| The device has a bus identity in sysfs and real device numbers | libdrm builds `/sys/dev/char/226:0` from `st_rdev` and drops a card without a bus | Answering from the ioctls only |
+
 ## Tests
 
 | Test | Covers |
@@ -231,4 +244,3 @@ Private `GETPARAM`s give diagnostic counters. `DRM_STATS` (off by default) print
 ## See also
 
 - [virtio-gpu.md](virtio-gpu.md), [console.md](console.md), [zink-and-virgl.md](zink-and-virgl.md).
-- [K4 design record](../design/k4-drm-design.md): why the interface was built this way.
