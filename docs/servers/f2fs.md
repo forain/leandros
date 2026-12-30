@@ -53,7 +53,7 @@ With the mount option `lxcp` (or `f2fs.lxcp=1` on the kernel command line for al
 
 ### Wrong owner entries (`ssafix`)
 
-Kernels before 2026-12-24 could leave wrong owner entries (SSA) for blocks that Linux had written. This server does not use them, but Linux's cleaner asks for `fsck.f2fs` when it meets one. The preferred repair is `fsck.f2fs -f` in Linux on the unmounted volume. Otherwise mount with `ssafix` (or boot with `f2fs.ssafix=1`): after a read-write mount a background walk corrects every entry whose present owner no longer has the block there, and logs `[F2FS] ssafix: N owner(s) corrected, ...`. Contradictions and unreadable blocks are left alone. A clean walk marks the volume so that later mounts do not walk again.
+Kernels before 2026-12-24 could leave wrong owner entries (SSA) for blocks that Linux had written. This server does not use them, but Linux's cleaner asks for `fsck.f2fs` when it meets one. The preferred repair is `fsck.f2fs -f` in Linux on the unmounted volume. Otherwise mount with `ssafix` (or boot with `f2fs.ssafix=1`): after a read-write mount a background walk corrects every entry whose present owner no longer has the block there, and logs `[F2FS] ssafix: N owner(s) corrected, ...`. Contradictions and unreadable blocks are left alone. A clean walk marks the volume so that later mounts do not walk again. A walk that an unmount or a crash cuts goes on where it was: each checkpoint keeps the number of NAT blocks that are done (`CP_SSA_AT`, written only with the option), and the first block with something left alone or unreadable holds that place back. A mount without the option drops it.
 
 ### NAT owner repair
 

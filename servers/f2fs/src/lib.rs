@@ -2035,6 +2035,8 @@ struct MountState {
     ssa_want: bool,
     /// It found every owner entry in the SSA right, or made it so; checkpoints say so (`ssafix.rs`).
     ssa_ok: bool,
+    /// Not yet, but in front of this block of the NAT it did. 0 with `ssa_ok`, and without the option.
+    ssa_at: u32,
     /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
     /// kernel's (`mount_with_pinned`). No remount rw.
     salvage: bool,
@@ -5407,7 +5409,7 @@ fn build_cp_block(ms: &mut MountState, umount: bool, pack: u8, logs: &LinuxLogs)
     let sig = cp_own_sig(&buf);
     w32(&mut buf, CP_OWN_SIG,         sig);
     if !ms.resv_bad { resv::set_mark(&mut buf, ms.reserved_blocks); }
-    if ms.ssa_ok { ssafix::set_mark(&mut buf); }
+    if ms.ssa_ok { ssafix::set_mark(&mut buf); } else { ssafix::set_place(&mut buf, ms.ssa_at); }
     (cp_blkno as u64, buf)
 }
 
@@ -10032,6 +10034,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let resv_mark = if own_lx.is_some() { None } else { resv::mark(pbuf) };
     // (Without the option no checkpoint says anything about the owner entries.)
     let ssa_ok = opt.ssa && match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign, sb.big_cp() || cpflags::cp_large_nat_bitmap(cp.flags)) };
+    let ssa_at = if opt.ssa && !ssa_ok { ssafix::place_in(pbuf, linux, sb.big_cp() || cpflags::cp_large_nat_bitmap(cp.flags)) } else { 0 };
     // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
     // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
     let resv_linux = match own_lx {
@@ -10118,6 +10121,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
         core::ptr::addr_of_mut!((*p).ssa_ok).write(ssa_ok);
+        core::ptr::addr_of_mut!((*p).ssa_at).write(ssa_at);
         core::ptr::addr_of_mut!((*p).ssa_want).write(opt.ssa);
         core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);

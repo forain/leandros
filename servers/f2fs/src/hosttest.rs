@@ -230,6 +230,7 @@ fn on_the_host() {
         return;
     }
     if std::env::var_os("CPERR_ONLY").is_some() { cperrtest::run(); return; }
+    if std::env::var_os("SSAFIX_ONLY").is_some() { wrong_owners(); return; }
     rename_exchange();
     for opts in ["", "lxcp"] {
         full_volume(opts);
@@ -1548,6 +1549,118 @@ fn wrong_owners() {
         0
     }), 0);
 
+    // Every entry of a block in use emptied: how many.
+    let clear = |img: &mut [u8]| {
+        let mut n = 0;
+        for a in sb.main_blkaddr..sb.main_blkaddr + sb.seg_cnt_main * sb.blocks_per_seg {
+            let (s, k) = ((a - sb.main_blkaddr) / sb.blocks_per_seg, ((a - sb.main_blkaddr) % sb.blocks_per_seg) as usize);
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) != 0 { img[entry(a)..][..SSA_ENTRY].fill(0); n += 1; }
+        }
+        n
+    };
+
+    // A walk that is cut goes on where it was, after an unmount and after a crash: files in four blocks of the file table.
+    assert_eq!(in_child(|| {
+        let (disk, f, port) = mount_image(tmp.mkfs());
+        fill(&f, &(0..1600).map(|k| (format!("m{k}"), if k % 8 == 0 { 5000 } else { 0 })).collect::<Vec<_>>(), &data);
+        f.sync_fs(true).unwrap();
+        assert!(crate::unmount("/m", port));
+        std::fs::write(&out, disk.image()).unwrap();
+        0
+    }), 0);
+    let mut many = std::fs::read(&out).unwrap();
+    let all = clear(&mut many);
+    assert!(all > 2000);
+    const PER: u32 = NAT_ENTRY_PER_BLK as u32;
+    let place = |img: &[u8]| ssafix::place_in(&block(img, newest(img).0 as u32), false, false);
+    // Nodes `from..to` whose own entry is right, and all of them. (Only of an unmounted volume, which has no journal.)
+    let nodes = |img: &[u8], from: u32, to: u32| {
+        let used: Vec<u32> = (from.max(3)..to).filter(|&n| !matches!(node(img, n), 0 | NEW_ADDR)).collect();
+        (used.iter().filter(|&&n| r32(img, entry(node(img, n))) == n).count(), used.len())
+    };
+    // A mount of `img` that does `act` (told the port) and is unmounted: the volume afterwards.
+    let then = |img: &[u8], opts: &str, act: &(dyn Fn(u32) + std::panic::RefUnwindSafe)| {
+        assert_eq!(in_child(|| {
+            let (disk, _, port) = mount_opts(img.to_vec(), opts);
+            act(port);
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        std::fs::read(&out).unwrap()
+    };
+    for opts in ["ssafix", "lxcp,ssafix"] {
+        for crash in [false, true] {
+            // Cut in the third block, by the unmount itself or by a crash after a sync.
+            assert_eq!(in_child(|| {
+                let (disk, f, port) = mount_opts(many.clone(), opts);
+                lock_vol(port).unwrap().cache.drop_clean();
+                let (o, mut cut) = (out.clone(), false);
+                *IN_READ.lock().unwrap() = Some(Box::new(move || {
+                    if cut || lock_vol(port).is_none_or(|g| g.ssa_at < 2) { return; }
+                    cut = true;
+                    if crash { f.sync_fs(true).unwrap(); } else { assert!(crate::unmount("/m", port)); }
+                    std::fs::write(&o, disk.image()).unwrap();
+                }));
+                std::fs::write(&out, b"").unwrap();
+                assert_eq!(ssafix::run(port).is_none(), !crash);
+                0
+            }), 0);
+            let part = std::fs::read(&out).unwrap();
+            assert_eq!((place(&part), marked(&part)), (2, [false, false]), "{opts} {crash}");
+            // What it has behind it is right on the disk, too; what is in front of it is not.
+            let same = then(&part, opts, &|port| assert_eq!(lock_vol(port).unwrap().ssa_at, 2));
+            assert_eq!(place(&same), 2, "{opts} {crash}: a mount without a walk lost the place");
+            let (ok, used) = nodes(&same, 0, 2 * PER);
+            assert!(ok == used && used > 800, "{opts} {crash}: {ok} of {used}");
+            let (ok, used) = nodes(&same, 2 * PER, 4 * PER);
+            assert!(ok < used / 2 && used > 600, "{opts} {crash}: {ok} of {used} in front of it");
+            let done = then(&same, opts, &|port| {
+                let r = ssafix::run(port).unwrap();
+                assert!(r.unread + r.left == 0 && r.fixed > 600 && (r.fixed as usize) < all - 800, "{opts} {crash}: {r:?} of {all}");
+                let mut g = lock_vol(port).unwrap();
+                assert!(g.ssa_ok && g.ssa_at == 0);
+                g.ssa_ok = false;
+                drop(g);
+                assert_eq!(ssafix::run(port), Some(ssafix::Report::default()), "{opts} {crash}: the two parts passed something over");
+            });
+            assert_eq!(place(&done), 0);
+            tmp.fsck(&done, "after a repair in two parts");
+            if crash { continue; }
+            // A mount without the option drops the place; Linux carries it on, but not that of a checkpoint in its own form.
+            assert_eq!(place(&then(&same, "", &|_| ())), 0);
+            let after = |f: &dyn Fn(&mut [u8; B])| {
+                let mut img = same.clone();
+                let new = newest(&img).0;
+                let mut c = block(&img, new as u32);
+                f(&mut c);
+                durable::cp_seal(&mut c);
+                for b in [new, new + r32(&c, CP_PACK_TOTAL) as usize - 1] { img[b * B..][..B].copy_from_slice(&c); }
+                in_child(|| lock_vol(mount_opts(img.clone(), opts).2).unwrap().ssa_at as i32)
+            };
+            let next = |c: &mut [u8; B]| { let v = r64(c, CP_VER); w64(c, CP_VER, v + 1); };
+            assert_eq!(after(&next), if opts == "ssafix" { 2 } else { 0 }, "{opts}: after Linux");
+            assert_eq!(after(&|c| { next(c); c[2048..3072].fill(0); }), 0, "{opts}: after resize.f2fs");
+            if opts != "ssafix" { continue; }
+            assert_eq!(after(&|_| ()), 2);
+            assert_eq!(after(&|c| c[ssafix::CP_SSA_AT] += 1), 0, "another place");
+            let c = block(&same, newest(&same).0 as u32);
+            assert_eq!((ssafix::place_in(&c, true, false), ssafix::place_in(&c, true, true)), (2, 0), "version bitmaps in its place");
+        }
+    }
+    // A node that cannot be read holds the place back; when it can be read again, the walk begins there. A place behind the end is none.
+    let lost = node(&many, PER + 9) as usize;
+    let (r, held) = walk(&many, "ssafix", lost);
+    assert!(r.contains("unread: 1, left: 0") && place(&held) == 1 && marked(&held) == [false, false], "{r}, place {}", place(&held));
+    let (r, got) = walk(&held, "ssafix", none);
+    assert!(r.contains("unread: 0, left: 0") && marked(&got)[(newest(&got).0 != p0) as usize] && place(&got) == 0, "{r}");
+    tmp.fsck(&got, "after a block that could not be read for a while");
+    then(&many, "ssafix", &|port| {
+        lock_vol(port).unwrap().ssa_at = u32::MAX;
+        assert_eq!(ssafix::run(port).unwrap().fixed as usize, all);
+    });
+
     // A volume in pieces, with hardly any memory for the cache: files of single blocks of which every other one is gone again.
     for opts in ["ssafix", "lxcp,ssafix"] {
         assert_eq!(in_child(|| {
@@ -1566,12 +1679,7 @@ fn wrong_owners() {
             0
         }), 0);
         let mut img = std::fs::read(&out).unwrap();
-        let mut n = 0;
-        for a in sb.main_blkaddr..sb.main_blkaddr + sb.seg_cnt_main * sb.blocks_per_seg {
-            let (s, k) = ((a - sb.main_blkaddr) / sb.blocks_per_seg, ((a - sb.main_blkaddr) % sb.blocks_per_seg) as usize);
-            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
-            if img[sit + k / 8] & sit_vbit(k) != 0 { img[entry(a)..][..SSA_ENTRY].fill(0); n += 1; }
-        }
+        let n = clear(&mut img);
         assert!(n > 2400);
         assert_eq!(in_child(|| {
             let (disk, f, port) = mount_opts(img.clone(), opts);

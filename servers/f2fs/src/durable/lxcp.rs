@@ -371,6 +371,8 @@ fn head(ms: &mut MountState, l: &Layout, pack: u8, logs: &crate::LinuxLogs) -> (
     w32(&mut b, crate::CP_START_SUM, 1 + ms.sb.cp_payload + l.oblks);
     // An older kernel takes the block count at its word when the private area is empty (`resv::linux_keeps_it`).
     if ms.resv_bad && !ms.sb.big_cp() { w32(&mut b, crate::resv::CP_RESV_SIG, 1); }
+    // (Not where the version bitmaps may reach. The mark covers it, and Linux's next checkpoint ends both.)
+    if !ms.ssa_ok && !ms.sb.big_cp() { crate::ssafix::set_place(&mut b, ms.ssa_at); }
     if let Some(x) = ms.dur.lx.as_ref() {
         let mut o = crate::CP_VER_BITMAP;
         if ms.sb.cp_payload == 0 { b[o..o + x.next.sit.len()].copy_from_slice(&x.next.sit); o += x.next.sit.len(); }
