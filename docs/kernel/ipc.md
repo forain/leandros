@@ -64,7 +64,7 @@ The whole vector: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_RANDOM`, `AT_PAGESZ`, `
 
 Every thread that reaches a server through `call_port` holds one port, its reply port, from its first call until it ends, and `call_port` is on the path of every `open` and `stat`. The limit of the table is therefore a limit on threads, and a failed `port::create` reaches the program as `ENOMEM` from a call that allocates nothing. With a fixed table of 64 ports this once looked like a memory leak for two investigations.
 
-- The table grows, and its limit (65536) is 16 times the task table; it only exists so that `SYS_PORT_CREATE` in a loop runs out before kernel memory does.
+- The table grows, and its limit (65536) is twice the task table; it only exists so that `SYS_PORT_CREATE` in a loop runs out before kernel memory does.
 - When `port::create` fails, `report_table_full` prints once per boot: `[IPC] port::create failed: <reason>, N/65536 ports live -- every caller turns this into ENOMEM`.
 - `PORT_STATS` (a constant, off) prints each new maximum of live ports.
 - The general rule is in [memory.md](memory.md#enomem-must-name-its-cause) and [invariants.md](invariants.md#an-errno-names-its-cause-and-a-full-table-says-so).

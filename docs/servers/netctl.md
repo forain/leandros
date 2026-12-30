@@ -317,7 +317,7 @@ any state ──SET_RADIO off / rfkill──▶ RADIO_OFF ──on──▶ DISC
 | `ASSOC_REJECTED` | 5 | as above | 120 reason 8 |
 | `TIMEOUT` | 6 | no auth/assoc response or EAPOL message | 120 reason 11 |
 | `FW_ERROR` | 7 | firmware error/restart | 120 reason 1 |
-| `UNSUPPORTED_SECURITY` | 8 | SAE-only before WPA3, TKIP pairwise, EAP, … | 120 reason 1 |
+| `UNSUPPORTED_SECURITY` | 8 | SAE-only on a radio without SAE, TKIP pairwise, EAP, … | 120 reason 1 |
 | `DEAUTH_BY_AP` | 9 | `ieee_reason` holds the 802.11 reason | 30 reason 8 |
 | `BEACON_LOSS` | 10 | | 30 reason 8 |
 | `USER` | 11 | `DISCONNECT` | 30 reason 39 |

@@ -94,8 +94,8 @@ preferred timing (1920x1080 here) is the mode; the firmware's mode is the fallba
 | Modifier | State | Notes |
 |---|---|---|
 | `LINEAR` | on | |
-| `X_TILED` | on | What `cosmic-comp` picks |
-| `Y_TILED` | on | |
+| `X_TILED` | on | |
+| `Y_TILED` | on | What `cosmic-comp` picks |
 | `Y_TILED_CCS` (render compression) | **opt-in**, `i915.ccs=1` | Off because boots with it hung now and then right after KMS came up. Pipes A and B only, width up to 3840 |
 
 The hardware cursor image and `i915.kmsdump` are linear only. `i915.ccstrace=1` logs every CCS step.
@@ -116,7 +116,7 @@ The HDMI port and the two DisplayPort outputs that reach the USB-C jacks and the
 |---|---|
 | `i915.extout=1` | Probe the external connectors (hotplug, EDID) and report them. Alone they cannot be lit and are shown as disconnected (`i915.extout_show=1` lists them) |
 | `i915.extout=1 i915.extpipe=1` | Also light them on a second and third pipe; DRM then has up to three CRTCs |
-| `i915.hpd_settle_ms=N` | Ignore a hotplug drop within `N` ms after a modeset (default 4000), because a monitor drops the signal for a moment when it locks again |
+| `i915.hpd_settle_ms=N` | Ignore a hotplug drop within `N` ms after a modeset (default 200, at most 10000), because a monitor drops the signal for a moment when it locks again |
 | `i915.hdmi_dvi=0\|1\|2` | HDMI infoframes: always, never (default), or as the EDID says |
 | `i915.dp_normal_late=1` | For a DisplayPort monitor that stays black after link training |
 
@@ -218,7 +218,7 @@ touchpad; see [input.md](../input.md).
 ## Webcam
 
 The camera is a USB video class device. `drivers/usb/src/uvc.rs` parses its descriptors (MJPEG, YUY2,
-NV12), negotiates the stream and reassembles frames from isochronous transfers. `kernel/src/v4l2.rs`
+NV12), negotiates the stream and reassembles frames from isochronous transfers. `kernel/src/v4l2/camera.rs`
 exposes it as `/dev/video0` (group `video`) with the usual V4L2 capture calls, memory-mapped buffers and
 exposure controls. It delivers 30 frames per second at 640x480.
 

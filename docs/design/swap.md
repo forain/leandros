@@ -333,7 +333,7 @@ The partition is claimed with `fence_owned` and against eject; nobody else can w
 
 - Swapped pages are other processes' secrets in the clear on disk, also after swapoff and power-off. Reading the raw partition needs what reading any disk needs (`0660 root:disk`, `servers/vfs/src/devtmpfs.rs:125`). `swapon` warns when others may read it, as Linux does.
 - A slot is read only through an entry, and an entry is created only by swap-out. No user value is ever interpreted as an entry. A slot's page is overwritten as a whole, never partly.
-- **Encryption** (user decision): AES-XTS with a random key per boot, tweak = area and slot, in `swapd` between page and bounce page. The format on disk stays valid.
+- **Encryption** (not in the first version, an option later: decision 1 of section 16): AES-XTS with a random key per boot, tweak = area and slot, in `swapd` between page and bounce page. The format on disk stays valid.
 - A damaged or malicious slot can only damage the page's owner: contents are never trusted by the kernel.
 
 ## 12. No hibernation

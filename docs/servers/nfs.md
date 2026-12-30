@@ -2,7 +2,7 @@
 
 `mount -t nfs4 <address>:/path /mnt` (or `-t nfs`) mounts a directory of an NFS **version 4.2** server over TCP with AUTH_SYS credentials. The option is off by default: build with `CONFIG_NFS_FS=y`, for example `./scripts/build-all.sh --kconfig nfs`.
 
-**State.** New. Tested on the host against an in-process server written for that purpose; the two guest tests, one of them against Linux's server, exist. Do not trust data to it yet.
+**State.** Experimental. It is tested on the host against an in-process server written for that purpose, and by two guest tests, one of them against Linux's server ([Tests](#tests)). Do not trust data to it yet.
 
 ## Parts
 

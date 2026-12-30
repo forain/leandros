@@ -45,9 +45,10 @@ A loaded host is a third variable: it stops a vCPU for seconds, and a test with 
 
 ## QEMU cannot catch ARM hardware bugs
 
-"Test both architectures in QEMU" is necessary and not sufficient. The Raspberry Pi 5 bring-up hit five bugs that emulation cannot show:
+"Test both architectures in QEMU" is necessary and not sufficient. The Raspberry Pi 5 bring-up hit six bugs that emulation cannot show:
 
 - **TCG implements `LDXR`/`STXR` regardless of cacheability.** With the data cache off, every spinlock works in QEMU and deadlocks on silicon.
+- **TCG has no caches.** A page-table walker declared non-cacheable works in QEMU and reads stale entries on silicon once the caches are on.
 - **`-kernel` loads an ELF and honours `e_entry`.** Real firmware loads a flat binary and branches to byte 0, so section order inside `.text` matters.
 - **QEMU's memory map is the model's, not the board's.** Addresses inherited from `virt` are wrong on a Pi, and the firmware silently refuses to load a kernel linked there.
 - **Peripheral clocks are whatever the model says.** A UART divisor right in QEMU was five times off on hardware.

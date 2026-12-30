@@ -55,7 +55,7 @@ Neither registry lock is held across I/O: loop I/O re-enters the VFS on the same
 
 When a USB stick is pulled, its entries are marked gone: requests fail with `EIO`, the nodes disappear, and a file system on it can still be unmounted. Writing to the `remove` file of a USB device in `/sys` flushes its disks and detaches it; that is how `udisks2` switches a stick off.
 
-Sticks and camera cards reach the desktop as on Linux: uevent → `udevd` (eudev, [`ports/udev`](../../ports/udev/README.md)) → `udisks2` → the gvfs volume monitor → cosmic-files. A click mounts the volume below `/run/media/<user>` with `nosuid,nodev`. Only vfat, exfat and ext4 are mounted this way, read-only unless `fat.rw=1` or `ext4.rw=1` is set; a user of the active local session may mount and eject removable disks only. Nothing is mounted by itself. With `udev=0` sticks are not shown and `mount` works as before.
+Sticks and camera cards reach the desktop as on Linux: uevent → `udevd` (eudev, [`ports/udev`](../../ports/udev/README.md)) → `udisks2` → the gvfs volume monitor → cosmic-files. A click mounts the volume below `/run/media/<user>` with `nosuid,nodev`. Only vfat, exfat and ext4 are mounted this way, read-only unless `fat.rw=1` or `ext4.rw=1` is set; a user of the active local session may mount and eject removable disks only. Nothing is mounted by itself. With `udev=0` sticks are not shown on the desktop; `mount` by hand still works.
 
 ## Discard
 

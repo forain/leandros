@@ -51,7 +51,7 @@ sshd (listener, root)            accepts TCP, MaxStartups, LoginGraceTime kill
 ## Sandbox of the net child
 
 `sandbox::confine(22, 22, "/var/empty", keep)` (`sandbox.rs`), in this order:
-1. close every fd from 3 to 1023 except tcp, sign, ctl and the log fd;
+1. close every fd from 3 up except tcp, sign, ctl and the log fd (`close_except`, [below](#stalled-monitor-and-descriptor-hygiene));
 2. `chroot("/var/empty")`, `chdir("/")` (needs root, so before the id drop);
 3. `setgroups(0)`, `setresgid`, `setresuid` to 22, read back, and prove `setuid(0)` fails;
 4. `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0`.

@@ -21,7 +21,7 @@ LeandrOS hosts virtual machines through `/dev/kvm` with the Linux KVM ioctl ABI,
 
 **Under QEMU (AArch64)** the outer machine is `virt,virtualization=on`; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 
-**On the Pi 5** the firmware enters the kernel at EL1. The kernel installs an EL2 stub at its own drop to EL1 ([boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels)), and a kexec into a `KVM=y` kernel gets EL2 back through it. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` asks the stub and falls back to an EL1 hand-over otherwise. Alpine's QEMU then runs Linux guests with `-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`.
+**On the Pi 5** the firmware enters the kernel at EL2. A kernel without KVM drops to EL1 and installs an EL2 stub at that drop ([boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels)), and a kexec into a `KVM=y` kernel gets EL2 back through it. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` asks the stub and falls back to an EL1 hand-over otherwise. Alpine's QEMU then runs Linux guests with `-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`.
 
 **On x86-64** QEMU's default `kernel-irqchip=on` needs the boot option `kvm.irqchip=on`; `kernel-irqchip=split` works without it.
 
@@ -197,7 +197,7 @@ The merge queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` c
 - No GICv4, one ITS, 8 vCPUs, 32 memslots.
 - Guest MTE is tested under TCG only.
 - Spectre-BHB: only the loop of 24 has run on real hardware (Cortex-A76). The other choices, and machines with different cores, are untested.
-- A migration restore under `kvmqemumig` has hung a few times in long runs (vCPUs idle in WFI, or looping at one address) and the cause is not known. The two debug options above are for the next time.
+- A migration restore under `kvmqemumig` has hung a few times in long runs (vCPUs idle in WFI, or looping at one address) and the cause is not known. The debug options `kvm.debug_dump=1` and `kvm.wfi_cap_ms=N` are there to investigate it.
 
 ## See also
 

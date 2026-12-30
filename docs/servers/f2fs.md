@@ -24,7 +24,7 @@ Mount options, besides the generic flags:
 ## What is implemented
 
 - **Format.** The Linux node format: NAT with owner inodes, a mirrored SIT with one segment type per log, SSA summaries and footers, `cp_payload`, the full node tree (largest file about 3.94 TiB), inline data and inline directories (changed by converting them), hashed multi-level directories, hard links, symlinks, special files, inode checksums (verified on read, a mismatch is `EIO` for that inode), xattrs and POSIX ACLs, nanosecond times, `i_generation`. On a volume with `extra_attr` a new inode has the whole extra area, as Linux makes it.
-- **Not supported.** Compressed files cannot be opened or truncated (`EOPNOTSUPP`), only deleted, and a volume with the compression feature mounts read-only. A volume of `mkfs.f2fs -O ro` and one with `large_nat_bitmap` mount read-only. A superblock that is neither ours (`LeandrOS lxnode`) nor Linux's is refused: the private layout of before October 2026 is gone. Project quota ids are not looked at.
+- **Not supported.** Compressed files cannot be opened or truncated (`EOPNOTSUPP`), only deleted, and a volume with the compression feature mounts read-only. A volume of `mkfs.f2fs -O ro` and one with `large_nat_bitmap` mount read-only. A superblock that is neither ours (`LeandrOS lxnode`) nor Linux's is refused; that includes the private layout of volumes made before October 2026. Project quota ids are not looked at.
 - **Namespace.** `rename` replaces its target atomically; `renameat2` takes `RENAME_NOREPLACE` and `RENAME_EXCHANGE` (`RENAME_WHITEOUT` is `EINVAL`); sticky directories and `protected_hardlinks` are honoured; `O_TMPFILE` works; set-gid directories pass their group on.
 - **Space.** Each log takes the next free block of its segment, then a free segment, then the dirty segment with the most free blocks (Linux's SSR). There is no cleaner that moves blocks: SSR reaches every free block. A block freed since the last checkpoint is not reused before a checkpoint records the free; a request that finds only such blocks triggers a checkpoint and runs again, and `ENOSPC` comes after two checkpoints made no room. Recycled blocks are zeroed before reuse. Node ids are reused once their free is durable.
 - **`statfs`** is O(1) and reports what a writer can really use: without overprovision, the reserve kept for Linux and the allocator's own segments.
@@ -129,7 +129,7 @@ All are read from the kernel command line; a key given twice takes the last valu
 | `f2fs.fsyncbatch=0` | on | no per-file fsync, group commit or batched miss reads (for comparison) |
 | `f2fs.rf=0` | on | every fsync of a changed file takes a checkpoint |
 | `f2fs.mra=N` | 8 (1 off) | blocks read per metadata miss |
-| `f2fs.nostall=0` | on | misses are read with the lock held (the old way) |
+| `f2fs.nostall=0` | on | misses are read with the lock held |
 | `f2fs.cache_kib=N` | RAM/32, 4..64 MiB | block cache size |
 | `f2fs.ssr=0` | on | never reuse a dirty segment |
 | `fsync.console=1` | off | `[fsync]` and `[ckpt]` lines on the console |

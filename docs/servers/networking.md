@@ -39,7 +39,7 @@ All are kernel command-line options, read once. [../kernel/boot.md](../kernel/bo
 | `net.rxall=1` | off | Lets e1000e, r8169 and macb receive frames for other addresses, for MACVLAN links |
 | `net.nl80211=1` | off | The read-only `nl80211` netlink family |
 | `net.syndiag=1` | off | Traces SYN handling |
-| `net.bcastnet=1` | off | Wakes every socket waiter at most every 100 ms while the stack is active, as before each socket woke its own waiters. For comparisons, and as a way out if a wake is ever missed |
+| `net.bcastnet=1` | off | Wakes every socket waiter at most every 100 ms while the stack is active, instead of each socket waking only its own waiters. For comparisons, and as a way out if a wake is ever missed |
 | `netshape=` | off | [Link emulator](#netshape-link-emulator) |
 
 In a running system `/proc/sys/net/core/loshard` changes the shard count, and the per-namespace `/proc/sys/net` entries (`ip_forward`, `ping_group_range`, `ip_unprivileged_port_start`, `tcp_syn_retries`, `tcp_retries2`, `tcp_syncookies`, the per-interface IPv6 files, `route.mtu_expires`) are honoured.
@@ -225,7 +225,7 @@ Options belong to the open file description. An accepted socket inherits its lis
 |---|---|---|
 | `NETLINK_ROUTE` | [`rtnetlink.rs`](../../servers/net/src/rtnetlink.rs) | Links, addresses, routes, rules and neighbours, with multicast groups for changes |
 | `NETLINK_NETFILTER` | [`nfnl.rs`](../../servers/net/src/nfnl.rs) | The nf_tables control plane ([nftables](#nftables)) |
-| `NETLINK_GENERIC` | [`nldiag.rs`](../../servers/net/src/nldiag.rs) | The controller `nlctrl`; `ethtool` (port, speed, duplex and state of a link, read only); `nl80211` with `net.nl80211=1` (read only: `iw dev`, `iw dev wlan0 link`, `iw dev wlan0 scan dump`). Another family is `ENOENT` |
+| `NETLINK_GENERIC` | [`nldiag.rs`](../../servers/net/src/nldiag.rs) | The controller `nlctrl`; `ethtool` (port, speed, duplex and state of a link, read only); `nl80211` with `net.nl80211=1` (read only: `iw dev`, `iw dev wifi0 link`, `iw dev wifi0 scan dump`). Another family is `ENOENT` |
 | `NETLINK_SOCK_DIAG` | `nldiag.rs` | The TCP, UDP, raw ICMP and AF_UNIX sockets of the namespace, what `ss` reads, with `tcp_info` and unix peers. No filter programs, no `SOCK_DESTROY` |
 | `NETLINK_KOBJECT_UEVENT` | [`nlsock.rs`](../../servers/net/src/nlsock.rs) | Events of the kernel, and messages between programs (sending needs `CAP_NET_ADMIN`) |
 
@@ -334,7 +334,7 @@ Tests in the guest (all in `regress` unless a suite is named):
 | Test | Covers |
 |---|---|
 | `nettest` | ICMP, non-blocking and `poll`, DNS over UDP and TCP, half-close, TCP options, argument errors, names of sockets. Finds the gateway in `/proc/net/route`, so it needs internet access on the host |
-| `udptest` (`--suite udp`) | UDP, ICMP errors, multicast, broadcast, GSO/GRO, timeouts, listeners. Written against a Linux host first, where it passes too |
+| `udptest` (`--suite udp`) | UDP, ICMP errors, multicast, broadcast, GSO/GRO, timeouts, listeners. It passes on a Linux host too |
 | `udpselftest` | Sends to the host's own addresses, and a silent on-link host |
 | `ip6test` | IPv6 sockets, SLAAC, routers, DHCPv6, RDNSS, scope ids |
 | `netlinktest` | `getifaddrs`, `if_nameindex`, `SIOCGIFCONF`, rules; runs Alpine's `ss` and `ethtool` |

@@ -76,4 +76,4 @@ All are fixed; they show what a compiler toolchain exercises that the test suite
 
 ## Known gaps
 
-- `lstat("/proc/self/exe")` gave `ENOENT` at the time of the first builds, while `readlink` and `stat` worked. Nothing in the build depends on it; it was not checked again for this page.
+- `lstat("/proc/self/exe")` gave `ENOENT` at the time of the first builds, while `readlink` and `stat` worked. Nothing in the build depends on it; it has not been checked again since.

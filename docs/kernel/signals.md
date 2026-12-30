@@ -60,7 +60,7 @@ The invariant, at every release of `RUN_QUEUE`: if the thread has signal work, i
 
 Both architectures build Linux's `rt_sigframe` on the user stack or the alternate stack.
 
-- **x86-64:** `pretcode`, then `ucontext` and `mcontext` in musl's layout, a 128-byte `siginfo_t`, and a 512-byte FXSAVE area that `uc_mcontext.fpregs` points at; 1480 bytes in all. `SA_RESTORER` gives the return address. MXCSR is masked with the CPU's `MXCSR_MASK` before it is loaded.
+- **x86-64:** `pretcode`, then `ucontext` and `mcontext` in musl's layout, a 128-byte `siginfo_t`, a 512-byte FXSAVE area that `uc_mcontext.fpregs` points at, and 256 bytes for the upper halves of YMM0–15; 1736 bytes in all. `SA_RESTORER` gives the return address. MXCSR is masked with the CPU's `MXCSR_MASK` before it is loaded.
 - **AArch64:** the `ucontext` is followed by an `fpsimd_context` record (`FPSIMD_MAGIC`, 528 bytes: q0–q31, fpsr, fpcr). The handler returns through a trampoline that the kernel maps at `0x7fff_ff00_0000` (`SIGRET_TRAMPOLINE_VA`) in every executed address space, since AArch64 has no `SA_RESTORER`.
 
 `rt_sigreturn` restores the general registers, the FP/SIMD record and `uc_sigmask`. The saved processor state is user memory, so it is not taken as it is: AArch64 keeps only the condition flags, x86-64 only the bits of `SAFE_RFLAGS_MASK`. A forged frame cannot ask for a privileged mode. Test: `sigtest handler_preserves_vector_regs`.

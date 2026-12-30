@@ -5,7 +5,7 @@ A design record explains why one part of the system is built the way it is: the 
 | Record | Decision it records | Current description |
 |---|---|---|
 | [Dynamic binaries in the ELF loader](k3-elf-design.md) | Why the kernel loads `PT_INTERP` and `ET_DYN` images itself and what the dynamic linker gets in the auxiliary vector | [Kernel › Processes](../kernel/processes.md) |
-| [Swap memory](swap.md) | Anonymous memory on a swap partition (`vm.swap=1`) and the interface for hibernation. **Not built yet** | [Kernel › Memory](../kernel/memory.md) |
+| [Swap memory](swap.md) | Anonymous memory on a swap partition (`vm.swap=1`); no hibernation. **Not built yet** | [Kernel › Memory](../kernel/memory.md) |
 | [fscore: `Serve`](fscore-serve.md) | One trait pair under every file system; FUSE and f2fs on it | [Servers › fscore](../servers/fscore.md) |
 | [fscore: mount API and type registry](fscore-mount.md) | `fsopen`/`fsmount`/`mount(2)` on one path, one registry of types, stacking | [Servers › fscore](../servers/fscore.md), [VFS](../servers/vfs.md#mounts-and-their-flags) |
 | [fscore: file data](fscore-filemap.md) | The page cache of a served file: read, write, mappings, `O_DIRECT` | [Servers › fscore](../servers/fscore.md), [Kernel › Memory](../kernel/memory.md#the-unified-page-cache) |

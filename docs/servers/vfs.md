@@ -87,7 +87,7 @@ A descriptor of a file on a mount is `MountedFile { port, file_id }`; reads, wri
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `tmpfs.memfs=0` | on | new tmpfs mounts use the old pool |
+| `tmpfs.memfs=0` | on | tmpfs mounts use the VFS's pool instead of memfs |
 | `tmpfs.builtin=all` or a list of `tmp`, `shm`, `run` | none | these built-in trees are memfs instances too |
 | `memfd.memfs=1` | off | `memfd_create` makes its file on memfs instead of the pool. `/proc/kobjcount` shows `memfd_memfs` and `memfd_fallbacks` |
 | `mm.shmmax_mb=N` | 0 (none) | limit for shared anonymous memory, System V segments, memfds and the built-in tmpfs together |

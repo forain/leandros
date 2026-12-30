@@ -247,7 +247,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `sched.rt=` | `0` | `1`: SCHED_FIFO, SCHED_RR and SCHED_IDLE have an effect; they are kept and reported either way | [scheduler](scheduler.md) |
 | `sched.killunwind=` | `1` | a thread killed inside a system call leaves it by itself and gives back what the call held; `0`: it is freed where it sleeps | [processes](processes.md) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
-| `sched.kwakelocal=` | `0` | `1` keeps a task woken by an interrupt on that CPU, without a kick to another one | [drivers](../hardware/drivers.md) |
+| `sched.kwakelocal=` | `0` | `1` keeps a task woken by an interrupt on that CPU, without a kick to another one | [scheduler](scheduler.md) |
 | `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |
 | `sched.tickcyc=` | `0` | `1` (AArch64): the record of a late timer tick (`# late_tick` in `/proc/rqhold`) also says how long the CPU executed meanwhile (`ran_ms`) and how long the due interrupt waited with interrupts open (`open_ms`); `host 0` or `1` is the verdict whether the host paused the CPU | [scheduler](scheduler.md) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
@@ -259,7 +259,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `pcache=`, `pcache.max_mb=N` | `1`, half of RAM | `pcache=0`: no page cache for `read(2)`; the cache's cap | [memory](memory.md) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md) |
-| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, its alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md) |
+| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, `0`, `0`, `0` | fault-around window in pages, its alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand instead of a copy made at mmap time | [memory](memory.md) |
 | `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md) |
@@ -295,7 +295,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `fs.sharedmnt=1` | off | further mounts of one xfs, vfat, exfat or ext4/3/2 volume are handled as those of f2fs | [fscore mounts](../design/fscore-mount.md) |
 | `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
-| `procfs.fd=`, `procfs.fdinfo=`, `procfs.ns=`, `procfs.cwd=`, `procfs.exe=`, `procfs.root=`, `procfs.cmdline=` | see page | which `/proc/<pid>` entries come from the new tree | [procfs](../design/fscore-procfs.md) |
+| `procfs.fd=`, `procfs.fdinfo=`, `procfs.ns=`, `procfs.cwd=`, `procfs.exe=`, `procfs.root=`, `procfs.cmdline=` | see page | which `/proc/<pid>` entries come from the synthetic tree | [procfs](../design/fscore-procfs.md) |
 | `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file | [overlay](../design/overlay.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `xfs.rw=`, `xfs.rw_uuid=`, `xfs.rw_data=`, `xfs.rw_recover=`, `xfs.rw_parent=`, `xfs.rw_reflink=` | `0`, none, `0`, `0`, `0`, `0` | read-write xfs mounts of the listed volumes, and what they may do | [filesystems](../servers/filesystems.md#xfs) |

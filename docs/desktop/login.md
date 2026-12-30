@@ -90,7 +90,8 @@ and `start-cosmic: <uptime> step ...`. The kernel logs `drm: SET_MASTER EBUSY op
 (holder open_id M)` and `drm: master released open_id N (last close)`; in a healthy login
 the master is released before start-cosmic runs.
 
-greetd is staged by a hash of its source inputs:
+greetd is staged by a hash of its source inputs, in the out-of-tree staging directory
+(`~/code/leandros-artifacts`):
 `greetd-lane/<arch>/<srchash>/{greetd,fakegreet,greetd.srchash}`.
 `ports/greetd/build.sh` skips cargo when that directory exists (`FORCE=1` rebuilds).
 `scripts/mkfs-f2fs-populated.py` uses the directory of its own checkout and builds it when

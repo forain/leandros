@@ -12,12 +12,12 @@ This page lists the file systems LeandrOS can mount and describes the ones that 
 | `xfs` | anywhere | read-only; read-write behind `xfs.rw=1` and further switches | `XFS_FS` (`y`) | [xfs](#xfs) |
 | `overlay` | anywhere | read-write, also for unprivileged users in a user namespace | `OVERLAY_FS` (`y`) | [overlayfs](#overlayfs) |
 | `fuse`, `fuseblk` | anywhere | protocol 7.40 | `FUSE_FS` (`y`) | [FUSE](#fuse) |
-| `nfs`, `nfs4` | anywhere | NFS 4.2 client, new | `NFS_FS` (`n`) | [nfs.md](nfs.md) |
+| `nfs`, `nfs4` | anywhere | NFS 4.2 client, experimental | `NFS_FS` (`n`) | [nfs.md](nfs.md) |
 | `tmpfs` | `/tmp`, `/dev/shm`, `/run`, `/run/user` | in memory | always | [vfs.md](vfs.md#tmpfs) |
 | `devtmpfs` | `/dev` | nodes made by the kernel | always | [vfs.md](vfs.md#devices-and-the-console) |
 | `proc`, `sysfs`, `cgroup2`, `devpts`, `mqueue` | `/proc`, `/sys`, ... | synthesised | always | [vfs.md](vfs.md#proc) |
 
-All types except NFS are `tristate`: `=m` builds a module that `mount -t <type>` loads ([fscore](fscore.md#filesystem-modules)). Disks, partitions, loop devices and `/dev/root` are on [block-devices.md](block-devices.md).
+All types with a Kconfig option, except NFS, are `tristate`: `=m` builds a module that `mount -t <type>` loads ([fscore](fscore.md#filesystem-modules)). Disks, partitions, loop devices and `/dev/root` are on [block-devices.md](block-devices.md).
 
 ## Mounting at boot
 

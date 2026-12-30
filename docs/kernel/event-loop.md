@@ -81,7 +81,7 @@ Invariants:
 - Of several threads that wait on one instance, one reports a one-shot event or an edge (`ep_fired`). A thread that was held up after its question does not report an edge older than the last one reported, and an event of a registration that `epoll_ctl` replaced meanwhile is not reported.
 - **`epoll_ctl` never widens a listener's filter.** A new or re-armed registration reaches the listener through the comparison of the next pass. (Widening once turned listeners into broadcast for good; `epolltest foreign_add_does_not_widen` guards it.)
 
-The ready list depends on every change of readiness being announced by a wake whose tag or key matches the object's answer. A full pass no longer saves a silent producer, so a new pollable object needs both.
+The ready list depends on every change of readiness being announced by a wake whose tag or key matches the object's answer. No full pass saves a silent producer, so a new pollable object needs both: the wake, and a tag or key that matches its answer.
 
 Cost: `epolltest bench` (41 descriptors, one ready) takes about 10 µs of kernel time per round trip on AArch64, against about 51 µs with `epoll.ready=0`.
 

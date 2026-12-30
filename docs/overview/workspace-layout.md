@@ -27,7 +27,7 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`servers/xfs`](../../servers/xfs), [`servers/ext4`](../../servers/ext4), [`servers/fat`](../../servers/fat) | xfs, ext2/3/4, and FAT12/16/32 plus exFAT; each mounts read-only unless `xfs.rw=1`, `ext4.rw=1` or `fat.rw=1` is on the kernel command line | [file systems](../servers/filesystems.md) |
 | [`servers/overlay`](../../servers/overlay) | overlayfs over any fscore layers | [file systems](../servers/filesystems.md) |
 | [`servers/nfs`](../../servers/nfs), [`lib/nfs4`](../../lib/nfs4) | NFS 4.2 client: the file system and the protocol (`CONFIG_NFS_FS`, off by default) | [NFS client](../servers/nfs.md) |
-| [`servers/fuse`](../../servers/fuse) | FUSE: `/dev/fuse` (10:229), protocol 7.31, `fuse`/`fuse.<sub>` mounts | [VFS](../servers/vfs.md#other-in-vfs-filesystems) |
+| [`servers/fuse`](../../servers/fuse) | FUSE: `/dev/fuse` (10:229), protocol 7.40, `fuse`/`fuse.<sub>` mounts | [VFS](../servers/vfs.md#other-in-vfs-filesystems) |
 | [`servers/f2fs`](../../servers/f2fs) | F2FS file system — persistent storage on virtio-blk, SD or USB | [F2FS](../servers/f2fs.md) |
 | [`servers/xattr`](../../servers/xattr) | Shared xattr and POSIX ACL contract: codec, namespace gates, the one access evaluator | [file systems](../servers/filesystems.md), [security](../servers/security.md) |
 | [`servers/drm`](../../servers/drm) | DRM server: Linux DRM ioctls, KMS, PRIME, fences | [DRM/KMS](../graphics/drm-kms.md) |
@@ -84,7 +84,7 @@ Large dependencies live outside this tree, as siblings of the repository root (`
 
 The image builder also reads prebuilt staging trees (the COSMIC session binaries, the Mesa GPU stack, D-Bus session payloads, wallpaper and icon data) from an out-of-tree directory, `~/code/leandros-artifacts` (`LEANDROS_ARTIFACTS`; parts of [`scripts/mkfs-f2fs-populated.py`](../../scripts/mkfs-f2fs-populated.py) use the default path whatever the variable says). It is hand-synced per machine and is a known source of machine-to-machine differences; see [workflow](../development/workflow.md#build-outputs-and-image-provenance).
 
-Development worktrees must themselves be siblings of the repository root (`../leandros-<lane>`), because the build resolves these paths relative to the tree ([workflow](../development/workflow.md)).
+Development worktrees must themselves be siblings of the repository root (`../leandros-slotN`), never nested inside it, because the build resolves these paths relative to the tree ([workflow](../development/workflow.md)).
 
 ## See also
 

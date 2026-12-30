@@ -124,7 +124,7 @@ With `--usb-stick`, the stick is the only disk: `scripts/write-usb.sh` builds `l
 Either way the guest configures itself over DHCP with `servers/net`'s smoltcp client, so nothing in the guest needs to know which backend it got; only inbound connections differ (SLIRP forwards only the SSH port below). If `socket_vmnet` is installed but its daemon is not running, the script says so and falls back to SLIRP instead of failing. `LEANDROS_NET=user` forces SLIRP on a Mac (for a run that needs the `10.0.2.x` layout).
 
 **SSH into the guest.** The guest's sshd listens on port 22 ([programs](../userland/programs.md#sshd)).
-- **On SLIRP**, both runners forward it to `127.0.0.1:<port>` on the host. The port is
+- **On SLIRP**, `run-qemu.sh` and the driver both forward it to `127.0.0.1:<port>` on the host. The port is
   2222 when no `LEANDROS_RUN_ID` is set. With a run id, the port is 2223..2999, derived from
   (tree, architecture, run id). In both cases the runner moves to the first free port from
   there, and `LEANDROS_SSH_PORT` pins the port.

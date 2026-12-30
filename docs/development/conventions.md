@@ -24,9 +24,9 @@ Report results by accelerator (HVF, KVM, TCG), not only by architecture ([method
 
 ## Rust-only
 
-The kernel, servers, drivers and in-tree programs are Rust. Do not commit C sources for new probes or tests, and do not teach the build a C compilation path to make an import convenient. A capability worth keeping is written as a Rust crate under `userland/` and joins the regression suites. `artifacts/.gitignore` blocks `*.c` and `*.h`.
+The kernel, servers and drivers are Rust, and so is every new in-tree program. Do not commit C sources for new probes or tests, and do not teach the build a C compilation path to make an import convenient. A capability worth keeping is written as a Rust crate under `userland/` and joins the regression suites. `artifacts/.gitignore` blocks `*.c` and `*.h`.
 
-The C that exists is there because it is the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files, and a few older tests that wait for their port. The complete list of tracked C files is in [userland](../userland/README.md).
+The C that exists is there because it is the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files, and about 70 older programs and tests under `userland/` that wait for their port (`git ls-files 'userland/*.c'` lists them; see [userland](../userland/README.md)).
 
 ## Linux semantics win
 

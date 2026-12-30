@@ -126,7 +126,7 @@ Every per-CPU table is indexed by `cpu_id()`, a dense index: 0 is the boot CPU a
 | Enumeration | ACPI MADT entries of type 0 and 9 that are enabled; no MADT means one CPU | MADT GICC entries, else device-tree `/cpus/cpu@*`, else Aff0 1..7 |
 | Start | INIT to every target, then SIPI twice per CPU; the trampoline at physical `0x7000` takes its parameter block only if the published id is its own | PSCI `CPU_ON`, one at a time |
 | Index | given when the CPU is online; one that does not answer is left out | given before `CPU_ON`, taken back if that fails |
-| `arch_cpu_id()` | `RDTSCP` (`IA32_TSC_AUX` holds the index) | `mpidr_el1` and a table lookup |
+| `arch_cpu_id()` | one load from the per-CPU block through GS; `RDTSCP` (`IA32_TSC_AUX` holds the index) on the paths that cannot trust GS | `mpidr_el1` and a table lookup |
 
 Other CPUs park in `sched::ap_entry` until the boot CPU calls `sched::run()`. Processors beyond `MAX_CPUS` stay parked and are logged; 64 is also the width of the x86 shootdown acknowledgement mask. Details: [arch-x86_64.md](arch-x86_64.md), [arch-aarch64.md](arch-aarch64.md).
 

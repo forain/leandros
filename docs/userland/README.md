@@ -38,10 +38,14 @@ the accounts and the files in `/etc`.
 - **Packages before ports.** Software that Alpine builds is taken as a package. Software
   that needs a LeandrOS patch is built as a package in `forain/leandros-apk`, not in a new
   `ports/` directory ([ports.md](ports.md#how-ports-are-built)).
-- **In-tree code is Rust.** Programs, tests and probes written for LeandrOS are Rust
-  crates under `userland/` or `ports/`. C is tracked only where a C interface or a C
-  build forces it: the libseat and libudev shims, small programs compiled in Alpine
-  containers against C libraries, the DOOM platform layer, the NVIDIA OpenRM glue.
+- **New in-tree code is Rust.** Programs, tests and probes written for LeandrOS are Rust
+  crates under `userland/` or `ports/`. C is tracked where a C interface or a C
+  build forces it (the libseat and libudev shims, small programs compiled in Alpine
+  containers against C libraries, the DOOM platform layer, the NVIDIA OpenRM glue) and
+  in about 70 older single-file programs and tests under `userland/` (`ec2init`,
+  `kexec`, `kmodctl` and many `*test` programs), which
+  [scripts/build-userland.sh](../../scripts/build-userland.sh) compiles with the clang
+  toolchain against static musl.
 - **Static where it is cheap, dynamic where `dlopen` requires it.** Small programs are
   static and depend on nothing in the image. The graphics and desktop stack is dynamic
   ([libc.md](libc.md#dynamic-musl)).

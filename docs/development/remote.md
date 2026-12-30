@@ -116,7 +116,7 @@ Rules that came from incidents:
 
 ## The Raspberry Pi 5 flow
 
-A Pi 5 with network and the remote key takes kernels the same way, without an SD swap. The firmware boots the card's `kernel.img` (the factory kernel), and the LeandrOS root holds the real kernels in `/boot/pi/{trial,good,prev}/{kernel,initrd,info}`. The card's FAT partition is not reachable from LeandrOS, so a new kernel is staged into the root and entered with `kexec` ([boot](../kernel/boot.md#kexec-leandros-to-leandros)). Build with `./scripts/build-all.sh --arch aarch64 --rpi5`, then:
+A Pi 5 with network and the remote key takes kernels the same way, without an SD swap. The firmware boots the card's `kernel.img` (the factory kernel), and the LeandrOS root holds the real kernels in `/boot/pi/{trial,good,prev}/{kernel,initrd,info}`. The card's FAT partition is never mounted in LeandrOS, so a new kernel is staged into the root and entered with `kexec` ([boot](../kernel/boot.md#kexec-leandros-to-leandros)). Build with `./scripts/build-all.sh --arch aarch64 --rpi5`, then:
 
 ```sh
 export LEANDROS_REMOTE=pi LEANDROS_PI_HOST=<pi-ip>     # or LEANDROS_REMOTE=pi:<ip>
@@ -130,7 +130,7 @@ python3 scripts/remote.py pi-sync [--dry-run] [--list] # update the root file sy
 
 - `--append` is per boot, not cumulative. `pi-deploy` refuses an ELF whose lowest `PT_LOAD` is not `0x200000`.
 - A bad kernel is recovered by a power cycle, then `pi-boot good`. A kexec-started trial ignores an inherited `leandros.tryboot=1`.
-- Updating `kernel.img` itself needs a card swap (`scripts/prepare-rpi5-sdcard.sh`).
+- Updating `kernel.img` itself needs a card swap (`scripts/prepare-rpi5-sdcard.sh`). The kernel the firmware boots can be changed without one through the card's tryboot slots (`pi-card`, [raspberry-pi-5.md](../hardware/raspberry-pi-5.md#card-kernel-slots-and-dual-boot)).
 - `pi-sync` makes the root manifest (path, mode, owner, size, sha256, symlink targets) from the current build, compares it with the target by sha256, and updates files in place with verified bundles and atomic renames. Owners go by account name: the target keeps its own ids, and an account it lacks is added with a free id. It preserves `shadow`, SSH keys and other local state, and needs `rg`, `grep` and `dmesg` on the target. `pi-deploy` updates only kernel and initrd, so userland fixes reach the card only through `pi-sync`.
 - Without network, the 3-pin UART is the only channel ([raspberry-pi-5.md](../hardware/raspberry-pi-5.md)); a file push over the serial console plus `kexec` exists for that case (`serialxfertest.py`).
 

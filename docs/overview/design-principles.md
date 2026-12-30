@@ -17,15 +17,15 @@ When LeandrOS and Linux disagree, LeandrOS is wrong — including about error co
 - Creating an entry checks *search* permission, then `EEXIST`, then *write* permission, because `mkdir` of an existing name must report `EEXIST`, not `EACCES` ([security](../servers/security.md)).
 - A timed `FUTEX_WAIT` interrupted by a handled signal returns `EINTR` and is not restarted, because Linux never restarts it — a "race" filed against this behaviour was refuted ([threads and futexes](../kernel/threads-and-futex.md)).
 - `epoll_ctl` returns `EEXIST`/`ENOENT`/`EPERM` exactly as Linux does, and epoll interest is keyed by the open file description so it survives `dup`, `fork` and `SCM_RIGHTS` ([event loop](../kernel/event-loop.md)).
-- Running out of file descriptors in a GPU submit kills the client's context, as on Linux; the defence is fd headroom (512 per process), not a non-Linux error path.
+- Running out of file descriptors in a GPU submit kills the client's context, as on Linux; the defence is fd headroom (Linux's limits of 1024 soft and 524288 hard per process), not a non-Linux error path.
 
 The strongest form of the rule is a conformance test checked against a real Linux kernel first: `nettest` is one Rust program that builds for a Linux host and for LeandrOS, so every expectation in it has been checked against Linux ([testing](../development/testing.md)).
 
 ### Zero COSMIC patches
 
-The desktop is unmodified upstream COSMIC. When COSMIC misbehaves on LeandrOS, the fix goes into the kernel, the servers or a port's *environment* (a launcher script, a staged config file), never into COSMIC's code. The rule has produced most of the kernel's Linux fidelity: the last workaround patch, an `env_rx` timeout in `cosmic-session`, was retired once the underlying futex and clone bugs were fixed.
+The desktop is unmodified upstream COSMIC. When COSMIC misbehaves on LeandrOS, the fix goes into the kernel, the servers or a port's *environment* (a launcher script, a staged config file), never into COSMIC's code. The rule has produced most of the kernel's Linux fidelity: the last workaround patch, an `env_rx` timeout in `cosmic-session`, was retired once the kernel's `shutdown(2)` and poll wake-ups were fixed ([ports/cosmic-session/README.md](../../ports/cosmic-session/README.md)).
 
-The approved exceptions are fixes for bugs that exist on Linux too, each scoped to its one bug: three patches in `ports/cosmic-comp` (one GL texture kept alive per closed window; frame callbacks and idle inhibitors while an output is powered off) and one in `ports/cosmic-idle` (an inhibitor waking a powered-off screen). A known `cosmic-term` use-after-free on exit is tracked as an upstream bug and deliberately left unpatched. See [desktop](../desktop/README.md).
+The approved exceptions are fixes for bugs that exist on Linux too, each scoped to its one bug: three patches in `ports/cosmic-comp` (one GL texture kept alive per closed window; frame callbacks and idle inhibitors while an output is powered off) and one in `ports/cosmic-idle` (an inhibitor waking a powered-off screen). The `cosmic-comp` package also carries patches that lower the cost of a frame on the Raspberry Pi 5 ([Pi KMS](../graphics/pi-kms.md#what-a-cosmic-frame-costs)). A known `cosmic-term` use-after-free on exit is tracked as an upstream bug and deliberately left unpatched. See [desktop](../desktop/README.md).
 
 ### GPU rendering only, never software
 
@@ -35,7 +35,7 @@ COSMIC renders on the host GPU — Zink over Venus, or virgl — or does not sta
 
 ### A Rust repository
 
-The kernel, the servers, the drivers and every in-tree program are Rust. Throwaway probes written in C stay outside the repository once they have delivered their finding; a capability worth keeping is rewritten as a `no_std` Rust crate under `userland/` and joins the regression suites. The build system is not taught a C path to make an import convenient. C appears only where it *is* the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files, and the GPU probes that call C graphics libraries (`ports/gputests`). The full list of tracked C files is in [userland](../userland/README.md); see also [conventions](../development/conventions.md).
+The kernel, the servers and the drivers are Rust, and new in-tree programs are written in Rust. Throwaway probes written in C stay outside the repository once they have delivered their finding; a capability worth keeping is rewritten as a `no_std` Rust crate under `userland/` and joins the regression suites. The build system is not taught a C path to make an import convenient. C appears only where it *is* the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files, and the GPU probes that call C graphics libraries (`ports/gputests`). About 70 older single-file programs and tests under `userland/` (`ec2init`, `kexec` and `kmodctl` among them) are still C and are built with the clang toolchain; `git ls-files '*.c'` lists every tracked C file. See [userland](../userland/README.md) and [conventions](../development/conventions.md).
 
 ## Correctness rules in the kernel
 

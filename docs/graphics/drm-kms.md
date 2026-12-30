@@ -1,6 +1,6 @@
 # DRM and KMS
 
-LeandrOS implements the Linux Direct Rendering Manager interface: mode setting, buffers, PRIME, fences and sync objects. Unmodified libdrm, Mesa, smithay (cosmic-comp) and `kmscube` drive the display through it. The same core serves virtio-gpu, the Intel laptop ([i915-kms.md](i915-kms.md)), the Raspberry Pi 5 ([pi-kms.md](pi-kms.md)) the NVIDIA backend ([PC hardware](../hardware/pc.md)) and the AMD backend ([Drivers](../hardware/drivers.md)).
+LeandrOS implements the Linux Direct Rendering Manager interface: mode setting, buffers, PRIME, fences and sync objects. Unmodified libdrm, Mesa, smithay (cosmic-comp) and `kmscube` drive the display through it. The same core serves virtio-gpu, the Intel laptop ([i915-kms.md](i915-kms.md)), the Raspberry Pi 5 ([pi-kms.md](pi-kms.md)), the NVIDIA backend ([PC hardware](../hardware/pc.md)) and the AMD backend ([Drivers](../hardware/drivers.md)).
 
 ## Parts
 

@@ -8,7 +8,7 @@ The kernel's framebuffer console is the machine's primary console: a VT emulator
 
 Six virtual terminals each keep a text plane, and the console draws the plane of the terminal on screen. Switching, PTYs and the line discipline are described in [TTY and VT](../servers/tty-and-vt.md).
 
-Glyphs come from an embedded 8×16 bitmap font derived from Fira Code (`get_fira_code_char`), with a smaller fallback bitmap for other characters. At 1920×1080 the grid is 240×67 cells. `vector_font.rs` also holds a TrueType outline parser and rasteriser, but `init_vector_font` disables it and the image carries no TrueType font.
+ASCII glyphs come from an embedded 8×16 bitmap font derived from Fira Code (`get_fira_code_char`). Other characters come from [`drivers/src/glyphs.rs`](../../drivers/src/glyphs.rs): box-drawing lines and block elements are generated from their structure, and tables made from GNU Unifont and Noto Emoji hold the other single-width characters (8×16) and the double-width ones (16×16). At 1920×1080 the grid is 240×67 cells. `vector_font.rs` also holds a TrueType outline parser and rasteriser, but `init_vector_font` disables it and the image carries no TrueType font.
 
 ### The emulator
 
@@ -20,7 +20,7 @@ Glyphs come from an embedded 8×16 bitmap font derived from Fira Code (`get_fira
 | Autowrap | Deferred, as in xterm and Linux: writing the last column sets a pending-wrap flag, and the wrap happens when the next printable character arrives. |
 | Tab stops | A bitmap, every 8 columns by default; `ESC H` sets one, `CSI g` clears, `HT`, `CHT` and `CBT` move. |
 | Wide characters | CJK, fullwidth forms and emoji take two cells. One that does not fit before the right margin wraps whole. Overwriting one half blanks the other. |
-| Zero-width marks | Dropped; nothing composes them. |
+| Zero-width marks | A combining mark is drawn over the previous cell. A mark without a bitmap, and any other zero-width character, is dropped. |
 | Escape sequences | The CSI final bytes are limited to those the console implements. A reader gets a multi-byte sequence in one `read`. |
 | Synthetic input | A reply such as a cursor report counts for `poll` and `epoll`, not only for `read`. |
 
@@ -60,7 +60,7 @@ Writes to `/dev/fb0` are copied into the shadow and shown while the console surf
 
 ## Limits
 
-- Only the bitmap font ships; coverage outside Latin is small.
+- Only bitmap fonts ship. A double-width character without a glyph (CJK Extension B to F, Tangut) shows a placeholder box, and emoji are 1-bit.
 - A scroll copies and transfers the whole surface.
 
 ## Code and tests
@@ -68,7 +68,7 @@ Writes to `/dev/fb0` are copied into the shadow and shown while the console surf
 | Part | Place |
 |---|---|
 | Surface, emulator, shadow, scanout arbitration | [`drivers/src/framebuffer.rs`](../../drivers/src/framebuffer.rs) |
-| Glyphs | [`drivers/src/vector_font.rs`](../../drivers/src/vector_font.rs) |
+| Glyphs | [`drivers/src/vector_font.rs`](../../drivers/src/vector_font.rs), [`drivers/src/glyphs.rs`](../../drivers/src/glyphs.rs) |
 | Virtual terminals | [`servers/tty/src/vt.rs`](../../servers/tty/src/vt.rs) |
 | Test of planes, switching, reports and the cell grid | [`userland/vttest`](../../userland/vttest). It reads `/proc/vtgrid`, which prints the cell grid of a terminal (code points as hex, `80000000` for the second cell of a wide character). |
 | Test of the handoff that an atomic commit causes | [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs); `--hold` leaves a frame on the scanout. |

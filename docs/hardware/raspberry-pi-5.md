@@ -133,7 +133,7 @@ The generic parts are in [kernel/boot.md](../kernel/boot.md) and
 ## Bring-up: six bugs QEMU could not show
 
 The direct-boot path worked under QEMU and failed on the board in six places. Each is something an
-emulator does not model, and each is now a property of the code that must not be undone:
+emulator does not model, and each fix is a property of the code that must not be undone:
 
 | # | Bug on the board | Why QEMU hid it | What the code does now |
 |---|---|---|---|
