@@ -180,8 +180,17 @@ read with a window of `mm.fawin`, and readahead decides how much more goes into 
 
 The cached neighbours of a file fault (forward and backward part of the window) are installed by
 `install_cached_run`: one `try_prepare`, one page-table walk per leaf table (`paging::map_run`), one copy into the
-frame table and, on aarch64, one `dsb ishst; isb` instead of one per page. The faulting page itself still goes
-through `install_cached`. Not yet measured. To decide about the default (quiet host, 5 pairs), with the image's
+frame table and, on aarch64, one `dsb ishst; isb` instead of one per page.
+
+Since 2026-12-30 the faulting page of a read fault is part of that run, on every file and not only on memfds of memfs: one
+page-cache lookup and one table walk for the fault, where there were two of each with this option and one walk and barrier per
+page without it. A store to a page of a private mapping that is not mapped yet makes the process's copy at once
+(`install_own_copy`): one exception and no flush, where the page was first mapped read-only and the store faulted again. When the
+page before it is written too, that fault maps no neighbours, since stores in order would have to take each of them away again.
+Stores to shared mappings of files on a disk file system keep the old path (their `page_mkwrite` may sleep), and so does everything with
+`mm.fawin` above 64 or `mm.faalign=1`. `/bin/mmapbench file` has the rows (`f_*` a file of the root, `m_*` a memfd).
+
+Not yet measured. To decide about the default (quiet host, 5 pairs), with the image's
 cmdline changed between the two sides:
 
 * rows `mmap_fault_cached`, `mmap_sparse`, `mmap_sparse1m`, `exec_small` on root, f2fs, xfs and tmpfs;

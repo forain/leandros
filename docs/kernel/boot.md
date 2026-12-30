@@ -189,7 +189,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md#dma-pins-fork-and-the-shrinker-registry-december-2026) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
-| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
+| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, pages mapped as one run and private stores copied in one fault | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
 | `memcg=` | `0` | `1` counts the memory of each cgroup and enforces `memory.max` | [memory](memory.md) |
 | `mm.shmmax_mb=` | `0` (no limit) | the most shared anonymous memory, System V segments, memfds and built-in tmpfs (both also on memfs) together, in MiB; over it an access gets SIGBUS and a write `ENOSPC` | [memory](memory.md) |

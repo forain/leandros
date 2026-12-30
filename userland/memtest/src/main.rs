@@ -52,8 +52,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
         // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
         if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
-            let (edges, shared) = (test_fault_run_edges(), test_fault_run_shared());
-            return if edges && shared { 0 } else { 1 };
+            let (edges, shared, store) = (test_fault_run_edges(), test_fault_run_shared(), test_fault_run_store());
+            return if edges && shared && store { 0 } else { 1 };
         }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
         if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
@@ -2591,6 +2591,99 @@ unsafe fn test_fault_run_edges() -> bool {
     }
     munmap(area, 3 * HUGE);
     munmap(w, PAGES * PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Is the kernel command line option `opt` (`name=`) there with a value other than 0?
+unsafe fn cmdline_on(opt: &[u8]) -> bool {
+    let mut cmd = [0u8; 4096];
+    let n = slurp(b"/proc/cmdline\0", &mut cmd);
+    cmd[..n].split(|c| c.is_ascii_whitespace()).any(|w| w.strip_prefix(opt).is_some_and(|v| v != b"0"))
+}
+
+/// Page faults without file I/O this process had (`minflt` of /proc/self/stat).
+unsafe fn min_faults() -> usize {
+    let mut buf = [0u8; 1024];
+    let n = slurp(b"/proc/self/stat\0", &mut buf);
+    let Some(close) = buf[..n].iter().rposition(|&b| b == b')') else { return usize::MAX };
+    // Behind the name: state is field 3, minflt field 10.
+    buf[close + 1..n].split(|&b| b == b' ').filter(|f| !f.is_empty()).nth(7).and_then(parse_num).unwrap_or(usize::MAX)
+}
+
+/// The first store to a cached page of a private file mapping that is not mapped yet: only this mapping sees it, the rest of the
+/// page is the file's, it counts as the process's own memory, a mapping that may not be written still ends in SIGSEGV, and
+/// MADV_DONTNEED gives the file's page back. With mm.farun=1 it is one fault, not two.
+unsafe fn test_fault_run_store() -> bool {
+    let name = b"fault_run_store\0";
+    const PAGES: usize = 96;
+    const SEED: usize = 33;
+    const CUT: usize = 100;
+    const PROT_EXEC: i32 = 4;
+    let path = b"/root/.memtest-farun-store\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let stored = |p: *mut u8, pg: usize| -> bool {
+        core::ptr::read_volatile(p.add(pg * PAGE)) == 0xEE
+            && (61..PAGE).step_by(61).all(|i| core::ptr::read_volatile(p.add(pg * PAGE + i)) == pc_byte(SEED, pg, i))
+    };
+    for prot in [PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE | PROT_EXEC] {
+        let p = mmap(core::ptr::null_mut(), len, prot, MAP_PRIVATE, fd, 0);
+        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
+        // One store far from anything mapped.
+        min_faults();
+        let (a0, f0) = (proc_kb(0, b"status", b"RssAnon:").unwrap_or(0), min_faults());
+        core::ptr::write_volatile(p.add(50 * PAGE), 0xEE);
+        let (f1, a1) = (min_faults(), proc_kb(0, b"status", b"RssAnon:").unwrap_or(0));
+        say_kb(b"  store_faults=", f1.wrapping_sub(f0)); say_kb(b" rss_anon_grew_kib=", a1.saturating_sub(a0));
+        write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+        if cmdline_on(b"mm.farun=") { chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0"); }
+        chk(a1 >= a0 + 4, b"  the copy is not counted as anonymous\0");
+        chk(stored(p, 50), b"  wrong data in the stored page\0");
+        chk((0..PAGES).all(|pg| pg == 50 || pc_page_ok(p, SEED, pg)), b"  wrong data beside the stored page\0");
+        // Again without anything mapped, every page in order, then from the end.
+        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+        chk(pc_page_ok(p, SEED, 50), b"  the copy survived MADV_DONTNEED\0");
+        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+        for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+        chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in order\0");
+        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+        for pg in (0..PAGES).rev() { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+        chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in reverse order\0");
+        // A fork child's store stays with the child.
+        let pid = fork();
+        if pid == 0 {
+            core::ptr::write_volatile(p.add(7 * PAGE), 0x11);
+            exit(if core::ptr::read_volatile(p.add(7 * PAGE)) == 0x11 { 0 } else { 1 });
+        }
+        chk(wait_status(pid) == 0 && stored(p, 7), b"  a child's store is seen by the parent\0");
+        munmap(p, len);
+    }
+    chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
+    let ro = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if ro as isize != -1 {
+        chk(child_signal(|| core::ptr::write_volatile(ro.add(3 * PAGE), 1)) == 11, b"  a store to a read-only mapping was no SIGSEGV\0");
+        munmap(ro, len);
+    }
+    // The file's last page, cut short: zero behind the end, and a page behind it is SIGBUS for a store as well.
+    chk(ftruncate(fd, (PAGES - 2) * PAGE + CUT) == 0, b"  ftruncate failed\0");
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize != -1 {
+        let last = p.add((PAGES - 2) * PAGE);
+        core::ptr::write_volatile(last, 0xEE);
+        chk((1..CUT).all(|i| core::ptr::read_volatile(last.add(i)) == pc_byte(SEED, PAGES - 2, i)), b"  wrong data before the end of the file\0");
+        chk((CUT..PAGE).all(|i| core::ptr::read_volatile(last.add(i)) == 0), b"  not zero behind the end of the file\0");
+        chk(child_signal(|| core::ptr::write_volatile(p.add((PAGES - 1) * PAGE), 1)) == 7, b"  a store behind the end was no SIGBUS\0");
+        munmap(p, len);
+    }
+    munmap(w, len);
     close(fd);
     unlink(path.as_ptr());
     report(name, ok)
