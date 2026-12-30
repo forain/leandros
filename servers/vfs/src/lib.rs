@@ -25980,11 +25980,12 @@ pub mod op {
         p
     }
 
-    /// Open the directory `ns` below /proc, or a file below `self` or `thread-self` (normalised, in namespace 0), that this caller opened
+    /// Open the directory `ns` below /proc, or a file below a process or thread (normalised, in namespace 0), that this caller opened
     /// before: `Serve::open_dir_memo`, with the tests of `open_at` before it. None: nothing happened, take the general way. Other files
     /// are never remembered there, so they pay nothing.
     pub fn open_proc_dir(ns: &[u8], flags: u32) -> Option<isize> {
-        if flags & O_DIRECTORY == 0 && !ns.starts_with(b"/proc/self/") && !ns.starts_with(b"/proc/thread-self/") || devtmpfs::on() && devtmpfs::pending() { return None; }
+        let of_task = |n: &[u8]| n.first().is_some_and(|c| c.is_ascii_digit()) || n.starts_with(b"self/") || n.starts_with(b"thread-self/");
+        if flags & O_DIRECTORY == 0 && !ns.strip_prefix(b"/proc/").is_some_and(of_task) || devtmpfs::on() && devtmpfs::pending() { return None; }
         let port = proc_route_port()?;
         let (None, mnt) = crate::alias::translate_plain(ns)? else { return None };
         let renames = inotify::renames();

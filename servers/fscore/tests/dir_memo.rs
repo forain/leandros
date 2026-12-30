@@ -180,8 +180,8 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
     may.store(false, SeqCst);
     for path in ["/proc/self/shut", "/proc/me/1/in/same"] { assert_eq!(memo(path, 0), Some(EACCES.neg()), "{path}: the gate is asked every time"); }
     may.store(true, SeqCst);
-    // Without a link the walk memory serves the file: no slot here.
-    for _ in 0..2 { assert_eq!(send("/proc/p/1/text", 0), 0); }
+    // Without a link and not by number, the walk memory serves the file: no slot here.
+    for _ in 0..3 { assert_eq!(send("/proc/p/1/text", 0), 0); }
     assert_eq!(memo("/proc/p/1/text", 0), None);
     // More handles than spare read states, each at its own place, over and over: no text of another handle, every offset right.
     let ino = [&b"p"[..], b"1", b"text"].iter().fold(Ino(ROOT), |d, n| s.lookup(d, n, &Cx::root()).unwrap().ino);
@@ -204,5 +204,51 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
     up.store(false, SeqCst);
     for path in ["/proc/self/shut", "/proc/me/1/in/same"] { assert_eq!(memo(path, 0), None, "{path}: it is gone"); }
     assert_eq!(send("/proc/self/shut", 0), ENOENT.neg());
+    assert_eq!(sv.open_files(), 0);
+}
+
+#[test]
+fn a_file_by_number_opens_from_memory_once_it_was_opened_again() {
+    static NOW: AtomicU64 = AtomicU64::new(1);
+    let (up, may) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+    let m = may.clone();
+    let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
+    let s = Synth::new("proc");
+    s.set_memo_key(|| Some(NOW.load(SeqCst)));
+    for d in ["7", "8", "sys"] { s.add_path(d, Spec::dir_with(Arc::new(Files { at: 1, up: up.clone(), gate: gate.clone() })).with_mode(0o555)).unwrap(); }
+    let sv = Serve::new(s.clone(), "/proc");
+    sv.canon.store(true, SeqCst);
+    sv.walk_memo_ns.store(1 << 40, SeqCst);
+    sv.set_direct_open(true);
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false) };
+    let send = |path: &str| {
+        let p = path.as_bytes().to_vec();
+        let mut m = Message::empty();
+        m.tag = VFS_OPEN;
+        m.data[..8].copy_from_slice(&(&p as *const Vec<u8> as u64).to_le_bytes());
+        let v = i64::from_le_bytes(sv.handle(&h, &m, 1).data[0..8].try_into().unwrap());
+        if v >= 0 { sv.close_direct(v as u64); 0 } else { v }
+    };
+    let memo = |path: &str| sv.open_dir_memo(&h, path.as_bytes(), 0, 1).map(|(v, e)| {
+        if v >= 0 { assert_eq!(e.name(), path.as_bytes()); sv.close_direct(v as u64); 0 } else { v }
+    });
+    // The first walks fill the caches of names, which moves the count that a remembered walk is checked against.
+    for p in ["/proc/7/text", "/proc/7/shut", "/proc/8/text", "/proc/sys/text"] { send(p); }
+    NOW.store(2, SeqCst);
+    let opens = |path: &str| (1..=5).find(|_| { assert_eq!(send(path), 0); memo(path).is_some() });
+    let n = opens("/proc/7/text").expect("remembered in the end");
+    assert!(n >= 2, "one open does not take a slot");
+    assert_eq!(memo("/proc/7/text"), Some(0));
+    assert_eq!(opens("/proc/sys/text"), None, "not a process");
+    assert!(opens("/proc/7/shut").is_some());
+    may.store(false, SeqCst);
+    assert_eq!(memo("/proc/7/shut"), Some(EACCES.neg()), "the gate is asked every time");
+    assert_eq!(memo("/proc/8/shut"), None);
+    may.store(true, SeqCst);
+    NOW.store(3, SeqCst);
+    assert_eq!(memo("/proc/7/text"), None, "something ended or changed");
+    up.store(false, SeqCst);
+    assert_eq!(send("/proc/7/text"), ENOENT.neg());
+    assert_eq!(memo("/proc/7/text"), None);
     assert_eq!(sv.open_files(), 0);
 }

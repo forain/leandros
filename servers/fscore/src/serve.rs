@@ -335,7 +335,7 @@ pub struct Node { pub ino: u64, pub v: IView }
 /// The tries of one call by path that met ESTALE ([`Serve::retry`]); `at`: the epoch before this try, for a remote file system.
 struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
-/// A directory, or a regular file behind a link, of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
+/// A directory or a regular file (which ones: `Serve::file_memo`) of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
 /// system's `dir_key` is `key`, which covers the caller, the walk and the directory.
 pub struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, dir: bool, path: Vec<u8>, cx: Cx }
 impl DirMemo {
@@ -350,6 +350,8 @@ struct WMemo {
     rel: Vec<u8>, pid: u32, follow: bool, strict: bool,
     euid: u32, egid: u32, ngroups: u8, groups: [u32; xattr::NGROUPS_MAX], caps: u64, host_root: bool, vns: u16,
     cgen: u64, epoch: u64, expires: u64, node: Node, canon: Vec<u8>,
+    /// `dir_key` before the walk, and whether the walk was used again since.
+    key: Option<(u64, u64)>, again: bool,
 }
 const WMEMO_MAX: usize = 4;
 
@@ -1683,23 +1685,25 @@ impl Serve {
     /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
     /// `None`: the case needs the general walk (nothing observable happened except cache fills).
     fn memo_get(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, canon: &mut Vec<u8>) -> Option<Node> {
-        let m = self.walk_memo.lock();
-        let e = m.iter().find(|e| e.pid == pid && e.follow == follow && e.rel == rel && e.euid == c.euid && e.egid == c.egid
+        let mut m = self.walk_memo.lock();
+        let e = m.iter_mut().find(|e| e.pid == pid && e.follow == follow && e.rel == rel && e.euid == c.euid && e.egid == c.egid
             && e.ngroups == c.ngroups && e.groups[..c.ngroups as usize] == c.groups[..c.ngroups as usize] && e.caps == c.caps
             && e.host_root == c.host_root && e.vns == c.view.ns)?;
         if e.cgen != self.cgen.load(SeqCst) || e.epoch != self.epoch() || e.strict != host.strict_links() || host.jailed() { return None; }
         if host.now_ns() >= e.expires { return None; }
+        e.again = true;
         canon.clear(); canon.extend_from_slice(&e.canon);
         Some(e.node.clone())
     }
-    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], (cgen0, ep0): (u64, u64)) {
+    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], (cgen0, ep0): (u64, u64), key: Option<(u64, u64)>) {
         let ttl = self.walk_memo_ns.load(Relaxed);
         // A walk that filled a cache moved `cgen`: the next one (all hits) is remembered instead.
         if ttl == 0 || self.cgen.load(SeqCst) != cgen0 { return; }
         let mut g = [0u32; xattr::NGROUPS_MAX];
         g[..c.ngroups as usize].copy_from_slice(&c.groups[..c.ngroups as usize]);
         let e = WMemo { rel: rel.to_vec(), pid, follow, strict: host.strict_links(), euid: c.euid, egid: c.egid, ngroups: c.ngroups, groups: g, caps: c.caps,
-            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: ep0, expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
+            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: ep0, expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec(),
+            key, again: false };
         let mut m = self.walk_memo.lock();
         if let Some(i) = m.iter().position(|x| x.pid == pid && x.follow == follow && x.rel == rel) { m[i] = e; }
         else { if m.len() >= WMEMO_MAX { m.remove(0); } m.push(e); }
@@ -1913,10 +1917,11 @@ impl Serve {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
             let at0 = (self.cgen.load(SeqCst), self.epoch());
+            let key = if memo { self.fs.dir_key() } else { None };
             let lc = LazyCred::built(host, cx.pid, c, cx);
             if let Some(r) = self.walk_fast(host, rel, follow, &lc, canon.as_deref_mut()) {
                 // A gate may answer the same caller differently the next time, and nothing here would show it.
-                if memo && !lc.gated.get() { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
+                if memo && !lc.gated.get() { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0, key); } }
                 return r;
             }
         }
@@ -3035,13 +3040,17 @@ impl Serve {
         self.fs.dir_key()
     }
     fn dir_slot(&self, pid: u32, rel: &[u8]) -> &Mutex<Option<Arc<DirMemo>>> { &self.dir_memo[fnv(pid as u64, rel) % DIR_MEMOS] }
-    /// Remember that `pid` opened `ino`, a directory or a regular file, as `rel`, whose real name is `canon`. A file only when a link led
-    /// to it: the other walks to files are in `walk_memo`, and a program that reads a file of every process leaves these slots alone.
+    /// May the regular file `canon`, just opened as `rel`, take a slot? When a link led to it, yes. A file of a process by its number: when
+    /// `walk_memo` served this open, with a walk of the same `key`; so a program that reads a file of every process leaves the slots alone.
+    fn file_memo(&self, key: (u64, u64), pid: u32, rel: &[u8], follow: bool, canon: &[u8]) -> bool {
+        rel != canon || rel.strip_prefix(b"/").unwrap_or(rel).first().is_some_and(|c| c.is_ascii_digit())
+            && self.walk_memo.lock().iter().any(|e| e.again && e.key == Some(key) && e.pid == pid && e.follow == follow && e.rel == rel)
+    }
+    /// Remember that `pid` opened `ino`, a directory or a regular file, as `rel`, whose real name is `canon`.
     fn dir_memo_put(&self, key: (u64, u64), cx: &Cx, rel: &[u8], follow: bool, ino: u64, dir: bool, full: &[u8], canon: &[u8]) {
         // A link may only be the first name (`self`): then every directory of the walk is the root or above `ino`.
         let below = |p: &[u8]| -> Option<usize> { let p = p.strip_prefix(b"/").unwrap_or(p); Some(p.len() - p.iter().position(|&c| c == b'/')?) };
         let (Some(a), Some(b)) = (below(rel), below(canon)) else { return };
-        if !dir && rel == canon { return; }
         let last = &rel[rel.len() - a..];
         if last != &canon[canon.len() - b..] && (last[1..].contains(&b'/') || !canon.ends_with(last)) { return; }
         if last.windows(2).any(|w| w == b"//" || w == b"/.") || last.len() < 2 || last.ends_with(b"/") || !self.fs.dir_lasting(Ino(ino)) { return; }
@@ -3217,7 +3226,7 @@ impl Serve {
         let (ino, dir) = (node.ino, node.v.attr.is_dir());
         let known = known.filter(|_| dir || node.v.attr.kind() == S_IFREG);
         let m = self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget);
-        if let Some(key) = known { if arg(&m, 0) as i64 >= 0 { self.dir_memo_put(key, cx, self.rl(full), follow, ino, dir, full, &canon_path); } }
+        if let Some(key) = known { if arg(&m, 0) as i64 >= 0 && (dir || self.file_memo(key, cx.pid, self.rl(full), follow, &canon_path)) { self.dir_memo_put(key, cx, self.rl(full), follow, ino, dir, full, &canon_path); } }
         m
     }
 
