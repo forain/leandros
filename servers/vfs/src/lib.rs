@@ -26208,7 +26208,7 @@ pub mod op {
         OpenRes::Done(install(port, v, path, mnt, flags, pid, linked, renames))
     }
 
-    /// The port of the tree at /proc while no other mount lies there or below, resolved once per routing-table generation.
+    /// The port of the tree at /proc while no other served mount lies there and none below, resolved once per routing-table generation.
     fn proc_route_port() -> Option<u32> {
         static MEMO: atomic::AtomicU64 = atomic::AtomicU64::new(0); // (generation + 1) << 32 | port; port 0 = none
         let g = reg().generation() as u64 + 1;
@@ -26227,7 +26227,7 @@ pub mod op {
         let (None, mnt) = crate::alias::translate_plain(ns)? else { return None };
         let renames = inotify::renames();
         if renames.is_some() && (inotify::perm_watched() || inotify::may_watch(ns)) { return None; }
-        if mnt::orphan_dirty() { return None; }
+        if mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return None; }
         let pid = sched::tgid_of(sched::current_pid());
         let v = fscore::serve::with_direct_open(port, |sv| sv.open_dir_memo(&FSCORE_HOST, ns, flags as u64, pid))??;
         if v < 0 { return if v >= -4095 { Some(v as isize) } else { None }; }
