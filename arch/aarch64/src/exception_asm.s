@@ -106,8 +106,6 @@ exc_el1_sync:
     stp  x21, x22, [sp, #248]
     stp  x23, x24, [sp, #264]
 
-.globl exc_el1_sync_prologue_end
-exc_el1_sync_prologue_end:
     // The stop FIQ (gic.rs, `stop.fiq=1`) stays open where it was open.
     tbnz x23, #6, 1f
     msr  daifclr, #1
