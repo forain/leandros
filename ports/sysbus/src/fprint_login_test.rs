@@ -6,10 +6,12 @@
 //! connection come from a process of uid 65534 (this program again, `fprint-login-test send`).
 //!
 //! The logins of sudo and su also run with every variable that names a bus set to sockets of this test: a program that gets
-//! rights from its file must not follow its caller there.
+//! rights from its file must not follow its caller there. Last, users without rights ask for the names of the system's
+//! services while fprintd's has no owner: the clients trust a name, so the bus must not give it away.
 //!
 //! One PASS/FAIL line per check, `FPRINT_LOGIN_TEST pass=N fail=M` last. The PAM slot is put back at the end.
 
+use std::ffi::CStr;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -41,7 +43,7 @@ const ROUNDS: u32 = 20;
 
 type Res<T> = Result<T, String>;
 
-fn err(what: &str) -> impl Fn(zbus::Error) -> String + '_ {
+fn err<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
@@ -181,7 +183,7 @@ impl Drop for Proc {
 }
 
 impl Proc {
-    fn start(argv: &[&str], env: &[(&str, String)], user: &std::ffi::CStr, id: u32) -> Res<Proc> {
+    fn start(argv: &[&str], env: &[(&str, String)], user: &CStr, id: u32) -> Res<Proc> {
         let user = user.to_owned();
         let mut cmd = Command::new(argv[0]);
         cmd.args(&argv[1..]).env_clear().env("PATH", "/usr/bin:/bin").envs(env.iter().map(|(k, v)| (k, v))).current_dir("/");
@@ -225,14 +227,58 @@ impl Proc {
 
 /// Another connection, of a user without rights, sends the signals to `dest`.
 async fn other_sends(dest: &str, rounds: u32) -> Res<()> {
-    other("send", dest, rounds).await
+    other(NOBODY, "send", dest, rounds).await
+}
+
+const NOBODY: (&CStr, u32) = (c"nobody", 65534);
+const LEANDRO: (&CStr, u32) = (c"leandro", 1000);
+
+/// Names of the system's services, whether or not something here can start them.
+const SERVICES: [&str; 7] = [
+    NAME,
+    "com.system76.CosmicGreeter",
+    "org.bluez",
+    "org.freedesktop.PolicyKit1",
+    "org.freedesktop.UDisks2",
+    "org.freedesktop.login1",
+    "org.leandros.NoSuchService",
+];
+/// The one group of names that the policy leaves to everybody: applets of the settings program.
+const ANYBODYS: &str = "com.system76.CosmicSettings.Applet";
+
+/// `fprint-login-test own NAME,... 0`: the bus refuses every name to this user.
+async fn own(names: &str) -> Res<()> {
+    let c = Connection::system().await.map_err(err("system bus"))?;
+    let mine = format!("{ANYBODYS}.T{}", std::process::id());
+    c.request_name_with_flags(mine.as_str(), RequestNameFlags::DoNotQueue.into()).await.map_err(err("a name for everybody"))?;
+    let mut wrong = Vec::new();
+    for name in names.split(',') {
+        match c.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()).await {
+            Err(zbus::Error::MethodError(e, _, _)) if e.as_str() == "org.freedesktop.DBus.Error.AccessDenied" => {}
+            Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::AccessDenied(_)) => {}
+            r => wrong.push(format!("{name}: {r:?}")),
+        }
+    }
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
+/// Every name that a client may look for: the list above, what the bus can start and what is there now.
+async fn service_names(c: &Connection) -> Res<Vec<String>> {
+    let bus = zbus::fdo::DBusProxy::new(c).await.map_err(err("bus"))?;
+    let mut names: Vec<String> = SERVICES.map(String::from).to_vec();
+    names.extend(bus.list_activatable_names().await.map_err(err("ListActivatableNames"))?.iter().map(|n| n.to_string()));
+    names.extend(bus.list_names().await.map_err(err("ListNames"))?.iter().map(|n| n.to_string()));
+    names.retain(|n| !n.starts_with(':') && n != "org.freedesktop.DBus" && !n.starts_with(ANYBODYS));
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// This program again as a user without rights.
-async fn other(verb: &str, dest: &str, rounds: u32) -> Res<()> {
+async fn other((user, id): (&CStr, u32), verb: &str, dest: &str, rounds: u32) -> Res<()> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let me = me.to_str().ok_or("own path")?;
-    let (code, out) = Proc::start(&[me, "fprint-login-test", verb, dest, &rounds.to_string()], &[], c"nobody", 65534)?.end().await?;
+    let (code, out) = Proc::start(&[me, "fprint-login-test", verb, dest, &rounds.to_string()], &[], user, id)?.end().await?;
     if code == Some(0) { Ok(()) } else { Err(format!("{verb} as another user: {code:?} {out}")) }
 }
 
@@ -427,12 +473,12 @@ async fn checks(t: &mut Tally) -> Res<()> {
         t.check("login: the same login still takes the service's match", ok, &out);
     }
 
-    let heard = other("hears", "-", 0).await;
+    let heard = other(NOBODY, "hears", "-", 0).await;
     t.check("bus: its own signals reach a client", heard.is_ok(), &format!("{heard:?}"));
     let heard = hears().await;
     t.check("bus: its own signals reach root", heard.is_ok(), &format!("{heard:?}"));
     let (mut p, claimant) = login(&state, SUDO, &[]).await?;
-    other("owner", &claimant, ROUNDS).await?;
+    other(NOBODY, "owner", &claimant, ROUNDS).await?;
     let waiting = !p.ended() && state.lock().unwrap().verifying;
     t.check("login: only the bus says that the service has left", waiting, "the login no longer waits for the finger");
     if waiting {
@@ -456,6 +502,19 @@ async fn checks(t: &mut Tally) -> Res<()> {
             Err(e) => t.check(&what, false, &format!("{followed:?} {e}")),
         }
     }
+
+    service.release_name(NAME).await.map_err(err("ReleaseName"))?;
+    let bus = zbus::fdo::DBusProxy::new(&service).await.map_err(err("bus"))?;
+    let fprint = zbus::names::BusName::try_from(NAME).map_err(err("name"))?;
+    let owned = bus.name_has_owner(fprint).await;
+    t.check("names: the service is not running", matches!(owned, Ok(false)), &format!("{owned:?}"));
+    let names = service_names(&service).await?;
+    for (who, user) in [("the session's user", LEANDRO), ("nobody", NOBODY)] {
+        let r = other(user, "own", &names.join(","), 0).await;
+        t.check(&format!("names: {who} gets none of the services' {}", names.len()), r.is_ok(), &format!("{r:?}"));
+    }
+    let r = service.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into()).await;
+    t.check("names: root gets the service's name", r.is_ok(), &format!("{r:?}"));
     Ok(())
 }
 
@@ -478,6 +537,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
             "send" => rt.block_on(send(dest, rounds)),
             "owner" => rt.block_on(send_owner(dest, rounds)),
             "hears" => rt.block_on(hears()),
+            "own" => rt.block_on(own(dest)),
             "insecure" => insecure(dest),
             _ => Err(format!("{verb}?")),
         };
