@@ -11,6 +11,8 @@ font-dejavu
 git
 less
 nano
+# Scripts and people expect sed: GNU sed (uutils/coreutils has none).
+sed
 openssh-sftp-server
 ncurses-terminfo-base
 dbus-libs

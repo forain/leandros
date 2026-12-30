@@ -328,6 +328,7 @@ pkg rpi-ffmpeg9-libs 9.1_git20261201-r6 leandros Q1wu8sxVISMQsNr9sSFUEGxENLzA4= 
 pkg rpi-ffmpeg9-tools 9.1_git20261201-r6 leandros Q15Rbf5ukCTchm/yp4/yvVSVNNoQM= ea5c6d223d290533d8c33e6795707afb08ae1ac60a82da845311bb68d3c644fc -
 pkg runit 2.3.1-r0 community Q1d2KPDmnxTYO//zeNrBn4uGP8mc4= 8f6ea4df96819f0ebe5af63f44bde8f2ef57f65fcf1dea485a927a7f68349c5e -
 pkg scudo-malloc 23.1.8-r0 main Q1xIJR6TsiDbE11Z2MWfnfcPrSHEw= 0d3da6cc470efb7809c118eab774c70453c3b654e47016746036e3d15eb32de2 -
+pkg sed 4.10-r0 main Q1QdINBmtMWjQCL0/m4YhvUxcV6jY= 0fb5a94d8a7b27372197be09b31351d33108b667e94d74fdb78547c73804c819 post-deinstall
 pkg serd-libs 0.32.10-r0 community Q1eLvpmece9yXKXhNLP/Fn+sWxSxo= e84864cc3e7480f3f13d75f040a2d8931063b666a3335892313cbdf662c61a8b -
 pkg shaderc 2026.5-r0 community Q112W1XewfL5ae6sWCnVuLsm7W++c= 386fdcbf69707823cf2b245c0f62e55959193440146e6280dda42ea55b97175a -
 pkg shadow-libs 4.20.5-r0 community Q1Il8khvGACrWRzAQrzDhpBWjMiJU= 3b8e24f9da28c5fb4a6d2de529a316283a65ca50e6d028c0ad826e4cd6468252 -
@@ -401,6 +402,7 @@ held /bin/sh mkfontscale
 held /bin/sh nftables
 held /bin/sh pinentry
 held /bin/sh podman
+held /bin/sh sed
 held /bin/sh shared-mime-info
 held /bin/sh slirp4netns
 held /bin/sh tailscale
@@ -433,4 +435,4 @@ held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 ndctl-libs
 held so:libudev.so.1 rpi-ffmpeg9-libs
 held so:libudev.so.1 v4l-utils
-generated cae206c763cb71aaef54fd9e5ba274bb634be381cf71d51043bd26d1523f6c75
+generated 954bfa3754b381fb8fc8582fbb303675451034a09db5942b85202670a5c07c24

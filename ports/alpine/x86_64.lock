@@ -325,6 +325,7 @@ pkg readline 8.3.3-r1 main Q1vkhXGViu0Rh/9cQPKCM/YkGCyiU= a0facde0de1a476438b099
 pkg ripgrep 16.0.0-r0 community Q1aMh8LbWtLyFby0zNTbOeB2nCGjU= 3c918bb4a278c6aac55f7a08a6f9b70c59c7d34bcc1d42005e0a422a9bf689c5 -
 pkg runit 2.3.1-r0 community Q1QXDh3z2acp/RTJ9c/RSbDU0d80Y= f2180d0247f533fa56a04d0719cf37175b2192f428d4842307fbc0d16d25f698 -
 pkg scudo-malloc 23.1.8-r0 main Q16266a02psxKt2xtykjAYQBEDTGA= bcf02497656736f80efbaebfb08912f46d5cb02cf910313ff83a6801dcd7423a -
+pkg sed 4.10-r0 main Q1o4/gNSauBjQn+Ri5k6ldDBtIC2U= b8a781968af12c5f6680950cd2033553bbb8e1b742aa34c0e78a71d7fae06285 post-deinstall
 pkg shadow-libs 4.20.5-r0 community Q1zLuogxZ8fFtKYn3RRvs3UtUaItU= 29db9a95d298b3f5656a85aac0c07e9f1637b43f9021f97b2f96016ca2935ee1 -
 pkg shadow-subids 4.20.5-r0 community Q11DKNP1GvwvuSE4zypIqktcGU4CU= e4d4d92b79bc00b0ce39f82f10a88c4af81c2447fd76e9879ed4dbe4fe0ef757 -
 pkg shared-mime-info 2.4-r8 main Q1SesfC44tfeZc/C0wyh6cw+awui8= b01635754f4763d17cf7bde660a699f71df02d8c2b72d9be8234dda3ddce5087 post-deinstall,trigger
@@ -389,6 +390,7 @@ held /bin/sh mkfontscale
 held /bin/sh nftables
 held /bin/sh pinentry
 held /bin/sh podman
+held /bin/sh sed
 held /bin/sh shared-mime-info
 held /bin/sh slirp4netns
 held /bin/sh tailscale
@@ -424,4 +426,4 @@ held so:libudev.so.1 libgudev
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 ndctl-libs
 held so:libudev.so.1 v4l-utils
-generated cae206c763cb71aaef54fd9e5ba274bb634be381cf71d51043bd26d1523f6c75
+generated 954bfa3754b381fb8fc8582fbb303675451034a09db5942b85202670a5c07c24
