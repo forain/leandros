@@ -7,6 +7,7 @@
 PASS or FAIL line per check, exits 1 when one failed:
 
   identity   no host key, machine id, saved network, ssh or other personal key, credential file, filled log
+  installer  the installer, its shortcut and the program that draws the desktop's icons are in the image
   licence    every file below /lib/firmware and in the font folders of the list is named with its sha256 in the list
              of third-party files, every file of that list is there, and nothing that may not be passed on is
              (NVIDIA's GSP firmware, WADs, ROMs)
@@ -30,6 +31,12 @@ IDENTITY = [r"^/etc/machine-id$", r"^/var/lib/dbus/machine-id$", r"^/var/lib/dhc
             r"^/var/lib/(netctl|iwd|tailscale)/.", r"/\.bash_history$", r"/\.claude(/|\.json$)", r"/\.netrc$",
             r"/\.git-credentials$", r"^/(etc|root|home|var)/.*\.key$", r"^/etc/ssl/private/."]
 NOT_FOR_RELEASE = [r"^/lib/firmware/nvidia/", r"\.wad$", r"^/captcomm\.zip$", r"^/[^/]+\.(tar|oci)$", r"/roms/."]
+# What "Install LeandrOS" on the live desktop needs: (what, the paths it may have, one is enough).
+WANTED = [("cosmic-files-applet (draws the desktop's icons)", ("/usr/bin/cosmic-files-applet", "/bin/cosmic-files-applet")),
+          ("the graphical installer", ("/bin/leandros-installer", "/usr/bin/leandros-installer")),
+          ("the installer's shortcut", ("/usr/share/applications/com.leandros.Installer.desktop",)),
+          ("the installer", ("/usr/sbin/leandros-install", "/bin/leandros-install")),
+          ("live-setup", ("/usr/lib/leandros/live-setup",))]
 SHADOW = re.compile(rb"(?:^|[\n\0])([a-z_][a-z0-9_-]{0,31}):\$(?:1|2[aby]|5|6|y|7)\$[./0-9A-Za-z$=,]{20,}:")
 PEM = re.compile(rb"-----BEGIN (?:([A-Z0-9]+) )?PRIVATE KEY-----\r?\n?(?=[A-Za-z0-9+/=]{40})")
 KEEP = 8192     # what a chunk hands to the next one, so that nothing is missed at the border
@@ -56,6 +63,8 @@ def check_files(list_path, third_party):
         if sha != "-":
             files[path] = (sha, int(size))
     check("file list has a system in it", [] if len(files) > 1000 else [f"{len(files)} files"])
+    check("installer: the live desktop can offer and start it",
+          [f"{what} is missing" for what, paths in WANTED if not any(files.get(p, ("", 0))[1] for p in paths)])
     # An empty /etc/machine-id is the usual form of "none yet".
     check("identity: no file of one machine or person",
           [p for p in matching(files, IDENTITY) if files[p][1] > 0])

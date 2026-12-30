@@ -218,8 +218,8 @@ LeandrOS $VERSION for x86_64 PCs: installation and live medium.
 
 Write this image to a USB stick (dd, or any imaging tool) and boot it with UEFI,
 or attach it to a virtual machine as a USB disk, a disk, or a USB CD drive.
-The live session keeps nothing: every change lives in memory. Install with the
-Installer on the desktop, or on a console:  sudo leandros-install list
+The live session keeps nothing: every change lives in memory. Install with
+"Install LeandrOS" on the desktop, or on a console:  sudo leandros-install list
 
 The system itself is in the second partition of this image, not in this file
 system. Licences: /licenses here, /lib/firmware/LICEN* and /usr/share/licenses there.
