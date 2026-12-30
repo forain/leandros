@@ -124,7 +124,7 @@ Options:
                              sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
-                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, S3; --kcfg ahci or ahcimod)
+                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, S3; --kcfg ahci or ahcimod)
                              ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
@@ -1436,7 +1436,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     # SATA disks behind AHCI (kernel with CONFIG_AHCI: --kcfg ahci built in, --kcfg ahcimod as module; a skip without).
-    "ahci": ["host:ahcitest.py data root poll err timeout", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
+    "ahci": ["host:ahcitest.py data root poll err timeout flush", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
     "ahciinst": ["host:ahciinsttest.py"],  # scripts/installer-test.sh onto a SATA disk
     "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
@@ -1925,7 +1925,7 @@ HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["pcmodtest.py"] = 3600  # five boots to the login, one of them with hanging drivers, and one without a root
 HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
-HOST_TIMEOUTS["ahcitest.py"] = 1800  # five boots and a kexec
+HOST_TIMEOUTS["ahcitest.py"] = 1800  # six boots and a kexec
 HOST_TIMEOUTS["ahciinsttest.py"] = 5400  # an installation and three boots
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s

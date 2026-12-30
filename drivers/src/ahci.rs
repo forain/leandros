@@ -38,17 +38,29 @@
 //!
 //! # Errors
 //!
-//! A task-file or interface error (PxIS.TFES / IFS / HBDS / HBFS) or a command without completion
-//! after `ahci.io_timeout` seconds (default 30) makes one waiter recover the port while the others
-//! wait: engine off; COMRESET when the device stays busy, commands are still outstanding or the
-//! cause was a timeout; error state cleared; engine on. Every command that was outstanding is given
-//! back to its owner, which runs it again alone and not queued, so a failing command fails by
-//! itself; after `MAX_TRIES` attempts the request ends with EIO. A port whose reset fails is dead:
-//! its requests fail at once.
+//! A task-file or interface error (PxIS.TFES / IFS / HBDS / HBFS), a lost link or a command without
+//! completion after `ahci.io_timeout` seconds (default 30) makes one waiter recover the port while the
+//! others wait: engine off; COMRESET unless a single non-queued command failed and the device is idle
+//! again; error state cleared; engine on. Every command that was outstanding is given back to its owner,
+//! which runs it again alone and not queued, so a failing command fails by itself; after `MAX_TRIES`
+//! attempts the request ends with EIO. A port whose reset fails is dead: its requests fail at once.
+//!
+//! After a COMRESET, and after a sleep, a disk must still be the one of the probe (serial number
+//! and model in a fresh IDENTIFY); another one makes the port dead, so nothing is written to it. A link
+//! that dropped while the port was idle is seen at the next command and takes the same way.
+//!
+//! A flush that the drive itself failed is run again (the drive goes on after the bad sector) but always
+//! ends with EIO, for every caller that waited for it: the data of the bad sector is lost.
+//!
+//! # Panic path
+//!
+//! `try_write_sectors` waits for no lock, wakes nobody and allocates nothing. The other CPUs stand still
+//! then: it collects their commands itself, for a bounded time, and gives the port up for good after that.
 //!
 //! # Not done
 //!
-//! Hot plug, port multipliers, FIS-based switching, link power management (ICC stays active),
+//! Hot plug (a pulled disk fails its requests, but stays in the registry; a new one is not seen), port
+//! multipliers, FIS-based switching, link power management (ICC stays active),
 //! devices without LBA48, native FUA (FUA is write + flush), zero-copy transfers, media change
 //! on ATAPI drives (a drive without a medium at probe time is reported and not registered).
 
@@ -116,6 +128,9 @@ const IS_DHRS: u32 = 1 << 0;
 const IS_PSS: u32 = 1 << 1;
 const IS_DSS: u32 = 1 << 2;
 const IS_SDBS: u32 = 1 << 3;
+/// Link changes (they mirror PxSERR.DIAG.X and .N and go away with those).
+const IS_PCS: u32 = 1 << 6;
+const IS_PRCS: u32 = 1 << 22;
 const IS_IFS: u32 = 1 << 27;
 const IS_HBDS: u32 = 1 << 28;
 const IS_HBFS: u32 = 1 << 29;
@@ -123,6 +138,13 @@ const IS_TFES: u32 = 1 << 30;
 /// The causes that stop the port: its commands in flight are lost.
 const IS_ERRORS: u32 = IS_TFES | IS_HBFS | IS_HBDS | IS_IFS;
 const IE_WANTED: u32 = IS_DHRS | IS_PSS | IS_DSS | IS_SDBS | IS_ERRORS;
+
+/// PxSERR: PhyRdy changed (N), COMINIT received (X).
+const SERR_LINK: u32 = 1 << 16 | 1 << 26;
+/// PxSCTL.DET, and IPM = 3: the device may not put the link into partial or slumber.
+const SCTL_DET: u32 = 0xF;
+const SCTL_IPM: u32 = 0xF << 8;
+const SCTL_NO_PM: u32 = 3 << 8;
 
 const TFD_DRQ: u32 = 1 << 3;
 const TFD_BSY: u32 = 1 << 7;
@@ -164,16 +186,24 @@ const LANE_NAMES: [&str; LANES] = ["AHCI_ATOMIC", "AHCI_RD", "AHCI_WR", "AHCI_MI
 const MAX_IO_BYTES: usize = 128 * 1024;
 const BUF_ORDER: usize = 5;
 /// The port page: command list (32 headers), received FIS, one command table per lane, and the
-/// 512-byte buffer of the misc lane.
+/// 512-byte buffer of the misc lane. The recovery's own IDENTIFY has a table and a buffer in the gaps.
 const FIS_OFF: usize = 0x400;
+const ID_TBL_OFF: usize = 0x500;
 const TBL_OFF: usize = 0x800;
 const TBL_SIZE: usize = 0x100;
 const MISC_BUF_OFF: usize = 0xC00;
 const MISC_BUF_BYTES: usize = 512;
+const ID_BUF_OFF: usize = 0xE00;
 
 const IO_TIMEOUT_NS: u64 = 30_000_000_000;
 /// A command gets this many attempts (each failure is a port recovery in between).
 const MAX_TRIES: u32 = 3;
+/// Panic path: time for one command, its attempts, and for the other CPUs' commands to drain.
+const PANIC_TIMEOUT_NS: u64 = 5_000_000_000;
+const PANIC_TRIES: u32 = 2;
+const PANIC_DRAIN_NS: u64 = 2_000_000_000;
+/// IDENTIFY after a reset.
+const IDENT_MS: u64 = 5000;
 /// How long a lost link or a stopping engine is waited for.
 const ENGINE_MS: u64 = 500;
 const LINK_MS: u64 = 1500;
@@ -244,6 +274,25 @@ macro_rules! alog {
 
 fn now() -> u64 { sched::monotonic_ns() }
 fn ms_since(t0: u64) -> u64 { now().saturating_sub(t0) / 1_000_000 }
+
+// ── Barriers ─────────────────────────────────────────────────────────────────
+
+/// The command structures and the data are in memory before the register write that starts the DMA. On
+/// aarch64 `fence(SeqCst)` is only a `dmb ish`, which does not order them for a device (as in nvme.rs).
+#[inline(always)]
+fn wmb() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// The register read that shows a completion comes before the reads of the data.
+#[inline(always)]
+fn rmb() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb ld", options(nostack, preserves_flags)); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
 
 // ── MMIO ─────────────────────────────────────────────────────────────────────
 //
@@ -330,6 +379,8 @@ struct Hba {
     func: PciFunction,
     regs: usize,
     cap: u32,
+    /// What the firmware had set before the first reset; written back after a sleep.
+    fw: FwRegs,
     /// Implemented ports whose registers lie inside the BAR.
     pi: u32,
     /// `Port` of each port number with a device (0 = none); read by the interrupt handler.
@@ -355,6 +406,8 @@ const L_OUT: u32 = 1;
 const L_DONE: u32 = 2;
 /// Thrown away by a port recovery; its owner runs it again.
 const L_ABORTED: u32 = 3;
+/// As `L_ABORTED`, and it was this command that the device failed.
+const L_FAILED: u32 = 4;
 
 /// DMA memory of one lane, owned by the holder of its lock.
 struct LaneMem {
@@ -365,6 +418,8 @@ struct LaneMem {
 struct Lane {
     mem: IoMutex<LaneMem>,
     state: AtomicU32,
+    /// The device itself failed an attempt of the lane's last command (for the lane's holder).
+    dev_err: AtomicBool,
     /// Where the lane's holder sleeps (one waiter each: the module build's wait queue serves one).
     wait: IrqWait,
 }
@@ -395,6 +450,8 @@ struct Port {
     /// An error cause was seen with commands outstanding: a waiter must recover the port.
     err: AtomicBool,
     dead: AtomicBool,
+    /// Fingerprint of the disk's IDENTIFY; 0 while unknown and for ATAPI drives.
+    ident: AtomicU64,
     /// Engine stopped for a sleep, the power-off or an unload: requests wait (sleep) or fail.
     stopped: AtomicBool,
     resets: AtomicU64,
@@ -436,7 +493,9 @@ impl Cmd {
 }
 
 enum Issue { Done, Wait, Fail }
-enum Outcome { Done, Aborted }
+enum Outcome { Done, Aborted, Failed }
+#[derive(Clone, Copy, PartialEq)]
+enum Why { Error, Late, Link }
 
 impl Port {
     fn r(&self, off: usize) -> u32 { rd(self.regs + off) }
@@ -497,7 +556,6 @@ impl Port {
             h.add(3).write_volatile((tbl_phys >> 32) as u32);
             for i in 4..8 { h.add(i).write_volatile(0); }
         }
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Move PxIS into `is_acc` and acknowledge it. Any context; the interrupt handler does the same.
@@ -511,7 +569,7 @@ impl Port {
     }
 
     /// File every finished command with its lane. Skipped while another waiter is at it.
-    fn reap(&self) {
+    fn reap(&self, cx: Ctx) {
         let Some(mut st) = self.st.try_lock() else { return };
         // A stopped engine has cleared PxCI: nothing may be read from it then.
         if st.out == 0 || st.resetting || self.stopped.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire) { return; }
@@ -525,18 +583,19 @@ impl Port {
         }
         let done = st.out & !busy;
         if done == 0 { return; }
+        rmb();
         for (i, l) in self.lanes.iter().enumerate() {
             if done & (1 << i) != 0 { l.state.store(L_DONE, Ordering::Release); }
         }
         st.out &= !done;
         drop(st);
-        self.notify_all();
+        if !cx.nowait { self.notify_all(); } // the panic path polls, and a wake-up takes locks
     }
 
     /// Hand lane `li`'s prepared command to the HBA if the port can take it now.
     fn try_issue(&self, li: usize, ncq: bool, want: &mut bool, cx: Ctx) -> Issue {
         let mut st = if cx.nowait {
-            match self.st.try_lock() { Some(s) => s, None => return Issue::Fail }
+            match self.st.try_lock() { Some(s) => s, None => return Issue::Wait }
         } else { self.st.lock() };
         if self.dead.load(Ordering::Acquire) {
             if *want { st.excl_want -= 1; *want = false; }
@@ -553,47 +612,70 @@ impl Port {
             // Causes left over from an idle port say nothing about this command.
             let is = self.r(PX_IS);
             if is != 0 { self.w(PX_IS, is); }
-            self.is_acc.store(0, Ordering::SeqCst);
+            let is = is | self.is_acc.swap(0, Ordering::SeqCst);
             st.out_ncq = ncq;
+            if is != u32::MAX && is & (IS_PCS | IS_PRCS) != 0 {
+                // The link dropped while nobody looked: the disk may be another one. The command is not
+                // sent; its owner recovers the port, which checks the disk.
+                self.is_acc.store(is, Ordering::SeqCst);
+                self.lanes[li].state.store(L_OUT, Ordering::Release);
+                st.out |= 1 << li;
+                self.err.store(true, Ordering::SeqCst);
+                return Issue::Done;
+            }
         }
         let bit = 1u32 << li;
         st.out |= bit;
         self.lanes[li].state.store(L_OUT, Ordering::Release);
+        wmb();
         if ncq { self.w(PX_SACT, bit); }
         self.w(PX_CI, bit);
         Issue::Done
     }
 
     /// One step of a waiter: spin for a short while, then sleep on the port (if the caller may) or
-    /// keep spinning with interrupt windows.
-    fn pause(&self, li: usize, cx: Ctx, t0: u64, seen: &mut u64, spins: &mut u32) {
+    /// keep spinning with interrupt windows. True: some time went by, a look at the link is due.
+    fn pause(&self, li: usize, cx: Ctx, t0: u64, seen: &mut u64, spins: &mut u32) -> bool {
         let irq = self.irq_on();
         if cx.sleepable && now().saturating_sub(t0) > if irq { SPIN_IRQ_NS } else { SPIN_POLL_NS } {
             self.lanes[li].wait.wait(seen, if irq { SLICE_IRQ_MS } else { SLICE_POLL_MS });
-            return;
+            return true;
         }
         *spins = spins.wrapping_add(1);
         if *spins % 256 == 0 && !cx.nowait { irq_window_if_masked(); }
         core::hint::spin_loop();
+        *spins % 1024 == 0
     }
 
     /// Wait for lane `li`'s command, recovering the port when it fails or does not answer.
     fn wait_done(&self, li: usize, c: &Cmd, cx: Ctx) -> Outcome {
         let lane = &self.lanes[li];
         let t0 = now();
-        let mut spins = 0u32;
+        let (mut spins, mut look) = (0u32, false);
         loop {
             // Sampled before the look at the port: a completion after it ends the sleep at once.
             let mut seen = lane.wait.seen();
-            self.reap();
+            self.reap(cx);
             match lane.state.load(Ordering::Acquire) {
                 L_DONE => return Outcome::Done,
                 L_ABORTED => return Outcome::Aborted,
+                L_FAILED => return Outcome::Failed,
                 _ => {}
             }
-            let late = now().saturating_sub(t0) > c.timeout_ns;
-            if (late || self.err.load(Ordering::SeqCst)) && self.recover(late, c.quiet, cx) { continue; }
-            self.pause(li, cx, t0, &mut seen, &mut spins);
+            let waited = now().saturating_sub(t0);
+            let why = if self.err.load(Ordering::SeqCst) { Some(Why::Error) }
+                else if waited > c.timeout_ns { Some(Why::Late) }
+                else if look && !self.link_up() { Some(Why::Link) }
+                else { None };
+            if let Some(why) = why {
+                if self.recover(why, c.quiet, cx) { continue; }
+                if cx.nowait && waited > c.timeout_ns + PANIC_DRAIN_NS {
+                    // Panic path: a CPU that stands still holds the port or was recovering it.
+                    self.dead.store(true, Ordering::Release);
+                    return Outcome::Aborted;
+                }
+            }
+            look = self.pause(li, cx, t0, &mut seen, &mut spins);
         }
     }
 
@@ -602,34 +684,53 @@ impl Port {
     fn run(&self, li: usize, mem: &LaneMem, c: &Cmd, cx: Ctx) -> Result<(), BlkErr> {
         if c.len > mem.cap || (c.len != 0 && c.len % 2 != 0) { return Err(BlkErr::BadBuffer); }
         let mut tries = 0u32;
+        let mut forced = false;
+        self.lanes[li].dev_err.store(false, Ordering::Relaxed);
         loop {
             if self.dead.load(Ordering::Acquire) { return Err(BlkErr::Io); }
             // A command that was thrown away runs alone the next time: if it fails again, it is the one.
             let ncq = c.ncq && tries == 0;
             let lba = if c.bad_first && tries == 0 { c.lba | 1 << 46 } else { c.lba };
             self.fill(li, mem, c, ncq, lba);
-            let t0 = now();
+            let mut t0 = now();
             let (mut want, mut spins) = (false, 0u32);
             loop {
                 let mut seen = self.lanes[li].wait.seen();
-                self.reap();
+                self.reap(cx);
                 match self.try_issue(li, ncq, &mut want, cx) {
                     Issue::Done => break,
                     Issue::Fail => return Err(BlkErr::Io),
                     Issue::Wait => {}
                 }
+                if cx.nowait {
+                    // Panic path: the owners of the commands in flight stand still. Collect them here for a
+                    // while, then reset the port once.
+                    let late = now().saturating_sub(t0) > PANIC_DRAIN_NS;
+                    if self.stopped.load(Ordering::Acquire) || (late && forced) {
+                        self.dead.store(true, Ordering::Release);
+                        return Err(BlkErr::Io);
+                    }
+                    if late { forced = true; }
+                    if late || self.err.load(Ordering::SeqCst) {
+                        // (The clock starts again once only when nothing came of it.)
+                        if self.recover(if late { Why::Late } else { Why::Error }, true, cx) || late { t0 = now(); }
+                    }
+                    let _ = self.pause(li, cx, t0, &mut seen, &mut spins);
+                    continue;
+                }
                 // Somebody else's command holds the port; it is recovered by its own waiter. A port that
                 // sleeps takes requests again when it wakes.
-                if cx.nowait || (!self.stopped.load(Ordering::Acquire) && now().saturating_sub(t0) > c.timeout_ns.saturating_mul(4)) {
+                if !self.stopped.load(Ordering::Acquire) && now().saturating_sub(t0) > c.timeout_ns.saturating_mul(4) {
                     if want { self.st.lock().excl_want -= 1; }
                     return Err(BlkErr::Io);
                 }
-                self.pause(li, cx, t0, &mut seen, &mut spins);
+                let _ = self.pause(li, cx, t0, &mut seen, &mut spins);
             }
             self.cmds.fetch_add(1, Ordering::Relaxed);
             match self.wait_done(li, c, cx) {
                 Outcome::Done => { self.lanes[li].state.store(L_IDLE, Ordering::Release); return Ok(()); }
-                Outcome::Aborted => {
+                o => {
+                    if let Outcome::Failed = o { self.lanes[li].dev_err.store(true, Ordering::Relaxed); }
                     self.lanes[li].state.store(L_IDLE, Ordering::Release);
                     tries += 1;
                     if tries >= c.tries {
@@ -665,39 +766,87 @@ impl Port {
 
     /// COMRESET with the engine stopped. True: the link is up again.
     fn comreset(&self, cx: Ctx) -> bool {
-        let sctl = self.r(PX_SCTL) & !0xF;
-        self.w(PX_SCTL, sctl | 1);
-        delay_ms(cx, 2);
-        self.w(PX_SCTL, sctl);
+        comreset_start(self.regs, cx);
         let up = wait_for(cx, LINK_MS, || self.link_up());
         self.w(PX_SERR, u32::MAX);
         up
     }
 
-    /// Bring the stopped or failed port back to an idle, running engine. `hard`: with a COMRESET.
-    fn restart(&self, mut hard: bool, cx: Ctx) -> bool {
+    /// Bring the failed port back to an idle, running engine. `hard`: with a COMRESET.
+    fn restart(&self, mut hard: bool, cx: Ctx) -> Restart {
+        let stopped = || self.stopped.load(Ordering::Acquire);
         if !self.stop_engine(cx) { hard = true; }
-        if self.r(PX_TFD) & (TFD_BSY | TFD_DRQ) != 0 || self.r(PX_CI) | self.r(PX_SACT) != 0 { hard = true; }
+        if self.r(PX_TFD) & (TFD_BSY | TFD_DRQ) != 0 || self.r(PX_CI) | self.r(PX_SACT) != 0 || self.r(PX_SERR) & SERR_LINK != 0 { hard = true; }
         loop {
-            if hard && !self.comreset(cx) { return false; }
+            if stopped() { return Restart::Stopped; }
+            if hard && !self.comreset(cx) { return Restart::Failed("no link"); }
             self.w(PX_SERR, u32::MAX);
             self.w(PX_IS, u32::MAX);
-            let ready = wait_for(cx, if hard { READY_MS.load(Ordering::Relaxed) } else { 1000 },
-                                 || { let t = self.r(PX_TFD); t != u32::MAX && t & (TFD_BSY | TFD_DRQ) == 0 });
-            if ready { break; }
-            if hard { return false; }
+            let idle = || { let t = self.r(PX_TFD); t != u32::MAX && t & (TFD_BSY | TFD_DRQ) == 0 };
+            let _ = wait_for(cx, if hard { READY_MS.load(Ordering::Relaxed) } else { 1000 }, || idle() || stopped());
+            if stopped() { return Restart::Stopped; }
+            if idle() { break; }
+            if hard { return Restart::Failed("device stays busy"); }
             hard = true;
         }
-        let cmd = self.r(PX_CMD);
-        if cmd == u32::MAX { return false; }
-        self.w(PX_CMD, cmd | CMD_FRE);
-        self.w(PX_CMD, self.r(PX_CMD) | CMD_ST);
-        true
+        // An engine that did not stop before the COMRESET must have done so by now: it may not be started,
+        // and its slots not used again, before CR is clear.
+        if !self.stop_engine(cx) { return Restart::Failed("engine does not stop"); }
+        self.w(PX_SERR, u32::MAX);
+        self.w(PX_IS, u32::MAX);
+        // Under the lock that orders this with `halt`: a stopped port is not started again.
+        {
+            let Some(_st) = (if cx.nowait { self.st.try_lock() } else { Some(self.st.lock()) }) else { return Restart::Failed("lock") };
+            if stopped() { return Restart::Stopped; }
+            self.start_engine(0);
+        }
+        if hard { if let Err(why) = self.same_disk(cx) { return if stopped() { Restart::Stopped } else { Restart::Failed(why) }; } }
+        Restart::Ok
+    }
+
+    /// FIS receive on, then the engine. The device is idle and the engine is stopped.
+    fn start_engine(&self, more: u32) {
+        self.w(PX_CMD, self.r(PX_CMD) | CMD_FRE);
+        self.w(PX_CMD, self.r(PX_CMD) | CMD_ST | more);
+    }
+
+    /// Ask the device who it is and compare with the probe. Only while nothing else is issued (a recovery or
+    /// the resume runs): it takes slot 0, whose holder fills it again before its next attempt, with a table
+    /// and a buffer of its own. Polled, no lock, no allocation. On an error the engine is stopped.
+    fn same_disk(&self, cx: Ctx) -> Result<(), &'static str> {
+        let want = self.ident.load(Ordering::Acquire);
+        if want == 0 { return Ok(()); }
+        let page = mm::phys_to_virt(self.page_phys);
+        let (tbl, buf) = ((self.page_phys + ID_TBL_OFF) as u64, (self.page_phys + ID_BUF_OFF) as u64);
+        unsafe {
+            let t = (page + ID_TBL_OFF) as *mut u32;
+            for i in 0..TBL_SIZE / 4 { t.add(i).write_volatile(0); }
+            t.write_volatile(u32::from_le_bytes([0x27, 0x80, ATA_IDENTIFY, 0]));
+            for (i, v) in [buf as u32, (buf >> 32) as u32, 0, 511].into_iter().enumerate() { t.add(0x20 + i).write_volatile(v); }
+            let h = page as *mut u32;
+            for (i, v) in [5 | 1 << 16, 0, tbl as u32, (tbl >> 32) as u32, 0, 0, 0, 0].into_iter().enumerate() { h.add(i).write_volatile(v); }
+        }
+        wmb();
+        self.w(PX_CI, 1);
+        // The resume calls this with the port still marked stopped; only a stop that comes now cuts it short.
+        let was = self.stopped.load(Ordering::Acquire);
+        let stopped = || !was && self.stopped.load(Ordering::Acquire);
+        let _ = wait_for(cx, IDENT_MS, || self.r(PX_CI) & 1 == 0 || self.r(PX_TFD) & 1 != 0 || !self.link_up() || stopped());
+        let ok = self.r(PX_CI) & 1 == 0 && self.r(PX_TFD) & (TFD_BSY | TFD_DRQ | 1) == 0;
+        rmb();
+        let res = if !ok { Err("no answer to IDENTIFY") } else {
+            let id = unsafe { &*((page + ID_BUF_OFF) as *const [u8; 512]) };
+            if ident_hash(id) == want { Ok(()) } else { Err("another disk answers") }
+        };
+        self.w(PX_IS, u32::MAX);
+        if res.is_err() { let _ = self.stop_engine(cx); }
+        res
     }
 
     /// Recover the port after an error or a timeout. False: somebody else does it (or the lock was
     /// not to be had on the panic path); the caller keeps waiting.
-    fn recover(&self, timeout: bool, quiet: bool, cx: Ctx) -> bool {
+    fn recover(&self, why: Why, quiet: bool, cx: Ctx) -> bool {
+        let timeout = why == Why::Late;
         let was_ncq;
         {
             let mut st = if cx.nowait { match self.st.try_lock() { Some(s) => s, None => return false } } else { self.st.lock() };
@@ -705,16 +854,19 @@ impl Port {
             st.resetting = true;
             was_ncq = st.out_ncq;
         }
+        // The one command of a port without queued ones, ended by the device's error status.
+        let failed = why == Why::Error && !was_ncq && self.is_acc.load(Ordering::SeqCst) & (IS_ERRORS | IS_PCS | IS_PRCS) == IS_TFES;
         let (tfd, serr, is, ci, sact) = (self.r(PX_TFD), self.r(PX_SERR), self.is_acc.load(Ordering::SeqCst), self.r(PX_CI), self.r(PX_SACT));
         let n = self.resets.fetch_add(1, Ordering::Relaxed) + 1;
         if (!quiet || timeout) && !cx.nowait {
             alog!("ahci{} port {}: {} (PxIS {:#x} TFD {:#x} SERR {:#x} CI {:#x} SACT {:#x}); recovery {}",
-                self.hba.index, self.num, if timeout { "command TIMED OUT" } else { "device or interface error" }, is, tfd, serr, ci, sact, n);
+                self.hba.index, self.num, match why { Why::Late => "command TIMED OUT", Why::Error => "device or interface error", Why::Link => "link lost" }, is, tfd, serr, ci, sact, n);
         }
         let t = now();
         // After a failed queued command a drive takes nothing but the read of its error log, or a reset:
         // it gets the reset.
-        let ok = self.restart(timeout || was_ncq, cx);
+        let res = self.restart(why != Why::Error || was_ncq || is & (IS_PCS | IS_PRCS) != 0, cx);
+        let ok = !matches!(res, Restart::Failed(_));
         let mut st = if cx.nowait {
             match self.st.try_lock() {
                 Some(s) => s,
@@ -727,7 +879,7 @@ impl Port {
             }
         } else { self.st.lock() };
         for (i, l) in self.lanes.iter().enumerate() {
-            if st.out & (1 << i) != 0 { l.state.store(L_ABORTED, Ordering::Release); }
+            if st.out & (1 << i) != 0 { l.state.store(if failed { L_FAILED } else { L_ABORTED }, Ordering::Release); }
         }
         st.out = 0;
         st.out_ncq = false;
@@ -736,11 +888,11 @@ impl Port {
         if !ok { self.dead.store(true, Ordering::Release); }
         st.resetting = false;
         drop(st);
-        if cx.nowait {
-            // Panic path: no allocation, so no line.
-        } else if !ok {
-            alog!("ahci{} port {}: reset FAILED after {} ms (SSTS {:#x} TFD {:#x}); port marked dead", self.hba.index, self.num, ms_since(t), self.r(PX_SSTS), self.r(PX_TFD));
-        } else if !quiet || timeout {
+        // Panic path: no allocation, so no line; nobody to wake.
+        if cx.nowait { return true; }
+        if let Restart::Failed(what) = res {
+            alog!("ahci{} port {}: reset FAILED after {} ms: {} (SSTS {:#x} TFD {:#x}); port marked dead", self.hba.index, self.num, ms_since(t), what, self.r(PX_SSTS), self.r(PX_TFD));
+        } else if matches!(res, Restart::Ok) && (!quiet || timeout) {
             alog!("ahci{} port {}: port reset done in {} ms", self.hba.index, self.num, ms_since(t));
         }
         self.notify_all();
@@ -760,11 +912,43 @@ impl Port {
             st.out = 0;
             st.out_ncq = false;
         }
+        // A recovery that runs sees `stopped` and does not start the engine; its register writes end first.
+        if !irqsafe { let _ = wait_for(Ctx::here(false), LINK_MS + 4 * ENGINE_MS, || !self.st.lock().resetting); }
         self.w(PX_IE, 0);
         let ok = self.stop_engine(Ctx::SPIN) & self.stop_fis(Ctx::SPIN);
-        self.notify_all();
+        if !irqsafe { self.notify_all(); }
         ok
     }
+
+    /// The HBA is gone or not usable any more: every request fails from now on.
+    fn give_up(&self) {
+        self.dead.store(true, Ordering::Release);
+        let mut st = self.st.lock();
+        for (i, l) in self.lanes.iter().enumerate() {
+            if st.out & (1 << i) != 0 { l.state.store(L_ABORTED, Ordering::Release); }
+        }
+        st.out = 0;
+        drop(st);
+        self.stopped.store(false, Ordering::Release);
+        self.notify_all();
+    }
+}
+
+enum Restart { Ok, Stopped, Failed(&'static str) }
+
+/// COMRESET on port `regs`, link power management off. The caller waits for the link.
+fn comreset_start(regs: usize, cx: Ctx) {
+    let sctl = rd(regs + PX_SCTL) & !(SCTL_DET | SCTL_IPM) | SCTL_NO_PM;
+    wr(regs + PX_SCTL, sctl | 1);
+    delay_ms(cx, 2);
+    wr(regs + PX_SCTL, sctl);
+}
+
+/// Fingerprint (FNV-1a) of the serial number and the model in an IDENTIFY DEVICE answer; never 0.
+fn ident_hash(id: &[u8; 512]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in id[20..40].iter().chain(&id[54..94]) { h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3); }
+    h | 1
 }
 
 // ── Interrupt ────────────────────────────────────────────────────────────────
@@ -821,6 +1005,8 @@ struct Disk {
     /// flush that started after it asked needs none of its own.
     flush_started: AtomicU64,
     flush_done: AtomicU64,
+    /// Flushes the drive failed: a caller that sees the number change has lost data.
+    flush_errs: AtomicU64,
     no_trim: AtomicBool,
 }
 
@@ -879,7 +1065,8 @@ impl Disk {
         while done < len {
             let n = (len - done).min(MAX_IO_BYTES);
             let at = lba + (done / ss) as u64;
-            let c = self.rw_cmd(write, at, n);
+            let mut c = self.rw_cmd(write, at, n);
+            if nowait { c.timeout_ns = c.timeout_ns.min(PANIC_TIMEOUT_NS); c.tries = PANIC_TRIES; }
             self.with_lane(if write { LANE_WRITE } else { LANE_READ }, nowait, |li, mem, cx| {
                 if n > mem.cap { return Err(BlkErr::Io); }
                 let buf = mm::phys_to_virt(mem.buf_phys) as *mut u8;
@@ -914,15 +1101,20 @@ impl BlockDevice for Disk {
     fn flush(&self) -> Result<(), BlkErr> {
         if self.flush_cmd == 0 || !self.wcache || self.read_only { return Ok(()); }
         // A flush that starts from here on covers every write that has completed by now.
+        let errs = self.flush_errs.load(Ordering::SeqCst);
         let before = self.flush_started.load(Ordering::SeqCst);
         self.with_lane(LANE_MISC, false, |li, mem, cx| {
-            if self.flush_done.load(Ordering::SeqCst) > before { return Ok(()); }
+            if self.flush_done.load(Ordering::SeqCst) > before { return if self.flush_errs.load(Ordering::SeqCst) == errs { Ok(()) } else { Err(BlkErr::Io) }; }
             let mine = self.flush_started.fetch_add(1, Ordering::SeqCst) + 1;
             // A drive may take long to empty its cache.
             let c = Cmd { timeout_ns: io_timeout_ns().saturating_mul(2), ..Cmd::new(self.flush_cmd) };
-            self.port.run(li, mem, &c, cx)?;
+            let r = self.port.run(li, mem, &c, cx);
+            // The drive names a sector it could not write and goes on with the rest at the next flush: a
+            // later success does not bring that sector back.
+            if r.is_err() || self.port.lanes[li].dev_err.load(Ordering::Relaxed) { self.flush_errs.fetch_add(1, Ordering::SeqCst); }
+            r?;
             self.flush_done.fetch_max(mine, Ordering::SeqCst);
-            Ok(())
+            if self.flush_errs.load(Ordering::SeqCst) == errs { Ok(()) } else { Err(BlkErr::Io) }
         })
     }
     fn has_volatile_cache(&self) -> bool { self.flush_cmd != 0 && self.wcache }
@@ -935,6 +1127,7 @@ impl BlockDevice for Disk {
         if lba.checked_add(nsect as u64).map_or(true, |end| end > self.sectors) { return Err(BlkErr::OutOfRange); }
         // DATA SET MANAGEMENT / TRIM: one 512-byte block of ranges, each 48 bits of LBA and 16 bits of length.
         let c = Cmd { feat: 1, count: 1, dev: DEV_LBA, write: true, len: MISC_BUF_BYTES, ..Cmd::new(ATA_DSM) };
+        let (mut refused, mut silent) = (false, false);
         let r = self.with_lane(LANE_MISC, false, |li, mem, cx| {
             if mem.cap < MISC_BUF_BYTES { return Err(BlkErr::Io); }
             let buf = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(mem.buf_phys) as *mut u8, MISC_BUF_BYTES) };
@@ -947,12 +1140,16 @@ impl BlockDevice for Disk {
                 at += n;
                 left -= n;
             }
-            self.port.run(li, mem, &Cmd { tries: 1, ..c }, cx)
+            let t = now();
+            let r = self.port.run(li, mem, &Cmd { tries: 1, ..c }, cx);
+            silent = r.is_err() && now().saturating_sub(t) > c.timeout_ns;
+            refused = self.port.lanes[li].dev_err.load(Ordering::Relaxed);
+            r
         });
-        if r.is_err() && !self.port.dead.load(Ordering::Acquire) {
-            // A drive that names TRIM and refuses it: none is sent again.
+        if refused || silent {
+            // A drive that names TRIM and refuses it, or hangs on it: none is sent again.
             self.no_trim.store(true, Ordering::Release);
-            alog!("ahci{} port {}: TRIM refused by the device; not used any more", self.port.hba.index, self.port.num);
+            alog!("ahci{} port {}: TRIM {}; not used any more", self.port.hba.index, self.port.num, if refused { "refused by the device" } else { "not answered in time" });
             return Err(BlkErr::Unsupported);
         }
         r
@@ -1036,7 +1233,8 @@ fn alloc_lanes(page_phys: usize, below_4g: bool) -> Option<Vec<Lane>> {
         if b.is_none() { break; }
     }
     let lane = |i: usize, buf_phys: usize, cap: usize| Lane {
-        mem: IoMutex::new(0, LANE_NAMES[i], LaneMem { buf_phys, cap }), state: AtomicU32::new(L_IDLE), wait: IrqWait::new(),
+        mem: IoMutex::new(0, LANE_NAMES[i], LaneMem { buf_phys, cap }), state: AtomicU32::new(L_IDLE),
+        dev_err: AtomicBool::new(false), wait: IrqWait::new(),
     };
     // In the module build a lock and a wait queue get their kernel object on first use: that is now, in task
     // context, never in the interrupt handler or on the panic path.
@@ -1083,7 +1281,7 @@ fn probe_device(port: &'static Port, sig: u32) {
         }
         port.w(PX_CMD, port.r(PX_CMD) | CMD_ATAPI);
         let mut d = Disk { port, atapi: true, ss: 2048, sectors: 0, ncq: false, flush_cmd: 0, wcache: false, trim: None, read_only: true,
-            dmadir: w(62) & 0x8000 != 0, name: None, model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0),
+            dmadir: w(62) & 0x8000 != 0, name: None, model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0), flush_errs: AtomicU64::new(0),
             no_trim: AtomicBool::new(false) };
         // TEST UNIT READY: the first answers after a reset are unit attentions.
         let mut ready = false;
@@ -1138,9 +1336,10 @@ fn probe_device(port: &'static Port, sig: u32) {
             match trim { Some(l) => alloc::format!("yes (units of {} sectors, at most {} per command)", l.granularity, l.max), None => String::from("no") },
             if ro { ", READ-ONLY (ahci.ro=1)" } else { "" });
         Disk { port, atapi: false, ss: info.ss, sectors: info.sectors, ncq, flush_cmd: info.flush_cmd, wcache: info.wcache, trim, read_only: ro,
-            dmadir: false, name: None, model: info.model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0),
+            dmadir: false, name: None, model: info.model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0), flush_errs: AtomicU64::new(0),
             no_trim: AtomicBool::new(false) }
     };
+    if !atapi { port.ident.store(ident_hash(&id), Ordering::Release); }
     let disk: &'static Disk = Box::leak(Box::new(disk));
     DISKS.lock().push(disk);
     match blkdev::register(disk) {
@@ -1169,6 +1368,7 @@ fn port_prepare(regs: usize, page_phys: usize, cx: Ctx) -> bool {
     wr(regs + PX_CLBU, (page_phys as u64 >> 32) as u32);
     wr(regs + PX_FB, (page_phys + FIS_OFF) as u32);
     wr(regs + PX_FBU, ((page_phys + FIS_OFF) as u64 >> 32) as u32);
+    wr(regs + PX_SCTL, rd(regs + PX_SCTL) & !(SCTL_DET | SCTL_IPM) | SCTL_NO_PM);
     wr(regs + PX_SERR, u32::MAX);
     wr(regs + PX_IS, u32::MAX);
     // Spin-up and power on (no-ops where the HBA has neither), interface active, then FIS receive.
@@ -1178,20 +1378,31 @@ fn port_prepare(regs: usize, page_phys: usize, cx: Ctx) -> bool {
     true
 }
 
+/// A port the driver does not use: FIS receive off again, and its page back once the HBA no longer writes to it.
+fn port_off(regs: usize, page: usize, cx: Ctx) {
+    wr(regs + PX_CMD, rd(regs + PX_CMD) & !CMD_FRE);
+    if wait_for(cx, ENGINE_MS, || rd(regs + PX_CMD) & CMD_FR == 0) { mm::buddy::free(page, 0); }
+}
+
+/// The registers of the HBA that only the firmware knows how to set.
+#[derive(Clone, Copy)]
+struct FwRegs { cap: u32, pi: u32, cap2: Option<u32> }
+impl FwRegs {
+    fn read(regs: usize) -> FwRegs {
+        FwRegs { cap: rd(regs + HBA_CAP), pi: rd(regs + HBA_PI), cap2: if rd(regs + HBA_VS) >= 0x0001_0200 { Some(rd(regs + HBA_CAP2)) } else { None } }
+    }
+}
+
 /// (Re)initialise the HBA: AHCI mode, reset, AHCI mode again, and the firmware's CAP / CAP2 / PI written back
 /// (write-once after a reset; they say which ports are wired).
-fn hba_reset(regs: usize, cx: Ctx) -> Result<(), &'static str> {
-    let cap = rd(regs + HBA_CAP);
-    let pi = rd(regs + HBA_PI);
-    let has_cap2 = rd(regs + HBA_VS) >= 0x0001_0200;
-    let cap2 = if has_cap2 { rd(regs + HBA_CAP2) } else { 0 };
+fn hba_reset(regs: usize, fw: &FwRegs, cx: Ctx) -> Result<(), &'static str> {
     wr(regs + HBA_GHC, rd(regs + HBA_GHC) | GHC_AE);
     wr(regs + HBA_GHC, rd(regs + HBA_GHC) | GHC_HR);
     if !wait_for(cx, 1000, || rd(regs + HBA_GHC) & GHC_HR == 0) { return Err("HBA reset did not complete in 1 s"); }
     wr(regs + HBA_GHC, rd(regs + HBA_GHC) | GHC_AE);
-    wr(regs + HBA_CAP, cap);
-    if has_cap2 { wr(regs + HBA_CAP2, cap2); }
-    wr(regs + HBA_PI, pi);
+    wr(regs + HBA_CAP, fw.cap);
+    if let Some(c) = fw.cap2 { wr(regs + HBA_CAP2, c); }
+    wr(regs + HBA_PI, fw.pi);
     Ok(())
 }
 
@@ -1236,7 +1447,8 @@ fn probe_hba(dev: &PciDevice, index: usize) {
             alog!("ahci{}: taken over from the firmware (BOHC {:#x})", index, rd(regs + HBA_BOHC));
         }
     }
-    if let Err(why) = hba_reset(regs, cx) {
+    let fw = FwRegs::read(regs);
+    if let Err(why) = hba_reset(regs, &fw, cx) {
         alog!("ahci{}: {}; skipped", index, why);
         return;
     }
@@ -1259,7 +1471,7 @@ fn probe_hba(dev: &PciDevice, index: usize) {
     }
     let below_4g = cap & CAP_S64A == 0;
     let hba: &'static Hba = Box::leak(Box::new(Hba {
-        index, func: f, regs, cap, pi: pi_ok, ports: [const { AtomicUsize::new(0) }; MAX_PORTS], irqs: AtomicU64::new(0),
+        index, func: f, regs, cap, fw, pi: pi_ok, ports: [const { AtomicUsize::new(0) }; MAX_PORTS], irqs: AtomicU64::new(0),
         irq_mode: spin::Mutex::new("polled"), irq_handle: spin::Mutex::new(None), irq_on: AtomicBool::new(false),
     }));
     wr(regs + HBA_GHC, rd(regs + HBA_GHC) & !GHC_IE);
@@ -1287,17 +1499,11 @@ fn probe_hba(dev: &PciDevice, index: usize) {
         let mut up = det() == 3 || (det() != 0 && wait_for(cx, LINK_MS, || det() == 3));
         if !up && det() != 0 {
             // A device that is there without a link: one COMRESET.
-            let sctl = rd(pr + PX_SCTL) & !0xF;
-            wr(pr + PX_SCTL, sctl | 1);
-            delay_ms(cx, 2);
-            wr(pr + PX_SCTL, sctl);
+            comreset_start(pr, cx);
             up = wait_for(cx, LINK_MS, || det() == 3);
         }
         if !up {
-            // Empty: FIS receive off again, and the page back once the HBA no longer writes to it.
-            let c = rd(pr + PX_CMD);
-            wr(pr + PX_CMD, c & !CMD_FRE);
-            if wait_for(cx, ENGINE_MS, || rd(pr + PX_CMD) & CMD_FR == 0) { mm::buddy::free(page, 0); }
+            port_off(pr, page, cx);
             continue;
         }
         wr(pr + PX_SERR, u32::MAX);
@@ -1305,6 +1511,7 @@ fn probe_hba(dev: &PciDevice, index: usize) {
         let t = now();
         if !wait_for(cx, ready_ms, || { let v = rd(pr + PX_TFD); v != u32::MAX && v & (TFD_BSY | TFD_DRQ) == 0 }) {
             alog!("ahci{} port {}: device stays busy for {} ms (TFD {:#x}, SSTS {:#x}); skipped", index, n, ms_since(t), rd(pr + PX_TFD), rd(pr + PX_SSTS));
+            port_off(pr, page, cx);
             continue;
         }
         let sig = rd(pr + PX_SIG);
@@ -1312,14 +1519,20 @@ fn probe_hba(dev: &PciDevice, index: usize) {
         let kind = match sig { SIG_ATA => "ATA disk", SIG_ATAPI => "ATAPI device", SIG_SEMB => "enclosure bridge (not supported)",
                                SIG_PM => "port multiplier (not supported)", _ => "unknown device" };
         alog!("ahci{} port {}: link up at generation {} (SSTS {:#x}), signature {:#010x}: {}", index, n, (ssts >> 4) & 0xF, ssts, sig, kind);
-        if sig != SIG_ATA && sig != SIG_ATAPI { continue; }
-        let Some(lanes) = alloc_lanes(page, below_4g) else { alog!("ahci{} port {}: no memory for a buffer; skipped", index, n); continue };
+        if sig != SIG_ATA && sig != SIG_ATAPI { port_off(pr, page, cx); continue; }
+        let Some(lanes) = alloc_lanes(page, below_4g) else {
+            alog!("ahci{} port {}: no memory for a buffer; skipped", index, n);
+            port_off(pr, page, cx);
+            continue;
+        };
         let port: &'static Port = Box::leak(Box::new(Port {
             hba, num: n, regs: pr, page_phys: page, lanes,
             st: KSpinLock::new(PortSt { out: 0, out_ncq: false, excl_want: 0, resetting: false }),
-            is_acc: AtomicU32::new(0), err: AtomicBool::new(false), dead: AtomicBool::new(false), stopped: AtomicBool::new(false),
+            is_acc: AtomicU32::new(0), err: AtomicBool::new(false), dead: AtomicBool::new(false), ident: AtomicU64::new(0), stopped: AtomicBool::new(false),
             resets: AtomicU64::new(0), cmds: AtomicU64::new(0), errors: AtomicU64::new(0),
         }));
+        // Again: the link's coming up may have been noted after the first time.
+        wr(pr + PX_SERR, u32::MAX);
         wr(pr + PX_IS, u32::MAX);
         wr(pr + PX_CMD, rd(pr + PX_CMD) | CMD_ST);
         hba.ports[n].store(port as *const Port as usize, Ordering::Release);
@@ -1427,7 +1640,12 @@ fn halt_all(for_good: bool, irqsafe: bool) -> Vec<String> {
     for h in hbas {
         let t = now();
         let ghc = rd(h.regs + HBA_GHC);
-        if ghc == u32::MAX { out.push(alloc::format!("ahci{}: registers read all-ones; skipped", h.index)); continue; }
+        if ghc == u32::MAX {
+            // Gone from the bus. (Not at kexec: that takes no lock.)
+            if !irqsafe { for p in ports_of(h) { p.give_up(); } }
+            out.push(alloc::format!("ahci{}: registers read all-ones; skipped", h.index));
+            continue;
+        }
         wr(h.regs + HBA_GHC, ghc & !GHC_IE);
         let (mut n, mut bad) = (0, 0);
         for p in ports_of(h) {
@@ -1455,23 +1673,29 @@ fn resume() -> Result<&'static str, &'static str> {
     for h in hbas {
         let t = now();
         let ports = ports_of(h);
-        if let Err(why) = hba_reset(h.regs, cx) {
+        if let Err(why) = hba_reset(h.regs, &h.fw, cx) {
             alog!("ahci{}: after the sleep: {}; its disks are out of use", h.index, why);
-            for p in ports { p.dead.store(true, Ordering::Release); p.stopped.store(false, Ordering::Release); p.notify_all(); }
+            for p in ports { p.give_up(); }
             bad = true;
             continue;
         }
         for p in &ports {
+            if p.dead.load(Ordering::Acquire) { p.give_up(); continue; }
             let ok = port_prepare(p.regs, p.page_phys, cx)
                 && wait_for(cx, LINK_MS, || p.link_up())
                 && { p.w(PX_SERR, u32::MAX); wait_for(cx, READY_MS.load(Ordering::Relaxed), || { let v = p.r(PX_TFD); v != u32::MAX && v & (TFD_BSY | TFD_DRQ) == 0 }) };
-            if ok {
+            let mut why = "no device";
+            let ok = ok && {
+                p.w(PX_SERR, u32::MAX);
                 p.w(PX_IS, u32::MAX);
                 let atapi = DISKS.lock().iter().any(|d| core::ptr::eq(d.port, *p) && d.atapi);
-                p.w(PX_CMD, p.r(PX_CMD) | CMD_ST | if atapi { CMD_ATAPI } else { 0 });
+                p.start_engine(if atapi { CMD_ATAPI } else { 0 });
+                p.same_disk(cx).map_err(|w| why = w).is_ok()
+            };
+            if ok {
                 if h.irq_on.load(Ordering::Relaxed) { p.w(PX_IE, IE_WANTED); }
             } else {
-                alog!("ahci{} port {}: no device after the sleep (SSTS {:#x} TFD {:#x}); port marked dead", h.index, p.num, p.r(PX_SSTS), p.r(PX_TFD));
+                alog!("ahci{} port {}: {} after the sleep (SSTS {:#x} TFD {:#x}); port marked dead", h.index, p.num, why, p.r(PX_SSTS), p.r(PX_TFD));
                 p.dead.store(true, Ordering::Release);
                 bad = true;
             }

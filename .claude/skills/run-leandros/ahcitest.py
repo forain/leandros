@@ -15,6 +15,8 @@ the early list modules/BOOT). A kernel without it is a skip. Boots, in turn:
            error, the port is reset, the command runs again; data stays right, the port is not given up
   timeout  the disk throttled to 2 commands per second with `ahci.io_timeout=1`: commands time out, the port is reset
            with commands in flight, nothing hangs, data stays right
+  flush    QEMU fails the first cache flush of the disk (blkdebug): the fsync that caused it must return an error although
+           the driver's second attempt succeeds, the next fsync must succeed, the port is not given up
 
 Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 ahcitest.py [mode ...]
 """
@@ -35,6 +37,7 @@ MODES = {
     "poll":    dict(cmdline="ahci.ncq=0 ahci.irq=0", throttle=""),
     "err":     dict(cmdline="ahci.testerr=40", throttle=""),
     "timeout": dict(cmdline="ahci.io_timeout=1", throttle=",throttling.iops-total=2"),
+    "flush":   dict(cmdline="", throttle=""),
 }
 
 
@@ -133,11 +136,11 @@ def log_checks(check, name, log, arch):
     else:
         check(irq and "polled" not in irq, f"{name}: interrupts in use ({'/'.join(irq)})", str(irq))
         check(has("NCQ on"), f"{name}: queued commands (NCQ) in use")
-    if name == "err":
-        check(has("device or interface error"), "err: the drive's error was seen")
+    if name in ("err", "flush"):
+        check(has("device or interface error"), f"{name}: the drive's error was seen")
     if name == "timeout":
         check(has("TIMED OUT"), "timeout: a command timed out")
-    if name in ("err", "timeout"):
+    if name in ("err", "timeout", "flush"):
         check(has("port reset done"), f"{name}: port reset done, commands run again")
     else:
         check(not has("TIMED OUT") and not has("port reset done") and not has("device or interface error"), f"{name}: no error, no timeout, no reset")
@@ -190,9 +193,13 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
         # Fresh contents for every boot: the boot before wrote to them.
         for p, b in zip(imgs, data):
             with open(p, "wb") as f: f.write(b)
+        file0 = f"file={d0}"
+        if name == "flush":
+            file0 = (f"file.driver=blkdebug,file.image.driver=file,file.image.filename={d0},file.inject-error.0.event=flush_to_disk,"
+                     "file.inject-error.0.errno=5,file.inject-error.0.once=on,werror=report")
         env["LEANDROS_QEMU_EXTRA"] = (
             "-device ich9-ahci,id=ahcit "
-            f"-drive if=none,id=sd0,format=raw,file={d0},discard=unmap{m['throttle']} -device ide-hd,drive=sd0,bus=ahcit.0,serial=ahcitest0,discard_granularity=512 "
+            f"-drive if=none,id=sd0,format=raw,{file0},discard=unmap{m['throttle']} -device ide-hd,drive=sd0,bus=ahcit.0,serial=ahcitest0,discard_granularity=512 "
             f"-drive if=none,id=sd1,format=raw,file={d1} -device ide-hd,drive=sd1,bus=ahcit.1,serial=ahcitest1 "
             f"-drive if=none,id=cd0,format=raw,file={cd},media=cdrom,readonly=on -device ide-cd,drive=cd0,bus=ahcit.2")
     try:
@@ -236,6 +243,11 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
             th.join()
             check("error" not in res.get("r", {"error": 1}), "timeout: throttle lifted over QMP", res)
             check("VERIFY_RC=0" in out and "ok" in out, "timeout: verify correct after the resets", out)
+        elif name == "flush":
+            dd = f"dd if=/dev/zero of={a} bs=4096 count=1 conv=fsync"
+            out = drv("run", f"{dd} 2>&1; echo DD1_RC=$?; {dd} 2>&1; echo DD2_RC=$?", "60", timeout=120)[1]
+            check(re.search(r"DD1_RC=[1-9]", out), "flush: the fsync whose flush the drive failed returns an error", out)
+            check("DD2_RC=0" in out, "flush: the next write and fsync succeed", out)
         else:
             if name == "data":
                 check(guest_sha(a) == sha(data[0]), f"data: {a} reads as the host wrote it (SHA-256 of {D0_MB} MiB)")
