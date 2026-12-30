@@ -7,7 +7,9 @@ lists every such file of that image, and a file that is not listed is not shippe
 
 ## Raspberry Pi 5 image
 
-`leandros-<version>-rpi5-aarch64.img.xz`, built by `scripts/release/rpi5-image.sh`. Pins:
+`leandros-<version>-rpi5-sdcard-desktop.img.xz`, `leandros-<version>-rpi5-sdcard-text.img.xz` and
+`leandros-<version>-rpi5-usb-installer.img.xz`, built by `scripts/release/rpi5-image.sh`. All three hold every file listed
+here. Pins:
 `scripts/release/rpi5/boot-files.lock` (boot partition) and `ports/alpine/firmware.lock` (root partition).
 `scripts/release/rpi5/image-test.sh` fails when a pin and this list differ.
 

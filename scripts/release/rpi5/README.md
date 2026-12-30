@@ -1,18 +1,24 @@
-# The Raspberry Pi 5 release image
+# The Raspberry Pi 5 release images
 
-`scripts/release/rpi5-image.sh --version V --out DIR` builds `DIR/leandros-V-rpi5-aarch64.img.xz` and
-`DIR/leandros-V-rpi5-aarch64.img.xz.sha256`. The image is written to an **SD card** with Raspberry Pi Imager
-("Use custom") or `dd` and boots a Raspberry Pi 5 into the live system: the desktop on HDMI, a login on the
-debug serial port, the same programs as every other LeandrOS root.
+`scripts/release/rpi5-image.sh --variant X --version V --out DIR` builds one image and its `.sha256`:
+
+| `--variant` | File | What it is |
+|---|---|---|
+| `sd-desktop` | `leandros-V-rpi5-sdcard-desktop.img.xz` | an installed system on the SD card: the desktop on HDMI |
+| `sd-text` | `leandros-V-rpi5-sdcard-text.img.xz` | an installed system on the SD card without any graphical program: a console login |
+| `usb` | `leandros-V-rpi5-usb-installer.img.xz` | a live desktop from a USB stick with "Install LeandrOS" on it. **Not buildable yet**, see below |
+
+An image is written with Raspberry Pi Imager ("Use custom") or `dd`. All three have a login on the debug serial port.
 
 | File | What it does |
 |---|---|
 | `../rpi5-image.sh` | the whole build: inputs, `build-all.sh --arch aarch64 --rpi5`, boot files, image, checks, xz, sha256 |
 | `boot-files.lock`, `fetch-boot-files.sh` | the device tree, its overlays and their licence text: sha256 and URL at a fixed commit, fetched and checked |
-| `config.txt`, `cmdline.txt` | the firmware configuration and the kernel command line; `scripts/prepare-rpi5-sdcard.sh` writes the same `config.txt` and uses the same pins |
+| `config.txt`, `cmdline.txt`, `cmdline-usb.txt` | the firmware configuration and the kernel command lines (card, stick); `scripts/prepare-rpi5-sdcard.sh` writes the same `config.txt` and uses the same pins |
 | `mkimage.py` | MBR, FAT32 boot partition (mkfs.vfat and mtools) and the f2fs root, without root rights; same inputs give the same image |
 | `check-image.py` | what can be proven without a board (below) |
 | `known-test-keys.txt` | hashes of the private keys that are published test vectors in packaged libraries |
+| `../text-profile.txt`, `../../imageprofile.py` | what the text root keeps: the packages and programs to start from, the rest follows from their dependencies |
 | `absent-ok.txt` | the inputs left out of this image on purpose, each with its reason |
 | `image-test.sh` | tests of these tools with made-up parts (no build, no network); part of the `hostunit` suite |
 | `../THIRD-PARTY.md` | every file in the image that is not built from our sources: source, sha256, licence |
@@ -31,46 +37,40 @@ board, with three differences that a board has not seen yet: no `start4.elf`/`fi
 read them, see `../THIRD-PARTY.md`), the files are put on the FAT with mtools instead of through a mounted file system,
 and p2 ends with its file system instead of at the end of the card.
 
-## One image for SD and USB: no, SD only
+## The text image
 
-The kernel picks its block layer when it is compiled. With the SD driver built in (`configs/rpi5_defconfig`)
-it knows the SD card and nothing else: a USB disk or an NVMe disk is never registered
-(`drivers/src/blkdev_sdhci.rs`, `register` answers `Unsupported`). Without the SD driver
-(`configs/rpi5_usbroot_defconfig`) it has the registry for USB disks and no SD card. The firmware cannot choose
-between two kernels by the medium it started from either: `config.txt` has no filter for that (its filters are
-the model, the serial number, a GPIO, the EDID, `tryboot`, and the boot variables `boot_partition`, `partition`,
-`boot_arg1`, `boot_count`, `bootvar0`, `cust_otpN`). The SD driver as a module would give one kernel both, and
-modules are not used on this board.
+`sd-text` is made from the same finished build: the image builder runs a second time with `LEANDROS_IMAGE_PROFILE=text`.
+`scripts/release/text-profile.txt` names the packages and programs to start from (shell, network, ssh, apk, sound tools,
+podman, tailscale and so on). `scripts/imageprofile.py` adds what they need, by the dependencies in the package lock and by the
+libraries each program names, and leaves out everything else. A package goes as a whole and is taken out of the apk database
+too, so the database says what is there and `apk add` installs a missing one. A program that stays and lacks a library stops
+the build. What was left out is in `<root image>.left-out`, by package.
 
-So the release is the SD configuration: it is the one that has run on the board for months, the card slot is
-where Raspberry Pi Imager users put an image, and nothing the image relies on can collide (below). Written to
-a USB stick the image does not come up: the firmware loads the kernel from the stick, and the kernel then
-waits for an SD card that is not there.
+Not everything graphical comes back with `apk add`: COSMIC, the greeter and Mesa are parts of this image build and not
+packages. Who wants the desktop writes the desktop image.
 
-A second image for USB sticks would be `RPI5_USBROOT=1` with `root=PARTUUID=`; it is not built here because
-that kernel has never been started by the firmware from a stick's own boot partition, and every stick
-written from one image would carry the same PARTUUID.
+The suite `textroot` (`textroottest.py`) boots this root in QEMU on aarch64: login, first password, the loader over every
+dynamic program, services, apk.
 
-## What the installer can do on this board: nothing yet
+## The USB image: what it waits for
 
-`leandros-install` and the installer window are in the image, as in every root. On a Raspberry Pi 5 started
-from this image an install cannot work, for these reasons, in the order they stop it:
+`--variant usb` stops with a message while the tree has a kernel with one block layer. The kernel picks its block layer when
+it is compiled: with the SD driver built in (`configs/rpi5_defconfig`) it knows the SD card and nothing else
+(`drivers/src/blkdev_sdhci.rs`, `register` answers `Unsupported`); without it (`configs/rpi5_usbroot_defconfig`) it has the
+registry for USB disks and no SD card. The firmware cannot choose between two kernels by the medium it started from:
+`config.txt` has no filter for that. An SD image written to a stick does not come up for the same reason: the kernel waits
+for a card. Needed first:
 
-1. **No target disk exists.** The SD kernel registers no USB and no NVMe disk (above). `leandros-install list`
-   has no disk to offer.
-2. **No NVMe at all.** The board's own PCIe port for an NVMe HAT (`pcie1`) has no driver; only the link to the
-   RP1 chip (`pcie2`) is brought up.
-3. **The installer does not know the boot disk.** It looks for `root=PARTUUID=` on the command line and for an
-   ESP on a GPT disk (`install.rs`: "cannot identify the boot disk", "the boot disk has no ESP"). The card has an
-   MBR, a FAT boot partition and `root=LABEL=`.
-4. **The copied boot partition would name the wrong root.** The installer rewrites `root=` in every `*.conf`
-   (Limine); the Pi's command line is `cmdline.txt`, which it copies unchanged.
-5. **A disk it wrote could not be started from.** The firmware can start from USB or NVMe, but the kernel it
-   would load there is the SD one (1).
+1. a Pi 5 kernel that has the SD card and USB disks together, either one as the root;
+2. `leandros-install` with a Raspberry Pi boot layout: today it looks for an ESP on a GPT disk and rewrites `root=` in
+   `*.conf`, while the Pi has an MBR, a FAT boot partition and `cmdline.txt`.
 
-None of these is small: 1, 2 and 5 are kernel work (the SD driver in the runtime disk registry, a driver for
-`pcie1`), 3 and 4 are a Pi mode of the installer. Until then the card is the system: the live session writes
-to the card's root, and what is saved there stays.
+NVMe is not a target: the board's port for an NVMe HAT (`pcie1`) has no driver.
+
+Prepared: the live command line (`leandros.live=1`), the same `scripts/release/iso/live-setup` as the PC image with the
+desktop icon, locked accounts, and the checks. The root is named `root=PARTUUID=<disk signature>-02`, not by label, so that a
+LeandrOS card in the slot (same label) is not taken for it. The signature comes from the version **and** the variant. Two
+sticks of the same release have the same one: use one at a time.
 
 ## Size of the image
 
@@ -80,11 +80,19 @@ numbers for each build and fails above the limit.
 
 ## Size of the root: fixed, it does not grow
 
-Nothing in the tree grows an f2fs file system or makes a home partition on the first start. The root file
-system is as long as the image builder made it (twice its content, so about half is free), whatever the size
-of the card; the rest of the card stays unused. `/home` is a folder of the root (the `LABEL=leandros-home`
-line of fstab is `nofail`). A larger root needs either `LEANDROS_F2FS_SIZE_MIB` at build time (the image then
-needs a card of that size) or a first-start step that does not exist yet.
+The root file system is as long as the image builder made it (twice its content, so about half is free), whatever the size
+of the card; the rest of the card stays unused. `/home` is a folder of the root (the `LABEL=leandros-home` line of fstab is
+`nofail`). Why nothing grows on the first start yet:
+
+- With the SD kernel only the root partition can be written, and the kernel does not read a changed partition table. Neither
+  a longer nor a third partition can be made from the running system. This is the same kernel work the USB image waits for.
+- A mounted f2fs cannot grow here, and growing one offline moves its metadata: a power cut in the middle loses the root.
+
+The way that fits: a home volume in the rest of the card. The installer's code writes one (`leandros-install`, `mkhome.rs`).
+The file system is written first, into space no partition covers, then flushed and read back, and only then its entry is
+written to the partition table, one sector. Power lost before that sector leaves the card as it was, and the next start tries
+again. fstab mounts it already. Until then `LEANDROS_F2FS_SIZE_MIB` at build time makes a larger root (the image then needs a
+card of that size).
 
 ## Identity
 
@@ -94,7 +102,9 @@ needs a card of that size) or a first-start step that does not exist yet.
 - Accounts: `leandro`/`leandro` and `root`/`root`, the published defaults (the check computes the hashes and
   compares). sshd accepts a password equal to the user name only in an image marked for a virtual machine
   (`leandros.vmimage=1`), and the check refuses that mark in `cmdline.txt`; so over the network these passwords
-  open nothing.
+  open nothing. In the text image a login with the published password asks for a new one before the shell starts
+  (`/bin/login`, only where `/etc/leandros/ask-new-password` exists). The desktop's greeter does not ask: `passwd` in a
+  terminal changes the password, `sudo passwd root` that of root. The USB image has no password at all: accounts locked.
 - Partition identifiers: the root is found by its f2fs label and the board has one card slot, so the disk
   signature and the FAT volume id (both derived from the version, the same on every card of a release) are not
   relied on. The f2fs UUID is the same on every card too and nothing reads it.
@@ -131,37 +141,45 @@ hashes, private keys and the builder's paths.
 It cannot prove that the firmware accepts the card, that the kernel finds the root on it, or anything a driver
 does. That needs the board.
 
-## Trying the image on a board
+With `--manifest` it also checks the variant: no graphical program, library or data in the text root and the programs of a
+text system there; the desktop in the desktop root; no live mode in an installed system.
+
+## Trying the images on a board
+
+No image of these three has been started on a board yet.
 
 Needed: a Raspberry Pi 5, an SD card of 8 GB or more whose content may be lost, a monitor on HDMI0 and a USB
 keyboard; better also a 3.3 V serial adapter on the 3-pin debug connector (115200 8N1) and a network cable.
-The board's EEPROM is not changed by any step.
+The board's EEPROM is not changed by any step. Take `sd-text` first: it is small, and it has the same kernel and boot files.
 
-1. Check the download: `sha256sum -c leandros-V-rpi5-aarch64.img.xz.sha256`.
+1. Check the download: `sha256sum -c leandros-V-rpi5-sdcard-text.img.xz.sha256`.
 2. Write the card. Either Raspberry Pi Imager: device "Raspberry Pi 5", OS "Use custom", pick the `.img.xz`,
    and answer **no** to "apply OS customisation settings" (they are for Raspberry Pi OS). Or, with the card as
    `/dev/sdX` (check with `lsblk`, it is erased):
-   `xz -dc leandros-V-rpi5-aarch64.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress`
+   `xz -dc leandros-V-rpi5-sdcard-text.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress`
 3. Connect the monitor **before** power (the display is set up once, at start), the keyboard, the cable, the
    serial adapter. Put the card in. Power on.
 4. Serial, first seconds: the firmware names each file it reads. Expected: `config.txt`,
    `bcm2712-rpi-5-b.dtb`, on a D0 board also `overlays/overlay_map.dtb` and `overlays/bcm2712d0.dtbo`,
    `cmdline.txt`, `initrd.cpio`, `kernel.img`, each with a "Read ... bytes" line, and no stop for a missing
    `start4.elf`. Then the kernel's lines, `[pifw] firmware boot: partition=1 tryboot=0`, the root mount and
-   `login:`. On the monitor: the greeter, then the desktop after logging in as `leandro` / `leandro`.
-5. As root on the serial console (`root` / `root`), note the output of:
+   `login:`, on the serial port and on the monitor.
+5. Log in as `leandro` / `leandro`. Expected: "This password is the published one of the image", a question for a new
+   password, then the shell. Type `leandro` as the new one first: it asks again. Log out and in: the new one opens the
+   account and nothing asks. The same for `root` / `root`.
+6. As root, note the output of:
    - `cat /proc/cmdline` (has `root=LABEL=leandros-root`) and `cat /proc/leandros_sd` (`state=granted`, `own`)
    - `df -h /` (size and free space of the root) and `lsblk`
    - `ls -l /etc/ssh/ssh_host_ed25519_key /etc/machine-id` (both made at this first start)
-   - `ip addr` (an address on `eth0` with the cable in), `wifiscan` (networks seen), `ls /dev/hci0`
-   - `leandros-install list` (expected: no disk it can install to)
-6. Persistence: `echo trial > /root/trial; sync; reboot`. After the restart `cat /root/trial` prints `trial`,
-   and the host key and machine id are the ones of step 5.
-7. Identity of a second card: write the same image to another card, start it, compare `cat /etc/machine-id`
+   - `ip addr` (an address on `eth0` with the cable in), `netctl scan` (networks seen), `aplay -l`
+   - `apk update && apk add --simulate htop`
+7. Persistence: `echo trial > /root/trial; sync; reboot`. After the restart `cat /root/trial` prints `trial`,
+   and the host key and machine id are the ones of step 6.
+8. Identity of a second card: write the same image to another card, start it, compare `cat /etc/machine-id`
    and `cat /etc/ssh/ssh_host_ed25519_key.pub` with the first card. Both must differ.
-8. The stated limit: write the image to a USB stick, start the board with the stick and without a card.
-   Expected: the firmware's lines and the kernel's first lines appear, then the wait for the root ends without
-   one. Note what the last lines say.
+9. The desktop image: steps 1 to 4 with `leandros-V-rpi5-sdcard-desktop.img.xz`. The monitor shows the greeter, then the
+   desktop after logging in as `leandro` / `leandro`. There is no "Install LeandrOS" icon on the desktop. `passwd` in a
+   terminal asks for the present password and sets a new one.
 
 Report: board revision and memory (first firmware lines), the bootloader date, each step with pass or the
 lines that differ. A step that fails in 4 before the kernel's first line is a matter of the three differences
