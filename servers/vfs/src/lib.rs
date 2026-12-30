@@ -15246,6 +15246,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // An object of the tmpfs pool: is it a directory?
     let mut pooled: Option<bool> = None;
     let mut pin = PoolPin(None);
+    let mut offset = tmpofd::Reserved::default();
     let mut fifo_pending: Option<FifoWait> = None;
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
@@ -15370,6 +15371,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 tmp_find(&tmp, path).map_or(false, |i| tmp[tmp_owner(&tmp, i)].uid != cred.euid)
             };
             let mount_dir = if foreign { file_mount_dir(path) } else { None };
+            // An open that may make or empty the file has its offset first: refused after that, it would leave a new or an emptied file.
+            if (create || trunc) && !offset.reserve() { return err_reply(-23); } // ENFILE
 
             let mut tmp = TMP_FILES.lock();
             // One lookup: the pool stays locked for as long as this is used.
@@ -16043,7 +16046,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     let mut kind = kind;
     if let VnodeKind::TmpFile { idx, pos, ofd, .. } = &mut kind {
         if !pooled.unwrap_or_else(|| TMP_FILES.lock()[*idx].is_dir) {
-            let Some(n) = tmpofd::alloc(*pos) else {
+            let Some(n) = offset.take(*pos) else {
                 tmp_release_ephemeral(*idx);
                 return err_reply(-23); // ENFILE
             };
