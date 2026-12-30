@@ -122,7 +122,12 @@ def main():
         subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot, cmdline], check=True, stdout=subprocess.DEVNULL)
         env["LEANDROS_DISK_IMAGE"] = boot
         if not login:
-            return d("start", arch, timeout=300)[0] == 0
+            # No prompt will come: `start` reports that as an error after its wait and leaves the machine running.
+            rc, out = d("start", arch, timeout=400)
+            if rc == 0 or ("shell prompt not seen" in out and "QEMU exited" not in out):
+                return True
+            print(f"FAIL pcmod: {what}: start\n" + out[-3000:])
+            return False
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print(f"FAIL pcmod: {what}: boot or login\n" + d("log", timeout=60)[1][-3000:])
             return False
