@@ -440,7 +440,7 @@ impl App {
             }
             Page::TimeZone => {
                 let ex = self.acct.existing.as_ref().map(|e| e.timezone.clone());
-                self.tz.guess(ex.as_deref(), setup::live_timezone(), &self.kb.sel.layout.clone());
+                self.tz.guess(ex.as_deref(), live_timezone(), &self.kb.sel.layout.clone());
                 log(&format!("timezone guess {} suggested={}", self.tz.selected, self.tz.suggested.len()));
                 if self.mode == Mode::Reinstall {
                     if let Some(d) = self.disk().filter(|d| self.inspected.as_deref() != Some(&d.dev)) {
@@ -1063,7 +1063,7 @@ impl App {
                     if !user.is_empty() {
                         let ex = Existing { user, full_name, timezone, keymap };
                         if self.page == Page::TimeZone && !self.tz.picked {
-                            self.tz.guess(Some(&ex.timezone), setup::live_timezone(), &self.kb.sel.layout.clone());
+                            self.tz.guess(Some(&ex.timezone), live_timezone(), &self.kb.sel.layout.clone());
                         }
                         self.acct.existing = Some(ex);
                     }
@@ -1241,6 +1241,12 @@ impl App {
             .push(row("Keyboard", kb, Page::Keyboard));
         widget::container(c).class(theme::Container::Card).width(Length::Fill).into()
     }
+}
+
+/// The zone of the live session. The self-test asks for the choice of a session without one: the answer must not depend on
+/// the clock of the machine it runs on.
+fn live_timezone() -> Option<String> {
+    if TEST_QUEUE.lock().unwrap().is_some() { None } else { setup::live_timezone() }
 }
 
 fn self_test_list() -> i32 {
@@ -1467,6 +1473,9 @@ fn send(app: &mut App, m: Message) {
 
 /// The wizard pages of the account/time zone/keyboard work, driven through the real `update`
 /// against the fake backend; the exact backend argv is read back from FAKE_ARGV_LOG.
+/// The backend of the self-test: it answers like leandros-install and writes to no disk.
+const FAKE_BACKEND: &str = include_str!("../test/fake-backend.sh");
+
 fn self_test_setup() -> i32 {
     let tmp = std::env::temp_dir().join(format!("leandros-installer-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1481,7 +1490,11 @@ fn self_test_setup() -> i32 {
         std::env::set_var("LEANDROS_INSTALL_NOSUDO", "1");
         std::env::set_var("FAKE_REINSTALL", "1");
         if std::env::var_os("LEANDROS_INSTALL_BIN").is_none() {
-            std::env::set_var("LEANDROS_INSTALL_BIN", "/tmp/fake-backend.sh");
+            use std::os::unix::fs::PermissionsExt;
+            let fake = tmp.join("fake-backend.sh");
+            std::fs::write(&fake, FAKE_BACKEND).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("LEANDROS_INSTALL_BIN", &fake);
         }
     }
     *TEST_QUEUE.lock().unwrap() = Some(vec![]);
@@ -1632,7 +1645,10 @@ fn self_test_setup() -> i32 {
 
     println!("== Only Windows on the disk");
     unsafe { std::env::set_var("FAKE_WINDOWS", "1") }; // single-threaded, as above
-    send(&mut app, Message::Change(Page::Confirm));
+    // Through a page of the wizard: the installation above removed the file with the password's hash, and entering the
+    // confirmation page writes it again. No button leads from the last page straight to this one.
+    send(&mut app, Message::Change(Page::Account));
+    send(&mut app, Message::Next);
     let _ = argv();
     send(&mut app, Message::Windows(false));
     check!(!app.dry_ok && app.needs_windows(), "refused, and the choice is offered (gates {:?})", app.gates.iter().filter(|g| g.2 == "fail").collect::<Vec<_>>());
