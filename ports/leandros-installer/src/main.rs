@@ -154,7 +154,7 @@ pub struct App {
     pct: u32,
     installing: bool,
     finished: bool,
-    /// Phase of an interrupted shrink found on startup (None = nothing to recover).
+    /// Phase of an interrupted shrink, asked for when the user leaves the unlock page (None = nothing to recover).
     interrupted: Option<String>,
     kb: Keyboard,
     tz: Tz,
@@ -518,7 +518,6 @@ impl Application for App {
         log("window init");
         let max = core.maximize(None, true);
         let app = App::new(core);
-        let t = if !backend::needs_password() { start(backend::shrink_status_args(), app.pw()) } else { Task::none() };
         let f = app.focus_task();
         // The maximize task from init runs before the toplevel exists and is dropped
         // (no xdg_toplevel.set_maximized on the wire), so ask again shortly after.
@@ -531,7 +530,7 @@ impl Application for App {
             let _ = rx.await;
             cosmic::Action::App(Message::Maximize)
         });
-        (app, Task::batch([t, f, max, again]))
+        (app, Task::batch([f, max, again]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
