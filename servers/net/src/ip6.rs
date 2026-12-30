@@ -931,11 +931,15 @@ pub(crate) fn apply(ns: u16, op: RtOp) -> i32 {
                 match gw.and_then(|g| best(&g, None)) { Some(b) => oif = b.2, None => return 22 }
             }
             if oif != 1 && nic_of(oif).is_none() { return 19; }
+            // A default route without a gateway is not made: the stack's default route is the advertised router's.
+            if gw.is_none() && plen == 0 { return 95; }
             {
                 let mut t = STATIC_R.lock();
                 if let Some(i) = t.iter().position(|r| r.dst == dst && r.plen == plen && r.oif == oif && r.metric == metric) {
                     if replace && !excl { t.remove(i); } else { return 17; }
                 }
+                // The stack's table has room for these beside the default routes of both families.
+                if t.iter().filter(|r| r.oif == oif).count() >= crate::vifsel::STACK_ROUTES - 2 { return 105; }
                 t.push(R6 { dst, plen, gw, oif, metric, proto: 3 });
             }
             sync_static_routes(oif);
@@ -958,14 +962,15 @@ pub(crate) fn apply(ns: u16, op: RtOp) -> i32 {
 /// Mirror the gateway routes of NIC `oif` into its smoltcp interface.
 fn sync_static_routes(oif: u32) {
     let Some(nif) = nic_of(oif) else { return };
-    let mine: Vec<R6> = STATIC_R.lock().iter().filter(|r| r.oif == oif && r.gw.is_some()).cloned().collect();
+    let mine: Vec<R6> = STATIC_R.lock().iter().filter(|r| r.oif == oif).cloned().collect();
     if let Some(ref mut s) = *crate::stack_for(iface::sid_of(nif.id)) {
         s.interface.routes_mut().update(|t| {
             t.retain(|r| !(matches!(r.cidr.address(), IpAddress::Ipv6(_)) && r.cidr.prefix_len() != 0));
             for r in &mine {
                 let _ = t.push(smoltcp::iface::Route {
                     cidr: IpCidr::new(IpAddress::Ipv6(Ipv6Address(r.dst)), r.plen),
-                    via_router: IpAddress::Ipv6(Ipv6Address(r.gw.unwrap())),
+                    // Without a gateway the destinations are neighbours themselves.
+                    via_router: r.gw.map_or(smoltcp::iface::Route::ON_LINK, |g| IpAddress::Ipv6(Ipv6Address(g))),
                     preferred_until: None, expires_at: None,
                 });
             }

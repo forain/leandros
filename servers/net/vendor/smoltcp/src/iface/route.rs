@@ -1,3 +1,4 @@
+#[cfg(not(feature = "alloc"))]
 use heapless::Vec;
 
 use crate::config::IFACE_MAX_ROUTE_COUNT;
@@ -40,8 +41,8 @@ const IPV6_DEFAULT: IpCidr =
     IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 0), 0));
 
 impl Route {
-    /// LEANDROS: the `via_router` of an IPv4 route without a router: its destinations are neighbours themselves. An address of the
-    /// other family, so that no router a peer or a user names is taken for it.
+    /// LEANDROS: the `via_router` of a route without a router: its destinations are neighbours themselves. The IPv6 unspecified
+    /// address, which is no router of either family, so that no router a peer or a user names is taken for it.
     #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6"))]
     pub const ON_LINK: IpAddress = IpAddress::Ipv6(Ipv6Address::UNSPECIFIED);
 
@@ -68,22 +69,67 @@ impl Route {
     }
 }
 
+/// LEANDROS: how many routes an interface holds.
+pub const ROUTE_CAPACITY: usize = IFACE_MAX_ROUTE_COUNT;
+
+/// The entries of a routing table, at most `ROUTE_CAPACITY`.
+///
+/// LEANDROS: with `alloc` they are on the heap. An interface is built and moved on a kernel stack, which 64 routes in place
+/// outgrow.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Default)]
+pub struct Table(alloc::vec::Vec<Route>);
+#[cfg(not(feature = "alloc"))]
+pub type Table = Vec<Route, IFACE_MAX_ROUTE_COUNT>;
+
+#[cfg(feature = "alloc")]
+impl Table {
+    /// Add `route`, or give it back when the table is full.
+    pub fn push(&mut self, route: Route) -> Result<(), Route> {
+        if self.0.len() >= ROUTE_CAPACITY {
+            return Err(route);
+        }
+        self.0.push(route);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, index: usize) -> Route {
+        self.0.remove(index)
+    }
+
+    pub fn retain<F: FnMut(&Route) -> bool>(&mut self, f: F) {
+        self.0.retain(f)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl core::ops::Deref for Table {
+    type Target = [Route];
+    fn deref(&self) -> &[Route] {
+        &self.0
+    }
+}
+
 /// A routing table.
 #[derive(Debug)]
 pub struct Routes {
-    storage: Vec<Route, IFACE_MAX_ROUTE_COUNT>,
+    storage: Table,
 }
 
 impl Routes {
     /// Creates a new empty routing table.
     pub fn new() -> Self {
         Self {
-            storage: Vec::new(),
+            storage: Table::default(),
         }
     }
 
     /// Update the routes of this node.
-    pub fn update<F: FnOnce(&mut Vec<Route, IFACE_MAX_ROUTE_COUNT>)>(&mut self, f: F) {
+    pub fn update<F: FnOnce(&mut Table)>(&mut self, f: F) {
         f(&mut self.storage);
     }
 
@@ -152,6 +198,16 @@ impl Routes {
     }
 
     pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
+        self.lookup_from(addr, 0, timestamp)
+    }
+
+    /// LEANDROS: `lookup` among the routes with a prefix longer than `than` bits, those that are more exact than a subnet
+    /// of the interface.
+    pub(crate) fn lookup_longer(&self, addr: &IpAddress, than: u8, timestamp: Instant) -> Option<IpAddress> {
+        self.lookup_from(addr, than as u16 + 1, timestamp)
+    }
+
+    fn lookup_from(&self, addr: &IpAddress, shortest: u16, timestamp: Instant) -> Option<IpAddress> {
         if !addr.is_unicast() {
             return None;
         }
@@ -165,14 +221,14 @@ impl Routes {
                         return false;
                     }
                 }
-                route.cidr.contains_addr(addr)
+                route.cidr.prefix_len() as u16 >= shortest && route.cidr.contains_addr(addr)
             })
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
             .map(|route| match (route.cidr, route.via_router) {
                 // LEANDROS: a route without a router leads to the destination itself.
                 #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6"))]
-                (IpCidr::Ipv4(_), Route::ON_LINK) => *addr,
+                (_, Route::ON_LINK) => *addr,
                 (_, router) => router,
             })
             // LEANDROS: a router that is no unicast address is no route.
@@ -366,9 +422,40 @@ mod test {
         let v6 = |last| IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, last);
         let to = table(&[
             (IpCidr::new(v4(198, 51, 100, 0), 24), v4(255, 255, 255, 255)),
-            (IpCidr::new(v6(0), 8), IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)),
+            (IpCidr::new(v6(0), 8), Route::ON_LINK),
         ]);
         assert_eq!(to(v4(198, 51, 100, 7)), None);
-        assert_eq!(to(v6(1)), None);
+        // An IPv6 route without a router.
+        assert_eq!(to(v6(1)), Some(v6(1)));
+    }
+
+    /// LEANDROS: the table refuses the route after its last one.
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn test_capacity() {
+        let mut routes = Routes::new();
+        routes.update(|t| {
+            let route = Route::new_ipv4_gateway(Ipv4Address::new(192, 0, 2, 1));
+            for _ in 0..ROUTE_CAPACITY {
+                t.push(route).unwrap();
+            }
+            assert!(t.push(route).is_err());
+        });
+    }
+
+    /// LEANDROS: only a route more exact than the subnet takes a destination inside it.
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn test_longer_than_the_subnet() {
+        let to = IpAddress::v4(198, 51, 100, 21);
+        let router = IpAddress::v4(198, 51, 100, 2);
+        let mut routes = Routes::new();
+        let add = |routes: &mut Routes, prefix| routes.update(|t| {
+            t.push(Route { cidr: IpCidr::new(to, prefix), via_router: router, preferred_until: None, expires_at: None }).unwrap();
+        });
+        add(&mut routes, 24);
+        assert_eq!(routes.lookup_longer(&to, 24, Instant::from_millis(0)), None);
+        add(&mut routes, 32);
+        assert_eq!(routes.lookup_longer(&to, 24, Instant::from_millis(0)), Some(router));
     }
 }

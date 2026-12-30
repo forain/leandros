@@ -905,7 +905,7 @@ pub(crate) fn routes6(ns: u16) -> Vec<rtnetlink::R6> {
         let v = VIFS.lock();
         for s in sids {
             let Some(x) = v[s as usize].as_ref() else { continue };
-            for &(d, p, g, m) in &x.routes6 { out.push(rtnetlink::R6 { dst: d, plen: p, gw: Some(g), oif: x.ifindex, metric: m, proto: 3 }); }
+            for &(d, p, g, m) in &x.routes6 { out.push(rtnetlink::R6 { dst: d, plen: p, gw: (g != [0; 16]).then_some(g), oif: x.ifindex, metric: m, proto: 3 }); }
         }
     }
     out
@@ -956,6 +956,7 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
             _ => return None,
         };
         let sids = sids_of(ns);
+        let routes = NETNS.lock().get(&ns).map_or(Vec::new(), |st| st.routes.clone());
         let mut v = VIFS.lock();
         let by_oif = if oif != 0 { sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == oif && is_tun_kind(x.kind))) } else { None };
         if oif != 0 && by_oif.is_none() { return None; }
@@ -971,14 +972,24 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
         sid = sd;
         let x = v[sd as usize].as_mut()?;
         if add {
-            // Connected (on-link) routes come from the addresses; pasta/ip re-add them when duplicating a host's table.
-            let Some(g) = gw else { return Some(if plen == 0 { 95 } else { 0 }) };
-            if !crate::ip6::is_link_local(&g) && !x.addrs6.iter().any(|&(a, p)| pfx_match(&a, &g, p)) { return Some(101); }
+            let g = match gw {
+                Some(g) => {
+                    if !crate::ip6::is_link_local(&g) && !x.addrs6.iter().any(|&(a, p)| pfx_match(&a, &g, p)) { return Some(101); }
+                    g
+                }
+                None => {
+                    if plen == 0 { return Some(95); }
+                    // Connected routes come from the addresses; pasta/ip re-add them when duplicating a host's table.
+                    if crate::ip6::is_link_local(&dst) || dst[0] == 0xff
+                        || x.addrs6.iter().any(|&(a, p)| p == plen && pfx_match(&a, &dst, p)) { return Some(0); }
+                    [0; 16]
+                }
+            };
             let m = metric.unwrap_or(1024);
             if let Some(i) = x.routes6.iter().position(|r| r.0 == dst && r.1 == plen && r.3 == m) {
                 if replace && !excl { x.routes6.remove(i); } else { return Some(17); }
             }
-            if x.routes6.len() >= 32 { return Some(105); }
+            if x.routes6.len() >= 32 || stack_full(&routes, sd, &x.addrs, x.routes6.len() + 1) { return Some(105); }
             x.routes6.push((dst, plen, g, m));
         } else {
             let Some(i) = x.routes6.iter().position(|r| r.0 == dst && r.1 == plen && gw.map_or(true, |g| r.2 == g) && metric.map_or(true, |m| r.3 == m)) else { return Some(3) };
@@ -1030,38 +1041,38 @@ fn rtnl_addr6(ns: u16, op: RtOp) -> Option<i32> {
     Some(0)
 }
 
-/// Rebuild the stack's routes from the namespace's route list. The stack holds few (`iface-max-route-count`): those without a
-/// gateway come last, because the subnets of the interface's own addresses need none.
+const _: () = assert!(vifsel::STACK_ROUTES == smoltcp::iface::ROUTE_CAPACITY);
+
+/// Rebuild the stack's routes from the namespace's route list and the link's IPv6 routes. Whoever adds a route sees to it
+/// that the stack holds them all (`stack_full`).
 fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
     if sid < FIRST_DYN { return; } // a NIC: its configuration sets them
     if let Some(s) = stack_for(sid).as_mut() {
         s.interface.routes_mut().update(|t| {
             t.clear();
-            // Those of the main table first; one that is in two tables counts once (`vifsel::clash`: they have one gateway).
-            let main = |r: &&vifsel::Route| r.table == crate::rules::TABLE_MAIN;
-            let route4 = |r: &vifsel::Route, via_router| smoltcp::iface::Route {
-                cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix), via_router, preferred_until: None, expires_at: None,
-            };
-            let on = || routes.iter().filter(|r| r.oif == sid);
-            for r in on().filter(main).chain(on().filter(|r| !main(r) && !on().any(|q| main(&q) && (q.dst, q.prefix, q.gw) == (r.dst, r.prefix, r.gw)))) {
-                let Some(g) = r.gw else { continue };
-                let _ = t.push(route4(r, IpAddress::v4(g[0], g[1], g[2], g[3])));
+            let (v4, v6) = VIFS.lock()[sid as usize].as_ref()
+                .map_or((Vec::new(), Vec::new()), |x| (vifsel::stack_routes(routes, sid, &x.addrs), x.routes6.clone()));
+            for r in v4 {
+                let via_router = r.gw.map_or(smoltcp::iface::Route::ON_LINK, |g| IpAddress::v4(g[0], g[1], g[2], g[3]));
+                let _ = t.push(smoltcp::iface::Route {
+                    cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix), via_router, preferred_until: None, expires_at: None,
+                });
             }
-            let r6: Vec<_> = VIFS.lock()[sid as usize].as_ref().map_or(Vec::new(), |x| x.routes6.clone());
-            for (d, p, g, _) in r6 {
+            for (d, p, g, _) in v6 {
+                // `::` for a gateway is a route without one (`Route::ON_LINK`).
                 let _ = t.push(smoltcp::iface::Route {
                     cidr: IpCidr::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(d)), p),
                     via_router: IpAddress::Ipv6(smoltcp::wire::Ipv6Address(g)),
                     preferred_until: None, expires_at: None,
                 });
             }
-            for r in on().filter(|r| r.gw.is_none()) {
-                // One that is in two tables counts once.
-                let r = route4(r, smoltcp::iface::Route::ON_LINK);
-                if !t.iter().any(|q| q.cidr == r.cidr) { let _ = t.push(r); }
-            }
         });
     }
+}
+
+/// Would the stack of `sid` hold less than the IPv4 routes `routes` and `v6` IPv6 routes over it?
+fn stack_full(routes: &[vifsel::Route], sid: Sid, addrs: &[([u8; 4], u8)], v6: usize) -> bool {
+    vifsel::stack_routes(routes, sid, addrs).len() + v6 > vifsel::STACK_ROUTES
 }
 
 fn sid_of_index(st: &NetNsState, v: &vifsel::VifTable, index: u32) -> Option<Sid> {
@@ -1213,13 +1224,14 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                     .is_some_and(|x| x.addrs.iter().any(|&(a, p)| p <= r.prefix && crate::rules::covers(a, p, r.dst)));
                 if nic.is_none() && vifsel::clash(&st.routes, &new, direct) { return 95; }
                 let same = |r: &vifsel::Route| r.table == table && r.dst == dst && r.prefix == prefix && r.metric == metric;
-                if st.routes.iter().any(same) {
-                    if !replace { return 17; }
-                    st.routes.retain(|r| !same(r));
-                }
-                if st.routes.len() >= 64 { return 105; }
-                st.routes.push(new);
-                routes = st.routes.clone();
+                if !replace && st.routes.iter().any(same) { return 17; }
+                let mut next: Vec<_> = st.routes.iter().filter(|r| !same(r)).copied().collect();
+                if next.len() >= 64 { return 105; }
+                next.push(new);
+                // What the stack of a link can't hold is refused. A NIC's stack takes none of these.
+                if sid >= FIRST_DYN && v[sid as usize].as_ref().is_some_and(|x| stack_full(&next, sid, &x.addrs, x.routes6.len())) { return 105; }
+                st.routes = next.clone();
+                routes = next;
             }
             sync_routes(sid, &routes);
             drivers::netdev::kick();
