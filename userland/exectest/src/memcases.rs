@@ -90,8 +90,9 @@ unsafe fn vm_arguments() -> c_int {
 
 /// Whatever the rights of the pages; a private page is written as the process's own copy.
 unsafe fn mem_moves() -> c_int {
-    let a = pages();
+    // Before `pages`, whose hole a later mapping could fill.
     let shared = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as i64;
+    let a = pages();
     step!(1, a != 0 && shared != -1 && mprotect(shared as *mut _, 4096, 1) == 0);
     let c = target(as_is);
     let fd = mem_of(c);
@@ -156,7 +157,10 @@ unsafe fn mem_ends() -> c_int {
     while pread(fd, &mut b, a) != 0 && left > 0 { left -= 1; nap(); }
     step!(2, left > 0 && pwrite(fd, &b, a) == 0 && get(c, a, &mut b) == ESRCH && put(c, a, &b) == ESRCH);
     step!(3, status_of(c) == Some(SIGKILL));
-    step!(4, pread(fd, &mut b, a) == 0 && pwrite(fd, &b, a) == 0 && get(c, a, &mut b) == ESRCH && mem_of(c) == -2);
+    step!(4, pread(fd, &mut b, a) == 0);
+    step!(14, pwrite(fd, &b, a) == 0);
+    step!(15, get(c, a, &mut b) == ESRCH);
+    step!(16, mem_of(c) == -2);
     // The next program of the process: stopped, so it is there and has memory.
     let mut go: [c_int; 2] = [0; 2];
     step!(5, pipe(go.as_mut_ptr()) == 0);

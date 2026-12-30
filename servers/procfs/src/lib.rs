@@ -537,6 +537,8 @@ fn mem_spec(v: Nm, t: Option<Nm>) -> Spec {
         match sched::ProcMem::open(cx.pid, tid, sched::cred::PtraceMode::AttachFs) {
             Ok(m) => Ok(Arc::new(m) as Arc<By>),
             Err(-1) => Err(errno(-13)),
+            // It ended after its number was looked up.
+            Err(-3) => Err(errno(-2)),
             Err(e) => Err(errno(e as i32)),
         }
     });
