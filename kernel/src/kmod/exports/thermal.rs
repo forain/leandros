@@ -62,9 +62,11 @@ pub extern "C" fn kapi_hw_protection_poweroff(reason: *const u8, len: usize) {
 #[no_mangle]
 pub extern "C" fn kapi_thermal_trips_changed(id: u32) { shim::trips_changed(id) }
 
-/// Unload / failed-init release of one provider registration (`RegKind::THERMAL`, handle = id or 1<<32 | id).
-pub fn thermal_release(handle: u64) -> bool {
-    // owner 0 = any: the record is the proof of ownership, and a normal `exit` already dropped its own.
-    let r = if handle & CHIP_BIT != 0 { shim::hwmon_unregister(0, (handle & 0xffff_ffff) as u32) } else { shim::zone_unregister(0, handle as u32) };
-    r == 0 || r == -2 // -ENOENT: already gone
+/// Unload / failed-init release of one provider registration (`RegKind::THERMAL`, handle = id or 1<<32 | id). By id AND owner:
+/// the core uses ids again, so an old record may name what is another provider's now. The core knows the object by the owner
+/// that `gen_of` gave at the registration, the one the record is kept under.
+pub fn thermal_release(owner: KmodId, handle: u64) -> bool {
+    let (gen, id) = (owner.0 as u32, handle as u32);
+    let r = if handle & CHIP_BIT != 0 { shim::hwmon_unregister(gen, id) } else { shim::zone_unregister(gen, id) };
+    r == 0 || r == -2 // -ENOENT: already gone, or not this owner's
 }

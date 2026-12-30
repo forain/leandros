@@ -189,7 +189,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::VIRTIO_GPU => false, // permanent: the ops table is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::KVM => false, // permanent: never released; the slot is leaked and the module stays Failed
         RegKind::WIFI_STACK => false, // permanent: the class table is never withdrawn, so the pages behind it must stay (as KVM)
-        RegKind::THERMAL => super::exports::thermal_release(handle),
+        RegKind::THERMAL => super::exports::thermal_release(owner, handle),
         RegKind::THERMAL_CLASS => false, // permanent: the thermal core is never withdrawn, so the pages behind it must stay (as KVM)
         RegKind::ACPI_NOTIFY => super::exports::acpi_notify_release(handle),
         RegKind::POWERCAP => super::exports::powercap_release(handle),
