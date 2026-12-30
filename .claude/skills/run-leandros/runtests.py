@@ -1578,6 +1578,8 @@ SUITES = {
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
     "seatdesk": ["host:virglsessiontest.py seatdesk"],
     "lockscreen": ["host:virglsessiontest.py lockscreen"],
+    # The two graphics tests on a Venus device, each in a guest of its own (the farm passes no --venus): needs a host with Venus.
+    "venusgate": ["host:suitetest.py venustest --venus", "host:suitetest.py drm --venus"],
     "coreutils": ["host:virglsessiontest.py coreutils"],
     "flathub": ["host:virglsessiontest.py flathub"],
     "storeclick": ["host:virglsessiontest.py storeclick"],
@@ -3223,7 +3225,7 @@ _PLAIN = "also in plain memtest, which is in regress"
 BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
-                     "storeclick", "seatdesk", "lockscreen"), _GL),
+                     "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
     **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
