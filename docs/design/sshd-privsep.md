@@ -2,9 +2,7 @@
 
 > **Record.** Built as described here. Overview: [Security](../servers/security.md).
 
-Status: P1-P4 implemented (listener, per-connection `sshd -R`, monitor/net-child split,
-seccomp allow-list), plus the listener backstop for a stalled monitor and `close_range`
-before the id drop. Measured numbers are under "Cost measurements".
+Every SSH connection is served by two processes: a root monitor that holds every secret, and an unprivileged, confined child that speaks the SSH protocol with the network. A fault in the protocol code (russh) then exposes no host key and no password hash, and costs one connection. This is OpenSSH's design; how to configure and run `sshd` is in [programs.md](../userland/programs.md#sshd).
 
 ## Process model
 
@@ -30,7 +28,7 @@ sshd (listener, root)            accepts TCP, MaxStartups, LoginGraceTime kill
 - **Host-key signing.** The child gets only the public key and a stand-in `PrivateKey`
   with a zero private half (`stand_in`); russh's `host_key_signer` hook sends
   `SIGN(alg, hash, blob, digest)` on `sign` and the monitor signs. Only ed25519 host keys work
-  under privsep. No host-key fd exists in the child.
+  this way. No host-key descriptor exists in the child.
 - **Authentication checks.** Password verify (`/etc/shadow`, `$sha256$` rehash), authorized_keys
   lookup and `KeyOpts` parsing, and the raw publickey signature re-verify against the kex
   session id (`userauth.rs`) all run in the monitor; the child only relays attempts and
@@ -76,15 +74,14 @@ uid 22 come from the image builder (`docs/servers/security.md`).
   (test only).
 - Per-connection messages go to the sshd log with the peer address (`cannot confine ...`,
   `handshake failed`, `still unauthenticated after LoginGraceTime`, `dropping connection (MaxStartups)`).
-- Inside the guest, `comm` is `sshd-preauth` for the child; `/proc/<pid>/status` shows `Seccomp: 2`,
+- Inside the guest, `comm` is `sshd-preauth` for the child until the client has authenticated and `sshd-net` after; `/proc/<pid>/status` shows `Seccomp: 2`,
   `NoNewPrivs: 1`, and `/proc/<pid>/root` is `/var/empty`.
 - Tests: host unit crate `userland/sshd/unit` (filter checked with the seccomp-bpf interpreter
   for both arches: allow-list, wrong arch, argument filters); `.claude/skills/run-leandros/sshsmoke.py`
   (runtests suites `ssh`, `sshfull`, and part of `regress`) with steps `privsep_preauth_uid`,
   `privsep_preauth_chroot_nnp`, `privsep_preauth_seccomp`, `privsep_no_hostkey_fd`,
   `privsep_postauth_uid`, `privsep_hooks` (incl. `privsep_forbidden_syscall_kills_conn`,
-  `privsep_forged_auth_refused`), `privsep_grace`/`privsep_grace_kill`, `privsep_crash_isolated`
-  (probe_eof is KNOWN-OPEN, not gating), `privsep_count`, `privsep_listener_survives_count`.
+  `privsep_forged_auth_refused`), `privsep_grace`/`privsep_grace_kill`, `privsep_crash_isolated`, `privsep_count`, `privsep_listener_survives_count`.
 
 ## Stalled monitor and descriptor hygiene
 
@@ -95,55 +92,15 @@ uid 22 come from the image builder (`docs/servers/security.md`).
 - `sandbox::close_except` closes every fd from 3 up with `close_range(2)` (loop to RLIMIT_NOFILE
   if the syscall is missing) in the net child before chroot/id drop and in the forward-socket
   fork, so descriptors above 1023 cannot leak. Test `privsep_confine_closes_high_fds`
-  (hook `SSHD_TEST_HOOK=highfd` opens /etc/shadow at fd 1100 in the monitor; it was found in the
-  net child before the fix).
-
-## Cost measurements
-
-`sshsmoke` step `privsep_perf_measured` (QEMU guest, ssh from the host over the forwarded port,
-4 authenticated sessions open; 2026-11-17, box). RSS in kB per process:
-
-| arch | listener | monitor/session | net child (sshd-net) |
-|---|---|---|---|
-| aarch64 (TCG) | 2164 | 2008-2108 | 2920 |
-| x86_64 (KVM) | 2404 | 2212-2360 | 3244-3268 |
-
-So one connection costs about 5-6 MB RSS (monitor + net child), before the user's shell.
-Throughput of 16 MiB through `ssh host cat`, and scp (sftp mode; the guest has no `scp` binary):
-
-| arch | ssh pipe up | ssh pipe down | scp up |
-|---|---|---|---|
-| aarch64 (TCG) | 3.7 MiB/s | 12.6 MiB/s | 4.5 MiB/s |
-| x86_64 (KVM) | 55.9 MiB/s | 84.5 MiB/s | 13.2 MiB/s |
-
-The aarch64 numbers are dominated by TCG emulation of the crypto, not by privsep.
-
-## Original design
-
-### Target shape (as OpenSSH)
-
-1. **Listener (root, tiny).** Accepts the TCP connection, forks one monitor per
-   connection, owns host keys and `/etc/shadow` access.
-2. **Pre-auth child (uid `sshd`, chroot `/var/empty`, seccomp).** Runs the russh
-   transport and the auth state machine. It cannot read `/etc/shadow`, host
-   private keys or `authorized_keys`; it asks the monitor over a socketpair:
-   `sign(hash)` (host key), `verify_password(user, pw)`, `lookup_key(user, key)`
-   returning the parsed `KeyOpts`, and `rehash(user, pw)`.
-3. **Post-auth.** The monitor forks the session processes as the user (as today);
-   the transport child switches to the user's uid, keeping only the channel and
-   forwarding I/O, so `-L`/`-R` sockets are opened by an unprivileged process.
-
-## Pieces needed
-
-- an `sshd` system user and `/var/empty` (image builder, `docs/servers/security.md`);
-- a russh `Signer`/key-agent style hook so the host key never enters the child
-  (russh 0.64 takes a `PrivateKey` in `Config`; signing must go through a trait or
-  the child gets a verify-only stub plus monitor RPC);
-- a small length-prefixed RPC between monitor and child (`serde`-free, fixed enums);
-- seccomp-bpf profile via `lib/seccomp-bpf` for the pre-auth child;
-- tests: `sshsmoke` plus a case that the pre-auth process has uid != 0 and cannot
-  open `/etc/shadow`.
+  (hook `SSHD_TEST_HOOK=highfd` opens `/etc/shadow` at fd 1100 in the monitor; the net child must not have it).
 
 ## Cost
 
-Estimated 3-5 days; the RPC and the russh signer hook are the risky parts.
+One connection costs about 5 to 6 MB of memory (monitor plus net child), before the user's shell. `sshsmoke` step `privsep_perf_measured` measures memory and throughput.
+
+## Decisions
+
+- **A re-exec for each connection**, not a fork of the listener: the monitor starts from a clean image, and a crash costs one connection.
+- **The host key never enters the child.** russh takes a private key in its configuration, so the child gets a stand-in with a zero private half and a signing hook that asks the monitor. That hook is a local change to the vendored russh.
+- **The monitor does every privileged step itself** (pty, fork and exec as the user, forward sockets) and passes descriptors. OpenSSH instead lets the child take the user's identity after authentication; here the child stays uid 22 for its whole life, so its seccomp list never has to allow `setuid`, `open` or `socket`.
+- **A fixed, `serde`-free RPC** between monitor and child, so the parser the monitor exposes to a hostile child is small.
