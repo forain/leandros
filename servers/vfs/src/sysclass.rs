@@ -224,10 +224,6 @@ const TABLES_DIR: &[u8] = b"/sys/firmware/acpi/tables";
 // at 0xFFFF `ls /sys/class/block` listed the ACPI tables (DSDT, FACP).
 pub const SC_TABLES: u16 = SC_BASE | 0xF << 8 | 0xFD;
 
-/// True when `dev` of a `VnodeKind::SysBlock` is a sysclass overlay directory
-/// rather than a block-registry slot (block.rs reserves 0xFFFE/0xFFFF).
-pub fn is_overlay_dev(dev: u16) -> bool { dev >= SC_BASE && dev < 0xFFFE }
-
 pub fn set_acpi_tables(f: TableFn) {
     TABLES.store(f as usize, Ordering::Release);
     crate::sysfs_ev::emit(crate::sysfs_ev::ACPI);
@@ -459,16 +455,9 @@ const ROOTS: [&[u8]; 14] = [
 // (ESTALE for open_by_handle_at).
 
 pub const DIR_ID_BASE: u64 = 0x5000_0000;
-const DIR_ID_END: u64 = DIR_ID_BASE + 0x100_0000;
 pub const NODE_ID_BASE: u64 = 0x40_0000_0000;
-const NODE_ID_END: u64 = NODE_ID_BASE + 0x1_0000_0000;
 
 pub fn dir_id(dev: u16, level: u8) -> u64 { DIR_ID_BASE + ((dev as u64) << 8 | level as u64) }
-
-/// Is `id` in the id range of overlay nodes?
-pub fn is_node_ino(id: u64) -> bool {
-    (DIR_ID_BASE..DIR_ID_END).contains(&id) || (NODE_ID_BASE..NODE_ID_END).contains(&id)
-}
 
 /// Registered id of the overlay node `path` names (directory, file or symlink).
 pub fn node_id(path: &[u8]) -> Option<u64> {
@@ -483,39 +472,6 @@ pub fn node_id(path: &[u8]) -> Option<u64> {
         if &name[..n] == leaf { return Some(NODE_ID_BASE + (((d as u64) << 8 | l as u64) << 8) + idx as u64); }
     }
     None
-}
-
-/// Is `path` a node the overlay itself answers stat for (a directory, a
-/// generated symlink or an overlay attribute), as opposed to a staged on-disk
-/// entry that merely shows up in an overlay directory's listing?
-pub fn is_synth_node(path: &[u8]) -> bool {
-    if is_tables_path(path) { return true; }
-    if !is_path(path) { return false; }
-    if dir(path).is_some() { return true; }
-    let mut lb = [0u8; 96];
-    if link(path, &mut lb).is_some() { return true; }
-    let mut buf = [0u8; 1024];
-    attr(path, &mut buf).is_some()
-}
-
-/// Inverse of `node_id`: the path of the live node `id`.
-pub fn node_by_id(id: u64) -> Option<alloc::vec::Vec<u8>> {
-    if !is_node_ino(id) { return None; }
-    if id < NODE_ID_BASE {
-        let r = id - DIR_ID_BASE;
-        let (dev, level) = ((r >> 8) as u16, (r & 0xFF) as u8);
-        let p = dir_path(dev, level)?;
-        return if dir_or_tables(&p) == Some((dev, level)) { Some(p) } else { None };
-    }
-    let r = id - NODE_ID_BASE;
-    let idx = (r & 0xFF) as usize;
-    let (dev, level) = ((r >> 16) as u16, ((r >> 8) & 0xFF) as u8);
-    let mut p = dir_path(dev, level)?;
-    let mut name = [0u8; NAME_LEN];
-    let (n, _) = dirent(dev, level, idx, &mut name)?;
-    p.push(b'/');
-    p.extend_from_slice(&name[..n]);
-    if node_id(&p) == Some(id) && is_synth_node(&p) { Some(p) } else { None }
 }
 
 /// First (breadth-first) path whose overlay directory id is `(dev, level)`.
