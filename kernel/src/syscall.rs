@@ -26967,7 +26967,11 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         if !validate_user_buf(req.pidfd, 4) { return -14; }
         // Linux stores the number before the child exists and fails with EFAULT. Here it is stored after the clone, or the
         // child would see it in its copy: so make sure now that it can be.
-        if !(sched::prefault_user_page_for(req.pidfd, true) && sched::prefault_user_page_for(req.pidfd + 3, true)) { return -14; }
+        match sched::prefault_user_range_why(req.pidfd, 4, true) {
+            Ok(()) => {}
+            Err(sched::NoPage::Memory) => return -12, // ENOMEM: the address is good
+            Err(sched::NoPage::Access) => return -14, // EFAULT
+        }
         // Placeholder: names no process until the child exists (pid 0 is
         // never a live process, so the window cannot signal anything).
         let fd = vfs::install_pidfd(current_pid(), 0, 0);
