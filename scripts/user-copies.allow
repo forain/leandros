@@ -53,6 +53,7 @@ kernel/src/kmod/exports/fsk.rs ks_copy_raw_nofault copy=1 a wrapper without a ch
 kernel/src/kmod/exports/mod.rs - copy=2 names the wrapper for the modules: their users are listed
 kernel/src/kmsg.rs dev_write copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 kernel/src/kmsg.rs to_user copy=1 user_range_ok in syslog; validate_user_buf in the read calls; else a kernel buffer
+kernel/src/ktest.rs kept_tables walk=2 a test's own address space
 kernel/src/ktest.rs kt_c_entry cast=1 kernel self-test
 kernel/src/ktest.rs t_mkwrite walk=2 a test of write_user_buf itself
 kernel/src/ktest.rs t_vmatable walk=4 a test's own address space
