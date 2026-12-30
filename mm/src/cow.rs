@@ -330,6 +330,9 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             // The parent keeps the original frame of every page; the child's copy of a
             // DMA-pinned page differs from it, so the two vectors can no longer be one.
             let mut src_lazy_pages = crate::pagevec::PageVec::new();
+            // No page of an eager block is pinned: `pin_user_page` and `pin_user_block` go through a
+            // per-page VMA only. So the copies below, and their way out without memory, are not
+            // reached; were they, the pages before the pinned one would be left read-only here.
             // Every allocation of this block happens here, before the parent
             // or the frames are touched: out of memory fails the fork.
             let dst_written = match try_clone_words(&region.written) { Some(w) => w, None => return Err(CloneErr::Oom) };

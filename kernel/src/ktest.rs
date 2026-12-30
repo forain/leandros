@@ -5388,6 +5388,29 @@ fn t_kvmmem() -> T {
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
 
+    // A fork copies a pinned page. Without memory for that copy the fork fails, and the pages it had already made read-only
+    // are writable again at the parent's next store: every pin turns an eager VMA into a per-page one first, which fork marks
+    // copy-on-write before it touches a page.
+    let fork_root = if mm::kfail::ENABLED.load(Ordering::Relaxed) { unsafe { arch_alloc_page_table_root() } } else { 0 };
+    if fork_root != 0 {
+        for (dma, what) in [(false, "a hypervisor's pin"), (true, "a device's pin")] {
+            let child_root = if dma { unsafe { arch_alloc_page_table_root() } } else { fork_root };
+            t.check(child_root != 0 && as_.map(eb, 4 * 4096, flags), "map 4 eager pages to fork");
+            if child_root == 0 { break; }
+            let p = if dma { as_.pin_user_page_dma(eb + 2 * 4096, true) } else { as_.pin_user_page(eb + 2 * 4096, true) };
+            t.check(p.is_some() && as_.find(eb).map_or(false, |r| r.lazy), &format!("{} makes the VMA per-page", what));
+            let armed = mm::kfail::command(sched::current_tgid() as u32, b"pages").is_ok();
+            let child = mm::cow::clone_as(&mut as_, child_root);
+            let _ = mm::kfail::command(sched::current_tgid() as u32, b"0");
+            t.check(armed && child.is_none(), "no memory for the copy of the pinned page: the fork fails");
+            drop(child);
+            t.check(!mm::paging::user_writable(root, eb) && mm::paging::user_writable(root, eb + 2 * 4096), "it failed after the first pages were read-only");
+            t.check((0..4).all(|i| as_.handle_user_page_fault(eb + i * 4096, true) && mm::paging::user_writable(root, eb + i * 4096)), "the parent's stores work");
+            if let Some(p) = p { mm::vmm::unpin_user_page(p); }
+            as_.unmap_range(eb, 4 * 4096);
+        }
+    }
+
     // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
     let ro = 0x7000_0000usize;
     match mm::buddy::alloc(0) {
