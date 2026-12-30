@@ -2,9 +2,11 @@
 # qemuhost-shard.sh - run runtests (aarch64 TCG) INSIDE a LeandrOS farmvm guest (farmhost stage 1).
 #
 #   scripts/farmhost/qemuhost-shard.sh setup            apk tools + QEMU wrapper prefix in the guest
-#   scripts/farmhost/qemuhost-shard.sh push             copy .claude scripts configs + aarch64 images to /farm/tree
+#   scripts/farmhost/qemuhost-shard.sh push             copy .claude scripts configs + aarch64 images to /farm/tree, checked by sha256
 #   scripts/farmhost/qemuhost-shard.sh run <tag> [runtests args...]    e.g. run t1 --suite memtest
 #   scripts/farmhost/qemuhost-shard.sh pull <tag>       fetch the guest's output dir to $OUT/<tag>-guest
+#   scripts/farmhost/qemuhost-shard.sh copytest [N] [MIB]  N (10) copies of a MIB (5120) MiB file into the guest over one ssh each:
+#                                                        counts lost connections and wrong content. Keeps the guest log of a failure.
 #
 # Needs a running farmvm (scripts/farmvm.sh start) and aarch64 images in this checkout.
 # Why a QEMU prefix: LeandrOS enforces W^X (mmap/mprotect PROT_WRITE|PROT_EXEC -> EINVAL), and QEMU's
@@ -37,8 +39,17 @@ chmod +x $PFX/bin/qemu-system-\$a; done"
 push)
     G "mkdir -p $TREE"
     tar cf - .claude scripts configs | G "cd $TREE && tar xf -"
+    # Every image is read back: a lost connection leaves a short file, and runtests would fail on it much later.
     for f in leandros-limine-aarch64.img f2fs-data0-aarch64.img; do
-        echo "push $f"; cat "$f" | G "cat > $TREE/$f"
+        [ -f "$f" ] || { echo "no $f: scripts/build-all.sh --arch aarch64" >&2; exit 1; }
+        want=$(sha256sum < "$f" | cut -c1-64); got=""
+        for try in 1 2 3; do
+            echo "push $f (try $try)"
+            cat "$f" | G "cat > $TREE/$f" && got=$(G "sha256sum < $TREE/$f" | cut -c1-64)
+            [ "$got" = "$want" ] && break
+            echo "push of $f failed or arrived with other content" >&2
+        done
+        [ "$got" = "$want" ] || exit 1
     done
     G "ls -l $TREE/*.img" ;;
 run)
@@ -46,5 +57,26 @@ run)
     G "mkdir -p /farm/out; cd $TREE && FFSESSION_OUT=/farm/out LEANDROS_QEMU_PREFIX=$PFX python3 .claude/skills/run-leandros/runtests.py aarch64 $tag $*" ;;
 pull)
     mkdir -p "${OUT:-/tmp}/$2-guest"; G "cd /farm/out && tar cf - tests-$2" | tar xf - -C "${OUT:-/tmp}/$2-guest" ;;
-*) sed -n 2,8p "$0"; exit 2 ;;
+copytest)
+    N="${2:-10}"; MIB="${3:-5120}"
+    [[ "$N" =~ ^[1-9][0-9]*$ && "$MIB" =~ ^[1-9][0-9]*$ ]] || { echo "usage: copytest [N] [MIB]" >&2; exit 2; }
+    D="${OUT:-$PWD/qemuhost-out}/copytest"; mkdir -p "$D"; F="$D/data"
+    head -c $((MIB * 1048576)) /dev/urandom > "$F" || exit 1
+    want=$(sha256sum < "$F" | cut -c1-64); lost=0; wrong=0
+    for i in $(seq "$N"); do
+        t=$(date +%s); rc=0
+        cat "$F" | G "cat > /farm/copytest.bin" 2> "$D/copy$i.err" || rc=$?
+        if [ $rc != 0 ]; then
+            lost=$((lost + 1)); echo "copy $i: connection ended with $rc after $(($(date +%s) - t)) s: $(tail -n 1 "$D/copy$i.err")"
+            G dmesg > "$D/copy$i.dmesg" 2>&1
+        elif [ "$(G "sha256sum < /farm/copytest.bin" | cut -c1-64)" != "$want" ]; then
+            wrong=$((wrong + 1)); echo "copy $i: other content"; G dmesg > "$D/copy$i.dmesg" 2>&1
+        else
+            echo "copy $i: ok, $(($(date +%s) - t)) s with the check"; rm -f "$D/copy$i.err"
+        fi
+    done
+    G "rm -f /farm/copytest.bin"; rm -f "$F"
+    echo "copytest: $N copies of $MIB MiB: $lost lost connections, $wrong with other content"
+    [ $((lost + wrong)) = 0 ] ;;
+*) sed -n 2,11p "$0"; exit 2 ;;
 esac
