@@ -12,6 +12,7 @@ counters! {
     F2FS_LX_NODES F2FS_FSYNC_DELAYED F2FS_FSYNC_UNDELAYED F2FS_CP_EWMA_US F2FS_NOIO_ROUNDS F2FS_NOIO_GAVE_UP
 }
 pub static F2FS_CP1: [[[AtomicU64; 2]; 2]; 6] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; 6];
+pub static F2FS_CP1_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static F2FS_DROP_CLEAN: AtomicBool = AtomicBool::new(false);
 pub const F2FS_MAGIC: u64 = 0xF2F5_2010;
 pub const UTIME_OMIT: i64 = 0x3fff_fffe;

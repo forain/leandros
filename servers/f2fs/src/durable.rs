@@ -1446,7 +1446,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
             crate::lx_tail_block(ms, &logs, umount, slot, d);
         }
     }
-    laps.done();
+    laps.done(reg_blocks.iter().sum());
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
         pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,

@@ -13541,6 +13541,8 @@ pub static F2FS_FSYNC_UNDELAYED: core::sync::atomic::AtomicU64 = core::sync::ato
 pub static F2FS_CP_EWMA_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The first phase of the f2fs checkpoints, all volumes, in ns: [scan, list, alloc, copy, rest, total][wall, CPU][last, max].
 pub static F2FS_CP1: [[[core::sync::atomic::AtomicU64; 2]; 2]; 6] = [const { [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2] }; 2] }; 6];
+/// The blocks that phase copied: [last, max].
+pub static F2FS_CP1_BLOCKS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
 pub static F2FS_NOIO_ROUNDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_NOIO_GAVE_UP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_DROP_CLEAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -13583,6 +13585,7 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     put("cp_ewma_us", F2FS_CP_EWMA_US.load(Relaxed));
     // Per-inode write-back error records alive, all fscore mounts.
     put("filemaps", fscore::filemap::live_mappings() as u64);
+    for (which, v) in ["last", "max"].iter().zip(&F2FS_CP1_BLOCKS) { put(&alloc::format!("cp1_blocks_{which}"), v.load(Relaxed)); }
     for (part, v) in ["scan", "list", "alloc", "copy", "rest", "total"].iter().zip(&F2FS_CP1) {
         for (clock, v) in ["wall", "cpu"].iter().zip(v) {
             for (which, v) in ["last", "max"].iter().zip(v) { put(&alloc::format!("cp1_{part}_{clock}_{which}_us"), v.load(Relaxed) / 1000); }

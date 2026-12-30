@@ -81,12 +81,20 @@ fn few_reads() {
 fn laps(opts: &str) {
     use core::sync::atomic::Ordering::Relaxed;
     let tmp = Tmp::new();
-    let (_disk, f, port) = mount_opts(tmp.mkfs(), opts);
+    let (disk, f, port) = mount_opts(tmp.mkfs(), opts);
+    // (the checkpoint area is in front of the SIT)
+    let sit = lock_vol(port).unwrap().sb.sit_blkaddr as usize * BLOCK_SIZE;
+    let blocks = || crate::vfs_server::F2FS_CP1_BLOCKS.each_ref().map(|b| b.load(Relaxed));
     let mut max = [0; 6];
     for v in 1..4 {
         change(&f, v);
         for p in &crate::vfs_server::F2FS_CP1 { p[0][0].store(0, Relaxed); }
+        disk.record();
         assert!(unlocked(port));
+        let [n, most] = blocks();
+        // Each block that was copied went to its place outside the checkpoint area, and nothing else did.
+        let home = disk.recorded().0.iter().filter(|w| w.0 >= sit).count() as u64;
+        assert!(n > 0 && n == home && most >= n, "{n}, on the disk {home}, {most}");
         let last = crate::vfs_server::F2FS_CP1.each_ref().map(|p| p[0][0].load(Relaxed));
         assert!(last.iter().all(|&ns| ns > 0), "{last:?}");
         assert_eq!(last[5], last[..5].iter().sum::<u64>());

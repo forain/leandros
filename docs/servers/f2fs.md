@@ -106,7 +106,7 @@ Still done under the lock: mount, unmount, `remount,ro`, shutdown, callers that 
 
 ### Diagnostics
 
-- `/proc/f2fsstat` (built-in f2fs only): counters such as `cp_total` and `dio_zc_bytes`, and the time of the first checkpoint phase in parts (`cp1_<scan|list|alloc|copy|rest|total>_<wall|cpu>_<last|max>_us`).
+- `/proc/f2fsstat` (built-in f2fs only): counters such as `cp_total` and `dio_zc_bytes`, and the time of the first checkpoint phase in parts (`cp1_<scan|list|alloc|copy|rest|total>_<wall|cpu>_<last|max>_us`) with the number of blocks it copied (`cp1_blocks_<last|max>`). `scripts/f2fs-cp1-measure.sh`, run as root on the machine, makes checkpoints of rising size and prints a line for each.
 - Kernel log, every 5 s when there was activity: `[fsync]` (top callers with latency) and `[ckpt]` (checkpoints by reason, blocks and time per region). `fsync.console=1` also prints them on the console. A long hold of the volume lock is followed by a line that names the request.
 - `/sys/fs/f2fs` and `/sys/module/f2fs/parameters/` (`mra`, `fsync_delay_ms` can be changed at run time).
 

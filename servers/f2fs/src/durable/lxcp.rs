@@ -539,7 +539,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool, mut laps
     }
     snapshot(ms, &l, pack, logs);
     let clear = tried_end(ms);
-    laps.done();
+    laps.done(reg_blocks.iter().sum());
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome: Vec::new(), jimg: Vec::new(), pack_base: 0, pack_cap: 0, ext: Vec::new(),
         cp_blkno, cp_buf, big: false, payload: 0, umount, zero_tail: false, tail: None, ixs: Vec::new(), reg_blocks,
