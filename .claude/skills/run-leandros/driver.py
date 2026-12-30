@@ -467,6 +467,26 @@ def _vnc_port_free(p):
     return True
 
 
+def _listening(p):
+    """Whether a program listens on TCP port `p` of this host. Never binds the
+    port to find out: a bind at the moment QEMU binds it makes QEMU exit with
+    "Address already in use"."""
+    try:
+        rows = []
+        for t in ("/proc/net/tcp", "/proc/net/tcp6"):
+            if os.path.exists(t):
+                with open(t) as f:
+                    rows += [l.split() for l in f.readlines()[1:]]
+        if rows:
+            return any(r[3] == "0A" and int(r[1].rsplit(":", 1)[1], 16) == p for r in rows)
+    except (OSError, ValueError, IndexError):
+        pass
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", p)) == 0
+
+
 def _pick_vnc_port():
     """Pick a free VNC port (>= base) and keep the host-wide pick lock until
     _release_vnc_pick() (after QEMU has bound it), so two starts cannot choose
@@ -498,13 +518,13 @@ def _release_vnc_pick(wait_bind=True):
     global _VNC_PICK_LOCK
     if _VNC_PICK_LOCK is not None:
         deadline = time.time() + 5
-        while wait_bind and _vnc_port_free(VENUS_VNC_PORT) and time.time() < deadline:
+        while wait_bind and not _listening(VENUS_VNC_PORT) and time.time() < deadline:
             time.sleep(0.1)
         try:  # the ssh hostfwd listener must exist before the next start probes ports
             with open(SSH_STATE_FILE) as f:
                 h, sp = f.read().split()[:2]
             deadline = time.time() + 5
-            while h == "127.0.0.1" and _port_free(int(sp)) and time.time() < deadline:
+            while h == "127.0.0.1" and not _listening(int(sp)) and time.time() < deadline:
                 time.sleep(0.1)
         except (OSError, ValueError):
             pass
