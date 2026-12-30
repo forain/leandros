@@ -2,6 +2,7 @@
 
 pub mod autoload;
 pub mod buildid;
+pub mod coldplug;
 pub mod exports;
 pub mod gate;
 pub mod helper;

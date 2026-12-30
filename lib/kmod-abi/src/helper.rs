@@ -25,6 +25,52 @@ pub fn usb_alias(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) -> String {
     alloc::format!("usb:v{vid:04X}p{pid:04X}d0000dc00dsc00dp00ic{class:02X}isc{sub:02X}ip{proto:02X}in00")
 }
 
+/// A PCI function, as Linux writes it. `class`: class, subclass and programming interface, 24 bits.
+pub fn pci_alias(vendor: u16, device: u16, subvendor: u16, subdevice: u16, class: u32) -> String {
+    alloc::format!("pci:v{vendor:08X}d{device:08X}sv{subvendor:08X}sd{subdevice:08X}bc{:02X}sc{:02X}i{:02X}",
+                   class >> 16 & 0xff, class >> 8 & 0xff, class & 0xff)
+}
+
+/// The order in which the devices that were found before the root file system are asked for once it is there
+/// (`CONFIG_MODULES_ON_ROOT`): what the login screen needs first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage { Display, Input, Rest }
+
+/// The stage of a PCI function: display controllers (class 03), input devices (class 09), all others.
+pub fn pci_stage(class: u32) -> Stage {
+    match class >> 16 & 0xff { 0x03 => Stage::Display, 0x09 => Stage::Input, _ => Stage::Rest }
+}
+
+/// The stage of a USB device: one with a HID interface is an input device.
+pub fn usb_stage(ifs: &[UsbIf]) -> Stage {
+    if ifs.iter().any(|i| i.0 == 0x03) { Stage::Input } else { Stage::Rest }
+}
+
+/// Split `names` into the fewest runs, in order, that each fit a starter with `head` before them in argv. A name that
+/// fits none is a run by itself (its starter cannot be made, which the caller reports).
+pub fn batches(head: &[&str], envp: &[&str], names: &[String]) -> Vec<core::ops::Range<usize>> {
+    let fixed = starter_size(head.iter().map(|s| s.len()), envp.iter().map(|s| s.len()));
+    let mut out = Vec::new();
+    let (mut from, mut size) = (0, fixed);
+    for (i, n) in names.iter().enumerate() {
+        let one = 8 + n.len() + 1;
+        if i > from && size + one > PAGE { out.push(from..i); from = i; size = fixed; }
+        size += one;
+    }
+    if from < names.len() { out.push(from..names.len()); }
+    out
+}
+
+/// Bytes of a starter for strings of these lengths.
+fn starter_size(argv: impl Iterator<Item = usize>, envp: impl Iterator<Item = usize>) -> usize {
+    let (mut n, mut total) = (0, DATA);
+    for l in argv { n += 1; total += l + 1; }
+    total += (n + 1) * 8;
+    n = 0;
+    for l in envp { n += 1; total += l + 1; }
+    total + (n + 1) * 8
+}
+
 /// What a USB interface is asked by: class, subclass, protocol.
 pub type UsbIf = (u8, u8, u8);
 
@@ -107,7 +153,7 @@ pub fn starter(arch: Arch, argv: &[&str], envp: &[&str]) -> Option<Vec<u8>> {
     let argv_at = DATA;
     let envp_at = argv_at + (argv.len() + 1) * 8;
     let mut str_at = envp_at + (envp.len() + 1) * 8;
-    let total = str_at + argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>();
+    let total = starter_size(argv.iter().map(|s| s.len()), envp.iter().map(|s| s.len()));
     if total > PAGE { return None; }
     let mut b = alloc::vec![0u8; total];
     let path = STARTER_BASE + str_at as u64;
@@ -181,6 +227,43 @@ mod tests {
         assert_eq!(char_alias(10, 230), "char-major-10-230");
         assert_eq!(of_alias("brcm,bcm4329-fmac"), "of:N*T*Cbrcm,bcm4329-fmac");
         assert_eq!(usb_alias(0x46d, 0x82d, 0xe, 2, 0), "usb:v046Dp082Dd0000dc00dsc00dp00ic0Eisc02ip00in00");
+    }
+
+    #[test] fn pci_alias_and_stages() {
+        assert_eq!(pci_alias(0x8086, 0x10d3, 0x8086, 0, 0x020000), "pci:v00008086d000010D3sv00008086sd00000000bc02sc00i00");
+        assert_eq!(pci_stage(0x030000), Stage::Display);
+        assert_eq!(pci_stage(0x038000), Stage::Display);
+        assert_eq!(pci_stage(0x098000), Stage::Input);
+        assert_eq!(pci_stage(0x010802), Stage::Rest);
+        assert_eq!(usb_stage(&[(8, 6, 80), (3, 1, 1)]), Stage::Input);
+        assert_eq!(usb_stage(&[(0xe, 1, 0), (0xe, 2, 0)]), Stage::Rest);
+        assert_eq!(usb_stage(&[]), Stage::Rest);
+    }
+
+    #[test] fn batches_fit_the_starter_and_keep_the_order() {
+        let (head, env) = (["/usr/sbin/modprobe", "-q", "-a", "--"], ["HOME=/", "TERM=linux", "PATH=/sbin:/usr/sbin:/bin:/usr/bin"]);
+        let names: Vec<String> = (0..200u16).map(|i| pci_alias(0x8086, i, 0x1af4, i, 0x020000)).collect();
+        let runs = batches(&head, &env, &names);
+        assert!(runs.len() > 1 && runs.len() < 6, "{}", runs.len());
+        let mut next = 0;
+        for r in &runs {
+            assert_eq!(r.start, next);
+            next = r.end;
+            let argv: Vec<&str> = head.iter().copied().chain(names[r.clone()].iter().map(|s| s.as_str())).collect();
+            assert!(starter(Arch::X86_64, &argv, &env).is_some());
+            // One more would not fit, or there is no more.
+            if r.end < names.len() {
+                let mut more = argv.clone();
+                more.push(&names[r.end]);
+                assert!(starter(Arch::X86_64, &more, &env).is_none());
+            }
+        }
+        assert_eq!(next, names.len());
+        assert!(batches(&head, &env, &[]).is_empty());
+        assert_eq!(batches(&head, &env, &names[..3]), [0..3]);
+        // A name that fits no starter stands alone, between the others.
+        let odd = [names[0].clone(), "x".repeat(5000), names[1].clone()];
+        assert_eq!(batches(&head, &env, &odd), [0..1, 1..2, 2..3]);
     }
 
     #[test] fn one_usb_request_for_each_kind() {
