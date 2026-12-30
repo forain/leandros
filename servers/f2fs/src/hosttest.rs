@@ -347,7 +347,10 @@ fn journal_keeps_later_fsync(evict: bool) {
         c.lru_push_back(s);
         assert!(c.jh.stale());
     }
+    let guarded = || crate::durable::RF_JGUARD.load(core::sync::atomic::Ordering::Relaxed);
+    let g = guarded();
     f.fsync(i, h, false).unwrap();
+    assert_eq!(guarded(), g + 1, "the checkpoint in place of a record was not counted");
     assert!(!listed(), "the fsync left the journal in force");
     let last = |img: &[u8]| after_crash(img, |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32) as u8 as char;
     assert_eq!(last(&disk.image()), 'C', "fsynced data went back to an older state");
@@ -357,6 +360,7 @@ fn journal_keeps_later_fsync(evict: bool) {
     put(b'D');
     f.fsync(i, h, false).unwrap();
     assert_eq!(records(), n + 1, "the fsync after the checkpoint was no record");
+    assert_eq!(guarded(), g + 1, "a record was counted as a checkpoint of the guard");
     assert_eq!(last(&disk.image()), 'D', "fsynced data went back to an older state");
 }
 

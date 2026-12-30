@@ -77,7 +77,7 @@ A **checkpoint** is the full commit of a volume. Changed tables and existing met
 3. *Group commit.* An fsync that needs a checkpoint waits up to `min(f2fs.fsync_delay_ms, 2 x the recent checkpoint time)` so that others share it. A lone fsync does not wait.
 4. *Lazy fsync* (`f2fs.fsync=lazy`, off). `fsync` returns at once and a checkpoint starts within `f2fs.lazy_s` seconds; a power cut in that window loses everything since the last checkpoint. `sync`, `syncfs`, unmount and poweroff stay synchronous. For very slow sticks only.
 
-Dirty data is written back every 30 s. With `f2fs.jguard` (default on) an fsync that would write a block of which the last checkpoint journal holds an older version takes a checkpoint instead, so replaying the journal cannot undo it.
+Dirty data is written back every 30 s. With `f2fs.jguard` (default on) an fsync that would write a block of which the last checkpoint journal holds an older version takes a checkpoint instead, so replaying the journal cannot undo it. `rf_jguard` in `/proc/f2fsstat` counts them.
 
 ## Errors and damage
 

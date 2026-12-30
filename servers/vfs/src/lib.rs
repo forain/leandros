@@ -13532,6 +13532,8 @@ pub static F2FS_RF_FLUSHED_MODE: core::sync::atomic::AtomicU64 = core::sync::ato
 pub static F2FS_RF_DROP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_RF_EVICT_SEAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_RF_AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Fsyncs that `f2fs.jguard` sent to a checkpoint instead of a record.
+pub static F2FS_RF_JGUARD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_CHAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_FALLBACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_LX_NODES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -13577,6 +13579,7 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     put("rf_drop", F2FS_RF_DROP.load(Relaxed));
     put("rf_evict_seal", F2FS_RF_EVICT_SEAL.load(Relaxed));
     put("rf_audit", F2FS_RF_AUDIT.load(Relaxed));
+    put("rf_jguard", F2FS_RF_JGUARD.load(Relaxed));
     put("lx_chained", F2FS_LX_CHAINED.load(Relaxed));
     put("lx_fallback", F2FS_LX_FALLBACK.load(Relaxed));
     put("lx_nodes", F2FS_LX_NODES.load(Relaxed));

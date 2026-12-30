@@ -327,6 +327,8 @@ fn p1_settle_used(ms: &mut MountState) {
 
 /// Phase 1 leaves without a record: account a consumed seal and re-arm.
 fn p1_bail(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); None }
+/// The same for a block of the last checkpoint's journal (`jhomes`), counted: this is what the guard costs.
+fn p1_jguard(ms: &mut MountState) -> Option<Result<(), ()>> { RF_JGUARD.fetch_add(1, atomic::Ordering::Relaxed); p1_bail(ms) }
 fn p1_ok(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); Some(Ok(())) }
 /// Nothing of the file is dirty. That is not "on the medium" when an eviction wrote blocks in place since the last flush
 /// (they may be this file's): then a checkpoint, which flushes.
@@ -399,7 +401,7 @@ pub(crate) fn rf_audit_hit(site: &str, blk: u64) {
 fn rf_verify_enabled() -> bool { drivers::nvidia_probe::cmdline_opt("f2fs.rfverify").map_or(true, |v| v != 0) }
 pub(crate) use vfs_server::{F2FS_RF_FLUSH as RF_FLUSH, F2FS_RF_SEAL as RF_SEAL, F2FS_RF_DCRC_BLOCKS as RF_DCRC_BLOCKS,
                       F2FS_RF_FLUSHED_MODE as RF_FLUSHED_MODE, F2FS_RF_DROP as RF_DROP,
-                      F2FS_RF_EVICT_SEAL as RF_EVICT_SEAL, F2FS_RF_AUDIT as RF_AUDIT};
+                      F2FS_RF_EVICT_SEAL as RF_EVICT_SEAL, F2FS_RF_AUDIT as RF_AUDIT, F2FS_RF_JGUARD as RF_JGUARD};
 pub(crate) use vfs_server::{F2FS_LX_CHAINED as LX_CHAINED,
                       F2FS_LX_FALLBACK as LX_FALLBACK, F2FS_LX_NODES as LX_NODES};
 
@@ -1869,7 +1871,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         ms.cache.eseal.armed = false;
         if ms.dur.rf_end == 0 { rf_full_note(); return p1_bail(ms); }
         // A block of the durable checkpoint's journal was written in place: no record keeps the journal from undoing that.
-        if ms.cache.jh.stale() { return p1_bail(ms); }
+        if ms.cache.jh.stale() { return p1_jguard(ms); }
         let done = s.done.load(atomic::Ordering::SeqCst);
         let dentry = match ms.dur.ns.get(&ino) {
             Some(&(seq, created)) if seq > done => { if created { true } else { return p1_bail(ms); } }
@@ -1987,7 +1989,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         if ms.cache.evict_gen != evict_gen0 || io_err(ms.dev) { p1_settle_used(ms); return if io_err(ms.dev) { Some(Err(())) } else { p1_bail(ms) }; }
         p1_settle_used(ms);
         // This would write them in place.
-        if data_idx.iter().any(|&i| ms.cache.jh.has(ms.cache.meta[i].blk_no)) { return p1_bail(ms); }
+        if data_idx.iter().any(|&i| ms.cache.jh.has(ms.cache.meta[i].blk_no)) { return p1_jguard(ms); }
         // V3: an in-place write of a block the last record left unsealed needs a seal first.
         let seal = !ms.cache.unsealed.is_empty()
             && data_idx.iter().any(|&i| ms.cache.unsealed.contains(&(ms.cache.meta[i].blk_no as u32)));
