@@ -76,7 +76,7 @@ A name service would be one more server to start before anything can find anythi
 ## Limitations
 
 - `AT_LEANDROS_NET_PORT` is never set.
-- The capability word of `Message` and `ipc::Channel` (a pair of ports) are unused. Large payloads travel by pointer, because servers run in the caller's address space ([syscalls.md](syscalls.md#one-path-resolver)), or by shared mappings.
+- The capability word of `Message` is unused. Large payloads travel by pointer, because servers run in the caller's address space ([syscalls.md](syscalls.md#one-path-resolver)), or by shared mappings.
 
 ## Code and tests
 
@@ -84,7 +84,6 @@ A name service would be one more server to start before anything can find anythi
 |---|---|
 | Ports, the table, `release_by_owner`, `report_table_full` | [ipc/src/port.rs](../../ipc/src/port.rs) |
 | Message format | [ipc/src/message.rs](../../ipc/src/message.rs) |
-| `Channel` | [ipc/src/channel.rs](../../ipc/src/channel.rs) |
 | `sys_send`, `sys_recv`, `sys_call`, the auxiliary vector | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
 | `call_port` | [servers/vfs/src/lib.rs](../../servers/vfs/src/lib.rs) |
 | Wait channels, `unblock_port` | [sched/src/lib.rs](../../sched/src/lib.rs) |
