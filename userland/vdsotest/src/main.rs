@@ -12,6 +12,10 @@
 //!   * fork and exec keep the mapping; the data page is read-only for the process.
 //! It prints whether the fast path was active (`vdso.tsc=0` forces the fallback;
 //! every check must hold either way) and the cost per call.
+//!
+//! `vdsotest watch [seconds]` (default 60) does nothing but read CLOCK_MONOTONIC, by turns through the vDSO and
+//! the syscall, on one CPU after the other. It is for the time in which something happens to the machine below:
+//! a VM saved and restored or moved to another host. Fails if a reading is earlier than the one before it.
 
 #![no_std]
 #![no_main]
@@ -503,6 +507,48 @@ unsafe fn bench() {
     outn("  clock_gettime(MONOTONIC) via syscall, ns/call: ", sc_ns);
 }
 
+/// The thread reads both ways into the same clock, so every reading must be at least the one before it, on
+/// whatever CPU either was taken. A move of the machine shows as one long gap.
+unsafe fn watch(secs: u64) -> i32 {
+    let mut allowed = [0u64; 16];
+    let len = rt::raw_syscall(SETAFF + 1, [0, 128, allowed.as_mut_ptr() as i64, 0, 0, 0]);
+    if len <= 0 { return !check("watch: sched_getaffinity", false) as i32; }
+    let has = |c: usize| allowed[c / 64] >> (c % 64) & 1 != 0;
+    let ncpu = (0..1024).filter(|&c| has(c)).count();
+    outn("watch: CPUs ", ncpu as u64);
+    let mut fast = fast_path_on();
+    out(if fast { "watch: 0 s: fast path ON\n" } else { "watch: 0 s: fast path OFF\n" });
+    let mut t = Ts::default();
+    sys_cgt(1, &mut t);
+    let start = ns(&t);
+    let (mut last, mut back, mut worst, mut gap, mut gap_at, mut reads, mut cpu) = (start, 0u64, 0i128, 0i128, 0i128, 0u64, 0usize);
+    while last - start < secs as i128 * 1_000_000_000 {
+        cpu = (cpu + 1..cpu + 1025).map(|c| c % 1024).find(|&c| has(c)).unwrap_or(0);
+        let mut one = [0u64; 16];
+        one[cpu / 64] = 1 << (cpu % 64);
+        rt::raw_syscall(SETAFF, [0, 128, one.as_ptr() as i64, 0, 0, 0]);
+        for i in 0..64 {
+            let r = if i & 1 == 0 { (vd().cgt)(1, &mut t) as i64 } else { sys_cgt(1, &mut t) };
+            if r != 0 { check("watch: clock_gettime", false); return 1; }
+            let d = ns(&t) - last;
+            if d < 0 { back += 1; worst = worst.max(-d); }
+            if d > gap { gap = d; gap_at = last - start; }
+            last = ns(&t);
+            reads += 1;
+        }
+        if fast_path_on() != fast {
+            fast = !fast;
+            outn(if fast { "watch: fast path ON after ms " } else { "watch: fast path OFF after ms " }, ((last - start) / 1_000_000) as u64);
+        }
+    }
+    outn("watch: reads ", reads);
+    outn("watch: longest gap us ", (gap / 1000) as u64);
+    outn("watch: longest gap after ms ", (gap_at / 1_000_000) as u64);
+    outn("watch: readings that went back ", back);
+    if back != 0 { outn("watch: worst step back ns ", worst as u64); }
+    !check("vdso_watch", back == 0) as i32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let a1 = if argc > 1 { *(*argv.add(1)) } else { 0 };
@@ -515,6 +561,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         // exec'd child: the image must be mapped and work.
         let ok = VD.load(Ordering::Relaxed) != 0 && { let mut t = Ts::default(); (vd().cgt)(1, &mut t) == 0 };
         return if ok { 0 } else { 1 };
+    }
+    if a1 == b'w' {
+        if VD.load(Ordering::Relaxed) == 0 { return !check("vdso_symbols", false) as i32; }
+        let (mut secs, mut p) = (0u64, if argc > 2 { *argv.add(2) as *const u8 } else { b"60\0".as_ptr() });
+        while (*p).is_ascii_digit() { secs = secs.saturating_mul(10).saturating_add((*p - b'0') as u64); p = p.add(1); }
+        return watch(secs);
     }
     if a1 == b'p' { let m = 1u64; rt::raw_syscall(SETAFF, [0, 8, &m as *const u64 as i64, 0, 0, 0]); out("pinned to cpu0\n"); }
     let mut fails = 0;

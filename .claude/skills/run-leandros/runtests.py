@@ -27,6 +27,7 @@ Options:
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk; BLKDISCARD on both, FITRIM under writes, loop discard)
                              heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
+                             vmmove   host:vmmovetest.py alone (the VM's state is saved and started in a second QEMU: no clock reading goes back)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
@@ -854,7 +855,7 @@ NIGHT_FIRST = [
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
-                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py",
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py", "host:vmmovetest.py",
                 "host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "/bin/killmt 5 exec_root",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -1413,6 +1414,7 @@ SUITES = {
     "blkslow": ["host:blkslowtest.py"],
     "s3gs": ["host:s3gstest.py"],
     "heldcpu": ["host:heldcputest.py"],
+    "vmmove": ["host:vmmovetest.py"],
     "ptrace": ["/bin/exectest ptrace off", "host:ptracetest.py"],
     "landlock": ["/bin/landlocktest", "host:landlocktest.py"],
     "blksteal": ["host:blkstealtest.py"],

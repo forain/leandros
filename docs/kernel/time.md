@@ -176,11 +176,21 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 
 `vdsotest` checks cross-CPU monotonicity with zero tolerance on the default path and with `vdso.tsc=0` (the clamped syscall).
 
-**EC2.** From AWS documentation and kernel mailing-list discussion only (no instance was launched for this): Nitro is KVM-based and AWS guidance names `kvm-clock` as the recommended clock source on the Nitro hypervisor (`tsc` was the recommendation for the older Xen instances). Whether a given Nitro instance type sets the invariant-TSC bit (CPUID `80000007H` EDX[8]) is not stated in the AWS documentation we could fetch, so it is unconfirmed. LeandrOS therefore handles all three cases above on its own: invariant TSC set means the direct TSC fast path; invariant clear and kvmclock offered with the stable bit means the aligned-TSC fast path via pvclock; neither means the syscall with the clamp (set `vdso.tsc=1` only if the instance's TSC is known synchronised). Real-hardware EC2 runs (lane ec2real) should log the `[TSCSYNC]` and vDSO lines to settle it.
+**EC2.** Measured on 25 December 2026 on four instance types, five runs each, ns per `clock_gettime(CLOCK_MONOTONIC)`:
+
+| Instance | vDSO | syscall |
+|---|---|---|
+| t3a.micro (x86_64) | 40.0 | 288 |
+| c6id.large (x86_64) | 23.4 | 144.5 |
+| t4g.micro (aarch64) | 32.7 | 285 |
+| c7gd.large (aarch64) | 25.0 | 239 |
+
+So the user-mode fast path is on for all four. Which of the first two cases above switched it on for the x86_64 types is not known: the `[TSCSYNC]` lines of those boots were not kept. A next run should keep `dmesg | grep TSCSYNC`.
 
 ## Limitations and open work
 
 - **Live migration / host TSC rescale** of a KVM guest: the BSP's tick compares all pvclock records once a second (`pvclock::watch`). When the host drops the stable flag, or the vCPUs' TSCs are more than 10 us apart in three checks in a row, the clock falls back to the clamp and the vDSO to the syscall; 30 good checks in a row undo that, once the plain clock has passed everything the clamped one returned. The TSCs are not aligned again, and a changed TSC rate is only logged: the clock keeps the rate of start-up. S3 is refused with more than one CPU (`nosmp`), so no other CPU's record from before the sleep is compared after it.
+  `vdsotest watch [seconds]` reads the clock on one CPU after the other while the VM is moved and fails if a reading is earlier than the one before it. Suite `vmmove` runs it while the state of the VM is saved and started again in a second QEMU on the same host. A move between two hosts needs two KVM machines with the same QEMU version, a `-cpu` model both support (not `host`, unless the processors are equal) and the disk images on shared storage: start the same command line on the target with `-incoming tcp:0:4444`, run `vdsotest watch 120` in the guest, then give the source `migrate tcp:<target>:4444`. `dmesg | grep TSCSYNC` in the guest says what the kernel noticed.
 
 - No daemon steers the clock by default: the wall clock is the RTC at boot plus the counter until a program calls `adjtimex`.
 - Wake latency is bounded by one-shot timer granularity plus `RUN_QUEUE` contention: tens of microseconds on KVM, coarser under TCG; a `[WDOG]`-class IRQ-masked stall still shows up as multi-millisecond lateness.
