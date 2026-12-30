@@ -522,10 +522,11 @@ async fn unlock_is_refused_in_a_sandbox() {
     // A process that has the connection of one that has ended: nobody can say any more what the caller was.
     for sandbox in [NONE, SANDBOX] {
         let (_, said) = client(address, sandbox, &[&me, "lockbus-test", "unlock-after-end", &uid]).await;
-        // Without a sandbox nobody has waited for it yet, so the bus can still say who it was; bwrap has.
-        let known = said.contains("the calling process has ended");
-        let ok = known || sandbox == SANDBOX && said.contains("the caller cannot be identified");
-        assert!(said.contains("refused") && ok, "{sandbox:?}, ended: {said}");
+        // Without a sandbox nobody has waited for it yet, so the bus can still say who it was. bwrap has: dbus-daemon then
+        // lets it in and login1 refuses, busd ends the connection.
+        let known = said.contains("refused") && said.contains("the calling process has ended");
+        let unknown = said.contains("refused") && said.contains("the caller cannot be identified") || said.contains("no answer: ");
+        assert!(known || sandbox == SANDBOX && unknown, "{sandbox:?}, ended: {said}");
     }
     assert!(client(address, NONE, &lock).await.0);
     assert_eq!(next_lock(&mut signals).await, "Lock");
