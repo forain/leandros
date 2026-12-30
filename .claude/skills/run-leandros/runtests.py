@@ -1806,6 +1806,8 @@ SUITES = {
                 # e1000e link monitor on ICR.LSC (set_link flaps, idle wake
                 # bound) + netcheck --put TX bulk (own boot): linkmontest.py.
                 "host:linkmontest.py",
+                # A MACVLAN link on e1000e, whose filter drops frames for other addresses (own boots).
+                "host:macvlannictest.py",
                 # Bulk upload over a Wi-Fi-like shaped link: no spinning on a
                 # full driver TX queue (own boot): nettxtest.py.
                 "host:nettxtest.py --tx --shape eth0:20000:20000:64:256:2",
@@ -1832,6 +1834,8 @@ SUITES = {
     "v6inject": ["host:v6injecttest.py"],
     # linkmontest.py alone.
     "linkmon": ["host:linkmontest.py"],
+    # macvlannictest.py alone (two boots with e1000e, without and with net.rxall=1).
+    "macvlannic": ["host:macvlannictest.py"],
     # netidletest.py alone.
     "netidle": ["host:netidletest.py"],
     "inload": ["host:inloadtest.py"],
