@@ -45,7 +45,6 @@ pub fn set_cmdline(cmdline: &str) {
         if let Some(v) = t.strip_prefix("procfs.exe=") { crate::set_proc_links(crate::PROC_EXE, v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("procfs.ns=") { crate::set_proc_links(crate::PROC_NS, v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("procfs.fd=") { crate::set_proc_links(crate::PROC_FD, v != "0" && v != "off"); }
-        if let Some(v) = t.strip_prefix("procfs.fdinfo=") { crate::set_proc_fdinfo(v != "0" && v != "off"); }
         if t == "vfs.cwdref=1" { crate::cwdref::enable(); }
         if let Some(v) = t.strip_prefix("vfs.mnttree=") { crate::mnt::want_first_tree(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("vfs.bindid=") { crate::set_bindid(v != "0" && v != "off"); }

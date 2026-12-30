@@ -3458,7 +3458,7 @@ def main(argv, _claimed=False):
     if "procseq" in suites or "mntgrow" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
-    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1", "procfs.fd=1", "procfs.ns=1", "procfs.exe=1", "procfs.cwd=1", "procfs.root=1"]))
+    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.cmdline=1", "procfs.fd=1", "procfs.ns=1", "procfs.exe=1", "procfs.cwd=1", "procfs.root=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))

@@ -4521,7 +4521,7 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
 fn proc_moved_file(f: &[u8]) -> bool {
-    proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) || (f == b"fd" && proc_links_synth(PROC_FD)) || (f == b"ns" && proc_links_synth(PROC_NS))
+    proc_pid_synth(f).is_some() || proc_net_name(f) || proc_fdinfo_name(f) || (f == b"fd" && proc_links_synth(PROC_FD)) || (f == b"ns" && proc_links_synth(PROC_NS))
 }
 /// On by default, off with `procfs.fd=0`: the list `/proc/<pid>/fd`, and what lstat and readlink say of the links in it, come from the synth
 /// tree. The mount claims only the list: whoever follows a link needs the open file itself (a deleted file, a pipe,
@@ -4627,10 +4627,6 @@ pub fn proc_link_show(vname: &[u8], tname: Option<&[u8]>, what: ProcLink, out: &
     out.extend_from_slice(&s);
     Ok(())
 }
-/// `fdinfo` and what is in it are on the synth tree too; `procfs.fdinfo=0` takes them off.
-static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(true);
-pub(crate) fn set_proc_fdinfo(on: bool) { PROC_FDINFO_SYNTH.store(on, atomic::Ordering::Relaxed); }
-pub fn proc_fdinfo_synth() -> bool { PROC_FDINFO_SYNTH.load(atomic::Ordering::Relaxed) }
 /// `fdinfo` and everything below it.
 fn proc_fdinfo_name(f: &[u8]) -> bool { f.strip_prefix(b"fdinfo").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 /// `net` and everything below it.
@@ -14457,7 +14453,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     if let Some(p) = proc_ns_dir(path, sched::current_pid()) {
         return Some(if alive(p) { Some((true, p, &b""[..])) } else { None });
     }
-    if path == PROC_SELF_FDINFO_DIR || path == PROC_SELF_FD_DIR { return Some(Some((true, sched::current_tgid(), &b""[..]))); }
+    if path == b"/proc/self/fdinfo" || path == PROC_SELF_FD_DIR { return Some(Some((true, sched::current_tgid(), &b""[..]))); }
     if path == b"/proc/thread-self/fd" || path == b"/proc/thread-self/fdinfo" { return Some(Some((true, sched::current_pid(), &b""[..]))); }
     if let Some((p, n)) = proc_fdinfo_file(path, sched::current_pid()) {
         let ok = alive(p) && vfs_get_node_kind(p, n).is_some();
@@ -14675,8 +14671,6 @@ fn proc_pid_dir(path: &[u8]) -> Option<u32> {
 /// kernel refuses it to a task whose root is not this directory.
 pub const VOID_ROOT: &[u8] = b"/.leandros-void";
 
-const PROC_SELF_FDINFO_DIR: &[u8] = b"/proc/self/fdinfo";
-
 /// `/proc/<digits>/fd` or `/proc/<digits>/fdinfo` (the directory itself) → that pid; the same of a thread, `<pid|self>/task/<tid>`.
 fn proc_pid_fd_dir(path: &[u8]) -> Option<u32> {
     let rest = path.strip_prefix(b"/proc/")?;
@@ -14695,37 +14689,18 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
     Some((pid, n))
 }
 
-/// The text of `/proc/<pid>/fdinfo/N`: `pos`, `flags` (octal), `mnt_id`.
-fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
-    let kind = vfs_get_node_kind(target, fd);
-    let flags = fd_flags(target, fd).unwrap_or(0);
-    let at = with_tbl(sched::tgid_of(target), |t| t.fds.get(fd).map(entry_pos)).flatten().unwrap_or(0);
-    if !still() { return Err(PROC_STALE); }
-    let pos = mounted_pos(&kind.ok_or(-2)?).unwrap_or(at);
-    let mut buf = [0u8; TMP_BUF_SIZE];
-    let mut p = write_lit(&mut buf, 0, b"pos:\t");
-    p = write_u64(&mut buf, p, pos);
-    p = write_lit(&mut buf, p, b"\nflags:\t0");
-    let mut o = [0u8; 12]; let mut k = o.len(); let mut v = flags;
-    loop { k -= 1; o[k] = b'0' + (v & 7) as u8; v >>= 3; if v == 0 { break; } }
-    p = write_lit(&mut buf, p, &o[k..]);
-    p = write_lit(&mut buf, p, b"\nmnt_id:\t0\n");
-    proc_snapshot(path, &buf[..p], false).ok_or(-23)
-}
-
 /// Open of the directory `/proc/<pid>/fd`: an ephemeral pool directory whose
 /// path is `/proc/<pid>/fd`, listed by `handle_getdents64` from the target's
 /// descriptor table.
-fn gen_proc_fd_dir(pid: u32, info: bool) -> Option<VnodeKind> {
+fn gen_proc_fd_dir(pid: u32) -> Option<VnodeKind> {
     let mut path = [0u8; 28];
     path[..6].copy_from_slice(b"/proc/");
     let mut n = 6;
     let mut d = [0u8; 10]; let mut k = 0; let mut v = pv(pid);
     loop { d[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
     while k > 0 { k -= 1; path[n] = d[k]; n += 1; }
-    let sfx: &[u8] = if info { b"/fdinfo" } else { b"/fd" };
-    path[n..n + sfx.len()].copy_from_slice(sfx);
-    n += sfx.len();
+    path[n..n + 3].copy_from_slice(b"/fd");
+    n += 3;
     proc_snapshot(&path[..n], b"", true)
 }
 
@@ -15578,17 +15553,6 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 None => return err_reply(-2), // ENOENT
             }
             }
-        } else if let Some((tpid, n)) = proc_fdinfo_file(lookup_path, pid) {
-            // /proc/<pid>/fdinfo/N: pos, flags, mnt_id of one descriptor.
-            if sched::proc_stat_of(tpid).is_none() || sched::leaderless(tpid) { return err_reply(-2); }
-            if flags & 0o3 != 0 { return err_reply(-13); }
-            match proc_gated(pid, tpid, |still| gen_proc_fdinfo(lookup_path, tpid, n, still)) {
-                Ok(k) => k,
-                Err(e) => return err_reply(e),
-            }
-        } else if lookup_path == PROC_SELF_FDINFO_DIR {
-            if flags & 0o3 != 0 { return err_reply(-21); }
-            VnodeKind::RamFile { data: PROC_SELF_FDINFO_DIR, pos: 0, is_dir: true }
         } else if let Some(t) = lookup_path.strip_prefix(b"/proc/.memfd-exe/").and_then(proc_parse_num) {
             // open("/proc/self/exe") of a task running a memfd image. The kernel's own name for it, but the rights are
             // asked here, where every open of it arrives: the rule of the `exe` link, and no writing to a running image.
@@ -15666,15 +15630,14 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 Ok(v) => v,
                 Err(e) => return err_reply(e),
             }
-        } else if let Some(tpid) = if lookup_path == b"/proc/thread-self/fd" || lookup_path == b"/proc/thread-self/fdinfo" { Some(sched::current_pid()) }
+        } else if let Some(tpid) = if lookup_path == b"/proc/thread-self/fd" { Some(sched::current_pid()) }
                                    else { proc_pid_fd_dir(lookup_path) } {
             // The list /proc/<pid>/fd has mode 0500 and no other rule, as on Linux (`proc_fd_permission`); its entries
-            // and all of fdinfo ask the access rule.
+            // ask the access rule.
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-21); }
-            let info = lookup_path.ends_with(b"/fdinfo");
-            if !(!info && proc_fd_list_allowed(pid, tpid)) && !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
-            match gen_proc_fd_dir(tpid, info) {
+            if !proc_fd_list_allowed(pid, tpid) && !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
+            match gen_proc_fd_dir(tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
@@ -18897,7 +18860,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     // + 2, so a descriptor closed or opened between two calls neither
     // repeats nor shifts the listing. 0-2 are always listed: an untracked
     // one is the console, which is open.
-    let fd_tgt: Option<u32> = if !dir_is_tmp && (dir_path == PROC_SELF_FD_DIR || dir_path == PROC_SELF_FDINFO_DIR) { Some(sched::tgid_of(pid)) }
+    let fd_tgt: Option<u32> = if !dir_is_tmp && dir_path == PROC_SELF_FD_DIR { Some(sched::tgid_of(pid)) }
                               else if dir_is_tmp { proc_pid_fd_dir(dir_path) } else { None };
     if let Some(tp) = fd_tgt {
         let from = pos - 2;
@@ -18939,8 +18902,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         for &f in fds.iter() {
             let mut d = [0u8; 20]; let mut k = d.len(); let mut v = f;
             loop { k -= 1; d[k] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-            let dt = if dir_path.ends_with(b"/fdinfo") { 8 } else { 10 }; // DT_REG / DT_LNK
-            match write_dirent(buf, off, count, 0x6800_0000 + f as u64, &d[k..], dt) {
+            match write_dirent(buf, off, count, 0x6800_0000 + f as u64, &d[k..], 10) {
                 Some(r) => { off += r; next = f + 1; }
                 None => break,
             }
@@ -25265,7 +25227,7 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
         // S_IFREG with `size = data.len()`, i.e. the length of its own path —
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
         // The same hash path stat uses, so stat and fstat of one pseudo-directory agree.
-        VnodeKind::RamFile { data, is_dir: true, .. } if data == PROC_SELF_FD_DIR || data == PROC_SELF_FDINFO_DIR => (S_IFDIR | proc_folder_mode(data), 0, proc_ino(data)),
+        VnodeKind::RamFile { data, is_dir: true, .. } if data == PROC_SELF_FD_DIR => (S_IFDIR | proc_folder_mode(data), 0, proc_ino(data)),
         VnodeKind::RamFile { data, is_dir: true, .. } => (S_IFDIR | 0o755, 0, path_ino(data, 3)),
         VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64,
             RAMFS.iter().find(|e| e.data.as_ptr() == data.as_ptr()).map(|e| path_ino(e.path, 3)).unwrap_or(0)),

@@ -4352,14 +4352,10 @@ static pid_t en_run(const char *path) {
     if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
     return c;
 }
-/* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. LeandrOS
- * with procfs.fdinfo=0: the open keeps the text. */
+/* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. */
 static void fdinfo_now(void) {
     const char *n = "fdinfo_now";
-    char o[4096] = "", p[96], b[256];
-    pt_slurp("/proc/cmdline", o, sizeof o);
-    struct utsname u;
-    if (uname(&u) == 0 && strstr(u.release, "leandros") && strstr(o, "procfs.fdinfo=0")) { skip(n, "not with procfs.fdinfo=0"); return; }
+    char p[96], b[256];
     char f[] = "/tmp/fdinfoXXXXXX";
     int low = mkstemp(f), at = 0, i = -1, fd = fcntl(low, F_DUPFD_CLOEXEC, 200);   /* a number the folder itself does not get */
     if (low >= 0) close(low);

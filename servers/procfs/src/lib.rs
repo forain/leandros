@@ -112,7 +112,7 @@ impl fscore::synth::DirProvider for NetProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
-/// `/proc/<pid>[/task/<tid>]/fdinfo` with `procfs.fdinfo=1`: a file per open descriptor. Going through the directory, listing it
+/// `/proc/<pid>[/task/<tid>]/fdinfo`: a file per open descriptor. Going through the directory, listing it
 /// and opening a file in it ask the rule of `ptrace_may_access`, as on Linux.
 struct FdinfoProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 /// The descriptor number a name stands for: decimal digits without a zero in front.
@@ -362,7 +362,7 @@ impl fscore::synth::DirProvider for PidProv {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(Spec::dir_with(Arc::new(NetProv { vname: self.vname.clone(), tname: self.tname.clone() })).with_mode(0o555).owned(u, g));
         }
-        if name == b"fdinfo" && vfs_server::proc_fdinfo_synth() { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"fdinfo" { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD) { return FdProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS) { return NsProv::dir(&self.vname, self.tname.as_deref()); }
         if let Some(what) = pid_link(name) {
@@ -452,7 +452,7 @@ impl fscore::synth::DirProvider for PidProv {
         if vfs_server::proc_pid_synth(name).is_some() {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
-        if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD))
+        if name == b"net" || name == b"fdinfo" || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD))
             || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
