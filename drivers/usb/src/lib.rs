@@ -8,8 +8,7 @@
 //!   selftest   — raw BOT self-test over any `BulkTransport`
 //!   hid        — boot-protocol keyboard / mouse class driver, polled from
 //!                the timer tick through xHCI interrupt pipes
-//!   descriptor, endpoint, device, transfer, hub, hcd — protocol types and
-//!                the older (not yet wired) hub/HCD model
+//!   descriptor — protocol types
 //!
 //! Entry points for the kernel: [`probe_xhci`] once per controller, then
 //! [`mass_storage_devices`] to take the bulk-only transports and
@@ -26,14 +25,9 @@ pub mod dma;
 pub mod transport;
 pub mod selftest;
 pub mod descriptor;
-pub mod device;
-pub mod endpoint;
-pub mod hcd;
 pub mod hid;
-pub mod hub;
 pub mod hubproto;
 pub mod msc;
-pub mod transfer;
 pub mod xhci;
 #[cfg(feature = "uvc")]
 pub mod uvc;
@@ -45,10 +39,6 @@ pub mod binding;
 pub mod class;
 
 pub use descriptor::*;
-pub use device::UsbDevice;
-pub use endpoint::{Endpoint, TransferType, Direction};
-pub use hcd::HostControllerDriver;
-pub use transfer::{Urb, UrbStatus, TransferFlags};
 pub use transport::{BulkTransport, UsbErr};
 pub use xhci::XhciBulk;
 

@@ -467,6 +467,26 @@ def _vnc_port_free(p):
     return True
 
 
+def _listening(p):
+    """Whether a program listens on TCP port `p` of this host. Never binds the
+    port to find out: a bind at the moment QEMU binds it makes QEMU exit with
+    "Address already in use"."""
+    try:
+        rows = []
+        for t in ("/proc/net/tcp", "/proc/net/tcp6"):
+            if os.path.exists(t):
+                with open(t) as f:
+                    rows += [l.split() for l in f.readlines()[1:]]
+        if rows:
+            return any(r[3] == "0A" and int(r[1].rsplit(":", 1)[1], 16) == p for r in rows)
+    except (OSError, ValueError, IndexError):
+        pass
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", p)) == 0
+
+
 def _pick_vnc_port():
     """Pick a free VNC port (>= base) and keep the host-wide pick lock until
     _release_vnc_pick() (after QEMU has bound it), so two starts cannot choose
@@ -498,13 +518,13 @@ def _release_vnc_pick(wait_bind=True):
     global _VNC_PICK_LOCK
     if _VNC_PICK_LOCK is not None:
         deadline = time.time() + 5
-        while wait_bind and _vnc_port_free(VENUS_VNC_PORT) and time.time() < deadline:
+        while wait_bind and not _listening(VENUS_VNC_PORT) and time.time() < deadline:
             time.sleep(0.1)
         try:  # the ssh hostfwd listener must exist before the next start probes ports
             with open(SSH_STATE_FILE) as f:
                 h, sp = f.read().split()[:2]
             deadline = time.time() + 5
-            while h == "127.0.0.1" and _port_free(int(sp)) and time.time() < deadline:
+            while h == "127.0.0.1" and not _listening(int(sp)) and time.time() < deadline:
                 time.sleep(0.1)
         except (OSError, ValueError):
             pass
@@ -2011,6 +2031,14 @@ def cmd_login(user, password, timeout=20):
         sys.exit(2)
 
 
+def _echo_end(buf, needle):
+    """Where the echo of the sent line `needle` ends in `buf`, or -1. Kernel lines do not count: a short command is part of many
+    of them ("dir" in "(dirty 0 KiB"), and one that came between the send and the echo ended the read at the prompt that was
+    painted before the command ran, with no output."""
+    pos = _KLOG_LINE_RE.sub(lambda m: bytes(len(m.group())), buf).find(needle)
+    return -1 if pos == -1 else pos + len(needle)
+
+
 def _serial_send(command, timeout=8):
     """Send one command to the shell, return output up to next prompt."""
     s = _connect_with_retry(SERIAL_SOCK)
@@ -2108,10 +2136,10 @@ def _serial_send(command, timeout=8):
                 # already printed RC=0 and redrawn its prompt. Only bytes after
                 # the echo count, so the pre-command repaint cannot match.
                 if not armed:
-                    pos = buf.find(echo_needle)
-                    if pos != -1:
+                    end = _echo_end(buf, echo_needle)
+                    if end != -1:
                         armed = True
-                        echo_end = pos + len(echo_needle)
+                        echo_end = end
                 if armed and _at_prompt(buf[max(echo_end, len(buf) - 4096):]):
                     break
             except BlockingIOError:

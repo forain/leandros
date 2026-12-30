@@ -1246,12 +1246,6 @@ impl Framebuffer {
         }
     }
 
-    #[allow(dead_code)]
-    fn scroll(&mut self) {
-        let shift = self.scroll_shift_px(8); // fallback char height
-        self.scroll_px(shift);
-    }
-
     /// Pixel rows one scroll advances by, for a console whose text rows are
     /// `char_h` pixels tall: [`SCROLL_ROWS`] of them, clamped so at least one
     /// text row of surface is left above the cursor.
@@ -2180,19 +2174,6 @@ pub unsafe fn init_kernel_fb(base: *mut u32, width: usize, height: usize, pitch:
     // than leaving whatever the bootloader left there until the first write.
     let (w, h) = (fb.width, fb.height);
     fb.blit_to_framebuffer(0, 0, w, h);
-}
-
-/// Initialize the kernel-space framebuffer console without clearing screen.
-pub unsafe fn update_kernel_fb(base: *mut u32, width: usize, height: usize, pitch: usize) {
-    let mut fb = KERNEL_FB.lock();
-    fb.base = base;
-    fb.width = width;
-    fb.height = height;
-    fb.pitch = pitch;
-    fb.init_vector_font(); // Initialize vector font
-    // Don't clear - preserve existing content. `alloc_shadow` seeds itself from
-    // the current surface, so the existing content survives into the shadow too.
-    fb.alloc_shadow();
 }
 
 /// Text rows the console advances per scroll, rather than one.

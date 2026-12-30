@@ -56,18 +56,14 @@ pub trait PortDriver {
     fn check_link(&mut self, h: &dyn DispHw) -> LinkState;
 }
 
-static HPD_EVENTS: AtomicU32 = AtomicU32::new(0);
-static HPD_LAST: AtomicU32 = AtomicU32::new(0);
 static HPD_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// Bit per DDI (1 = B, 2 = C): the DP link of that port is bad (the
 /// connector's `link-status` property reads BAD until a modeset retrains it).
 static LINK_BAD: AtomicU32 = AtomicU32::new(0);
 
-/// Called by the HPD thread for every DDI B/C event: counts it and, if the
-/// kernel registered a hook, lets the DP code check the link.
+/// Called by the HPD thread for every DDI B/C event: if the kernel
+/// registered a hook, it lets the DP code check the link.
 pub fn hpd_event(ddi: u32, long_pulse: bool, connected: bool) {
-    HPD_EVENTS.fetch_add(1, Ordering::Relaxed);
-    HPD_LAST.store(ddi | (long_pulse as u32) << 8 | (connected as u32) << 9, Ordering::Relaxed);
     let h = HPD_HOOK.load(Ordering::Acquire);
     if h != 0 {
         // SAFETY: only `set_hpd_hook` stores here, always a `fn(u32, bool, bool)`.
@@ -85,8 +81,6 @@ pub fn set_link_bad(ddi: u32, bad: bool) {
     if bad { LINK_BAD.fetch_or(1 << ddi, Ordering::Relaxed); } else { LINK_BAD.fetch_and(!(1 << ddi), Ordering::Relaxed); }
 }
 
-/// (events seen, last packed event) for /proc/i915 and tests.
-pub fn hpd_stats() -> (u32, u32) { (HPD_EVENTS.load(Ordering::Relaxed), HPD_LAST.load(Ordering::Relaxed)) }
 
 
 // ---------------------------------------------------------------------------

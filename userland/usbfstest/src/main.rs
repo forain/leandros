@@ -13,7 +13,7 @@
 #![no_std]
 #![no_main]
 #![feature(c_variadic)]
-#![allow(non_camel_case_types, dead_code, static_mut_refs)]
+#![allow(non_camel_case_types, static_mut_refs)]
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
@@ -217,9 +217,6 @@ fn errno() -> i32 {
 }
 fn set_errno(v: i32) {
     unsafe { *__errno_location() = v }
-}
-fn ptr_of<T>(r: &mut T) -> *mut c_void {
-    r as *mut T as *mut c_void
 }
 
 struct Dev {

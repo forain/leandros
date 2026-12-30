@@ -22,8 +22,6 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
-#[allow(unused_imports)]
-use rt::syscall;
 
 // The same files the kernel runs (and the host tests check against amdgpu_drm.h).
 #[path = "../../../drivers/src/amdgpu/abi.rs"]

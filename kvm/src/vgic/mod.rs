@@ -19,7 +19,6 @@ use lr::{LrCodec, LrEntry, VgicHw, HCR_EN, HCR_UIE, MISR_EOI, MISR_U};
 pub const NR_SGI: u32 = 16;
 pub const NR_PRIV: u32 = 32;
 pub const MAX_IRQS: u32 = 1024;
-pub const MAINT_INTID: u32 = 25;
 pub const MAX_VCPUS: usize = 64;
 
 /// One bit per vCPU that must be kicked (woken or sent a kick SGI).

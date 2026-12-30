@@ -87,7 +87,6 @@ import shlex
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -229,18 +228,6 @@ class Target:
         p = subprocess.run(a, capture_output=True)
         if p.returncode != 0:
             die(f"scp failed: {p.stderr.decode(errors='replace').strip()}")
-
-    def sftp_batch(self, lines):
-        with tempfile.NamedTemporaryFile("w", suffix=".sftp", delete=False) as f:
-            f.write("\n".join(lines) + "\n")
-            batch = f.name
-        try:
-            a = ["sftp", "-q", "-P", str(self.port), *self.opts(), "-b", batch, f"{self.user}@{self.host}"]
-            p = subprocess.run(a, capture_output=True)
-            if p.returncode != 0:
-                die(f"sftp failed: {p.stderr.decode(errors='replace').strip()}")
-        finally:
-            os.unlink(batch)
 
     def remote(self, path):
         return f"{self.user}@{self.host}:{path}"

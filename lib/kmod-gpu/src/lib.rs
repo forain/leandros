@@ -400,7 +400,6 @@ pub mod kms {
         KConnInfo { conn_type: i.conn_type, type_id: i.type_id, enc_type: i.enc_type, connected: i.connected,
                     mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len }
     }
-    #[allow(dead_code)] fn _unused(t: &KTiming) -> KmsTiming { tim(t) }
 
     extern "C" fn b_mode(_: usize, o: *mut u32) { let (w, h, r) = (g!(BE).mode)(); unsafe { *o = w; *o.add(1) = h; *o.add(2) = r; } }
     extern "C" fn b_fb_create(_: usize, r: *const KFbReq, open_id: u32) -> i64 {

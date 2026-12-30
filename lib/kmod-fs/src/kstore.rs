@@ -25,9 +25,6 @@ impl ModKStore {
     pub fn is_mapped(&self, key: u64) -> bool {
         (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
     }
-    /// The kernel's table (module side only: needs the `kapi_kstore_ops` symbol).
-    /// The kernel has the calls below (`wt_update` .. `housekeep`).
-    pub fn has_own_path(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, housekeep) + 8 }
     /// Put a write that is being applied into the cached pages it overlaps; `copy(at, dst, n)` as `mm::pagecache::wt_update`.
     pub fn wt_update<F: FnMut(usize, *mut u8, usize)>(&self, key: u64, pos: u64, len: usize, mut copy: F) {
         extern "C" fn tramp<F: FnMut(usize, *mut u8, usize)>(ctx: usize, at: usize, dst: *mut u8, n: usize) {

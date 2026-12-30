@@ -21,7 +21,6 @@ These pages say how the speed of LeandrOS is measured, what the last measurement
 | `scripts/forkexec/` | Process start, case by case | [Process start](forkexec.md) |
 | `/bin/wakelat` | Wake-up latency through a pipe (rows `pipe`, `pipe_pinned`, `pipe_rtt_proc`); suite `wakelat` | `userland/wakelat` |
 | `/bin/memfdbench` | Map and first-touch cost of memory files (rows `memfd_map`, `memfd_rfault`, `memfd_fault`, `memfd_shm`) | `userland/memfdbench` |
-| `scripts/perfab/knobcheck.sh` | Runs the xfs rows with and without `fscore.fs=f2fs` and fails at more than 10% difference; the option has no effect any more, so the check can hardly fail | script header |
 | `scripts/lockprof/` | Lock and fault profile of a parallel build | [`README`](../../../scripts/lockprof/README.md) |
 | `pcsample`, `pcprof` | Profile of user code in the guest (it does not see kernel time) | [profiling](../profiling.md) |
 

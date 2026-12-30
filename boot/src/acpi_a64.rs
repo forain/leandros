@@ -8,7 +8,6 @@
 pub const MAX_GICR: usize = 8;
 pub const MAX_ITS: usize = 8;
 pub const MAX_ECAM: usize = 8;
-pub const MAX_GICC: usize = 512;
 
 fn u16_at(t: &[u8], o: usize) -> u16 { u16::from_le_bytes([t[o], t[o + 1]]) }
 fn u32_at(t: &[u8], o: usize) -> u32 { u32::from_le_bytes([t[o], t[o + 1], t[o + 2], t[o + 3]]) }
@@ -353,9 +352,6 @@ pub unsafe fn discover(rsdp: u64, hhdm: u64) -> Platform {
 // served by translating those accesses: `Reg16550::of_pl011` names the 16550
 // register for a PL011 offset, `fr_from_lsr` synthesises PL011's flag register.
 
-pub const PL011_DR: usize = 0x00;
-pub const PL011_FR: usize = 0x18;
-pub const PL011_IMSC: usize = 0x38;
 
 pub const NS_RBR: usize = 0; // RBR / THR
 pub const NS_IER: usize = 1;

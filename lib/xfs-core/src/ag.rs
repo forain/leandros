@@ -214,10 +214,4 @@ impl<'a> Agfl<'a> {
     pub fn block(&self, i: usize) -> u32 {
         be32(self.entries, i * 4)
     }
-    /// Active free list blocks in order, given the AGF's flfirst/flcount (circular).
-    pub fn active(&self, agf: &Agf) -> impl Iterator<Item = u32> + '_ {
-        let n = self.entries.len() / 4;
-        let first = agf.flfirst as usize;
-        (0..agf.flcount as usize).map(move |k| self.block((first + k) % n.max(1)))
-    }
 }

@@ -89,7 +89,8 @@ def main():
     print(f"s3_guest_ran: {'PASS' if ran else 'FAIL'}")
     bad += not ran
     reap(rid)
-    logs = glob.glob(os.path.join(base, "**", "serial-full.log"), recursive=True)
+    # Not the copies under fail/, which runtests makes when the guest part fails: every sleep would be counted twice.
+    logs = [f for f in glob.glob(os.path.join(base, "**", "serial-full.log"), recursive=True) if "/fail/" not in f]
     log = "".join(open(f, errors="replace").read() for f in logs)
     for name, ok, detail in judge(log):
         print(f"{name}: {'PASS' if ok else 'FAIL'} {detail}")

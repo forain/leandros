@@ -213,12 +213,6 @@ fn print_exception(frame: &InterruptStackFrame, vector: u64, error_code: u64) {
 
 // ── Exception handlers ────────────────────────────────────────────────────────
 
-/// Returns true if the exception was taken from ring 3 (user mode).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn _from_user(frame: &InterruptStackFrame) -> bool {
-    frame.cs & 0x3 == 3
-}
 
 // POSIX signal numbers (same values as `sched/src/signal.rs` uses; they are
 // architecture-independent).

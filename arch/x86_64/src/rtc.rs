@@ -185,7 +185,3 @@ pub fn clear_alarm() {
     }
 }
 
-/// `(sec, min, hour, status_b)` raw alarm registers, for diagnostics.
-pub fn alarm_regs() -> (u8, u8, u8, u8) {
-    unsafe { (cmos_read(REG_ALRM_SEC), cmos_read(REG_ALRM_MIN), cmos_read(REG_ALRM_HOUR), cmos_read(REG_STATUS_B)) }
-}

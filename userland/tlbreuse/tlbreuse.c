@@ -45,7 +45,6 @@
 static _Atomic uint64_t pub;       /* 0 = nothing mapped; set just before an unmap */
 static _Atomic uintptr_t lastbase;
 static void unpub(uint64_t v) { uint64_t e = v; atomic_compare_exchange_strong(&pub, &e, 0); }
-static _Atomic uint64_t pubdummy;       /* (q >> 12) | g << 36 */
 static _Atomic uint64_t gen = 1;
 static _Atomic int stop, fail_rd, fail_p2, fail_misc;
 static _Atomic uint64_t it1, reuse1, steals, rd_ok, rd_fault, w_ok, w_fault, u_ok;

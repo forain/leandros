@@ -51,7 +51,7 @@ case "$ARCH" in
 esac
 [[ "$ARCH" == "$HOSTARCH" || "$CMD" =~ ^(prepare|report)$ ]] || die "numbers need KVM: $ARCH guests run on an $ARCH machine only"
 # Timing runs need a quiet host: FleetCI places nothing here meanwhile (fleet-hold.sh), its running tasks finish first.
-# PERFAB_QUIET=0 (or empty) turns that off. QUIET_HELD=1 = already held (knobcheck.sh).
+# PERFAB_QUIET=0 (or empty) turns that off. QUIET_HELD=1 = already held.
 case "$CMD" in up|run|all)
     if [[ -z "${QUIET_HELD:-}" && -n "${PERFAB_QUIET-1}" && "${PERFAB_QUIET-1}" != 0 ]]; then
         exec "$HERE/fleet-hold.sh" perfab "$0" "${ORIG_ARGS[@]}"

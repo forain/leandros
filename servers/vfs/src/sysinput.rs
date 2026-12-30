@@ -104,11 +104,6 @@ pub fn link(path: &[u8]) -> Option<alloc::string::String> {
     None
 }
 
-/// Is entry `idx` of directory `level` a symlink?
-pub fn dirent_link(level: u8, idx: usize) -> bool {
-    (level == LVL_EVENT && idx >= 2) || (level == LVL_DEVICE && idx == 6)
-}
-
 /// The `idx`-th `13:<minor>` symlink of `/sys/dev/char`.
 pub fn char_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> {
     use core::fmt::Write;

@@ -53,8 +53,6 @@ pub static SN: [AtomicU64; NS] = [const { AtomicU64::new(0) }; NS];
 pub static SNS: [AtomicU64; NS] = [const { AtomicU64::new(0) }; NS];
 /// Pages covered by the stage (calls for per-page stages, frames for run stages).
 pub static SPAGES: [AtomicU64; NS] = [const { AtomicU64::new(0) }; NS];
-/// PAGE_REFS and CACHE acquisitions while profiling.
-pub static ACQ_PAGE_REFS: AtomicU64 = AtomicU64::new(0);
 
 /// Start a stage: the clock, or 0 when profiling is off.
 #[inline(always)]

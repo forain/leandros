@@ -482,7 +482,6 @@ impl Spin {
         if self.t0 == 0 { self.t0 = now.max(1); return; }
         if now.saturating_sub(self.t0) < SPIN_REPORT_MS { return; }
         self.told = true;
-        SPIN_REPORTS.fetch_add(1, Relaxed);
         #[cfg(not(test))]
         let n = crate::active_cpu_count();
         #[cfg(test)]
@@ -496,8 +495,6 @@ impl Spin {
     }
     pub fn reported(&self) -> bool { self.told }
 }
-
-pub static SPIN_REPORTS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {

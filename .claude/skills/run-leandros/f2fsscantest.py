@@ -100,24 +100,6 @@ def main(argv):
         if why:
             fails.append(why)
 
-    def type_until(cmd, marker, secs=180):
-        ser = driver._Serial()
-        try:
-            ser.pump(0.2)
-            start = len(ser.buf)
-            driver._type_line(ser, cmd, 10.0 * driver.wait_scale(arch))
-            ser.pump(secs, until=lambda b: marker in b[start:])
-            t = driver._lrc_clean(ser.buf[start:], True)
-            return t.decode('latin1') if isinstance(t, (bytes, bytearray)) else t
-        finally:
-            ser.close()
-
-    def md5_of(path):
-        o = run(f"md5sum {path} 2>&1; ls -l {path} 2>&1")["output"]
-        m = re.search(r"([0-9a-f]{32})\s+" + re.escape(path), o)
-        s = re.search(r"\s(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s+" + re.escape(path), o)
-        return (m.group(1) if m else None, int(s.group(1)) if s else None)
-
     def fresh():
         if os.path.exists(img):
             os.unlink(img)

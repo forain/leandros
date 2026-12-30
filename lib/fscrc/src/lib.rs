@@ -81,18 +81,14 @@ const fn make_shift(n: usize) -> [[u32; 256]; 4] {
     out
 }
 
-#[allow(dead_code)]
 static SHIFT1: [[u32; 256]; 4] = make_shift(STRIDE);
-#[allow(dead_code)]
 static SHIFT2: [[u32; 256]; 4] = make_shift(2 * STRIDE);
 
-#[allow(dead_code)]
 #[inline(always)]
 fn shift(t: &[[u32; 256]; 4], c: u32) -> u32 {
     t[0][(c & 0xff) as usize] ^ t[1][((c >> 8) & 0xff) as usize] ^ t[2][((c >> 16) & 0xff) as usize] ^ t[3][(c >> 24) as usize]
 }
 
-#[allow(dead_code)]
 #[inline(always)]
 fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7]])
@@ -206,18 +202,6 @@ fn mode() -> u8 {
     let m = detect();
     MODE.store(m, Ordering::Relaxed);
     m
-}
-
-/// True when the hardware CRC32c instructions are in use.
-pub fn hw_active() -> bool {
-    mode() == 2
-}
-
-/// Hardware raw update. Panics only if the CPU lacks the instructions: callers must check [`hw_active`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn crc32c_hw(c: u32, data: &[u8]) -> u32 {
-    assert!(hw_active());
-    unsafe { crc32c_hw_impl(c, data) }
 }
 
 /// Raw CRC32c update of `data` starting from `seed` (no inversion).

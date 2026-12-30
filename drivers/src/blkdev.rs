@@ -544,11 +544,6 @@ fn live_parts(idx: usize) -> alloc::vec::Vec<(usize, Entry)> {
     t.live().filter(|e| e.parent == Some(idx as u32)).map(|e| (e.id as usize, e.clone())).collect()
 }
 
-/// Registry index of partition `pno` of whole disk `disk`.
-pub fn part_index(disk: usize, pno: u32) -> Option<usize> {
-    live_parts(disk).into_iter().find(|(_, e)| e.pno == pno).map(|(i, _)| i)
-}
-
 /// Registry indices of every live partition of whole disk `disk`.
 pub fn part_indices(disk: usize) -> alloc::vec::Vec<usize> {
     live_parts(disk).into_iter().map(|(i, _)| i).collect()
@@ -1276,33 +1271,6 @@ pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
         }
         None => false,
     }
-}
-
-/// Read several `(byte_off, buf)` ranges of entry `idx` with all of them in flight at once on
-/// a device that supports it (NVMe); true when every range was read.
-pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
-    let io = io_enter();
-    let e = match get(idx) { Some(e) => e, None => return false };
-    let _io = e.gate(io);
-    let mut b: alloc::vec::Vec<BlkReq<'_>> = alloc::vec::Vec::with_capacity(reqs.len());
-    for (off, buf) in reqs.iter_mut() {
-        match raw_locate(&e, *off, buf.len()) {
-            Some(lba) => b.push(BlkReq { lba, buf: BlkBuf::Read(&mut **buf) }),
-            None => return false,
-        }
-    }
-    let t0 = IO_STATS.begin(st(idx));
-    let res = e.dev.submit_batch(&mut b);
-    let mut all = true;
-    for (i, (r, (_, buf))) in res.iter().zip(reqs.iter()).enumerate() {
-        // The batch is in flight as a whole: the first completion closes the
-        // begin, the rest are begun and ended in place (zero-width).
-        if i > 0 { IO_STATS.begin(st(idx)); }
-        IO_STATS.end(st(idx), crate::iostats::Kind::Read, buf.len(), t0, r.is_ok());
-        if !r.is_ok() { all = false; }
-    }
-    if res.is_empty() { IO_STATS.end(st(idx), crate::iostats::Kind::Read, 0, t0, false); }
-    all && res.len() == reqs.len()
 }
 
 /// Write `buf` at `byte_off` within entry `idx`. `panic_path` selects the

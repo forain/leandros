@@ -516,7 +516,6 @@ impl Trans {
         self.release();
         true
     }
-    pub fn read_mem32(&self, addr: u32) -> u32 { let mut v = [0u32]; self.read_mem(addr, &mut v); v[0] }
     pub fn write_mem32(&self, addr: u32, v: u32) { self.write_mem(addr, Some(&[v]), 1); }
 
     pub fn rfkill_on(&self) -> bool { self.m.r32(CSR_GP_CNTRL) & GP_CNTRL_HW_RF_KILL_SW == 0 }

@@ -9,7 +9,6 @@ def rd(p):
             k = (f[2], f[3]); d[k][0] += int(f[4]); d[k][1] += int(f[5])
     return d
 a, b = rd(sys.argv[1]), rd(sys.argv[2]); n = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-ghz = float(sys.argv[4]) if len(sys.argv) > 4 else 2.0
 rows = []
 for k, (c, y) in b.items():
     dc, dy = c - a[k][0], y - a[k][1]

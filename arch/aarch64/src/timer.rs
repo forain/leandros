@@ -38,9 +38,6 @@ const TICK_HZ: u64 = 100;
 /// CLOCK_MONOTONIC. 0 until the BSP timer has started.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Total grid points the BSP's handler found already elapsed beyond the one it
-/// was servicing (each is a tick accounted without its own interrupt).
-static CATCH_UP_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics for `/proc/stat` `timerstat` (same layout as x86_64): cpu0 timer
 /// interrupts, pure-deadline ones that returned early, UART RX drains (the
 /// tick fallback plus the RX interrupt).
@@ -204,10 +201,6 @@ pub fn ticks() -> u64 {
     cntvct().wrapping_sub(e) / interval()
 }
 
-/// Ticks the BSP has had to account without their own interrupt (diagnostic).
-pub fn catch_up_ticks() -> u64 {
-    CATCH_UP_TICKS.load(Ordering::Relaxed)
-}
 
 /// Read the hardware timer frequency (CNTFRQ_EL0).
 pub fn freq() -> u64 {
@@ -504,9 +497,6 @@ pub fn on_tick() {
     }
 
     if cpu == 0 {
-        if passed > 1 {
-            CATCH_UP_TICKS.fetch_add(passed - 1, Ordering::Relaxed);
-        }
 
         // Poll VirtIO Keyboard
         drivers::virtio_keyboard::poll_events();

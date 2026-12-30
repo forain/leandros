@@ -26,7 +26,6 @@ static int fails;
 #define QEMU_MMIO_MASK 0xFFFF0000u
 #define QEMU_MMIO_WANT 0x80860000u
 #define QEMU_RAM_ADDR  0x04000000ULL
-#define LOW_RAM_ADDR   0ULL   /* unused on x86_64 */
 #else
 /* QEMU virt virtio-mmio transport 0: magic "virt". */
 #define QEMU_MMIO_ADDR 0x0A000000ULL

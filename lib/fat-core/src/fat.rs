@@ -219,9 +219,6 @@ impl<D: BlockDev> FatVolume<D> {
     pub fn geometry(&self) -> &FatGeometry {
         &self.g
     }
-    pub fn into_dev(self) -> D {
-        self.dev
-    }
     pub fn fat_type(&self) -> FatType {
         self.g.fat_type
     }

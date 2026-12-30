@@ -2511,7 +2511,9 @@ fn lateflush_once(other: Option<&AtomicU32>) -> Option<LateRes> {
         unsafe { hv.write(head); hv.add(1).write(order); }
         head = p;
         grabbed += 1;
-        if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+        // Threads run with IRQs masked: let the tick through. A big block is far more work than a page, and 128 of them on
+        // a slow host were 2 s without a tick, which the watchdog reports.
+        if grabbed % if order > 0 { 4 } else { 128 } == 0 { kthread::msleep(1); }
     };
     while mm::buddy::free_pages() > res + 2048 { match mm::buddy::alloc(9) { Some(p) => keep(p, 9), None => break } }
     // To the first refusal, page cache included.
@@ -4333,6 +4335,10 @@ impl Cksum {
 #[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
 fn t_gpulock() -> T {
     let mut t = T::new("gpulock");
+    // Where the console does not need the card during the boot, the first program that opens it starts the driver, which can
+    // be after this thread.
+    let t0 = now();
+    while !drivers::vgpu::present() && now() - t0 < 30_000_000_000 { kthread::msleep(20); }
     if !drivers::vgpu::present() { t.skip("no virtio-gpu device"); return t; }
     gpulock_print(&mut t, "from the kernel");
     let prev = sched::kmodgen::get();

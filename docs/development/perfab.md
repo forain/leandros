@@ -47,7 +47,7 @@ A full run of five repetitions takes about 20 minutes. The run directory holds `
 
 ## Quiet host
 
-`run`, `all`, `up` and `knobcheck.sh` ask FleetCI for the machine through [`scripts/perfab/fleet-hold.sh`](../../scripts/perfab/fleet-hold.sh). It drains the machine, so nothing new is placed on it, waits for the running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work. If the script is killed, a background process stops the benchmark and undrains. The drain's reason carries an id of the hold, so a drain made by a person stays. After a restart in the middle of a run the machine stays drained until the next run, which recognises its old hold; `fleet undrain` by hand does it at once.
+`run`, `all` and `up` ask FleetCI for the machine through [`scripts/perfab/fleet-hold.sh`](../../scripts/perfab/fleet-hold.sh). It drains the machine, so nothing new is placed on it, waits for the running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work. If the script is killed, a background process stops the benchmark and undrains. The drain's reason carries an id of the hold, so a drain made by a person stays. After a restart in the middle of a run the machine stays drained until the next run, which recognises its old hold; `fleet undrain` by hand does it at once.
 
 The machine's name comes from the worker's configuration (`PERFAB_MACHINE` overrides). On a machine that is no FleetCI worker nothing is held. `PERFAB_QUIET=0` turns the hold off; a timing run on a busy host is not a measurement. The hold ends with each command: use `all`, or `fleet-hold.sh <who> <command>` around `up`, `run` and `down`.
 
@@ -113,7 +113,6 @@ The groups `fs` and `fsc` also need `fs-f2fs.img` and `fs-xfs-np.img` in the fol
 
 ## Helpers
 
-- `scripts/perfab/knobcheck.sh` runs the xfs rows on LeandrOS twice, with and without `fscore.fs=f2fs`, and fails when the second is more than 10 % slower. The option no longer changes anything ([fscore](../servers/fscore.md#kernel-command-line-knobs)), so the check can hardly fail.
 - `scripts/perfab/kvmexits.sh <qemu-pid> <secs> [vector…]` is the host's view of one guest while a workload runs: VM exits by reason (`perf kvm stat`) and the delay between an interrupt being accepted and injected. It needs root for tracepoints.
 - `ec2bench speed DIR` prints the file-system rows as `BENCH` lines for `fleet perf`; suite `fsspeed` runs it on `/tmp` and `/home`.
 

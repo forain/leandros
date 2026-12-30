@@ -896,9 +896,6 @@ impl Client {
         signal(&*self.env, &self.work);
     }
 
-    /// Open files known to the client (tests, statistics).
-    pub fn open_count(&self) -> usize { self.st.lock().opens.len() }
-
     // ---- state thread ----
 
     fn state_loop(&self) {

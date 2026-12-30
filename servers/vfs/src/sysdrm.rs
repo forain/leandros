@@ -225,8 +225,3 @@ pub fn dirent(_dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_LEN]) -> Opt
     out[..f.len()].copy_from_slice(f.as_bytes());
     Some((f.len(), false))
 }
-
-/// Class directory entries are all symlinks; `device`/`subsystem` of the card are too.
-pub fn dirent_link(level: u8, idx: usize) -> bool {
-    (level == LVL_CLASS) || (level == LVL_CARD && (idx == 2 || idx == 3))
-}

@@ -2,7 +2,6 @@
 //!
 //! A request changes at most one thing. What follows the change (attributes) is a convenience: if it fails, the change is still
 //! reported as done, because repeating the request would do it twice.
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::attr::{self, Attrs, SetAttrs};
@@ -415,6 +414,4 @@ impl Client {
         }
     }
 
-    /// Return the open even if the caller only wanted it for a moment.
-    pub fn with_open<T>(&self, o: Arc<Open>, f: impl FnOnce(&Open) -> Res<T>) -> Res<T> { let r = f(&o); self.close(&o); r }
 }

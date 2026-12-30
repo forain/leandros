@@ -33,7 +33,6 @@
 mod rt;
 #[path = "../../drmsmoke/src/vbltest.rs"]
 mod vbltest;
-#[allow(unused_imports)]
 use rt::syscall;
 
 use core::ffi::c_void;

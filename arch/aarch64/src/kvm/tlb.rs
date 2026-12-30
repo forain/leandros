@@ -83,12 +83,3 @@ pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) {
     in_guest_regime(vttbr, || crate::tlbi::guest_range(ipa, pages));
 }
 
-/// Invalidate the whole stage-1+2 TLB of every VMID on all CPUs (VMID
-/// rollover). Valid with TGE set: VMALLS12E1IS needs no VMID selection.
-///
-/// # Safety
-/// As [`tlbi_vmid`].
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn tlbi_all_vmids() {
-    in_guest_regime(0, || crate::tlbi::all_vmids());
-}

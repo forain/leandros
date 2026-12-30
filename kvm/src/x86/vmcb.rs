@@ -285,10 +285,8 @@ impl VmcbControl {
     pub fn set_intercept(&mut self, word: usize, bits: u32) { self.intercepts[word] |= bits; }
     pub fn clear_intercept(&mut self, word: usize, bits: u32) { self.intercepts[word] &= !bits; }
     pub fn intercepted(&self, word: usize, bits: u32) -> bool { self.intercepts[word] & bits == bits }
-    pub fn intercept_cr_read(&mut self, n: u32) { self.intercepts[W_CR] |= 1 << n; }
     pub fn intercept_cr_write(&mut self, n: u32) { self.intercepts[W_CR] |= 1 << (16 + n); }
     pub fn intercept_dr_read(&mut self, n: u32) { self.intercepts[W_DR] |= 1 << n; }
-    pub fn intercept_dr_write(&mut self, n: u32) { self.intercepts[W_DR] |= 1 << (16 + n); }
     pub fn intercept_exception(&mut self, vec: u32) { self.intercepts[W_EXC] |= 1 << vec; }
 }
 

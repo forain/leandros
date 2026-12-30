@@ -310,8 +310,6 @@ fn stage_all(a: &mut Alloc, segs: &[elf::Seg], entry: u64, kfd: usize, initrd_fd
     Ok(Image { entry, bootinfo, head: list.head, footprint: fp, prevlog, blocks })
 }
 
-#[allow(dead_code)]
-pub const EOPNOTSUPP: isize = -95;
 
 /// First half of `reboot(KEXEC)`, task context, before anything is shut
 /// down: EINVAL when no image is loaded, else build what the jump needs.

@@ -57,7 +57,6 @@ pub mod sched {
     pub fn rlimit_of(_pid: Pid, _res: usize) -> u64 { task::RLIM_INFINITY }
     pub fn fsize_check(_pid: Pid, _limit: u64, _pos: u64, len: usize) -> Result<usize, isize> { Ok(len) }
     pub mod task { pub const RLIM_INFINITY: u64 = u64::MAX; pub const RLIMIT_FSIZE: usize = 1; }
-    pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 
     pub fn pin_user_pages(ptr: usize, write: bool, out: &mut [u64]) -> bool {
         unsafe { kmod_fs::abi::sys_fsk::kapi_user_pages_pin(ptr, write as u32, out.as_mut_ptr(), out.len()) == 0 }
@@ -197,12 +196,10 @@ pub mod sched {
     pub mod iolock {
         use core::cell::UnsafeCell;
         use core::sync::atomic::{AtomicUsize, Ordering};
-        use kmod_fs::abi::{sys_fsk, KIoLockStat, KIOL_BOUNDED, KIOL_NOWAIT};
+        use kmod_fs::abi::{sys_fsk, KIoLockStat, KIOL_NOWAIT};
         pub const LONG_HOLD_NS: u64 = 500_000_000;
         #[derive(Default, Clone, Copy)]
         pub struct IoLockWindow { pub acquires: u64, pub waits: u64, pub wait_ns: u64, pub wait_max_ns: u64, pub hold_ns: u64, pub hold_max_ns: u64 }
-        #[derive(Default, Clone, Copy)]
-        pub struct IoLockStats { pub waits: u64, pub wait_ns: u64, pub wait_max_ns: u64, pub hold_max_ns: u64 }
         pub struct IoMutex<T> { h: AtomicUsize, name: &'static str, spin: bool, data: UnsafeCell<T> }
         // SAFETY: the kernel's lock lets one thread at a time at the data.
         unsafe impl<T: Send> Sync for IoMutex<T> {}
@@ -230,16 +227,13 @@ pub mod sched {
                 (token >= 0).then_some(IoGuard { m: self, token })
             }
             pub fn lock(&self) -> IoGuard<'_, T> { loop { if let Some(g) = self.take(0) { return g; } } }
-            pub fn lock_bounded(&self) -> Option<IoGuard<'_, T>> { self.take(KIOL_BOUNDED) }
             pub fn try_lock(&self) -> Option<IoGuard<'_, T>> { self.take(KIOL_NOWAIT) }
-            pub fn try_lock_nowait(&self) -> Option<IoGuard<'_, T>> { self.take(KIOL_NOWAIT) }
             fn stat(&self, window: bool) -> KIoLockStat {
                 let mut s = KIoLockStat::default();
                 let h = self.h.load(Ordering::Acquire);
                 if h != 0 { unsafe { sys_fsk::kapi_iolock_stat(h, window as u32, &mut s) } }
                 s
             }
-            pub fn stats(&self) -> IoLockStats { let s = self.stat(false); IoLockStats { waits: s.waits, wait_ns: s.wait_ns, wait_max_ns: s.wait_max_ns, hold_max_ns: s.hold_max_ns } }
             pub fn take_window(&self) -> IoLockWindow {
                 let s = self.stat(true);
                 IoLockWindow { acquires: s.win_acquires, waits: s.win_waits, wait_ns: s.win_wait_ns, wait_max_ns: s.win_wait_max_ns, hold_ns: s.win_hold_ns, hold_max_ns: s.win_hold_max_ns }
@@ -295,7 +289,6 @@ pub mod mm {
         pub fn drop_unused_range(key: u64, first: u64, last: u64) -> usize { ps().drop_unused_range(key, first, last) }
         pub fn extend(key: u64, from: u64, upto: u64) { ps().extend(key, from, upto) }
         pub fn file_size(key: u64) -> Option<u64> { ps().file_size(key) }
-        pub fn frames_from(key: u64, from: &mut u64, out: &mut [usize]) -> usize { ps().frames_from(key, from, out) }
         pub fn invalidate_clean_range(key: u64, first: u64, last: u64) { ps().invalidate_clean_range(key, first, last) }
         pub fn invalidate_range(key: u64, first: u64, last: u64) { ps().invalidate_range(key, first, last) }
         pub fn is_orphan(key: u64) -> bool { ps().is_orphan(key) }

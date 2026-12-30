@@ -186,8 +186,6 @@ pub fn limit_set_in(ns: NsId, class: usize, v: u32) -> isize {
 }
 
 pub fn limit_get(class: usize) -> u32 { if class < LIMIT_N { LIMIT[class].load(Acquire) } else { 0 } }
-/// Live namespaces of `class` (including mount namespaces awaiting reap).
-pub fn limit_used(class: usize) -> u32 { if class < LIMIT_N { USED[class].load(Acquire) } else { 0 } }
 /// Set a kind's limit. EINVAL (-22) for a bad class or when the sum of all
 /// limits would exceed the shared table (`NS_MAX - 1`).
 pub fn limit_set(class: usize, v: u32) -> isize {
@@ -845,9 +843,6 @@ pub fn map_text_for(kind: usize, map_ns: NsId, reader_ns: NsId, out: &mut [u8]) 
     n
 }
 
-/// Text of the map as seen from the parent namespace.
-pub fn map_text(kind: usize, ns: NsId, out: &mut [u8]) -> usize { map_text_for(kind, ns, ns, out) }
-
 /// Has `ns` written its gid_map (setgroups(2) needs it, rule 7)? Namespace 0: always.
 pub fn gid_map_written(ns: NsId) -> bool { ns == 0 || MAP_N[1][ns as usize].load(Acquire) != 0 }
 
@@ -1364,23 +1359,6 @@ pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize 
         if flags & CLONE_NEWCGROUP != 0 { items.push((6usize, t.cgns.clone())); }
     }
     join(items, alone, chrooted)
-}
-
-/// Hook for setns(fd, CLONE_NEWCGROUP) (lane setns): move the calling thread
-/// into existing cgroup namespace `id`, which the caller must hold a reference
-/// to (it came from an ns fd). The caller checks CAP_SYS_ADMIN in
-/// `cgns_owner(id)` and in its own user namespace. Membership is unchanged.
-/// 0, or -22 when `id` is not a cgroup namespace.
-pub fn setns_cgroup(id: NsId) -> isize {
-    if !is_cgns(id) { return -22; }
-    let new = NsRef::get(id);
-    let pid = crate::current_pid();
-    let old = {
-        let mut rq = crate::RUN_QUEUE.lock();
-        match rq.find_pid_mut(pid) { Some(t) => core::mem::replace(&mut t.cgns, new), None => return -3 }
-    };
-    drop(old);
-    0
 }
 
 // ── /proc/sys/net (per network namespace) ────────────────────────────────────

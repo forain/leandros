@@ -19,7 +19,6 @@ serial command) conventions as nmsession.py; LEANDROS_RUN_ID=btsession.
 import imgclone
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -88,12 +87,6 @@ def click(x, y, w, h, button="left"):
             time.sleep(0.12)
     finally:
         s.close()
-
-
-def session_logs(sh):
-    """The session's log (cosmic-session relays every component's stdout and
-    stderr, busd-activated services included, into greetd.log), ANSI-stripped."""
-    return re.sub(r"\x1b\[[0-9;]*m|\\x1b\[[0-9;]*m", "", sh("cat /var/log/greetd.log", 180))
 
 
 def clone_path(arch, what="boot"):

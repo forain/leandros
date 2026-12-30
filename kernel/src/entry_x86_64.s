@@ -309,13 +309,3 @@ _start_common:
 BOOT_PROTO:
     .long 0
     .align 4096
-    
-    .globl _start_common_phys_ptr
-_start_common_phys_ptr:
-    .long 0
-    .globl _start_multiboot_phys
-_start_multiboot_phys:
-    .long 0
-    .globl _start_pvh_phys
-_start_pvh_phys:
-    .long 0

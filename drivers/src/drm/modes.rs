@@ -244,50 +244,6 @@ impl AtomicModeSet {
         state.add_plane(plane_state);
     }
 
-    /// Set plane with hardware scaling from source framebuffer to destination display
-    pub fn set_plane_scaling(state: &mut DrmAtomicState, plane_id: DrmObjectId,
-                             crtc_id: DrmObjectId, fb_id: DrmObjectId,
-                             src_width: u32, src_height: u32,
-                             dst_x: i32, dst_y: i32, dst_width: u32, dst_height: u32) -> Result<(), DriverError> {
-
-        // Validate scaling parameters
-        if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-            return Err(DriverError::InvalidParameter);
-        }
-
-        // Calculate scaling factors
-        let _scale_x = dst_width as f32 / src_width as f32;
-        let _scale_y = dst_height as f32 / src_height as f32;
-
-        // Check if hardware supports these scaling factors
-        // We'll perform the detailed hardware-specific validation in AtomicModeSet::test
-        // or during commit. For now, we'll assume basic scaling is supported if requested.
-
-        // Convert source dimensions to fixed-point 16.16 format
-        let src_x_fp = 0u32;
-        let src_y_fp = 0u32;
-        let src_w_fp = src_width << 16;
-        let src_h_fp = src_height << 16;
-
-        // Set plane state with scaling
-        let plane_state = DrmPlaneState {
-            plane_id,
-            crtc_id: Some(crtc_id),
-            fb_id: Some(fb_id),
-            crtc_x: dst_x,
-            crtc_y: dst_y,
-            crtc_w: dst_width,
-            crtc_h: dst_height,
-            src_x: src_x_fp,
-            src_y: src_y_fp,
-            src_w: src_w_fp,
-            src_h: src_h_fp,
-        };
-
-        state.add_plane(plane_state);
-        Ok(())
-    }
-
     /// Commit atomic state
     pub fn commit(device: &mut DrmDevice, state: DrmAtomicState, flags: u32) -> Result<(), DriverError> {
         device.atomic_commit(state, flags)
@@ -354,30 +310,5 @@ impl ModeSet {
 
         // Commit changes
         AtomicModeSet::commit(&mut device_lock, atomic_state, 0)
-    }
-
-    /// Get current display mode
-    pub fn get_display_mode() -> Option<(u32, u32, u32)> {
-        let device = get_drm_device().lock();
-        if let Some(crtc) = device.crtcs.first() {
-            if let Some(mode) = &crtc.mode {
-                return Some((mode.hdisplay as u32, mode.vdisplay as u32, mode.vrefresh));
-            }
-        }
-        None
-    }
-
-    /// List available modes
-    pub fn list_modes() -> Vec<(u32, u32, u32)> {
-        let device = get_drm_device().lock();
-        let mut modes = Vec::new();
-
-        for connector in &device.connectors {
-            for mode in &connector.modes {
-                modes.push((mode.hdisplay as u32, mode.vdisplay as u32, mode.vrefresh));
-            }
-        }
-
-        modes
     }
 }

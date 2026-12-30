@@ -182,13 +182,6 @@ impl BootInfo {
         }
     }
 
-    pub fn total_available_memory(&self) -> u64 {
-        self.memory_regions()
-            .iter()
-            .filter(|r| r.kind == MemoryType::Available)
-            .map(|r| r.length)
-            .sum()
-    }
 }
 
 // ── Firmware RAM table (/dev/mem STRICT_DEVMEM) ─────────────────────────────

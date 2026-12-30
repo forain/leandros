@@ -572,5 +572,3 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
     }
 }
 
-#[allow(dead_code)]
-const _: u64 = khw::RESET_PSTATE;
