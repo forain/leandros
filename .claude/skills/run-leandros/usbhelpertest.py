@@ -95,6 +95,11 @@ def main():
             return 1
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": "st", "file": {"driver": "file", "filename": img}}), timeout=60)
 
+        # On a kernel with usb_storage built in no modprobe line can count: say that, not a failure for each of them.
+        if num("ls /lib/modules/*/usb_storage.kmod /run/modules/*/usb_storage.kmod 2>/dev/null | grep -c .") < 1:
+            check("usb_storage is a module (fleet run --kcfg usbfsmod)", False, "no usb_storage.kmod in the image")
+            return 1
+
         # The boot list loads usb_storage (modules/BOOT): take it out, and have the catch-all there.
         # (With USB_DEVIO=y usbfs is built in and there is nothing to load.)
         o = sh("mkdir -p /root/uh /etc/modprobe.d; modprobe usbfs; echo FS_RC=$?; modprobe -r usb_storage; echo RM_RC=$?")
