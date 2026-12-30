@@ -13936,7 +13936,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             }
             // ENODEV: nothing yet — a USB disk may still be enumerating, and
             // init retries on exactly this errno.
-            Err(drivers::blkdev::RootErr::NotFound) => return Err(-19),
+            Err(drivers::blkdev::RootErr::NotFound) => { crate::kmod::autoload::root_missing(); return Err(-19) }
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(r) = drivers::blkdev::resolve_source(source_str, crate::boot_cmdline(), crate::boot_disk()) {

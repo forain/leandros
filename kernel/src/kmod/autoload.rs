@@ -210,6 +210,32 @@ fn autoload_aliases() {
     }
 }
 
+/// The disk that `root=` names is not there (yet). With modules on the root file system, say once which disk controllers have
+/// no driver from the initrd: their module may lie on the disk that is missing.
+pub fn root_missing() {
+    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !super::coldplug::root_modules() || SAID.swap(true, core::sync::atomic::Ordering::Relaxed) { return; }
+    for d in drivers::pci::scan() {
+        let class = (d.class as u32) << 16 | (d.subclass as u32) << 8 | d.prog_if as u32;
+        if !kmod_abi::helper::disk_controller(class) { continue; }
+        let name = with_aliases(|al| match_pci(al, d.vendor_id, d.device_id, class).map(String::from)).flatten();
+        let why = match &name {
+            None => String::from("the initrd has no module for it (it needs a built-in driver, or a name in CONFIG_INITRD_MODULES)"),
+            Some(n) if super::disabled() => alloc::format!("its module {n} is not loaded: modules are turned off"),
+            Some(n) if blacklisted(n) => alloc::format!("its module {n} is not loaded: blacklisted"),
+            Some(n) => {
+                let mut nm = [0u8; 32];
+                let l = n.len().min(32);
+                nm[..l].copy_from_slice(&n.as_bytes()[..l]);
+                if super::registry::find_by_name(&nm).map_or(false, |m| m.state == super::registry::State::Live) { continue; }
+                alloc::format!("its module {n} is not loaded")
+            }
+        };
+        log(&alloc::format!("[kmod] root disk not found yet: disk controller {:02x}:{:02x}.{} {:04x}:{:04x} class {:06x}: {}\n",
+                            d.bus, d.dev, d.func, d.vendor_id, d.device_id, class, why));
+    }
+}
+
 /// USB alias autoload, called by the xhci enumerator for a device with an interface that no specific driver wants yet
 /// (task context, before the device is configured). `ifs`: class, subclass, protocol of each interface.
 /// Without the modprobe helper the modules are loaded here: they register their class drivers from `init`, so the

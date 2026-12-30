@@ -11,8 +11,12 @@ virtio-net card, HD Audio, a USB keyboard and mouse, virtio-gpu. Checked:
 - a module whose hardware is absent lies on the root and is not loaded;
 - the devices found before the root are asked for in the order display, input, pci, platform, usb; init goes on only
   after display and input, and no stage ran into its limit;
-- network through the modules; mount of a file system that is a module loads it;
-- second boot with modules.blacklist=e1000e,hda: modprobe leaves them out, the rest comes as before.
+- network through the modules; mount of a file system that is a module loads it; /dev/fuse and /dev/kvm are there before
+  their modules, and opening /dev/fuse loads fuse;
+- second boot with modules.blacklist=e1000e,hda: modprobe leaves them out, the rest comes as before;
+- third boot with a display driver that needs 45 s and a PCI driver that does not end: the keyboard is there at once and
+  every other device gets its driver;
+- a boot that does not find its root (modules.blacklist=nvme): the console names the disk controllers without a driver.
 
 Usage: LEANDROS_RUN_ID=<id> pcmodtest.py [x86_64]
 """
@@ -61,8 +65,10 @@ def main():
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     rid = f"{caller}-pcmod" if caller else "pcmod"
     boot = os.path.join(REPO, f"pcmod-boot-{rid}.img")
+    root = os.path.join(REPO, f"pcmod-root-{rid}.img")   # a copy: the test writes to /etc/modprobe.d
     env = dict(os.environ, LEANDROS_RUN_ID=rid, LEANDROS_ROOTFS_BUS="nvme", LEANDROS_NIC="e1000e", LEANDROS_NIC2="1",
-               LEANDROS_SND="hda", LEANDROS_USB_INPUT="kbd,mouse")
+               LEANDROS_SND="hda", LEANDROS_USB_INPUT="kbd,mouse", LEANDROS_ROOT_IMAGE=root)
+    root_src = os.environ.get("LEANDROS_ROOT_IMAGE") or os.path.join(REPO, f"f2fs-data0-{arch}.img")
     fails = []
 
     def d(*a, timeout=200):
@@ -105,7 +111,7 @@ def main():
 
     src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
 
-    def start(what, cmdline):
+    def start(what, cmdline, login=True):
         """Boot a copy of the boot image with `cmdline` (NVMe is read-only without nvme.rw=1, and the root is on it)."""
         d("stop", timeout=60)
         if os.path.exists(boot):
@@ -115,15 +121,22 @@ def main():
             shutil.copyfile(src, boot)
         subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot, cmdline], check=True, stdout=subprocess.DEVNULL)
         env["LEANDROS_DISK_IMAGE"] = boot
+        if not login:
+            return d("start", arch, timeout=300)[0] == 0
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print(f"FAIL pcmod: {what}: boot or login\n" + d("log", timeout=60)[1][-3000:])
             return False
         # The last stage is asked for in the background: wait for its end, not for a time.
         check(f"{what}: the devices found before the root were all asked for",
-              until("dmesg | grep -a -c '[c]oldplug: done after'", lambda v: v >= 1, 120) >= 1)
+              until("dmesg | grep -a -c '[c]oldplug: done after'", lambda v: v >= 1, 240) >= 1)
         return True
 
+    def no_panic(what):
+        bad = [l for l in d("log", timeout=60)[1].splitlines() if re.search(r"KERNEL PANIC|\bOops\b|ZOMBIE", l)]
+        check(f"no panic in the console log ({what})", not bad, str(bad[:3]))
+
     try:
+        imgclone.clone_file(root_src, root)
         if not start("first boot", "nvme.rw=1"):
             return 1
         # The kernel's own lines in their order, from the kernel's buffer (the console log has the programs' lines between them).
@@ -146,6 +159,11 @@ def main():
         check("init copied nothing to /run/modules", num("ls /run/modules 2>/dev/null | grep -c .") == 0)
         check("the root file system is built in", config("F2FS_FS") == "y" and num("grep -c '^f2fs ' /proc/modules") == 0)
 
+        # ---- device files of modules that are not loaded ----------------------------------------------------
+        for name, node in (("fuse", "a:e5"), ("kvm", "a:e8")):
+            o = words(f"stat -c '%F %t:%T %a' /dev/{name}")
+            check(f"/dev/{name} is there", o == ["character", "special", "file", node, "666"], str(o))
+
         # ---- every device has its driver, from the right place ---------------------------------------------
         mods = modules()
         for m in INITRD:
@@ -166,7 +184,11 @@ def main():
         pos = [log.find(f"[kmod] coldplug {s}: modprobe is asked for") for s in STAGES]
         seen = [p for p in pos if p >= 0]
         check("display and input are asked for, and first", pos[0] >= 0 and pos[1] >= 0 and seen == sorted(seen) and seen[:2] == pos[:2], str(pos))
-        check("pci and usb stages ran", pos[2] >= 0, str(pos))
+        check("the pci stage ran", pos[2] >= 0, str(pos))
+        # Platform and usb devices are asked for only when there are some that nobody has.
+        for i, s in enumerate(STAGES):
+            if pos[i] >= 0:
+                check(f"the {s} stage ended", re.search(rf"coldplug {s}: done after \d+ ms", log) is not None)
         m = re.search(r"coldplug: display and input asked for after (\d+) ms, init goes on", log)
         check("init waited for display and input", m is not None, log[log.find("coldplug"):][:600])
         if m:
@@ -186,28 +208,76 @@ def main():
         check("the keyboard and the mouse are input devices", num("ls /dev/input/ 2>/dev/null | grep -c '^event'") >= 2, sh("ls /dev/input")[-200:])
         check("both network cards are interfaces", until("ls /sys/class/net | grep -c '^eth'", lambda v: v >= 2, 30) >= 2, sh("ls /sys/class/net")[-200:])
         check("the network works", until("ping -c 1 -W 2 10.0.2.2 >/dev/null 2>&1 && echo 1 || echo 0", lambda v: v == 1, 60) == 1, sh("ip addr")[-600:])
-        o = sh("mkdir -p /tmp/pcm && dd if=/dev/zero of=/tmp/pcm/x.img bs=1M count=8 2>/dev/null && mkfs.vfat /tmp/pcm/x.img >/dev/null 2>&1; "
-               "mount -t vfat -o ro,loop /tmp/pcm/x.img /tmp/pcm 2>&1; echo MNT_RC=$?; grep -c '^fat ' /proc/modules; umount /tmp/pcm; rm -rf /tmp/pcm")
-        if "MNT_RC=0" in o:
-            check("a mount loads the module of its file system", num("grep -c '^fat ' /proc/modules") == 1, o[-300:])
-        else:
-            print("  info no FAT image could be made in the guest; the mount check is left out: " + o[-200:].replace("\n", " "))
-        bad = [l for l in d("log", timeout=60)[1].splitlines() if re.search(r"KERNEL PANIC|\bOops\b|ZOMBIE", l)]
-        check("no panic in the console log", not bad, str(bad[:3]))
+        o = sh("mkdir -p /tmp/pcm/m && dd if=/dev/zero of=/tmp/pcm/x.img bs=1M count=8 2>/dev/null && mkfs.vfat /tmp/pcm/x.img 2>&1; echo MKFS_RC=$?")
+        check("a FAT image can be made", "MKFS_RC=0" in o, o[-300:])
+        check("fat is not loaded before", num("grep -c '^fat ' /proc/modules") == 0)
+        o = sh("mount -t vfat -o ro,loop /tmp/pcm/x.img /tmp/pcm/m 2>&1; echo MNT_RC=$?")
+        check("a mount loads the module of its file system", "MNT_RC=0" in o and num("grep -c '^fat ' /proc/modules") == 1, o[-300:])
+        sh("umount /tmp/pcm/m; rm -rf /tmp/pcm")
+        o = sh("(exec 3<>/dev/fuse) && echo OPEN_$((40+2))")
+        check("opening /dev/fuse loads fuse", "OPEN_42" in o and num("grep -c '^fuse .*Live' /proc/modules") == 1, o[-300:])
+        no_panic("first boot")
 
         # ---- second boot: the blacklist of the command line counts for these requests ------------------------
         if start("blacklist", "nvme.rw=1 modules.blacklist=e1000e,hda"):
             mods = modules()
             check("blacklisted modules are not loaded", "e1000e" not in mods and "hda" not in mods, str(sorted(mods)))
             check("the others are", all(mods.get(m, ("", 0))[0] == "Live" for m in PRESENT if m not in ("e1000e", "hda")), str(sorted(mods)))
-            bad = [l for l in d("log", timeout=60)[1].splitlines() if re.search(r"KERNEL PANIC|\bOops\b|ZOMBIE", l)]
-            check("no panic in the console log of the second boot", not bad, str(bad[:3]))
+            no_panic("second boot")
+            slow = True
         else:
             fails.append("second boot")
+            slow = False
+
+        # ---- third boot: a slow display driver, and a PCI driver that does not end ---------------------------
+        # The first driver of the pci stage hangs, so all the others come after it.
+        order = [m for m in re.findall(r"\[kmod\] (\w+) loaded id", log[pos[2]:]) if m in PRESENT and m not in ("virtio_gpu", "usb_hid")]
+        if slow:
+            check("the pci stage loaded several drivers", len(order) >= 3, str(order))
+        if slow and order:
+            hang = order[0]
+            o = sh("mkdir -p /etc/modprobe.d && printf 'install virtio_gpu sleep 45; exec modprobe -i virtio_gpu\\ninstall "
+                   f"{hang} exec sleep 900\\n' > /etc/modprobe.d/pcm.conf && sync && echo CONF_$((40+2))")
+            check("the configuration for the third boot is written", "CONF_42" in o, o[-300:])
+            if start(f"hanging {hang}", "nvme.rw=1"):
+                log = sh("dmesg | grep -a 'kmod\\]'", 90)
+                again = "modprobe has not ended after"
+                hid, early, disp, pci = (log.find(x) for x in ("[kmod] usb_hid loaded id", "init goes on", f"coldplug display: {again}", f"coldplug pci: {again}"))
+                check("the slow display driver was noticed", disp >= 0, log[-1500:])
+                check("the keyboard did not wait for it", 0 <= hid < min(disp, early), str((hid, early, disp)))
+                check("the hanging driver was noticed", pci >= 0, log[-1500:])
+                for m in PRESENT:
+                    if m != hang:
+                        check(f"{m} is loaded although {hang} hangs",
+                              until(f"grep -c '^{m} .*Live' /proc/modules", lambda v: v == 1, 90) == 1)
+                check(f"{hang} is not loaded", num(f"grep -c '^{hang} ' /proc/modules") == 0)
+                no_panic("third boot")
+            else:
+                fails.append("third boot")
+
+        # ---- the disk controller of the root has no driver: the console says so ------------------------------
+        if start("no root", "rootwait=5 modules.blacklist=nvme", login=False):
+            end = time.time() + 240
+            while True:   # the last line of init's attempt
+                con = d("log", timeout=60)[1]
+                if "mount /dev/root failed" in con or time.time() > end:
+                    break
+                time.sleep(2)
+            said = re.findall(r"root disk not found yet: disk controller .*", con)
+            check("init gives up without its root", "mount /dev/root failed" in con, con[-1500:])
+            check("the console names the NVMe controller and why it has no driver",
+                  any("class 010802" in l and "module nvme is not loaded: blacklisted" in l for l in said), str(said))
+            check("each controller is named once", len(said) == len(set(said)), str(said))
+            if "ahci.kmod" not in in_initrd:
+                check("and the SATA controller, which has no module in the initrd",
+                      any("class 010601" in l and "the initrd has no module for it" in l for l in said), str(said))
+        else:
+            fails.append("boot without a root")
     finally:
         d("stop", timeout=60)
-        if os.path.exists(boot):
-            os.unlink(boot)
+        for f in (boot, root):
+            if os.path.exists(f):
+                os.unlink(f)
     print("pcmod: " + ("FAIL " + ", ".join(fails) if fails else "PASS"))
     return 1 if fails else 0
 

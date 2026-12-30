@@ -104,16 +104,21 @@ pub fn several(what: &str, names: &[String]) -> alloc::vec::Vec<Request> {
     let mut out = alloc::vec::Vec::new();
     if !on() || names.is_empty() { return out; }
     let (buf, n) = sched::helper::modprobe_path();
+    if n == 0 { return out; } // the loading is turned off
     let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
     for r in abi::batches(&[path, "-q", "-a", "--"], &ENV, names) {
         let part = &names[r];
-        let mut list = alloc::vec::Vec::new();
-        if list.try_reserve_exact(part.len()).is_err() || out.try_reserve(1).is_err() {
-            log(&alloc::format!("[kmod] {what}: not asked for: no memory\n"));
-            continue;
+        // Nobody asks for these devices later: when all places for helpers are taken, try once more.
+        for again in [true, false] {
+            let mut list = alloc::vec::Vec::new();
+            if list.try_reserve_exact(part.len()).is_err() || out.try_reserve(1).is_err() {
+                log(&alloc::format!("[kmod] {what}: not asked for: no memory\n"));
+                break;
+            }
+            list.extend(part.iter().cloned());
+            if let Ok(req) = launch(|| (alloc::format!("{what} ({} names)", list.len()), list), true) { out.push(req); break; }
+            if again { sched::kthread::sleep_ns(1_000_000_000); }
         }
-        list.extend(part.iter().cloned());
-        if let Ok(req) = launch(|| (alloc::format!("{what} ({} names)", list.len()), list), true) { out.push(req); }
     }
     out
 }

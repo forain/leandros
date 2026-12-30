@@ -41,6 +41,9 @@ pub fn pci_stage(class: u32) -> Stage {
     match class >> 16 & 0xff { 0x03 => Stage::Display, 0x09 => Stage::Input, _ => Stage::Rest }
 }
 
+/// A PCI function that disks hang on: mass storage (class 01) or an SD host controller (0805).
+pub fn disk_controller(class: u32) -> bool { class >> 16 & 0xff == 0x01 || class >> 8 & 0xffff == 0x0805 }
+
 /// The stage of a USB device: one with a HID interface is an input device.
 pub fn usb_stage(ifs: &[UsbIf]) -> Stage {
     if ifs.iter().any(|i| i.0 == 0x03) { Stage::Input } else { Stage::Rest }
@@ -235,6 +238,8 @@ mod tests {
         assert_eq!(pci_stage(0x038000), Stage::Display);
         assert_eq!(pci_stage(0x098000), Stage::Input);
         assert_eq!(pci_stage(0x010802), Stage::Rest);
+        for c in [0x010802, 0x010601, 0x080501] { assert!(disk_controller(c)); }
+        for c in [0x020000, 0x080000, 0x0c0330] { assert!(!disk_controller(c)); }
         assert_eq!(usb_stage(&[(8, 6, 80), (3, 1, 1)]), Stage::Input);
         assert_eq!(usb_stage(&[(0xe, 1, 0), (0xe, 2, 0)]), Stage::Rest);
         assert_eq!(usb_stage(&[]), Stage::Rest);

@@ -2658,6 +2658,12 @@ unsafe fn stage_modules() {
     let chunk = &mut *core::ptr::addr_of_mut!(CHUNK);
     let ll = read_file(b"/proc/kmod_initrd\0", list);
     if ll == 0 { write_str("modules: no initrd /lib/modules/<id>; nothing to stage\n"); return; }
+    // CONFIG_MODULES_ON_ROOT: the initrd has only the modules of the start, and the root is of another build.
+    if list[..ll].split(|&b| b == b'\n').any(|n| n == b"modules.root") && fd < 0 {
+        write_str("modules: WARNING: the root file system has no /lib/modules/");
+        out_bytes(idv);
+        write_str(": drivers that are not in the initrd are missing until it is updated to this kernel's build\n");
+    }
     let (mut total, mut files) = (0usize, 0u32);
     for name in list[..ll].split(|&b| b == b'\n') {
         let nl = name.len();

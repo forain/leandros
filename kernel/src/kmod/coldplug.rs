@@ -9,9 +9,12 @@
 //! 4. platform devices (device tree, ACPI and board announcements) that nobody claimed, in the order they were announced;
 //! 5. the other USB devices that were kept, in the order they were found.
 //!
-//! Each stage is one `modprobe -q -a` for all its devices (more only when they do not fit one), and one wait: a device
-//! that has no module costs nothing, and a stage whose modprobe does not end holds the next one up once, not once for each
-//! device. Init waits for stages 1 and 2 with one limit of its own, so the login screen finds display and keyboard.
+//! Each stage is one `modprobe -q -a` for all its devices (more only when they do not fit one), so a device that has no
+//! module costs nothing and drivers load in the order of the scan. modprobe loads one module after the other: when it has
+//! not ended after the time of a request (30 s), one driver holds up all that come after it, so every device of the stage
+//! is asked for again with a request of its own, and the next stage begins. Display and input are asked for at the same
+//! time: a slow display driver takes nothing from the keyboard. Init waits for both, with one limit, so the login screen
+//! finds them.
 //! docs/kernel/modules.md, "Modules on the root file system".
 
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -88,6 +91,10 @@ fn early_done() {
 /// and input have been asked for, or after [`EARLY_NS`].
 pub fn start() {
     if !root_modules() { return; }
+    if super::disabled() {
+        log("[kmod] coldplug: modules are turned off, no device is asked for\n");
+        return;
+    }
     let t0 = sched::monotonic_ns();
     if sched::kthread::spawn("kmod-coldplug", run).is_none() {
         log("[kmod] coldplug: no thread, the devices are asked for before init goes on\n");
@@ -102,8 +109,24 @@ pub fn start() {
     }
 }
 
-/// Requests that had not ended when their stage was over, the USB devices that are kept for them, and until when.
-type Late = Vec<(Vec<Request>, Vec<Arc<UsbKind>>, u64)>;
+/// At most so many requests that did not end are left behind before asking for single devices stops.
+const EACH_MAX: usize = 8;
+/// So long a stage waits for a place among those.
+const EACH_NS: u64 = 30_000_000_000;
+
+/// Requests for one device that had not ended when their stage was over.
+struct Pending {
+    reqs: Vec<Request>,
+    /// The USB device that is kept for them, until `limit`.
+    kind: Option<Arc<UsbKind>>,
+    limit: u64,
+    /// `limit` has passed: any driver may have the device.
+    over: bool,
+}
+type Late = Vec<Pending>;
+
+/// A stage that has been asked for.
+struct Asked { what: &'static str, names: Vec<String>, kinds: Vec<Arc<UsbKind>>, reqs: Vec<Request>, t0: u64, limit: u64 }
 
 fn run() {
     let t0 = sched::monotonic_ns();
@@ -113,47 +136,54 @@ fn run() {
     let of_stage = |s: Stage| pci.iter().filter(|d| d.0 == s).map(|d| d.1.clone()).collect::<Vec<String>>();
     let mut late: Late = Vec::new();
 
-    stage("display", of_stage(Stage::Display), Vec::new(), &mut late);
+    let display = ask("display", of_stage(Stage::Display), Vec::new());
     let mut input = of_stage(Stage::Input);
     usb_names(&usb_input, &mut input);
-    stage("input", input, usb_input, &mut late);
+    let input = ask("input", input, usb_input);
+    let display = settle(display);
+    let input = settle(input);
+    // Before the devices of a request that did not end are asked for again: init does not wait for that.
     early_done();
-    stage("pci", of_stage(Stage::Rest), Vec::new(), &mut late);
+    for s in [display, input].into_iter().flatten() { ask_each(s, &mut late); }
+
+    let whole = |s: Asked, late: &mut Late| { if let Some(s) = settle(s) { ask_each(s, late); } reap(late); };
+    whole(ask("pci", of_stage(Stage::Rest), Vec::new()), &mut late);
     let plat: Vec<String> = drivers::platform::unclaimed().iter().map(|c| abi::of_alias(c)).collect();
-    stage("platform", plat, Vec::new(), &mut late);
+    whole(ask("platform", plat, Vec::new()), &mut late);
     let mut rest = Vec::new();
     usb_names(&usb_rest, &mut rest);
-    stage("usb", rest, usb_rest, &mut late);
+    whole(ask("usb", rest, usb_rest), &mut late);
     log(&alloc::format!("[kmod] coldplug: done after {} ms\n", (sched::monotonic_ns() - t0) / 1_000_000));
 
-    // What still runs: its USB devices stay kept for it as long as those of a device that is plugged in.
-    for (reqs, kinds, limit) in late {
-        if kinds.is_empty() { continue; } // nothing waits for these: the helpers end by themselves
-        let mut slow = Vec::new();
-        for r in reqs { if let Err(r) = r.answer_by(limit) { slow.push(r); } }
-        if !slow.is_empty() {
-            for k in &kinds {
-                let Some(t) = USB_ASKED.lock().over(k) else { continue };
-                log(&alloc::format!("[kmod] usb {:04x}:{:04x}: modprobe takes too long, any driver may have the device now\n", k.vid, k.pid));
-                autoload::usb_report(t);
-            }
-            for r in slow { let _ = r.answer(); }
-        }
-        usb_end(&kinds);
+    // What still runs: its USB device stays kept for it as long as that of a device that is plugged in. Nothing waits for
+    // the others: those helpers end by themselves.
+    late.retain(|p| p.kind.is_some());
+    loop {
+        reap(&mut late);
+        if late.is_empty() { return; }
+        // After the limit only the record of the request is left to be taken back.
+        sched::kthread::sleep_ns(if late.iter().all(|p| p.over) { 5_000_000_000 } else { 200_000_000 });
     }
 }
 
-/// One stage: ask for `names`, wait once, and give the USB devices `kinds` free when modprobe has ended.
-fn stage(what: &str, mut names: Vec<String>, kinds: Vec<Arc<UsbKind>>, late: &mut Late) {
+/// Start the requests of a stage.
+fn ask(what: &'static str, mut names: Vec<String>, kinds: Vec<Arc<UsbKind>>) -> Asked {
     dedup(&mut names);
-    if names.is_empty() { usb_end(&kinds); return; }
-    let t0 = sched::monotonic_ns();
-    let limit = sched::ksync::deadline_after(autoload::USB_LIMIT_NS);
-    log(&alloc::format!("[kmod] coldplug {}: modprobe is asked for {} devices\n", what, names.len()));
-    let reqs = helper::several(&alloc::format!("coldplug {what}"), &names);
+    let (t0, limit) = (sched::monotonic_ns(), sched::ksync::deadline_after(autoload::USB_LIMIT_NS));
+    let reqs = if names.is_empty() { Vec::new() } else {
+        log(&alloc::format!("[kmod] coldplug {}: modprobe is asked for {} devices\n", what, names.len()));
+        helper::several(&alloc::format!("coldplug {what}"), &names)
+    };
+    Asked { what, names, kinds, reqs, t0, limit }
+}
+
+/// Wait once for the requests of a stage, and give its USB devices free when all have ended. Some: one has not.
+fn settle(mut s: Asked) -> Option<Asked> {
+    if s.names.is_empty() { usb_end(&s.kinds); return None; }
     // The requests of a stage start together, so their limits end together: one wait.
-    let (mut slow, mut direct) = (Vec::new(), false);
-    for r in reqs {
+    let mut direct = false;
+    let mut slow = Vec::new();
+    for r in core::mem::take(&mut s.reqs) {
         match r.answer_soon() {
             Ok(Answer::Direct) => direct = true,
             Ok(Answer::Asked(_)) => {}
@@ -162,16 +192,68 @@ fn stage(what: &str, mut names: Vec<String>, kinds: Vec<Arc<UsbKind>>, late: &mu
     }
     if direct {
         // No modprobe program: what the kernel can load by itself is in the initrd.
-        for k in &kinds { for &i in &k.ifs { let _ = autoload::usb_direct(k.vid, k.pid, i); } } // bounded: interfaces of the kept devices
+        for k in &s.kinds { for &i in &k.ifs { let _ = autoload::usb_direct(k.vid, k.pid, i); } } // bounded: interfaces of the kept devices
     }
-    let ms = (sched::monotonic_ns() - t0) / 1_000_000;
+    let ms = (sched::monotonic_ns() - s.t0) / 1_000_000;
     if slow.is_empty() {
-        log(&alloc::format!("[kmod] coldplug {}: done after {} ms\n", what, ms));
-        usb_end(&kinds);
-    } else {
-        log(&alloc::format!("[kmod] coldplug {}: modprobe has not ended after {} ms, the next devices are asked for\n", what, ms));
-        if late.try_reserve(1).is_ok() { late.push((slow, kinds, limit)); } else { usb_end(&kinds); }
+        log(&alloc::format!("[kmod] coldplug {}: done after {} ms\n", s.what, ms));
+        usb_end(&s.kinds);
+        return None;
     }
+    log(&alloc::format!("[kmod] coldplug {}: modprobe has not ended after {} ms, each device is asked for by itself\n", s.what, ms));
+    Some(s)
+}
+
+/// The request of stage `s` hangs in one of its modules: ask for each device with a request of its own. A device whose
+/// module is there is answered at once; the one that hangs again keeps only its own request.
+fn ask_each(s: Asked, late: &mut Late) {
+    let mut usb = Vec::new();
+    usb_names(&s.kinds, &mut usb);
+    let pci = s.names.iter().filter(|n| !usb.contains(n)).map(|n| (alloc::vec![n.clone()], None));
+    let kinds = s.kinds.iter().map(|k| {
+        let mut n = Vec::new();
+        usb_names(core::slice::from_ref(k), &mut n);
+        (n, Some(k.clone()))
+    });
+    let end = sched::ksync::deadline_after(EACH_NS);
+    let mut left = 0;
+    for (names, kind) in pci.chain(kinds) {
+        // bounded: `end` is one limit for the whole stage
+        while running(late) >= EACH_MAX && sched::monotonic_ns() < end { sched::kthread::sleep_ns(20_000_000); }
+        if running(late) >= EACH_MAX || late.try_reserve(1).is_err() {
+            left += 1;
+            if let Some(k) = kind { usb_end(&[k]); }
+            continue;
+        }
+        let reqs = helper::several(&alloc::format!("coldplug {}: {}", s.what, names[0]), &names);
+        late.push(Pending { reqs, kind, limit: s.limit, over: false });
+    }
+    if left > 0 {
+        log(&alloc::format!("[kmod] coldplug {}: {} devices were not asked for again, {} requests hang\n", s.what, left, EACH_MAX));
+    }
+}
+
+/// The requests that still run, after [`reap`].
+fn running(late: &mut Late) -> usize { reap(late); late.len() }
+
+/// Take out the requests that have ended and give their USB devices to the drivers that are there now; a device that has
+/// waited until its limit is open to any driver.
+fn reap(late: &mut Late) {
+    late.retain_mut(|p| {
+        let reqs = core::mem::take(&mut p.reqs);
+        p.reqs.extend(reqs.into_iter().filter_map(|r| r.answer_by(0).err()));
+        let Some(k) = &p.kind else { return !p.reqs.is_empty() };
+        if p.reqs.is_empty() { usb_end(core::slice::from_ref(k)); return false; }
+        if !p.over && sched::monotonic_ns() >= p.limit {
+            p.over = true;
+            let t = USB_ASKED.lock().over(k);
+            if let Some(t) = t {
+                log(&alloc::format!("[kmod] usb {:04x}:{:04x}: modprobe takes too long, any driver may have the device now\n", k.vid, k.pid));
+                autoload::usb_report(t);
+            }
+        }
+        true
+    });
 }
 
 /// The requests for these devices are over: their functions go to the drivers that are there now.

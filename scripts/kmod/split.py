@@ -13,11 +13,13 @@ leaves in the initrd tree only what is needed before the root file system is the
 
 The initrd keeps: the modules of BOOT that were built, those of --load and --extra, the module of the root's file
 system (ROOT_FS) when it was built, and everything these name in modules.softdep, with the lines of modules.alias and
-modules.softdep that belong to them. The root tree keeps every module. Both get a modules.dep (Linux layout: a module
+modules.softdep that belong to them. It also keeps every `devnode` line of modules.alias: the kernel makes those nodes at
+the start and nobody makes them later, and opening one loads its module. The root tree keeps every module. Both get a modules.dep (Linux layout: a module
 and what has to be loaded before it, taken from modules.softdep; a module links against the kernel alone, so there
 is no other dependency). The initrd's modules.root names the modules that only the root has: the kernel reads it to
 know that devices found before the root file system have to be asked for again (kernel/src/kmod/coldplug.rs).
-A name of --extra that was not built is an error.
+A name of --load or --extra that was not built is an error, and so is a module of the initrd whose file is not there.
+A name of BOOT may be missing (the driver can be built in, or not be there for this machine): it is printed.
 """
 import os, sys
 
@@ -54,6 +56,9 @@ def closure(start, deps, names):
 def plan(names, boot, load, extra, deps):
     """(modules of the initrd, modules of the root alone), each in a fixed order."""
     names = [norm(n) for n in names]
+    missing = [n for n in map(norm, load) if n not in names]
+    if missing:
+        raise SystemExit("split: KMOD_AUTOLOAD names %s, which is not built as a module" % " ".join(missing))
     missing = [n for n in map(norm, extra) if n not in names]
     if missing:
         raise SystemExit("split: CONFIG_INITRD_MODULES names %s, which is not built as a module" % " ".join(missing))
@@ -93,26 +98,31 @@ def apply(initrd, root, names, boot, load, extra):
     names = [norm(n) for n in names]
     soft = read(os.path.join(root, "modules.softdep"))
     deps = read_softdep(soft)
+    # kmodtest is staged by its own script (testblob.sh): it is there, but not among --names, and stays where it is.
+    load = [n for n in load if norm(n) in names or not os.path.exists(os.path.join(initrd, norm(n) + ".kmod"))]
     early, late = plan(names, boot, load, extra, deps)
+    missing = [n for n in early if not os.path.exists(os.path.join(initrd, n + ".kmod"))]
+    if missing:
+        raise SystemExit("split: the initrd needs %s, and there is no such file" % " ".join(n + ".kmod" for n in missing))
     for n in late:
         p = os.path.join(initrd, n + ".kmod")
         if os.path.exists(p):
             os.remove(p)
-    for n in early:
-        if not os.path.exists(os.path.join(initrd, n + ".kmod")):
-            # kmod-build.sh skips some modules with a message (a module that needs a library the host lacks).
-            print("split: %s is wanted in the initrd and was not built" % n, file=sys.stderr)
     built = [n for n in names if os.path.exists(os.path.join(root, n + ".kmod"))]
     keep = set(early)
     alias = read(os.path.join(root, "modules.alias"))
     write(os.path.join(initrd, "modules.alias"),
-          "".join(l + "\n" for l in alias.splitlines() if l.split() and norm(l.split()[-1]) in keep))
+          "".join(l + "\n" for l in alias.splitlines()
+                  if l.split() and (l.split()[0] == "devnode" or norm(l.split()[-1]) in keep)))
     write(os.path.join(initrd, "modules.softdep"),
           "".join(l + "\n" for l in soft.splitlines() if ":" in l and norm(l.split(":", 1)[0].strip()) in keep))
     write(os.path.join(initrd, "modules.dep"), dep_text([n for n in built if n in keep], deps, built))
     write(os.path.join(root, "modules.dep"), dep_text(built, deps, built))
     write(os.path.join(initrd, "modules.root"), "".join(n + "\n" for n in late if n in built))
     print("split: initrd: %s" % " ".join(early))
+    unbuilt = [norm(n) for n in boot if norm(n) not in names]
+    if unbuilt:
+        print("split: of modules/BOOT, not built as modules: %s" % " ".join(unbuilt))
     print("split: root file system only: %s" % " ".join(n for n in late if n in built))
 
 
@@ -169,6 +179,11 @@ def selftest():
         raise AssertionError("an unknown name was accepted")
     except SystemExit as e:
         assert "nosuch" in str(e)
+    try:
+        plan(names, boot, ["nvmee"], [], deps)
+        raise AssertionError("an unknown name to load was accepted")
+    except SystemExit as e:
+        assert "nvmee" in str(e)
     d = dep_text(["iwlwifi", "sdx", "loop_a", "nvme"], deps, names)
     assert d == "iwlwifi.kmod: wifi_stack.kmod\nloop_a.kmod: loop_b.kmod\nnvme.kmod:\nsdx.kmod: helper_a.kmod helper_b.kmod\n", d
     import tempfile
@@ -179,17 +194,19 @@ def selftest():
             for n in names + ["kmodtest"]:
                 open(os.path.join(d_, n + ".kmod"), "w").close()
             with open(os.path.join(d_, "modules.alias"), "w") as f:
-                f.write("pci 8086 10d3 e1000e\npci * * 010802 ffffff nvme\nfs f2fs f2fs\nof x,y sdx\n")
+                f.write("pci 8086 10d3 e1000e\npci * * 010802 ffffff nvme\nfs f2fs f2fs\nof x,y sdx\n"
+                        "char 10 229 e1000e\ndevnode fuse 10 229 0666\n")
             with open(os.path.join(d_, "modules.softdep"), "w") as f:
                 f.write("iwlwifi: wifi_stack\nacpi_thermal: thermal\nsdx: helper_a\nhelper_a: helper_b\n")
         with open(os.path.join(ini, "modules.load"), "w") as f:
             f.write("virtio_blk\nnvme\nusb_storage\nsdx\n")
-        apply(ini, root, names, boot, [], [])
+        apply(ini, root, names, boot, ["kmodtest"], [])
         got = sorted(os.listdir(ini))
         want = sorted([n + ".kmod" for n in ["virtio_blk", "nvme", "usb_storage", "sdx", "f2fs", "helper_a", "helper_b", "kmodtest"]]
                       + ["modules.alias", "modules.softdep", "modules.dep", "modules.load", "modules.root"])
         assert got == want, got
-        assert read(os.path.join(ini, "modules.alias")) == "pci * * 010802 ffffff nvme\nfs f2fs f2fs\nof x,y sdx\n"
+        assert read(os.path.join(ini, "modules.alias")) == \
+            "pci * * 010802 ffffff nvme\nfs f2fs f2fs\nof x,y sdx\ndevnode fuse 10 229 0666\n"
         assert read(os.path.join(ini, "modules.softdep")) == "sdx: helper_a\nhelper_a: helper_b\n"
         assert read(os.path.join(ini, "modules.root")).split() == ["acpi_thermal", "e1000e", "iwlwifi", "loop_a", "loop_b", "thermal", "wifi_stack"]
         assert len(os.listdir(root)) == len(names) + 1 + 3 and "e1000e.kmod:" in read(os.path.join(root, "modules.dep"))
@@ -197,6 +214,13 @@ def selftest():
         # everything in the initrd: no modules.root, so the kernel asks for nothing again
         apply(ini, root, ["nvme"], boot, [], [])
         assert not os.path.exists(os.path.join(ini, "modules.root"))
+        # a module of the initrd whose file is missing
+        os.remove(os.path.join(ini, "nvme.kmod"))
+        try:
+            apply(ini, root, names, boot, [], [])
+            raise AssertionError("a missing file was accepted")
+        except SystemExit as e:
+            assert "nvme.kmod" in str(e)
         bl = os.path.join(t, "BOOT")
         with open(bl, "w") as f:
             f.write("# c\nvirtio_blk\nnvme  # first\nahci optional\n\nvirtio-gpu console\n")
