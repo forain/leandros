@@ -632,6 +632,7 @@ boots and never prints a command line.
 |---|---|
 | `--trial-only` | Deploy and check, never promote (`TRIAL OK (not promoted)`) |
 | `--append ARGS` | Extra command-line arguments for the trial boot only |
+| `--sync-root` | After the checks, update the root file system from the same build (`pi-sync`), then promote |
 
 Build the Pi kernel with `--rpi5`, never with `RPI5_USBROOT`. The laptop form of the script is in
 [pc.md](pc.md#updating-the-laptop-kernel).
