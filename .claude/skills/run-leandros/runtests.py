@@ -182,6 +182,7 @@ Options:
                              drm      /bin/drmsmoke
                              gpugl    /bin/gpuprobe gl (boots with virgl where the host has a GPU renderer, else "not applicable")
                              fsspeed  /bin/ec2bench speed on /tmp and /home (file-system rows of a `fleet perf` speed test)
+                             selfhostpre the start of the in-guest builds and tests: an Alpine chroot with gcc, aarch64 QEMU with split-wx (network)
                            no commands and no --suite = regress
   --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
   --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
@@ -317,6 +318,33 @@ FFREQ_CHECK = (
     "t sw_decode '/usr/bin/ffmpeg -nostdin -v error -i /usr/share/sounds/leandros/clip-mpeg4-vorbis.mkv -f null -'; "
     "fi; test $__f = 0"
 )
+
+# The first minutes of the two long jobs that run inside LeandrOS (docs/development/selfhost.md and farmvm.md), in an
+# ordinary guest: the Alpine build chroot of the self-host build is made and its gcc compiles a program; the packaged
+# aarch64 QEMU, with the tools of qemuhost-shard.sh, is refused its write-and-execute code buffer (W^X) and starts with
+# the two mappings of split-wx. Needs the network (apk). `timeout` ending a QEMU that has nothing to boot is status 124.
+_SHP_T = ("__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"selfhostpre: $1: PASS\" || "
+          "{ echo \"selfhostpre: $1: FAIL: $(echo $__o | tail -c 600)\"; __f=1; }; }; ")
+_SHP_QEMU = "timeout 30 qemu-system-aarch64 -M virt -cpu max -display none -monitor none -serial none -nic none"
+SELFHOSTPRE_CHECKS = [
+    _SHP_T + "k=/var/tmp/sk; "
+    "t chroot 'alpine-sysroot $k busybox curl tar xz gcc musl-dev ca-certificates'; "
+    "t mounts 'mkdir -p $k/proc $k/dev $k/tmp && mount -t proc proc $k/proc && mount --bind /dev $k/dev'; "
+    "t self_exe 'chroot $k /bin/busybox readlink /proc/self/exe'; "
+    "printf 'int main(void) { return 0; }\\n' > $k/tmp/a.c; "
+    "t gcc 'chroot $k /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh -c \"gcc -o /tmp/a /tmp/a.c && /tmp/a\"'; "
+    "t cpus 'test $(nproc) -ge 1'; "
+    "umount $k/dev; umount $k/proc; rm -rf $k; test $__f = 0",
+    _SHP_T + "apk update >/dev/null 2>&1; "
+    # apk reports files that leandros-base already ships and installs the rest: the tools are what counts
+    "apk add bash coreutils flock procps-ng zstd python3 rsync tar qemu-system-aarch64 qemu-img git mtools "
+    "qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci qemu-hw-usb-host 2>&1 | tail -n 3; "
+    "t tools 'for c in python3 qemu-system-aarch64 flock timeout pgrep zstd bash rsync tar git mcopy; do command -v $c || exit 1; done'; "
+    "t python 'python3 -c \"import json, subprocess\"'; "
+    "t wx_refused 'o=$(" + _SHP_QEMU + " -accel tcg 2>&1); r=$?; echo \"$r $o\"; test $r != 124 && echo \"$o\" | grep -qi mprotect'; "
+    "t split_wx '" + _SHP_QEMU + " -accel tcg,split-wx=on; r=$?; echo $r; test $r = 124'; "
+    "test $__f = 0",
+]
 
 # lane apke2fs: e2fsprogs-leandros (APK from the leandros repo: Alpine e2fsprogs + undo-durable/guard/e2undo-crash patches) is the e2fsprogs in the image
 E2FS_CHECK = (
@@ -1876,6 +1904,8 @@ SUITES = {
     "i915infence": ["/bin/i915test infence", "/bin/i915test holds"],
     "drm": ["/bin/drmsmoke"],
     "gpugl": ["/bin/gpuprobe gl"],
+    # What the self-host build and the tests inside LeandrOS need of a guest before they can start.
+    "selfhostpre": SELFHOSTPRE_CHECKS,
     # The file-system rows of a speed test (`ec2bench speed --help`): each prints its BENCH lines and leaves nothing behind.
     "fsspeed": [f"/bin/ec2bench speed {d} && ! ls -d {d}/pfspeed.* 2>/dev/null" for d in ("/tmp", "/home")],
     # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
@@ -1917,7 +1947,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 # Guest commands that take longer than the base limit on a slow host: command text -> seconds before the factor of the machine.
 # fpostest: 70 s on a desktop, 270 to 290 s on a Pi that shares its 4 cores with two more guests, base limit 300 s.
-GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900}  # umountbusy: waits of up to 60 s on a loaded machine
+GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900, "selfhostpre": 900}  # umountbusy: waits of up to 60 s on a loaded machine
 
 
 def guest_timeout(c, timeout, scale):
@@ -3323,6 +3353,7 @@ BY_HAND = {
     "f2fsmod": "builds a kernel with F2FS_FS=m, which no image has, and takes up to two hours; run it after a change to F2FS or to its module",
     "f2fsdiozc": "boots with f2fs.diozc=1, which is off by default, and cuts the power many times; run it after a change to servers/f2fs/src/diozc.rs",
     "sshfs": "installs sshfs from the package server, so it needs the network",
+    "selfhostpre": "installs compilers and QEMU from the package server; run it before a self-host build or a test run inside LeandrOS",
     "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
