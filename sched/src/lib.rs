@@ -11922,7 +11922,11 @@ pub fn exit(code: i32) -> ! {
                 t.exit_code = code;
                 // L5.12: a leader leaving ahead of live threads (it was not the
                 // address space's last user) stays as the process's slot.
-                if pid == tgid && !t.mm_released && !t.group_killed { t.delayed_leader = true; }
+                if pid == tgid && !t.mm_released && !t.group_killed {
+                    t.delayed_leader = true;
+                    // What /proc says of it changes ([`leaderless`]).
+                    runqueue::TASK_GEN.fetch_add(1, Ordering::Release);
+                }
                 let had_vfork = core::mem::replace(&mut t.vfork_pending, false); // release a vfork-suspended parent
                 (t.uid, had_vfork)
             }

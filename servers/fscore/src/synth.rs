@@ -236,6 +236,10 @@ pub trait DirProvider: Send + Sync {
     /// [`DirProvider::dir_ents`], and [`DirProvider::key`] is not used. A listing without attributes asks this first: children the tree
     /// has need no more than their number. None (default): not such a directory.
     fn numbers(&self, _cursor: u64, _out: &mut [usize; 64]) -> Option<usize> { None }
+    /// Tells later, without the provider, whether [`DirProvider::numbers`] would still say the same: an open directory that is listed again
+    /// and again then gives the entries it holds. Taken before the numbers it is for. Only for a directory without static children.
+    /// None (default): there is no such notice, and every listing asks.
+    fn watch(&self) -> Option<Watch> { None }
     /// A key naming the state of the listing as seen by the current reader (the same key = the same names, order and cursors):
     /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
     /// None (default): never cached. The key must be read before the listing pass it guards.
@@ -266,6 +270,22 @@ enum Listed { More, End, Unknown }
 
 /// The last whole listing of a directory of numbers ([`DirProvider::numbers`]): the numbers, and their entries as `DirSink::blob` takes them.
 struct NumList { nums: Vec<usize>, recs: Vec<u8> }
+
+/// When a listing by numbers is over ([`DirProvider::watch`]): `gen` moves when a number comes or goes, and `key` says something else than
+/// `at` when the directory may be gone or may show another set. `key` is called under a lock: it only reads atomics.
+pub struct Watch { pub gen: Arc<core::sync::atomic::AtomicU64>, pub seen: u64, pub key: fn() -> Option<u64>, pub at: u64 }
+impl Watch {
+    fn holds(&self) -> bool { self.gen.load(core::sync::atomic::Ordering::Acquire) == self.seen && (self.key)() == Some(self.at) }
+}
+/// The whole listing of a directory by numbers, held by an open file of it. It shares the entries kept with the directory, fewer than
+/// [`NUMBERS_FULL`], so an open file holds two or three KiB at most.
+pub struct Held { list: Arc<NumList>, last: u64, epoch: u64, watch: Watch }
+impl Held {
+    /// Would a new listing say the same?
+    pub fn holds(&self) -> bool { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) == self.epoch && self.watch.holds() }
+    /// The entries, as `DirSink::blob` takes them, and the cookie of the last one.
+    pub fn recs(&self) -> (&[u8], u64) { (&self.list.recs, self.last) }
+}
 
 struct Kids {
     by_name: Map<Vec<u8>, u64>,
@@ -822,13 +842,18 @@ impl Synth {
     #[inline(never)]
     fn list_numbers(&self, dir: u64, p: &dyn DirProvider, cur: &mut u64, old: &(Option<Arc<NumList>>, u64), sink: &mut dyn DirSink) -> R<Listed> {
         let mut nums = [0usize; 64];
+        let watch = if *cur == 0 && sink.relist() { p.watch() } else { None };
         let Some(n) = p.numbers(*cur, &mut nums) else { return Ok(Listed::Unknown) };
         if n == 0 { return Ok(Listed::End); }
         let epoch = || RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire);
         let whole = *cur == 0 && n < NUMBERS_FULL;
         let kept = whole && old.0.as_ref().map_or(false, |l| l.nums[..] == nums[..n]) && old.1 == epoch();
         if let (true, Some(l)) = (kept, &old.0) {
-            if sink.blob(&l.recs, DYN_COOKIE + nums[n - 1] as u64 + 1) { return Ok(Listed::End); }
+            let last = DYN_COOKIE + nums[n - 1] as u64 + 1;
+            if sink.blob(&l.recs, last) {
+                if let Some(watch) = watch { sink.keep(Held { list: l.clone(), last, epoch: old.1, watch }); }
+                return Ok(Listed::End);
+            }
         }
         let seen;
         let mut kids = [(0u64, DirKind::Unknown); 64];

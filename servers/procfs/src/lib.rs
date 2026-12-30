@@ -175,6 +175,7 @@ impl fscore::synth::DirProvider for FdinfoProv {
         Some(fd_name(name).map_or(false, |fd| vfs_server::proc_fdinfo_has(&self.vname, tn, fd)) && vfs_server::proc_family_fresh(&self.vname, tn, 0, uid, gid))
     }
     fn full_batches(&self) -> bool { true }
+    fn watch(&self) -> Option<fscore::synth::Watch> { vfs_server::proc_fd_watch(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?) }
     fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> {
         Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out)))
     }
@@ -266,6 +267,7 @@ impl fscore::synth::DirProvider for FdProv {
     }
     // No `fresh`: the mode of a link is that of the descriptor, which may be another one the next moment.
     fn full_batches(&self) -> bool { true }
+    fn watch(&self) -> Option<fscore::synth::Watch> { vfs_server::proc_fd_watch(self.tid()?) }
     fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> { Some(self.tid().map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out))) }
     // A listing shows name, number and kind only, and every descriptor is a link: a child the tree has is not built again. Whoever
     // looks at it asks for it anew (`lookup`, `fresh`).

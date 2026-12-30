@@ -4971,6 +4971,21 @@ pub fn proc_fd_nums(tid: u32, from: usize, out: &mut [usize; 64]) -> usize {
         n
     }).unwrap_or(0)
 }
+/// What tells that [`proc_fd_nums`] of task `tid` may say something else than from now on. The table counts from the first time that
+/// somebody asks. None: no table, a task with a private one (which table is shown then depends on the reader), or no memory.
+pub fn proc_fd_watch(tid: u32) -> Option<fscore::synth::Watch> {
+    fn key() -> Option<u64> { let g = sched::task_gen(); if sched::fdkey::any() { None } else { Some(g) } }
+    let at = key()?;
+    let mut spare = None;
+    loop {
+        let gen = task_fd_tbl(tid, |t| {
+            if t.fds.gen.is_none() { t.fds.gen = spare.take(); }
+            t.fds.gen.as_ref().map(|g| (g.clone(), g.load(core::sync::atomic::Ordering::Relaxed)))
+        })?;
+        if let Some((gen, seen)) = gen { return Some(fscore::synth::Watch { gen, seen, key, at }); }
+        spare = Some(fscore::room::arc(core::sync::atomic::AtomicU64::new(0)).ok()?);
+    }
+}
 /// The position of an open file of the VFS itself; 0 for what has none.
 fn entry_pos(e: &FdEntry) -> u64 { match e.kind { VnodeKind::TmpFile { ofd, .. } if ofd != 0 => tmp_pos_get(&e.kind) as u64, _ => desc_pos(e) as u64 } }
 /// That of a file on a mount, whose file system keeps it: no table lock may be held.
@@ -6702,6 +6717,8 @@ struct FdVec {
     /// something is installed there again. Inherited by fork (it is part of
     /// the table), kept across exec.
     con_closed: u8,
+    /// Moves with the set of open numbers, once somebody holds a listing of it ([`proc_fd_watch`], [`FdVec::moved`]).
+    gen: Option<alloc::sync::Arc<core::sync::atomic::AtomicU64>>,
     /// How many numbers are reserved (`reserve`): their bit is set, but there is no entry yet.
     reserved: usize,
     /// The reserved numbers whose thread may be killed before it fills or frees them (`reserve_handle`).
@@ -6750,8 +6767,13 @@ impl Drop for FdVec {
 
 impl FdVec {
     const fn new() -> Self {
-        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, waits: alloc::vec::Vec::new(), spare: None }
+        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, waits: alloc::vec::Vec::new(), spare: None, gen: None }
     }
+
+    /// The set of open numbers is about to change, or the table is another task's from now on: a listing that is held is over
+    /// ([`proc_fd_watch`]). Under the table's lock, so nobody else writes the count.
+    #[inline]
+    fn moved(&self) { if let Some(g) = &self.gen { g.store(g.load(core::sync::atomic::Ordering::Relaxed) + 1, core::sync::atomic::Ordering::Release); } }
 
     /// What [`FdCopyRoom::fit`] needs for a copy.
     fn copy_size(&self) -> (usize, usize) { (self.chunks.len(), self.bits.iter().filter(|&&w| w != 0).count()) }
@@ -6773,7 +6795,7 @@ impl FdVec {
             });
             bits.push(w);
         }
-        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, waits: alloc::vec::Vec::new(), spare: None };
+        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, waits: alloc::vec::Vec::new(), spare: None, gen: None };
         for (_, e) in new.iter_used() { tmp_fdref_inc(&e.kind); }
         Some(new)
     }
@@ -6833,6 +6855,7 @@ impl FdVec {
         if fd <= 2 { self.con_closed &= !(1u8 << fd); }
         let slot = &mut self.chunk_mut(fd)[fd % FD_CHUNK];
         let old = core::mem::replace(slot, e);
+        if !old.in_use { self.moved(); }
         let bit = 1u64 << (fd % FD_CHUNK);
         let w = &mut self.bits[fd / FD_CHUNK];
         if *w & bit == 0 { *w |= bit; self.count += 1; }
@@ -6846,6 +6869,7 @@ impl FdVec {
         if fd <= 2 { self.con_closed &= !(1u8 << fd); }
         let slot = &mut self.chunk_mut(fd)[fd % FD_CHUNK];
         let old = core::mem::replace(slot, e);
+        if !old.in_use { self.moved(); }
         let bit = 1u64 << (fd % FD_CHUNK);
         let w = &mut self.bits[fd / FD_CHUNK];
         if *w & bit == 0 { *w |= bit; self.count += 1; }
@@ -6869,6 +6893,7 @@ impl FdVec {
         if self.bits[ci] & bit != 0 {
             self.bits[ci] &= !bit;
             self.count -= 1;
+            self.moved();
             if dec { tmp_fdref_dec(&old.kind); }
             // A closed fd 0-2 stays closed: it does not fall back to being
             // the implicit console.
@@ -17352,6 +17377,7 @@ pub fn close_console(pid: u32, fd: usize) -> bool {
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return false };
     if !tbl.fds.implicit_console(fd) { return false; }
     tbl.fds.con_closed |= 1 << fd;
+    tbl.fds.moved();
     true
 }
 
@@ -17628,6 +17654,7 @@ fn copy_fd_table_whole(src_pid: u32, dst_key: u32, owner: u32) -> Result<bool, i
         // but if it did, keep the new one and say so.
         let mut s = stale.lock();
         s.dead = true;
+        s.fds.moved();
         if s.fds.len() != 0 { dbg_str("\n[VFS] fork: replaced a stale fd table\n"); }
     }
     Ok(true)
@@ -17653,6 +17680,7 @@ pub fn rekey_table_if(from: u32, to: u32, wait: bool, rename: impl Fn() -> bool)
     let Some(mut t) = m.map.take(from) else { return Some(true) };
     let g = slot.get();
     g.pid = to;
+    g.fds.moved();
     // The process it belongs to, or no process: a table left to its sharers is not the old owner's, whose record locks and
     // limit have nothing to do with it any more.
     g.owner = to;
@@ -17660,7 +17688,7 @@ pub fn rekey_table_if(from: u32, to: u32, wait: bool, rename: impl Fn() -> bool)
     let stale = m.map.insert(t);
     drop(m);
     slot.release();
-    if let Some(stale) = stale { stale.val.lock().dead = true; }
+    if let Some(stale) = stale { let mut s = stale.val.lock(); s.dead = true; s.fds.moved(); }
     Some(true)
 }
 
@@ -17774,6 +17802,7 @@ fn handle_close_all(pid: u32) -> Message {
         let (owner, files) = {
             let mut g = t.lock();
             g.dead = true;
+            g.fds.moved();
             (g.owner, g.files)
         };
         // One entry at a time, closed with the table unlocked: no buffer, so

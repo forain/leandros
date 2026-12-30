@@ -614,7 +614,9 @@ impl Drop for NameHold<'_> {
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
     by: By,
     /// How many open files have the handle `fh`, once another one was made with it (`Serve::dup_file`).
-    share: Option<Arc<AtomicU32>> }
+    share: Option<Arc<AtomicU32>>,
+    /// A directory: it was listed from the start before, and the listing it gives again while that holds (`DirSink::keep`).
+    listed: bool, held: Option<Arc<crate::synth::Held>> }
 
 /// Who opened a file (Linux `f_cred`): fsuid, fsgid and the user namespace, whose id is not given out again while the file is open.
 struct By { uid: u32, gid: u32, ns: u32,
@@ -2127,7 +2129,7 @@ impl Serve {
                 })
             };
             if let Some((ino, path, fh, oflags, share)) = f {
-                let f = OFile { ino, dir: false, pos: 0, path, fh, flags: flags as u64 & O_ACCMODE, oflags, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: Some(share.clone()) };
+                let f = OFile { ino, dir: false, pos: 0, path, fh, flags: flags as u64 & O_ACCMODE, oflags, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: Some(share.clone()), listed: false, held: None };
                 return match self.add_file(f) {
                     Ok(slot) => Some(slot as u64),
                     Err(_) => { self.end_file(ino, fh, Some(&share)); None }
@@ -2137,7 +2139,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: None }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: None, listed: false, held: None }) {
             Ok(slot) => Some(slot as u64),
             Err(_) => { self.fs.release(Ino(ino), fh); None }
         }
@@ -3065,7 +3067,7 @@ impl Serve {
             Err(x) => return Some((self.open_answer(erv(x)), e)),
             Ok(o) => o,
         };
-        let f = OFile { ino: e.ino, dir: e.dir, pos: 0, path, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None };
+        let f = OFile { ino: e.ino, dir: e.dir, pos: 0, path, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None, listed: false, held: None };
         Some((self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => { if !e.dir { self.fs.release(Ino(e.ino), fh); } erv(x) } }), e))
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
@@ -3367,7 +3369,7 @@ impl Serve {
             }
         }
         let opath = if want_canon { self.real_path(full, canon_path) } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()), share: None };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()), share: None, listed: false, held: None };
         match self.add_file(f) {
             Ok(slot) => rv(slot as i64),
             Err(e) => { self.fs.release(Ino(node.ino), fh); erv(e) }
@@ -3390,13 +3392,30 @@ impl Serve {
     }
 
     fn getdents_v(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> i64 {
-        let (ino, dir, pos) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
-            Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
+        let mut over = None;
+        let (ino, dir, pos, relist, held) = match self.files.lock(slot as u64).get_mut(slot).and_then(|f| f.as_mut()) {
+            Some(f) => {
+                if f.held.as_ref().map_or(false, |h| !h.holds()) { over = f.held.take(); }
+                (f.ino, f.dir, f.pos, f.listed && f.pos == 0, f.held.clone())
+            }
+            None => return erv(EBADF),
         };
+        drop(over);
         if !dir { return erv(ENOTDIR); }
+        if let Some(h) = held {
+            let (recs, last) = h.recs();
+            if pos == last { return 0; }
+            if pos == 0 && recs.len() <= count {
+                if !host.put(buf, recs) { return erv(Errno(14)); }
+                if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = last; }
+                return recs.len() as i64;
+            }
+        }
         // `out` goes to the reader at the end, behind the `done` bytes that are there already.
-        struct Sink<'a> { host: &'a dyn Host, buf: u64, done: usize, out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool, fault: bool }
+        struct Sink<'a> { host: &'a dyn Host, buf: u64, done: usize, out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool, fault: bool, relist: bool, held: Option<crate::synth::Held> }
         impl DirSink for Sink<'_> {
+            fn relist(&self) -> bool { self.relist }
+            fn keep(&mut self, h: crate::synth::Held) { if !self.fault && self.out.is_empty() && self.done == h.recs().0.len() { self.held = Some(h); } }
             // the smallest record (1-byte name) is 24 bytes
             fn room(&self) -> usize { self.cap.saturating_sub(self.done + self.out.len()) / 24 }
             // (ready records come from the kernel's own file systems, whose names need no check)
@@ -3429,7 +3448,7 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { host, buf, done: 0, out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false, fault: false };
+        let mut sink = Sink { host, buf, done: 0, out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false, fault: false, relist, held: None };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
         let len = sink.done + sink.out.len();
         if sink.fault { return erv(Errno(14)); }
@@ -3437,7 +3456,14 @@ impl Serve {
         if len == 0 && sink.bad { return erv(EIO); }
         if len == 0 && sink.refused { return erv(EINVAL); }
         if !sink.out.is_empty() && !host.put(buf + sink.done as u64, &sink.out) { return erv(Errno(14)); }
-        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
+        // Without memory to hold it there is only no shortcut.
+        let mut held = sink.held.take().and_then(|h| crate::room::arc(h).ok());
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) {
+            f.pos = sink.next;
+            f.listed |= pos == 0;
+            // (The slot may be another file's by now.)
+            if held.is_some() && f.dir && f.ino == ino { core::mem::swap(&mut f.held, &mut held); }
+        }
         len as i64
     }
 
