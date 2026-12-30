@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 import imgclone  # noqa: E402
+import runtests  # noqa: E402
 from kmodkapitest import drv, serial_log  # noqa: E402
 REPO = driver.REPO_ROOT
 PHASE = {"aarch64": "unmap", "x86_64": "unmapmid"}  # munmap of guest RAM under a running vCPU, by the names kvmtest has for it
@@ -41,6 +42,11 @@ def wait_log(env, secs, *needles):
 def main():
     arch = next((a for a in sys.argv[1:] if a in ("x86_64", "aarch64")), None) or os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
+    # With KVM built in or left out the kernel test can only skip: say what is missing instead of booting for that.
+    cfg = runtests.kernel_cfg(arch, "KVM")
+    if cfg in ("y", "n") or (cfg is None and os.path.exists(os.path.join(REPO, f"target/kconfig-{arch}/.config"))):
+        print(f"[FAIL] KVM is a module (fleet run <sha> --suite kvmgen --kcfg kvmmod) (CONFIG_KVM={cfg or 'n'})")
+        return 1
     if arch == "aarch64":
         os.environ["LEANDROS_VIRT"] = "1"
         if not driver._virt_on(driver._accel_flags("aarch64", "uefi")):
