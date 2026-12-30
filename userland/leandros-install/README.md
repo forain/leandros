@@ -69,7 +69,7 @@ When only the space is missing, `list` (`dualboot_reason`) and gate `G5` say whi
 enter there; 20 GiB stay free for Windows. A volume that is hibernated, dirty or encrypted gets no such advice.
 LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
 
-A system that is hibernated is refused, not warned about, and no option accepts it: it comes back with what it had read of
+`install` refuses a hibernated system, it does not warn, and no option accepts it: it comes back with what it had read of
 the disk, the partition table and the EFI partition among it, and writes from that. Shutting it down properly is one
 command in that system. Besides `W1` for Windows, gate `H1` refuses when a partition of the disk has the mark of a
 hibernated Linux (`S1SUSPEND`, `S2SUSPEND`, `ULSUSPEND`, `LINHIB0001`). A swap file and swap inside LVM or LUKS cannot be
