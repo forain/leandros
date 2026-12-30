@@ -722,8 +722,7 @@ static HANDLERS: [AtomicUsize; NUM_IRQS] = [const { AtomicUsize::new(0) }; NUM_I
 /// Claim interrupt `id`; `f` is then called from IRQ context on every delivery.
 ///
 /// This only wires up dispatch — it does **not** enable the interrupt at the
-/// distributor. Call `enable_spi` afterwards, or use `request_irq`, which does
-/// both in the correct order.
+/// distributor. Call `enable_spi` afterwards.
 ///
 /// # Contract every handler must satisfy
 ///
@@ -750,25 +749,7 @@ pub fn register_handler(id: u32, f: fn()) {
     HANDLERS[id as usize].store(f as usize, Ordering::Release);
 }
 
-/// Release interrupt `id`. Subsequent deliveries take the unhandled path.
-pub fn unregister_handler(id: u32) {
-    if (id as usize) >= NUM_IRQS { return; }
-    HANDLERS[id as usize].store(0, Ordering::Release);
-}
 
-/// Register a handler for an SPI and enable it, in the only safe order.
-///
-/// Registering *first* is not stylistic. `enable_spi` can be answered by a
-/// device that already has a condition latched, so an enable-then-register
-/// sequence has a real window in which the interrupt arrives at an empty slot;
-/// the unhandled path would then mask the SPI off again (see
-/// `exception::handle_irq`) and the driver would never hear from its device.
-/// This is the `virtio_keyboard::init` race in miniature, and the one-line fix
-/// for it is to make the ordering the API rather than a comment.
-pub fn request_irq(id: u32, f: fn()) {
-    register_handler(id, f);
-    enable_spi(id);
-}
 
 /// Invoke the handler registered for `id`, if any. Returns `false` when the
 /// interrupt is unclaimed.
