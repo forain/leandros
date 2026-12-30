@@ -1413,7 +1413,10 @@ fn ev_bits(dev_id: usize, ev: usize, buf: &mut [u8]) {
             (DEVKIND_KEYBOARD, 0x11) => { set(0); set(1); set(2); }
             (DEVKIND_MOUSE, 0) => { set(0); set(1); set(2); }
             (DEVKIND_MOUSE, 1) => { for k in 0x110..0x115 { set(k); } }
-            (DEVKIND_MOUSE, 2) => { set(0); set(1); set(8); } // REL_X, REL_Y, REL_WHEEL
+            (DEVKIND_MOUSE, 2) => { // REL_X, REL_Y, REL_WHEEL, and REL_HWHEEL where the driver says so
+                set(0); set(1); set(8);
+                if rel_bits(dev_id) & (1 << 6) != 0 { set(6); }
+            }
             (DEVKIND_TOUCHPAD, 0) => { set(0); set(1); set(3); }
             (DEVKIND_TOUCHPAD, 1) => { // BTN_LEFT, TOOL_FINGER, TOUCH, QUINTTAP, DOUBLE/TRIPLE/QUADTAP
                 for k in [0x110usize, 0x145, 0x14a, 0x148, 0x14d, 0x14e, 0x14f] { set(k); }
@@ -2579,6 +2582,9 @@ pub fn register_input_device(kind: u8, name: &str, bus: u16, vendor: u16, produc
             d.name[..l].copy_from_slice(&b[..l]);
             d.name_len = l as u8;
             st.devs[i] = d;
+            // What an earlier device of this node number reported.
+            DEV_REL_BITS[i].store(0, core::sync::atomic::Ordering::Relaxed);
+            DEV_BTN_BITS[i].store(0, core::sync::atomic::Ordering::Relaxed);
         }
         free
     };

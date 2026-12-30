@@ -153,9 +153,33 @@ pub unsafe fn ring_restart(avail: *mut u8, used: *mut u8, posted: u16) {
     (avail.add(2) as *mut u16).write_volatile(posted);
 }
 
+/// What a virtio input device is, from the event types it reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind { Keyboard, Tablet, Mouse }
+
+/// `abs_size`: size of the device's EV_ABS bitmap. `rel0`: first byte of its EV_REL bitmap
+/// (bit 0 REL_X, bit 1 REL_Y). Absolute axes make a tablet (which may report a wheel too),
+/// relative motion on both axes a mouse, anything else a keyboard.
+pub fn input_kind(abs_size: u8, rel0: u8) -> InputKind {
+    if abs_size != 0 { InputKind::Tablet }
+    else if rel0 & 3 == 3 { InputKind::Mouse }
+    else { InputKind::Keyboard }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_devices_are_told_apart_by_their_event_types() {
+        assert_eq!(input_kind(0, 0), InputKind::Keyboard);
+        assert_eq!(input_kind(1, 0), InputKind::Tablet);
+        assert_eq!(input_kind(1, 0x03), InputKind::Tablet);
+        assert_eq!(input_kind(0, 0x03), InputKind::Mouse);
+        // A wheel or one axis alone is not a pointing device.
+        assert_eq!(input_kind(0, 0x01), InputKind::Keyboard);
+        assert_eq!(input_kind(0, 0x40), InputKind::Keyboard);
+    }
 
     #[test]
     fn save_and_restore_name_the_same_registers() {

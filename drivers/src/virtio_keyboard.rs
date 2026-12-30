@@ -6,7 +6,7 @@ use spin::Mutex;
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
 use crate::kenv::pci::{PciDevice, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 use crate::kenv::{irq, mm, pm};
-use leandros_lib::virtio_state::{self, VirtioState};
+use leandros_lib::virtio_state::{self, InputKind, VirtioState};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
 const VIRTIO_PCI_DEVICE_INPUT: u16 = 0x1052; // modern virtio-input
@@ -18,12 +18,15 @@ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 // virtio-input device-config selects (virtio 1.1 §5.8.4).
 const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
 const VIRTIO_INPUT_CFG_PROP_BITS: u8 = 0x10;
+const VIRTIO_INPUT_CFG_ID_NAME: u8 = 0x01;
+const VIRTIO_INPUT_CFG_ID_DEVIDS: u8 = 0x03;
 const EV_FF: u8 = 0x15;
 const EV_KEY: u8 = 0x01;
 const EV_REL: u8 = 0x02;
 const EV_ABS: u8 = 0x03;
 
-// evdev node indices (must match servers/evdev): keyboard=event0, tablet=event1.
+// Fixed evdev nodes (must match servers/evdev): keyboard=event0, tablet=event1. A mouse gets a
+// node of its own from the evdev server.
 const EVDEV_KEYBOARD: u32 = 0;
 const EVDEV_TABLET: u32 = 1;
 
@@ -108,8 +111,8 @@ pub struct VirtioKeyboardDevice {
     common_cfg: *mut VirtioPciCommonCfg,
     notify_cfg: *mut u32,
     notify_off_multiplier: u32,
-    /// evdev node this instance feeds (0 = keyboard, 1 = tablet), decided by
-    /// probing the device's EV_ABS capability.
+    /// evdev node this instance feeds (0 = keyboard, 1 = tablet, 2.. = a mouse), decided by
+    /// the event types the device reports.
     evdev_index: u32,
 
     queue: Option<VirtioQueue>,
@@ -121,7 +124,7 @@ pub struct VirtioKeyboardDevice {
 unsafe impl Send for VirtioKeyboardDevice {}
 unsafe impl Sync for VirtioKeyboardDevice {}
 
-// QEMU exposes virtio-keyboard-pci and virtio-tablet-pci as two separate
+// QEMU exposes virtio-keyboard-pci, virtio-tablet-pci and virtio-mouse-pci as separate
 // virtio-input PCI functions; we bind ALL of them and route each to its evdev
 // node. (Static-init empty Vec — no allocation until init() runs.)
 pub static VIRTIO_INPUTS: Mutex<alloc::vec::Vec<VirtioKeyboardDevice>> = Mutex::new(alloc::vec::Vec::new());
@@ -256,18 +259,35 @@ impl VirtioKeyboardDevice {
             return None;
         }
 
-        // Classify by EV_ABS capability BEFORE resetting the device in
-        // init_device: a virtio-tablet reports a non-zero EV_ABS bitmap size,
-        // a keyboard does not. This is order-independent (vs relying on PCI
-        // enumeration order).
-        let is_tablet = !device_cfg.is_null() && unsafe { device_supports_ev_abs(device_cfg) };
-        if !crate::kenv::input::claim(if is_tablet { EVDEV_TABLET } else { EVDEV_KEYBOARD }) { return None; }
-        let evdev_index = if is_tablet {
-            crate::kenv::pci::serial_debug("[INPUT] -> tablet (event1)\n");
-            EVDEV_TABLET
+        // Classify by the event types BEFORE resetting the device in init_device. This is
+        // order-independent (vs relying on PCI enumeration order).
+        let kind = if device_cfg.is_null() {
+            InputKind::Keyboard
         } else {
-            crate::kenv::pci::serial_debug("[INPUT] -> keyboard (event0)\n");
-            EVDEV_KEYBOARD
+            unsafe {
+                let mut rel = [0u8; 1];
+                read_ev_bits(device_cfg, EV_REL, &mut rel);
+                virtio_state::input_kind(ev_bits_size(device_cfg, EV_ABS), rel[0])
+            }
+        };
+        let evdev_index = match kind {
+            InputKind::Keyboard => {
+                if !crate::kenv::input::claim(EVDEV_KEYBOARD) { return None; }
+                crate::kenv::pci::serial_debug("[INPUT] -> keyboard (event0)\n");
+                EVDEV_KEYBOARD
+            }
+            InputKind::Tablet => {
+                if !crate::kenv::input::claim(EVDEV_TABLET) { return None; }
+                crate::kenv::pci::serial_debug("[INPUT] -> tablet (event1)\n");
+                EVDEV_TABLET
+            }
+            InputKind::Mouse => {
+                let node = unsafe { register_mouse(device_cfg) }?;
+                crate::kenv::pci::serial_debug("[INPUT] -> mouse, event node=");
+                crate::kenv::pci::serial_debug_hex(node);
+                crate::kenv::pci::serial_debug("\n");
+                node
+            }
         };
 
         // Hand the tablet's own wheel/button bitmaps to evdev, so EVIOCGBIT
@@ -306,7 +326,10 @@ impl VirtioKeyboardDevice {
             asleep: None,
         };
 
-        if !kbd.init_device() { return None; }
+        if !kbd.init_device() {
+            if kind == InputKind::Mouse { crate::kenv::input::unregister(evdev_index); }
+            return None;
+        }
         unsafe { arm_irq(&kbd); }
         Some(kbd)
     }
@@ -536,12 +559,40 @@ fn resume() -> Result<&'static str, &'static str> {
     else if again { Ok("set up again after a reset") } else { Ok("state kept") }
 }
 
-/// Probe the virtio-input device config for EV_ABS support (tablet vs keyboard).
-unsafe fn device_supports_ev_abs(device_cfg: *mut u8) -> bool {
-    // select = EV_BITS, subsel = EV_ABS; `size` (offset 2) is the bitmap length.
+/// Size of the device's EV_BITS bitmap for event type `ev`: 0 when it does not send that type.
+unsafe fn ev_bits_size(device_cfg: *mut u8, ev: u8) -> u8 {
+    // select = EV_BITS, subsel = the type; `size` (offset 2) is the bitmap length.
     cfg_write8(device_cfg.add(0), VIRTIO_INPUT_CFG_EV_BITS);
-    cfg_write8(device_cfg.add(1), EV_ABS);
-    cfg_read8(device_cfg.add(2)) != 0
+    cfg_write8(device_cfg.add(1), ev);
+    cfg_read8(device_cfg.add(2))
+}
+
+/// Read a string or structure of the device config (`select`, subsel 0) into `out`; its length.
+unsafe fn read_cfg(device_cfg: *mut u8, select: u8, out: &mut [u8]) -> usize {
+    cfg_write8(device_cfg.add(0), select);
+    cfg_write8(device_cfg.add(1), 0);
+    let n = core::cmp::min(cfg_read8(device_cfg.add(2)) as usize, out.len());
+    for (i, b) in out[..n].iter_mut().enumerate() {
+        *b = cfg_read8(device_cfg.add(8 + i));
+    }
+    n
+}
+
+/// Give a mouse its relative node, named and identified as the device says, as Linux does.
+unsafe fn register_mouse(device_cfg: *mut u8) -> Option<u32> {
+    let mut name = [0u8; 64];
+    let n = read_cfg(device_cfg, VIRTIO_INPUT_CFG_ID_NAME, &mut name);
+    let name = core::str::from_utf8(&name[..n]).unwrap_or("").trim_end_matches('\0');
+    let name = if name.is_empty() { "virtio mouse" } else { name };
+    // struct virtio_input_devids: le16 bustype, vendor, product, version.
+    let mut ids = [0u8; 8];
+    read_cfg(device_cfg, VIRTIO_INPUT_CFG_ID_DEVIDS, &mut ids);
+    let word = |i: usize| u16::from_le_bytes([ids[i], ids[i + 1]]);
+    let node = crate::kenv::input::register_mouse(name, word(0), word(2), word(4))?;
+    let mut rel = [0u8; 4];
+    read_ev_bits(device_cfg, EV_REL, &mut rel);
+    crate::kenv::input::set_device_caps(node, &rel, &[]);
+    Some(node)
 }
 
 /// Read the device's EV_BITS bitmap for event type `ev` into `out` (virtio

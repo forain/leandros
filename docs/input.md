@@ -18,7 +18,7 @@ Every keyboard and pointer (virtio-input, USB HID, the PS/2 controller of a PC, 
 | Part | Code |
 |---|---|
 | evdev server, uinput | [`servers/evdev/src/lib.rs`](../servers/evdev/src/lib.rs), [`uinput.rs`](../servers/evdev/src/uinput.rs) |
-| virtio-input driver | [`drivers/src/virtio_keyboard.rs`](../drivers/src/virtio_keyboard.rs) |
+| virtio-input driver (keyboard, tablet, mouse) | [`drivers/src/virtio_keyboard.rs`](../drivers/src/virtio_keyboard.rs) |
 | USB HID | [`drivers/usb/src/hid/mod.rs`](../drivers/usb/src/hid/mod.rs), [`drivers/src/usb_hid.rs`](../drivers/src/usb_hid.rs) |
 | PS/2 keyboard and mouse (x86_64) | [`arch/x86_64/src/keyboard.rs`](../arch/x86_64/src/keyboard.rs), `arch/x86_64/src/psmouse.rs`, [`drivers/src/psmouse.rs`](../drivers/src/psmouse.rs) |
 | I2C touchpad | [`drivers/src/i2c_hid.rs`](../drivers/src/i2c_hid.rs), [`hid_ptp.rs`](../drivers/src/hid_ptp.rs) |
@@ -46,6 +46,8 @@ Every keyboard and pointer (virtio-input, USB HID, the PS/2 controller of a PC, 
 - **`event1`, the absolute pointer.** QEMU's virtio-tablet: `ABS_X`, `ABS_Y`, buttons, `INPUT_PROP_POINTER` without `INPUT_PROP_DIRECT`, so libinput takes it for a pointer, not a touchscreen.
 
 USB devices, touchpads, the lid and power-button switch device and uinput devices get nodes of their own, which go away with `ENODEV` and `POLLHUP` when the device does.
+
+The virtio-input driver tells its devices apart by the event types they report: absolute axes make a tablet, `REL_X` with `REL_Y` a mouse, anything else a keyboard. A mouse (`virtio-mouse-pci`, not attached by default) gets a relative node of its own, with the device's name and ids.
 
 Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSW`, `EVIOCGMTSLOTS`, `EVIOCSCLOCKID` (per open; unknown clocks are refused), `EVIOCGRAB`, `EVIOCREVOKE`, the force-feedback ioctls, and `FIONREAD`.
 
