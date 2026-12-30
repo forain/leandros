@@ -72,7 +72,6 @@ static long do_clone3(unsigned long fl)
 }
 
 #define V3 0x20080522
-#define CAP_SYS_CHROOT 18
 struct hdr { unsigned v; int pid; };
 struct dat { unsigned eff, prm, inh; };
 
