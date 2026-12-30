@@ -141,6 +141,8 @@ pub(crate) fn is_loopback(addr: IpAddress) -> bool {
 pub(crate) fn is_broadcast(addr: IpAddress) -> bool {
     let Some(a) = v4(addr) else { return false };
     if a == [255; 4] || a == [127, 255, 255, 255] { return true; }
+    // The rest of 127/8 is the loopback stack's (`route_from`), never in an interface's subnet: no lock for it.
+    if a[0] == 127 { return false; }
     let n = netdev::count().min(MAX_NETIF);
     let t = IFRT.lock();
     (0..n).any(|i| t[i].cfg.map_or(false, |c| {
