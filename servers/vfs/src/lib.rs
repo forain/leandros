@@ -2665,7 +2665,7 @@ pub fn lseek_on(pid: u32, fd: usize, r: &FileRef, off: u64, whence: usize) -> is
 #[inline(always)]
 fn seek_file(pid: u32, fd: usize, kind: &VnodeKind, r: &FileRef, off: u64, whence: usize) -> isize {
     if let (VnodeKind::MountedFile { port, file_id }, true) = (*kind, whence <= 1) {
-        if let Some(Some(p)) = fscore::serve::with_direct_hit(port, |sv| sv.seek_fid(file_id as u64, off, whence == 1).map(Some), |_| None) { return p as isize; }
+        if let Some(p) = fscore::serve::seek_direct(port, file_id as u64, off, whence == 1) { return p as isize; }
     }
     let mut m = Message::empty();
     m.tag = VFS_LSEEK;

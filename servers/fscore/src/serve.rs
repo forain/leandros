@@ -3679,6 +3679,14 @@ pub fn getdents_held(port: u32, host: &dyn Host, slot: usize, buf: u64, count: u
     };
     Some(Serve::give_held(host, buf, h, |h| { with_direct_open(port, |sv| sv.held_undo(slot, h)); }))
 }
+/// [`Serve::seek_fid`] of open file `fid` of `port`, for every mount whose files are opened without a message; under the registry guard,
+/// without a reference to the mount. `None`: the message has to do it.
+pub fn seek_direct(port: u32, fid: u64, off: u64, cur: bool) -> Option<u64> {
+    let g = SERVES.read();
+    let sv = g.get(port)?;
+    if !sv.is_direct() && !sv.direct_open.load(Relaxed) { return None; }
+    sv.seek_fid(fid, off, cur)
+}
 /// The `Serve` of `port` if `ok`. The Arc is cloned and the registry guard dropped before any file-system call: a file system may sleep
 /// (XFS takes a sleeping mutex and waits for memory), which a spin::RwLock read guard forbids, and writers (register/unregister) must
 /// not spin behind it.
