@@ -9222,6 +9222,15 @@ pub fn handle_held(msg: &Message, caller_pid: u32, r: &FileRef) -> Message {
     dispatch_inner(msg, pid, Some(r))
 }
 
+/// getdents64 of an open directory that holds its listing, straight to the caller's memory; `None`: [`handle_held`] has to do it.
+/// `buf` was checked to be user memory of `count` bytes. A fault there gives EFAULT and leaves the position where it was.
+pub fn getdents_held(r: &FileRef, buf: usize, count: usize) -> Option<isize> {
+    let ent = r.e.as_ref()?;
+    let VnodeKind::MountedFile { port, file_id } = ent.kind else { return None };
+    if count < 64 || ent.flags & O_PATH != 0 || inotify::armed() { return None; }
+    fscore::serve::getdents_held(port, &FSCORE_HOST, file_id as usize, buf as u64, count).map(|n| n as isize)
+}
+
 /// Close every descriptor of `pid` (used to tear down an overlay pseudo-pid).
 pub(crate) fn handle_close_all_pub(pid: u32) -> Message { handle_close_all(pid) }
 
@@ -18620,7 +18629,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         VnodeKind::MountedFile { port, file_id } => {
             let port = *port; let file_id = *file_id;
             drop(tbls);
-            if let Some(v) = fscore::serve::getdents_open(port, &FSCORE_HOST, file_id as usize, buf_ptr as u64, count) { return make_reply(v); }
+            if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.getdents_direct(&FSCORE_HOST, file_id as usize, buf_ptr as u64, count)) { return make_reply(v); }
             let mut proxy = Message::empty();
             proxy.tag = VFS_GETDENTS64;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

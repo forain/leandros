@@ -17995,6 +17995,10 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
     const BOUNCE_MAX: usize = 64 * 1024;
     if buf_ptr == 0 || !validate_user_buf(buf_ptr, count) { return -14; }
     let n = count.min(BOUNCE_MAX);
+    let pid = current_pid();
+    let (file, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
+    // What the open directory already holds needs no buffer: it is copied from there with no lock but the one of the position.
+    if let Some(r) = vfs::getdents_held(&file, buf_ptr, n) { return r; }
     let mut kbuf: Vec<u8> = Vec::new();
     if kbuf.try_reserve_exact(n).is_err() { return -12; }
     kbuf.resize(n, 0);
@@ -18012,8 +18016,6 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
             a = (a & !4095) + 4096;
         }
     }
-    let pid = current_pid();
-    let (file, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_GETDENTS64, &[fd as u64, kbuf.as_mut_ptr() as u64, n as u64]);
     let r = vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
     if r <= 0 { return r; }

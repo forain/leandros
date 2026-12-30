@@ -3668,22 +3668,16 @@ pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> 
     let sv = find_if(port, |sv| sv.is_direct() || sv.direct_open.load(Relaxed))?;
     Some(f(&sv))
 }
-/// [`Serve::getdents_direct`] of open file `slot` of `port`. What an open directory holds is found under the registry guard, without a
-/// reference to the mount; the reader's memory is written without the guard.
-pub fn getdents_open(port: u32, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
-    let sv = {
+/// getdents of open file `slot` of `port` from the listing it holds; `None`: it holds none that is good for this read. It is found under
+/// the registry guard, without a reference to the mount; the reader's memory is written without the guard.
+pub fn getdents_held(port: u32, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
+    let h = {
         let g = SERVES.read();
         let sv = g.get(port)?;
         if !sv.direct_open.load(Relaxed) || sv.owner_gate.load(SeqCst) != 0 { return None; }
-        match sv.held_peek(slot, count) {
-            Some(h) => {
-                drop(g);
-                return Some(Serve::give_held(host, buf, h, |h| { with_direct_open(port, |sv| sv.held_undo(slot, h)); }));
-            }
-            None => sv.clone(),
-        }
+        sv.held_peek(slot, count)?
     };
-    sv.getdents_direct(host, slot, buf, count)
+    Some(Serve::give_held(host, buf, h, |h| { with_direct_open(port, |sv| sv.held_undo(slot, h)); }))
 }
 /// The `Serve` of `port` if `ok`. The Arc is cloned and the registry guard dropped before any file-system call: a file system may sleep
 /// (XFS takes a sleeping mutex and waits for memory), which a spin::RwLock read guard forbids, and writers (register/unregister) must
