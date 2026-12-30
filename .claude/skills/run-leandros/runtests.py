@@ -1131,13 +1131,15 @@ SUITES = {
                 # refusal of the helper to anybody but root. Needs network.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test",
                 # The password question of package changes: own users, agent and a stand-in for apk in
-                # a mount namespace of its own. No network, no package is changed.
+                # a mount namespace of its own. No network, no package is changed. Also who may register as
+                # the session's password dialog.
                 "/usr/libexec/leandros-sysbus pk-auth-test",
                 # The fprint relay and login1's unlock calls on private buses, with a
                 # stand-in for fprintd and callers in and out of a sandbox. The services keep their names.
                 "/usr/libexec/leandros-sysbus lockbus-test",
                 # A login by fingerprint on the real system bus: only the service's owner sends its signals,
-                # and only the bus says that it has left.
+                # only the bus says that it has left, sudo and su do not take the bus address from their
+                # caller, and users without rights cannot take a service's name.
                 "/usr/libexec/leandros-sysbus fprint-login-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).
