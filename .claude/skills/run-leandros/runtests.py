@@ -1591,6 +1591,7 @@ SUITES = {
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
     "sockclosebench": ["/bin/sockrace -b close"],  # speed test: ns per close of a socket with 0 and 2000 others open, and per socket at the end of a process
+    "sockbenchlo": ["/bin/sockrace -b lo"],  # speed test: 1, 4 and 8 loopback connections at a time; compare net.loshard=0 with 4
     "sockbench": ["/bin/sockrace -b"],  # speed test: ns per send+recv, alone, with a second thread, and a round trip between two threads
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
@@ -3306,7 +3307,7 @@ BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
-    **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockbenchlo", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "jitmove", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",

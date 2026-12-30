@@ -16,6 +16,7 @@
 //!                           kmem.failinj=1; `off`: without that, on any system)
 //!   sockrace -b             speed: ns per send+recv
 //!   sockrace -b close       speed: ns per close of a socket, with few and with many others open, and per socket at the end of a process
+//!   sockrace -b lo          speed: 1, 4 and 8 connections over 127.0.0.1 at a time, to compare net.loshard=0 with other values
 
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -1258,11 +1259,99 @@ fn bench_close() {
     for fd in held { shut(fd); }
 }
 
+/// Connections over 127.0.0.1 that work at the same time, both ends of each in a process of its own: with one stack for all of
+/// them they share its lock, with `net.loshard=K` TCP connections do not. All figures are time per work done by all
+/// connections together, best of 8 windows of 150 ms: `tcp_pN` and `udp_pN` ns per KiB received (writes of 64 KiB, datagrams of
+/// 1 KiB, of which lost ones do not count), `tcprr_pN` and `udprr_pN` ns per round trip of 64 bytes. `conn`: ns per
+/// connect, accept and close of both ends, one after the other.
+fn bench_lo() {
+    #[repr(align(64))] struct Count(AtomicU64);
+    const MAX: usize = 8;
+    let done: &'static [Count; MAX] = shared();
+    let sharded = || std::fs::read_to_string("/proc/net/loshard").map_or(0, |t| {
+        t.lines().filter_map(|l| l.split(" tcp ").nth(1)?.split(' ').next()?.parse::<usize>().ok()).sum::<usize>()
+    });
+    let mut line = String::from("BENCH");
+    let mut placed = Vec::new();
+    for (name, ty, size, rr) in [("tcp", STREAM, 65536usize, false), ("udp", DGRAM, 1024, false), ("tcprr", STREAM, 64, true), ("udprr", DGRAM, 64, true)] {
+        for n in [1usize, 4, MAX] {
+            for c in done { c.0.store(0, SeqCst); }
+            let before = sharded();
+            let links: Vec<[i32; 2]> = (0..n).map(|_| link(INET, ty)).collect();
+            if ty == STREAM && !rr { placed.push(format!("{} of {}", sharded().saturating_sub(before), 2 * n)); }
+            let mut kids = Vec::new();
+            for (i, l) in links.iter().enumerate() {
+                for end in 0..2 {
+                    let c = unsafe { fork() };
+                    assert!(c >= 0, "fork: errno {}", errno());
+                    if c > 0 { kids.push(c); continue; }
+                    // Until the parent kills it; the alarm is for a parent that died.
+                    unsafe { alarm(60); }
+                    for (j, o) in links.iter().enumerate() { for e in 0..2 { if (j, e) != (i, end) { shut(o[e]); } } }
+                    let (fd, mut b) = (l[end], vec![7u8; size]);
+                    // All of a message; a stream may give it in parts.
+                    let get = |b: &mut [u8]| { let mut at = 0; while at < size {
+                        let k = unsafe { recv(fd, b[at..].as_mut_ptr(), size - at, 0) };
+                        if k <= 0 { unsafe { _exit(1); } }
+                        at += k as usize;
+                        if !rr { break; }
+                    } at };
+                    loop {
+                        if end == 0 {
+                            if unsafe { send(fd, b.as_ptr(), size, NOSIG) } <= 0 { unsafe { _exit(1); } }
+                            if rr { get(&mut b); done[i].0.fetch_add(1, SeqCst); }
+                        } else {
+                            let k = get(&mut b);
+                            if rr { if unsafe { send(fd, b.as_ptr(), size, NOSIG) } != size as isize { unsafe { _exit(1); } } }
+                            else { done[i].0.fetch_add(k as u64, SeqCst); }
+                        }
+                    }
+                }
+            }
+            for l in links { for fd in l { shut(fd); } }
+            let all = || done.iter().map(|c| c.0.load(SeqCst)).sum::<u64>();
+            let (mut best, t0) = (f64::MAX, Instant::now());
+            while done[..n].iter().any(|c| c.0.load(SeqCst) == 0) {
+                assert!(t0.elapsed() < Duration::from_secs(20), "{name}: a connection of {n} moves nothing");
+                ms(1);
+            }
+            for _ in 0..8 {
+                let (t, a) = (Instant::now(), all());
+                ms(150);
+                let (d, ns) = (all() - a, t.elapsed().as_nanos() as f64);
+                if d > 0 { best = best.min(ns / if rr { d as f64 } else { d as f64 / 1024.0 }); }
+            }
+            // All of them are looked at first: one that is killed ends its peer.
+            let early = kids.iter().filter(|&&c| unsafe { waitpid(c, std::ptr::null_mut(), 1) } != 0).count();
+            if early == 0 { for &c in &kids { unsafe { kill(c, 9); } } for &c in &kids { unsafe { waitpid(c, std::ptr::null_mut(), 0); } } }
+            assert!(early == 0, "{name}: {early} of {} processes ended by themselves", kids.len());
+            line += &format!(" {name}_p{n}={best:.1}");
+        }
+    }
+    let (l, a) = sock(INET, STREAM);
+    let mut best = f64::MAX;
+    for _ in 0..10 {
+        let t = Instant::now();
+        for _ in 0..200 {
+            let c = conn(INET, STREAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+            let s = unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
+            assert!(s >= 0, "accept: errno {}", errno());
+            shut(c);
+            shut(s);
+        }
+        best = best.min(t.elapsed().as_nanos() as f64 / 200.0);
+    }
+    shut(l);
+    println!("lo: loshard {}, TCP ends on a shard: {}", std::fs::read_to_string("/proc/sys/net/core/loshard").unwrap_or("-".into()).trim(), placed.join(", "));
+    println!("{line} conn={best:.1}");
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     unsafe { alarm(300); }
     let only = match a.first().map(|s| s.as_str()) {
         Some("-b") if a.get(1).is_some_and(|s| s == "close") => return bench_close(),
+        Some("-b") if a.get(1).is_some_and(|s| s == "lo") => return bench_lo(),
         Some("-b") => return bench(),
         // The new image of `exec`.
         Some("-closed") if a.len() == 3 => { let f = |i: usize| a[i].parse().unwrap(); shut(f(1)); unsafe { write(f(2), b"c".as_ptr(), 1); } ms(60_000); return; }
@@ -1271,7 +1360,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|fresh|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b [close]]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|fresh|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b [close|lo]]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
