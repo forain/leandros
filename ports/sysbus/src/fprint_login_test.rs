@@ -7,7 +7,7 @@
 //!
 //! One PASS/FAIL line per check, `FPRINT_LOGIN_TEST pass=N fail=M` last. The PAM slot is put back at the end.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -16,11 +16,14 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use zbus::fdo::{DBusProxy, RequestNameFlags};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::{Connection, MatchRule, Message, MessageStream};
 
 use crate::fprint::NAME;
 
 const MANAGER_PATH: &str = "/net/reactivated/Fprint/Manager";
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+const BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 const DEVICE_PATH: &str = "/net/reactivated/Fprint/Device/0";
 const DEVICE_IFACE: &str = "net.reactivated.Fprint.Device";
 const SLOT: &str = "/etc/pam.d/leandros-fprint";
@@ -82,6 +85,67 @@ async fn send_once(conn: &Connection, dest: &str) -> zbus::Result<()> {
     for d in [Some(dest), None] {
         conn.emit_signal(d, DEVICE_PATH, DEVICE_IFACE, "VerifyFingerSelected", &("any",)).await?;
         conn.emit_signal(d, DEVICE_PATH, DEVICE_IFACE, "VerifyStatus", &("verify-match", true)).await?;
+    }
+    Ok(())
+}
+
+/// `fprint-login-test owner DEST ROUNDS`: say, as the bus does, that the service has left it.
+async fn send_owner(dest: &str, rounds: u32) -> Res<()> {
+    let conn = Connection::system().await.map_err(err("system bus"))?;
+    let dbus = DBusProxy::new(&conn).await.map_err(err("bus"))?;
+    let owner = dbus.get_name_owner(NAME.try_into().unwrap()).await.map_err(|e| format!("GetNameOwner: {e}"))?;
+    for i in 0..rounds {
+        if i > 0 {
+            tokio::time::sleep(TICK).await;
+        }
+        for d in [Some(dest), None] {
+            conn.emit_signal(d, BUS_PATH, BUS, "NameOwnerChanged", &(NAME, owner.as_str(), "")).await.map_err(err("send"))?;
+        }
+    }
+    dbus.get_id().await.map_err(|e| format!("GetId: {e}"))?;
+    Ok(())
+}
+
+/// `fprint-login-test hears - 0`: the bus's own signals reach a client, to it alone and to all.
+async fn hears() -> Res<()> {
+    let conn = Connection::system().await.map_err(err("system bus"))?;
+    let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(BUS).map_err(err("rule"))?.build();
+    let mut signals = MessageStream::for_match_rule(rule, &conn, Some(256)).await.map_err(err("AddMatch"))?;
+    let other = Connection::system().await.map_err(err("system bus"))?;
+    let name = other.unique_name().ok_or("no bus name")?.to_string();
+    let _ = other.close().await;
+    // It came, and it left.
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let m = tokio::time::timeout(WAIT, signals.next()).await.map_err(|_| format!("{name}: only {seen:?}"))?;
+        let m = m.ok_or("the bus is gone")?.map_err(err("receive"))?;
+        if let Ok((n, _, new)) = m.body().deserialize::<(&str, &str, &str)>() {
+            if n == name {
+                seen.push(!new.is_empty());
+            }
+        }
+    }
+    if seen != [true, false] {
+        return Err(format!("{name}: {seen:?}"));
+    }
+    acquired().map_err(|e| format!("NameAcquired: {e}"))
+}
+
+/// Wait for NameAcquired, which the bus sends to a new connection alone. zbus has it before anybody can listen, so this
+/// speaks to the socket itself.
+fn acquired() -> Res<()> {
+    let hello = Message::method_call(BUS_PATH, "Hello").and_then(|b| b.destination(BUS)?.interface(BUS)?.build(&()));
+    let hello = hello.map_err(err("Hello"))?;
+    let mut bus = std::os::unix::net::UnixStream::connect(BUS_SOCKET).map_err(|e| e.to_string())?;
+    bus.set_read_timeout(Some(WAIT)).map_err(|e| e.to_string())?;
+    let words = [b"\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n", &hello.data()[..]].concat();
+    bus.write_all(&words).map_err(|e| e.to_string())?;
+    let (mut got, mut part) = (Vec::new(), [0; 4096]);
+    while !got.windows(12).any(|w| w == b"NameAcquired") {
+        match bus.read(&mut part).map_err(|e| format!("{e} after {}", String::from_utf8_lossy(&got)))? {
+            0 => return Err(format!("closed after {}", String::from_utf8_lossy(&got))),
+            n => got.extend_from_slice(&part[..n]),
+        }
     }
     Ok(())
 }
@@ -156,10 +220,15 @@ impl Proc {
 
 /// Another connection, of a user without rights, sends the signals to `dest`.
 async fn other_sends(dest: &str, rounds: u32) -> Res<()> {
+    other("send", dest, rounds).await
+}
+
+/// This program again as a user without rights.
+async fn other(verb: &str, dest: &str, rounds: u32) -> Res<()> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let me = me.to_str().ok_or("own path")?;
-    let (code, out) = Proc::start(&[me, "fprint-login-test", "send", dest, &rounds.to_string()], c"nobody", 65534)?.end().await?;
-    if code == Some(0) { Ok(()) } else { Err(format!("the other sender: {code:?} {out}")) }
+    let (code, out) = Proc::start(&[me, "fprint-login-test", verb, dest, &rounds.to_string()], c"nobody", 65534)?.end().await?;
+    if code == Some(0) { Ok(()) } else { Err(format!("{verb} as another user: {code:?} {out}")) }
 }
 
 /// A login of uid 1000 that waits for the finger, and its name on the bus.
@@ -266,6 +335,19 @@ async fn checks(t: &mut Tally) -> Res<()> {
         let (ok, out) = service_lets_in(&service, &claimant, &mut p).await?;
         t.check("login: the same login still takes the service's match", ok, &out);
     }
+
+    let heard = other("hears", "-", 0).await;
+    t.check("bus: its own signals reach a client", heard.is_ok(), &format!("{heard:?}"));
+    let heard = hears().await;
+    t.check("bus: its own signals reach root", heard.is_ok(), &format!("{heard:?}"));
+    let (mut p, claimant) = login(&state).await?;
+    other("owner", &claimant, ROUNDS).await?;
+    let waiting = !p.ended() && state.lock().unwrap().verifying;
+    t.check("login: only the bus says that the service has left", waiting, "the login no longer waits for the finger");
+    if waiting {
+        let (ok, out) = service_lets_in(&service, &claimant, &mut p).await?;
+        t.check("login: it still takes the service's match after that", ok, &out);
+    }
     Ok(())
 }
 
@@ -283,7 +365,13 @@ pub fn main(args: Vec<String>) -> ExitCode {
         }
     };
     if let [verb, dest, rounds] = &args[..] {
-        let r = if verb == "send" { rt.block_on(send(dest, rounds.parse().unwrap_or(1))) } else { Err(format!("{verb}?")) };
+        let rounds = rounds.parse().unwrap_or(1);
+        let r = match verb.as_str() {
+            "send" => rt.block_on(send(dest, rounds)),
+            "owner" => rt.block_on(send_owner(dest, rounds)),
+            "hears" => rt.block_on(hears()),
+            _ => Err(format!("{verb}?")),
+        };
         return match r {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
