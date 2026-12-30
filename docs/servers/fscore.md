@@ -53,6 +53,7 @@ A synthetic filesystem is a tree of attributes and providers declared in tables.
 - One predicate (`vfs_server::proc_claim`) decides which paths the synth mount answers; the old code of a migrated path is deleted, and so are the options that brought it back (`procfs.synth=0`, `procfs.piddirs=0`).
 - Migrated: `/proc/self`, the root listing (batched, pid-namespace aware), `/proc/<pid>/{status,stat,statm,comm,environ,maps,smaps,smaps_rollup}`, task directories, all of `/proc/sys`.
 - **Open-time gates.** A node can carry a gate evaluated once at open and kept in the handle: `environ`, `maps` and `smaps` run the same ptrace-read check as Linux (dumpable, credentials, and a token that dies at `execve`, so a handle opened before an exec reads empty); a `/proc/sys` write checks privilege at open. Before this, `maps`/`smaps` had no permission check at all.
+- **Live files.** `Spec::live(open, read, write)` makes a file whose contents stay where they are: `open` asks the rights and returns what the handle keeps, `read` and `write` move pieces of a page at most, at the position of the caller, with nothing kept in between. `/proc/<pid>/mem` is one.
 - Reads go by handle: chunked reads of one descriptor cut one snapshot instead of regenerating the text per 4 KiB.
 - Not migrated yet: `thread-self/<file>`, `/proc/net`, the writable `comm` owner rule. A pid listing never shows a task whose pid cannot be translated into the reader's pid namespace (it used to show the kernel pid).
 

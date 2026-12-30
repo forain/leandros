@@ -185,7 +185,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
 | `landlock=` | `off` | `on` switches Landlock on | [namespaces](namespaces.md#landlock) |
-| `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)` on with that scope | [processes](processes.md#ptrace) |
+| `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)`, `process_vm_readv`/`writev` and other processes' `/proc/<pid>/mem` on with that scope | [processes](processes.md#ptrace) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md#dma-pins-fork-and-the-shrinker-registry-december-2026) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
