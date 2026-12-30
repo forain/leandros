@@ -142,7 +142,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | `usbisoch`, `usbstalltest.py`, `usbunplugtest.py`, `udevhot`, `usbfs`, `usbhelper` | xHCI isochronous pipes, stalls, unplug, hot-plug, usbfs |
 | `fsspeed` | `ec2bench speed` on `/tmp` and `/home`: the file-system rows of a `fleet perf` speed test |
 
-`fsbench` ([`userland/fsbench`](../../userland/fsbench/src/main.rs)) is the latency bench for slow media: `statlat`, `dbwrite`, `statfs`, `statwalk` and `stallprobe`, which exits 1 if a cached `stat` ever waits longer than its limit. Run it on the emulated slow stick ([filesystems](../servers/filesystems.md#kernel-command-line-knobs)).
+`fsbench` ([`userland/fsbench`](../../userland/fsbench/src/main.rs)) is the latency bench for slow media: `statlat`, `dbwrite`, `statfs`, `statwalk` and `stallprobe`, which exits 1 if a cached `stat` ever waits longer than its limit. Run it on the emulated slow stick ([f2fs](../servers/f2fs.md#performance-on-slow-media)).
 
 ### Network
 

@@ -98,7 +98,7 @@ The kernel reads the boot disk identifiers from Limine's raw response, because t
 declares that structure wrongly.
 
 The block registry and the partition scanner are in [drivers.md](drivers.md#block-devices); the VFS side
-is in [servers/filesystems.md](../servers/filesystems.md).
+is in [servers/block-devices.md](../servers/block-devices.md).
 
 ### Testing the stick path in QEMU
 
@@ -183,8 +183,9 @@ orders by kind:
 `usbms.delay_us=N` and `usbms.wdelay_us=N` add time to every read or write command, and
 `usbms.au_kib=K usbms.au_open=N usbms.merge_us=M` charge `M` µs for a write outside the `N` most
 recently written `K` KiB units. `usbms.delay_us=1500 usbms.au_kib=4096 usbms.au_open=2
-usbms.merge_us=1000000` is close to the test PC's stick. All `usbms.*` options and the file system side
-are in [servers/filesystems.md](../servers/filesystems.md).
+usbms.merge_us=1000000` is close to the test PC's stick. All `usbms.*` options are in
+[servers/block-devices.md](../servers/block-devices.md#kernel-command-line-knobs), the file system side in
+[servers/f2fs.md](../servers/f2fs.md#performance-on-slow-media).
 
 ### Keyboards and mice
 
@@ -540,5 +541,5 @@ target. In QEMU: `run-qemu.sh <arch> --usb-stick[=gpt]` and `--usb-input`.
 - [README.md](README.md): all targets
 - [laptop.md](laptop.md): the Intel laptop
 - [drivers.md](drivers.md): the driver crates and their rules
-- [servers/filesystems.md](../servers/filesystems.md): block devices in `/dev` and `/sys`, storage options
+- [servers/block-devices.md](../servers/block-devices.md): block devices in `/dev` and `/sys`, storage options
 - [input.md](../input.md): evdev, and how keys reach the console and COSMIC

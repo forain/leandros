@@ -296,7 +296,7 @@ AerynOS's [disks-rs](https://github.com/AerynOS/disks-rs) runs unmodified. Its
 `disktester` creates a 32 GiB sparse image, attaches a loop device, writes a GPT, syncs
 partitions with `BLKPG` and formats them with Alpine's `mkfs.fat` and `mkfs.xfs`. Run it
 as `cd /root/disks-rs && disktester`: it loads its scenario relative to the working
-directory. The kernel side is in [../servers/filesystems.md](../servers/filesystems.md).
+directory. The kernel side is in [block devices](../servers/block-devices.md).
 
 ## GStreamer
 

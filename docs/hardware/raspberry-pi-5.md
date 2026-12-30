@@ -665,4 +665,4 @@ mailbox, and the aarch64 `--direct` boot covers the entry stub.
 - [kernel/arch-aarch64.md](../kernel/arch-aarch64.md): exception vectors, GIC, timer, PSCI
 - [graphics/pi-kms.md](../graphics/pi-kms.md), [graphics/mesa.md](../graphics/mesa.md)
 - [servers/bluetooth.md](../servers/bluetooth.md)
-- [servers/filesystems.md](../servers/filesystems.md): F2FS and the block layer
+- [servers/f2fs.md](../servers/f2fs.md) and [servers/block-devices.md](../servers/block-devices.md): F2FS and the block layer

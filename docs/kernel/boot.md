@@ -299,11 +299,11 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file | [overlay](../design/overlay.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `xfs.rw=`, `xfs.rw_uuid=`, `xfs.rw_data=`, `xfs.rw_recover=`, `xfs.rw_parent=`, `xfs.rw_reflink=` | `0`, none, `0`, `0`, `0`, `0` | read-write xfs mounts of the listed volumes, and what they may do | [filesystems](../servers/filesystems.md#xfs) |
-| `f2fs.ownerfix=`, `f2fs.ssafix=1` | off | check or repair block ownership at mount | [filesystems](../servers/filesystems.md) |
-| `f2fs.wbatch=`, `serve.fastw=`, `f2fs.jguard=` | `1`, `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems, the journal guard of fsync | [filesystems](../servers/filesystems.md) |
-| `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
-| `f2fs.lxcp=1`, `f2fs.diozc=1` | off | checkpoints that Linux can read after a power cut; `O_DIRECT` overwrites without a copy | [filesystems](../servers/filesystems.md) |
-| `fsync.console=1` | off | f2fs `[fsync]` and `[ckpt]` summaries on the console too | [filesystems](../servers/filesystems.md) |
+| `f2fs.ownerfix=`, `f2fs.ssafix=1` | off | check or repair block ownership at mount | [f2fs](../servers/f2fs.md#nat-owner-repair) |
+| `f2fs.wbatch=`, `serve.fastw=`, `f2fs.jguard=` | `1`, `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems, the journal guard of fsync | [f2fs](../servers/f2fs.md#kernel-command-line-knobs) |
+| `f2fs.mra=` | `8` | f2fs metadata readahead batch | [f2fs](../servers/f2fs.md#kernel-command-line-knobs) |
+| `f2fs.lxcp=1`, `f2fs.diozc=1` | off | checkpoints that Linux can read after a power cut; `O_DIRECT` overwrites without a copy | [f2fs](../servers/f2fs.md#kernel-command-line-knobs) |
+| `fsync.console=1` | off | f2fs `[fsync]` and `[ckpt]` summaries on the console too | [f2fs](../servers/f2fs.md#kernel-command-line-knobs) |
 
 **Devices, network, KVM**
 
@@ -311,7 +311,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 |---|---|---|---|
 | `pci.scan=` | auto | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `nvme.queues=N`, `nvme.spin=NS`, `nvme.lat=1`, `nvme.msix=1`, `nvme.irqaff=1` | auto, `0`, off, off, off | I/O queue pairs; how long an MSI-X waiter spins before parking; latency histograms in `/proc/nvme`; interrupts per queue and their CPU | [drivers](../hardware/drivers.md) |
-| `usb-storage.fua=`, `usb-storage.discard=` | `1`, `0` | SCSI FUA writes; UNMAP for discard | [drivers](../hardware/drivers.md), [filesystems](../servers/filesystems.md) |
+| `usb-storage.fua=`, `usb-storage.discard=` | `1`, `0` | SCSI FUA writes; UNMAP for discard | [drivers](../hardware/drivers.md), [block devices](../servers/block-devices.md#discard) |
 | `sdhci.discard=`, `sdhci.cmd23=`, `sdhci.verify=` | `0`, `1` (Pi 4: `0`), `0` | SD card: erase free blocks, announce multi-block requests, read back and compare | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `thermal.crit_action=` | `poweroff` | `log`: only log a critical temperature | [drivers](../hardware/drivers.md) |
 | `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |

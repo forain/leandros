@@ -143,7 +143,7 @@ sets its device up again.
 - **Counters.** `/proc/diskstats` has the Linux layout with reads, writes, discards and flushes per
   device; a whole disk includes its partitions.
 - Disks send uevents and appear in `/sys/devices` and `/sys/class/block`
-  ([servers/filesystems.md](../servers/filesystems.md)).
+  ([servers/block-devices.md](../servers/block-devices.md)).
 
 **virtio-blk** has no lock over a whole disk. Reads, writes, flushes and callers that cannot sleep each
 have a lane with its own buffer, so a slow flush delays no reader. A waiter polls for
