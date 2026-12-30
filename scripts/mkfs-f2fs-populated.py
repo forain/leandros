@@ -189,7 +189,8 @@ def _check_greetd_fresh(path):
 # volume format is not Linux's). Left zero, every staged file stat'ed as
 # 1970-01-01 00:00. Files copied from the host carry their source's mtime;
 # directories and generated content the build time (SOURCE_DATE_EPOCH; build-all.sh
-# sets it to the commit's time, for a reproducible image).
+# sets it to the commit's time, for a reproducible image: no file is then newer
+# than it, and the volume's UUID comes from the file list, scripts/f2fslxpop.py).
 INO_ATIME, INO_MTIME, INO_CTIME = 36, 48, 60
 BUILD_TIME = int(os.environ.get("SOURCE_DATE_EPOCH") or __import__("time").time())
 
@@ -298,7 +299,11 @@ SHADOW_ROUNDS = 65536
 def shadow_hash(salt, password):
     """sha512-crypt `$6$rounds=65536$<salt>$<hash>`, verified by
     lib/shadowhash/shadowhash.rs (login, sshd, greetd PAM). `salt` is a fixed
-    per-user string (<=16 chars) so images stay deterministic."""
+    per-user string (<=16 chars) so images stay deterministic.
+    LEANDROS_ACCOUNTS_LOCKED=1 (a release image, scripts/release/pc-iso.sh): `!`, no password at all; the
+    installer sets the account's password, and the live session gives its own user none (live-setup)."""
+    if os.environ.get("LEANDROS_ACCOUNTS_LOCKED") == "1":
+        return "!"
     return sha512_crypt(password, salt, SHADOW_ROUNDS)
 
 
@@ -3060,6 +3065,36 @@ def main():
     if any(name == "doom" for name, _path, _mode in bin_files):
         m4_share_dirs.update(("/usr/share", "/usr/share/soundfonts"))
         m4_share_files.extend(soundfont.packaged_files())
+
+    # LEANDROS_IMAGE_REMOVE=<file>: files a release image leaves out (scripts/release/iso/trim.txt). One shell pattern
+    # per line (fnmatch on the whole path, `*` also crosses `/`), `#` comments; a pattern that matches nothing stops
+    # the build, so the list cannot go stale (`?pattern` may match nothing). Before the sizing, so the image is sized
+    # for what it holds. The apk records of a removed package file stay: `apk fix <package>` brings the files back.
+    _rm_list = os.environ.get("LEANDROS_IMAGE_REMOVE")
+    if _rm_list:
+        import fnmatch
+        _pats = [l.split("#", 1)[0].strip() for l in open(_rm_list)]
+        _opt = {x[1:] for x in _pats if x.startswith("?")}        # `?pattern`: may match nothing
+        _pats = [x.lstrip("?") for x in _pats if x]
+        _hit = dict.fromkeys(_pats, 0)
+        _rm_bytes = [0]
+
+        def _gone(path, src):
+            for _pt in _pats:
+                if fnmatch.fnmatchcase(path, _pt):
+                    _hit[_pt] += 1
+                    _rm_bytes[0] += len(src) if isinstance(src, (bytes, bytearray)) else (os.path.getsize(src) if os.path.isfile(src) else 0)
+                    return True
+            return False
+        for _lst, _dir in ((bin_files, "/bin"), (lib_files, "/lib"), (usr_lib_files, "/usr/lib"), (gbm_files, "/usr/lib/gbm"),
+                           (root_files, ""), (etc_files, "/etc")):
+            _lst[:] = [e for e in _lst if not _gone(_dir + "/" + e[0], e[1])]
+        for _lst in (m4_share_files, m5_exec_files, alpine_files):
+            _lst[:] = [e for e in _lst if not _gone(e[0].rstrip("/") + "/" + e[1], e[2])]
+        _unused = [x for x, n in _hit.items() if n == 0 and x not in _opt]
+        if _unused:
+            sys.exit(f"mkfs: LEANDROS_IMAGE_REMOVE: no file matches {' '.join(_unused)} ({_rm_list})")
+        print(f"  removed (LEANDROS_IMAGE_REMOVE): {sum(_hit.values())} files, {_rm_bytes[0] >> 20} MiB")
 
     # 2. Dynamically calculate required blocks and image size
     # Each meta segment takes 512 blocks. We have 8 meta segments (4096 blocks).
