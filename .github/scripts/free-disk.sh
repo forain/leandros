@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# free-disk.sh [GiB]: a hosted runner has about 14 GB free and a release build needs about 20 GB at its peak; the
-# tool sets nothing here uses hold 20 GB and more. With a number, less free space than that afterwards fails the job.
+# free-disk.sh [GiB]: a hosted runner has about 14 GB free; a release build takes about 20 GB, the image and its
+# test about 10 GB more. The tool sets nothing here uses hold 20 GB and more. With a number, less free space than
+# that afterwards fails the job.
 set -euo pipefail
 need="${1:-0}"
 free_gib() { df -BG --output=avail / | tail -n 1 | tr -dc '0-9'; }

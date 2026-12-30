@@ -5,7 +5,7 @@ set -euo pipefail
 dir="${1:?usage: release-collect.sh <dir>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${VERSION:?}"
-want=("leandros-$VERSION-pc-x86_64.iso" "leandros-$VERSION-rpi5-aarch64.img.xz")
+want=("leandros-$VERSION-pc-x86_64.iso.xz" "leandros-$VERSION-rpi5-aarch64.img.xz")
 for f in "${want[@]}"; do
     [[ -f "$dir/$f.sha256" ]] || { echo "::error title=Missing file::$f.sha256 did not arrive from the build job."; exit 1; }
     "$here/release-asset.sh" "$dir/$f"

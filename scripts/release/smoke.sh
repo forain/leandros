@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # smoke.sh [options] <image>: is this release image worth publishing?
 #
-#   leandros-V-pc-x86_64.iso        boots in QEMU (q35, UEFI) until the serial console shows the marker; with
-#                                   --install it then installs to a blank disk and boots that disk alone
+#   leandros-V-pc-x86_64.iso[.xz]   boots in QEMU (q35, UEFI) until the serial console shows the marker; with
+#                                   --install it then installs to a blank disk and boots that disk alone.
+#                                   An .xz is checked and unpacked into the work directory first
 #   leandros-V-rpi5-aarch64.img.xz  structure only (no Pi 5 machine in QEMU): the archive is intact, the partition
 #                                   table is sound, the boot partition holds config.txt and the kernel it names,
 #                                   and a partition holds an F2FS file system
@@ -12,7 +13,7 @@
 #
 # Options (each also as an environment variable):
 #   --media LIST      SMOKE_MEDIA       how the PC image is attached, one boot per entry: usb (written to a stick,
-#                                       the default), cdrom, virtio, nvme
+#                                       the default), cdrom (a USB CD drive), virtio, nvme
 #   --marker REGEX    SMOKE_MARKER      what the serial console must show (default 'login: ')
 #   --timeout SEC     SMOKE_TIMEOUT     for each boot (default 300 with KVM, 1200 without)
 #   --install         SMOKE_INSTALL=1   install to a blank disk and boot it
@@ -21,11 +22,12 @@
 #   --keep
 # More: SMOKE_FAIL (regex that fails a boot at once), SMOKE_MEM (MiB, 4096), SMOKE_CPUS (2), SMOKE_ACCEL (kvm|tcg),
 # SMOKE_QEMU_EXTRA (further QEMU arguments), and for --install SMOKE_LOGIN (account typed at the login prompt,
-# default root; empty: the marker already is a shell), SMOKE_PASSWORD, SMOKE_SUDO (prefix for the installer),
-# SMOKE_TARGET_BUS (nvme|virtio, default nvme), SMOKE_TARGET_GIB (24, sparse), SMOKE_INSTALL_TIMEOUT (1800).
+# default leandro, the live user, who has no password; empty: the marker already is a shell), SMOKE_PASSWORD,
+# SMOKE_SUDO (prefix for what needs root, default 'sudo -n'; empty: none), SMOKE_TARGET_BUS (nvme|virtio, default nvme),
+# SMOKE_TARGET_GIB (24, sparse), SMOKE_INSTALL_TIMEOUT (1800).
 set -euo pipefail
 
-usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { echo "smoke: $*" >&2; exit 2; }
 
 IMAGE=""
@@ -53,11 +55,12 @@ done
 [[ -z "$TIMEOUT" || "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout takes seconds"
 command -v python3 >/dev/null || die "python3 is needed"
 
-made_work=0
+made_work=0 UNPACKED=""
 if [[ -z "$WORK" ]]; then WORK="$(mktemp -d "${TMPDIR:-/tmp}/leandros-smoke.XXXXXX")"; made_work=1; fi
 mkdir -p "$WORK"
 finish() {
     local rc=$?
+    if [[ -n "$UNPACKED" && "$KEEP" == 0 ]]; then rm -f "$UNPACKED"; fi
     if [[ "$made_work" == 1 && "$KEEP" == 0 && "$rc" == 0 ]]; then rm -rf "$WORK"; else echo "smoke: logs in $WORK"; fi
 }
 trap finish EXIT
@@ -76,9 +79,9 @@ fi
 
 case "$name" in
     *rpi5*.img.xz|*rpi5*.img) kind=rpi5 ;;
-    *.iso) kind=iso ;;
+    *.iso|*.iso.xz) kind=iso ;;
     *.img) kind=disk ;;
-    *) die "do not know what $name is (expected *.iso, *.img or *rpi5*.img.xz)" ;;
+    *) die "do not know what $name is (expected *.iso, *.iso.xz, *.img or *rpi5*.img.xz)" ;;
 esac
 
 # ── Raspberry Pi 5 image: structure only ────────────────────────────────────────────────────────────────────────────
@@ -89,7 +92,7 @@ if [[ "$kind" == rpi5 ]]; then
         xz -t "$IMAGE" || { echo "FAIL $name: xz reports a damaged archive"; exit 1; }
         echo "ok: xz archive is intact"
     fi
-    exec python3 -I - "$IMAGE" "$WORK" <<'PY'
+    python3 -I - "$IMAGE" "$WORK" <<'PY'
 import os, re, struct, subprocess, sys
 
 image, work = sys.argv[1], sys.argv[2]
@@ -252,17 +255,24 @@ if private: fail("personal set-up files on the boot partition: " + ", ".join(sor
 os.remove(boot_img)
 done()
 PY
+    exit 0
 fi
 
 # ── PC image: boot it ───────────────────────────────────────────────────────────────────────────────────────────────
 [[ "$(uname -m)" == x86_64 ]] || echo "smoke: note: this machine is $(uname -m), the PC image runs under emulation"
 command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 is needed"
-exec python3 -I - "$IMAGE" "$WORK" "$kind" "$MEDIA" "$MARKER" "${TIMEOUT:-0}" "$INSTALL" <<'PY'
-import json, os, re, shlex, shutil, struct, subprocess, sys, threading, time
+if [[ "$name" == *.xz ]]; then
+    command -v xz >/dev/null || die "xz is needed"
+    UNPACKED="$WORK/smoke-${name%.xz}"   # another name than the .iso that may lie in the same directory
+    xz -dc "$IMAGE" > "$UNPACKED" || { echo "FAIL $name: xz reports a damaged archive"; exit 1; }
+    IMAGE="$UNPACKED"
+    echo "ok: xz archive is intact, $(stat -c %s "$IMAGE") bytes when unpacked"
+fi
+python3 -I - "$IMAGE" "$WORK" "$kind" "$MEDIA" "$MARKER" "${TIMEOUT:-0}" "$INSTALL" "$name" <<'PY'
+import json, os, re, secrets, shlex, shutil, struct, subprocess, sys, threading, time
 
-image, work, kind, media_list, marker, timeout, install = sys.argv[1:8]
+image, work, kind, media_list, marker, timeout, install, name = sys.argv[1:9]
 image = os.path.abspath(image)
-name = os.path.basename(image)
 env = os.environ.get
 GIB = 1 << 30
 
@@ -293,6 +303,12 @@ accel = env("SMOKE_ACCEL") or ("kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK)
 timeout = int(timeout) or (300 if accel == "kvm" else 1200)
 fail_re = re.compile(env("SMOKE_FAIL") or r"KERNEL PANIC|ERROR: Failed to mount the root filesystem")
 marker_re = re.compile(marker)
+# The firmware or the boot loader could not read the medium, before a byte of LeandrOS ran. QEMU 11.1 does that in about
+# one USB boot of ten, QEMU 8.2 (Ubuntu 24.04) in none of forty, so such a boot is tried again and each time is reported.
+LOADER_FAULT = re.compile(r"PANIC: limine: Failed to open|No bootable option or device was found")
+LOADER_TRIES = 3
+ESCAPES = re.compile(r"\x1b\[[0-9;?=]*[A-Za-z]")
+class LoaderFault(Exception): pass
 print(f"smoke: accelerator {accel}, {timeout} s for each boot, marker /{marker}/", flush=True)
 
 def firmware():
@@ -312,7 +328,8 @@ def disk_args(path, ident, bus, boot, snapshot=False):
     drive = f"if=none,id={ident},format=raw,file={path}" + (",snapshot=on" if snapshot else "")
     b = ",bootindex=0" if boot else ""
     if bus == "usb": return ["-device", "qemu-xhci,id=xhci", "-drive", drive, "-device", f"usb-storage,bus=xhci.0,drive={ident}{b}"]
-    if bus == "cdrom": return ["-drive", f"if=none,id={ident},media=cdrom,format=raw,readonly=on,file={path}", "-device", f"ide-cd,bus=ide.0,drive={ident}{b}"]
+    if bus == "cdrom": return ["-device", "qemu-xhci,id=xhci", "-drive", f"if=none,id={ident},media=cdrom,format=raw,readonly=on,file={path}",
+                               "-device", f"usb-storage,bus=xhci.0,drive={ident}{b}"]
     if bus == "virtio": return ["-drive", drive, "-device", f"virtio-blk-pci,drive={ident}{b}"]
     if bus == "nvme": return ["-drive", drive, "-device", f"nvme,drive={ident},serial=smoke{ident}{b}"]
     raise ValueError(bus)
@@ -355,6 +372,8 @@ class VM:
             t = self.text(since)
             m = pattern.search(t)
             if m: return m
+            f = LOADER_FAULT.search(ESCAPES.sub("", self.text()))
+            if f: raise LoaderFault(f[0])
             f = fail_re.search(self.text())
             if f: self.give_up(f"{what}: the console shows '{f[0]}'")
             if self.p.poll() is not None: self.give_up(f"{what}: QEMU ended (status {self.p.returncode}) before /{pattern.pattern}/")
@@ -367,7 +386,7 @@ class VM:
         since = self.mark()
         self.send(f"{command}; echo SMOKE-RC=$?")
         m = self.wait(re.compile(r"SMOKE-RC=(\d+)"), seconds, what, since)
-        return int(m[1]), self.text(since)
+        return int(m[1]), ESCAPES.sub("", self.text(since))
     def stop(self):
         if self.p.poll() is None:
             self.p.terminate()
@@ -381,11 +400,17 @@ class VM:
         fail(f"{self.label}: {msg}")
 
 def boot(label, disks, what):
-    start = time.monotonic()
-    vm = VM(label, disks)
-    vm.wait(marker_re, timeout, what)
-    ok(f"{what}: marker after {time.monotonic() - start:.0f} s")
-    return vm
+    for attempt in range(1, LOADER_TRIES + 1):
+        start = time.monotonic()
+        vm = VM(label if attempt == 1 else f"{label}-try{attempt}", disks)
+        try: vm.wait(marker_re, timeout, what)
+        except LoaderFault as e:
+            if attempt == LOADER_TRIES: vm.give_up(f"{what}: '{e}' in each of {LOADER_TRIES} attempts")
+            vm.stop()
+            print(f"smoke: note: {what}: '{e}' before the kernel ran, attempt {attempt} of {LOADER_TRIES}", flush=True)
+            continue
+        ok(f"{what}: marker after {time.monotonic() - start:.0f} s")
+        return vm
 
 for m in media:
     boot(f"boot-{m}", disk_args(image, "boot", m, True, snapshot=(m != "cdrom")), f"boot from {m}").stop()
@@ -398,18 +423,21 @@ if install == "1":
     with open(target, "wb") as f: f.truncate(int(env("SMOKE_TARGET_GIB") or 24) * GIB)
     vm = boot("install", disk_args(image, "boot", first, True, snapshot=(first != "cdrom")) + disk_args(target, "tgt", bus, False),
               f"boot from {first} with a blank {bus} disk")
-    prompt = re.compile(r"[#$] ?(\x1b\[[0-9;?]*[A-Za-z])*\s*$")
-    login = env("SMOKE_LOGIN") if env("SMOKE_LOGIN") is not None else "root"
+    login = env("SMOKE_LOGIN") if env("SMOKE_LOGIN") is not None else "leandro"
     if login:
         since = vm.mark()
         vm.send(login)
-        m = vm.wait(re.compile(r"[Pp]assword:|[#$] ?(\x1b\[[0-9;?]*[A-Za-z])*\s*$"), 60, "log in", since)
-        if "assword" in m[0]:
-            since = vm.mark()
-            vm.send(env("SMOKE_PASSWORD") or "")
-            vm.wait(prompt, 60, "log in (password)", since)
-        ok(f"logged in as {login}")
-    sudo = (env("SMOKE_SUDO") + " ") if env("SMOKE_SUDO") else ""
+        # an account without a password may still be asked for one: the answer is an empty line then
+        try_password = vm.wait(re.compile(r"[Pp]assword:|[#$] ?(\x1b\[[0-9;?]*[A-Za-z])*\s*$"), 60, "log in", since)
+        if "assword" in try_password[0]: vm.send(env("SMOKE_PASSWORD") or "")
+        time.sleep(1)
+    # kernel messages land behind the prompt, so the shell is known by an answer, not by how the text ends
+    since = vm.mark()
+    vm.send("echo SMOKE-SHELL=$((40+2))")
+    vm.wait(re.compile(r"SMOKE-SHELL=42"), 60, "a shell on the console", since)
+    ok(f"logged in as {login}" if login else "the console is a shell")
+    sudo = env("SMOKE_SUDO") if env("SMOKE_SUDO") is not None else "sudo -n"
+    sudo = sudo + " " if sudo else ""
     rc, out = vm.run(f"{sudo}leandros-install list --json", 120, "leandros-install list")
     disks = []
     for line in out.splitlines():
@@ -422,10 +450,12 @@ if install == "1":
         vm.give_up(f"leandros-install list (status {rc}) shows {len(eligible)} disk(s) to install to, expected the one blank disk: {disks}")
     ok(f"the installer offers /dev/{eligible[0]}")
     start = time.monotonic()
-    rc, out = vm.run(f"{sudo}leandros-install install --target /dev/{eligible[0]} --yes --json", int(env("SMOKE_INSTALL_TIMEOUT") or 1800), "install")
+    # the installer wants an account that can log in; this one lives only on the throwaway disk
+    rc, out = vm.run(f"echo {secrets.token_hex(12)} | {sudo}leandros-install install --target /dev/{eligible[0]} --yes --json "
+                     "--user smoke --password-stdin --timezone UTC", int(env("SMOKE_INSTALL_TIMEOUT") or 1800), "install")
     if rc or '"ev":"done"' not in out: vm.give_up(f"the install ended with status {rc}" + ("" if rc else " but without a done event"))
     ok(f"installed in {time.monotonic() - start:.0f} s")
-    vm.send("sync; poweroff")
+    vm.send(f"sync; {sudo}poweroff")
     try: vm.p.wait(120)
     except subprocess.TimeoutExpired: print("smoke: note: no power-off within 120 s, stopping QEMU", flush=True)
     vm.stop()

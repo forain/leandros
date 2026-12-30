@@ -3,7 +3,8 @@
 # a strict pattern before anything uses it. Reads EVENT_NAME, REF_TYPE, REF_NAME, INPUT_VERSION, INPUT_DRY_RUN;
 # writes version, tag and publish (true: make the draft release) to $GITHUB_OUTPUT.
 set -euo pipefail
-# 1.2.3, optionally -rc1 / -beta.2: digits, letters and single dots or dashes inside the suffix, nothing else
+# 1.2.3, optionally -rc1 / -beta.2: digits, letters and single dots or dashes inside the suffix, nothing else;
+# at most 41 characters, which is what the image scripts take
 PATTERN='^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})(-[0-9A-Za-z]{1,16}([.-][0-9A-Za-z]{1,16}){0,3})?$'
 fail() { echo "::error title=Version::$1"; exit 1; }
 
@@ -24,6 +25,7 @@ case "${EVENT_NAME:-}" in
 esac
 # the value itself is not printed when it is refused: it is not trusted yet
 [[ "$version" =~ $PATTERN ]] || fail "the version does not look like 1.2.3 or 1.2.3-rc1 (digits, an optional -suffix of letters and digits)"
+(( ${#version} <= 41 )) || fail "the version is longer than 41 characters"
 tag="v$version"
 echo "version $version, tag $tag, draft release: $publish"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then

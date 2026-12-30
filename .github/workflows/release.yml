@@ -65,19 +65,26 @@ jobs:
     timeout-minutes: 300
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      IMAGE: leandros-${{ needs.version.outputs.version }}-pc-x86_64.iso
+      IMAGE: leandros-${{ needs.version.outputs.version }}-pc-x86_64.iso.xz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Free disk space
-        run: .github/scripts/free-disk.sh 24
+        run: .github/scripts/free-disk.sh 32
       - name: Install the build tools
-        run: .github/scripts/run-script.sh scripts/release/deps-ubuntu.sh
+        # and what the image script needs besides; the PATH entry is for the steps after this one
+        run: |
+          .github/scripts/run-script.sh scripts/release/deps-ubuntu.sh
+          sudo apt-get install -y -qq --no-install-recommends xorriso >/dev/null
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Fetch and build the inputs
         run: .github/scripts/run-script.sh scripts/release/inputs.sh x86_64
       - name: Build the ISO
-        run: .github/scripts/run-script.sh scripts/release/pc-iso.sh --version "$VERSION" --out out
+        # the .iso.xz is what the release carries; the unpacked .iso beside it only takes space from here on
+        run: |
+          .github/scripts/run-script.sh scripts/release/pc-iso.sh --version "$VERSION" --out out
+          rm -f "out/${IMAGE%.xz}" "out/${IMAGE%.xz}.sha256"
       - name: Size limit and SHA-256
         run: .github/scripts/release-asset.sh "out/$IMAGE"
       - name: Smoke test, boot in QEMU
@@ -123,9 +130,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Free disk space
-        run: .github/scripts/free-disk.sh 24
+        run: .github/scripts/free-disk.sh 32
       - name: Install the build tools
-        run: .github/scripts/run-script.sh scripts/release/deps-ubuntu.sh
+        # and what the image script needs besides; the PATH entry is for the steps after this one
+        run: |
+          .github/scripts/run-script.sh scripts/release/deps-ubuntu.sh
+          sudo apt-get install -y -qq --no-install-recommends f2fs-tools >/dev/null
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Fetch and build the inputs
         run: .github/scripts/run-script.sh scripts/release/inputs.sh aarch64
       - name: Build the image
@@ -133,10 +144,7 @@ jobs:
       - name: Size limit and SHA-256
         run: .github/scripts/release-asset.sh "out/$IMAGE"
       - name: Smoke test, structure of the image
-        run: |
-          .github/scripts/ci-deps.sh none
-          sudo apt-get install -y -qq --no-install-recommends mtools xz-utils >/dev/null
-          .github/scripts/run-script.sh scripts/release/smoke.sh --work smoke "out/$IMAGE"
+        run: .github/scripts/run-script.sh scripts/release/smoke.sh --work smoke "out/$IMAGE"
       - name: Upload the image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
