@@ -1211,7 +1211,7 @@ pub struct AddressSpace {
     index: VmaIndex,
     /// The 2 MiB block whose empty page tables stay (`usize::MAX`: none yet), see [`Self::keeps_tables`].
     kept_block: usize,
-    /// The last other block without a VMA that a small unmap left; the second time in a row it becomes `kept_block`.
+    /// The block of the last small unmap if that was another one; the second time in a row it becomes `kept_block`.
     last_block: usize,
     /// Exactly the empty slots of `regions`; it has room for all of them, so emptying a slot takes no memory.
     free_slots: Vec<u32>,
@@ -3505,18 +3505,19 @@ impl AddressSpace {
 
     /// May the page tables of the just unmapped `[virt, end)` stay although they may be empty now? A program that maps, touches and
     /// unmaps a small range again and again gets the same address each time; to clear, search and free a table and a directory
-    /// for it cost a tenth of the round. So a 2 MiB block with a VMA left in it keeps its table: the unmap of the last one takes
-    /// it. Of the blocks without a VMA one keeps its tables, at most three pages, until a larger unmap covers it or the process
-    /// ends. Another one takes its place when it is left twice in a row, and the tables of the old one go: a program that walks
-    /// through its addresses keeps nothing behind it. The entries of the pages are gone and flushed as always.
+    /// for it cost a tenth of the round. So one 2 MiB block keeps its tables, at most three pages, until a larger unmap covers it
+    /// or the process ends. Another one takes its place when two small unmaps in a row fall into it, and the tables of the old one
+    /// go if they are empty: whatever a program does with its addresses, it keeps no more than these. The entries of the pages are
+    /// gone and flushed as always.
     fn keeps_tables(&mut self, virt: usize, end: usize) -> bool {
         const BLOCK: usize = 1 << 21;
         let block = virt & !(BLOCK - 1);
         // The last block of the address space has no end that fits; no program has a page there.
         let Some(top) = block.checked_add(BLOCK) else { return false };
         if end > top || end - virt == BLOCK { return false; }
-        if self.kept_block == block || self.occupied(block, top) { return true; }
+        if self.kept_block == block { self.last_block = usize::MAX; return true; }
         if self.last_block != block { self.last_block = block; return false; }
+        self.last_block = usize::MAX;
         let old = core::mem::replace(&mut self.kept_block, block);
         // Only empty tables go, after a flush of their own.
         if old != usize::MAX { self.prune_step(old, old + BLOCK); }
