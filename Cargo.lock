@@ -148,9 +148,7 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "ipc",
- "mm",
  "sched",
- "spin",
  "vfs-server",
 ]
 
@@ -1115,7 +1113,6 @@ dependencies = [
  "kmod-abi",
  "net-server",
  "sched",
- "spin",
  "vfs-server",
 ]
 
