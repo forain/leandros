@@ -360,6 +360,36 @@ fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {
     }
 }
 
+/// An absent page of the reader costs a pinned read one copy through the buffer, not the rest of the read. A reader whose pages are
+/// all absent gets most of the read through the buffer, with few pins for nothing.
+#[test]
+fn a_pinned_read_pins_again_behind_an_absent_page() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let _pinned = pinned_reads(&e);
+    let d = pattern(300 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    for at in [0, 1, 20, 63, 64, 100, 299] {
+        for pos in [0usize, 100, P] {
+            let mut b = vec![0u8; 300 * P - pos];
+            let first = b.as_ptr() as usize;
+            e.st.absent_page.store((first + at * P).max(first).min(first + b.len() - P), Relaxed);
+            e.st.bounced.store(0, Relaxed);
+            assert_eq!(read(&fm, INO, d.len() as u64, pos as u64, b.as_mut_ptr(), b.len()), b.len() as isize);
+            assert!(b == d[pos..], "page {at} absent, from {pos}");
+            assert_eq!(e.st.absent_page.load(Relaxed), 0, "the page was brought in");
+            // (the end of a read, up to 8 KiB, takes the buffer by itself)
+            assert!(e.st.bounced.load(Relaxed) <= 4 * P, "page {at} absent, from {pos}: {} bytes", e.st.bounced.load(Relaxed));
+        }
+    }
+    e.st.absent_dst.store(true, Relaxed);
+    e.st.bounced.store(0, Relaxed);
+    assert!(rd(&fm, d.len() as u64, 0, d.len()) == d);
+    println!("all absent: {} of {} bytes through the buffer", e.st.bounced.load(Relaxed), d.len());
+    truncate(&fm, INO, 0);
+    assert_eq!(e.st.frames_in_use(), 0, "no pin is left");
+}
+
 #[test]
 fn a_pinned_read_to_a_bad_address_is_efault() {
     for cheap in [false, true] { bad_address(cheap); }

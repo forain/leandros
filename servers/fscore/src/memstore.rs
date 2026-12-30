@@ -34,6 +34,10 @@ pub struct MemStore {
     pub cheap_pins: core::sync::atomic::AtomicBool,
     /// Fault injection: the destination of a read is absent: `copy_to_nofault` copies half and reports up to 63 bytes too many.
     pub absent_dst: core::sync::atomic::AtomicBool,
+    /// Fault injection: the address of one absent page of the reader, which `copy_to` brings in (0: none).
+    pub absent_page: core::sync::atomic::AtomicUsize,
+    /// Bytes that went to a reader through `copy_to`, not from pinned pages.
+    pub bounced: core::sync::atomic::AtomicUsize,
     /// Fault injection: the source of a write is absent: `copy_from_nofault` does as `copy_to_nofault` with `absent_dst`.
     pub absent_src: core::sync::atomic::AtomicBool,
     /// Fault injection: the next `copy_from` outside `critical` finds the cache emptied (0 = off, else the key whose pages go).
@@ -97,7 +101,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(), locked_writes: Default::default(),
+            fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_page: Default::default(), bounced: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(), locked_writes: Default::default(),
             truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), split_dirty: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_flushed: Default::default(), stat_sizes: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     /// `end_fill` (0: pages published) and `end_fill_dirty` (1: pages from the first on published dirty) under one lock.
@@ -478,11 +482,16 @@ impl PageStore for MemStore {
         use core::sync::atomic::Ordering::Relaxed;
         if self.kill_in_copy_to.load(Relaxed) { panic!("the reader is killed"); }
         if self.fail_copy_to.load(Relaxed) { return len; }
+        self.bounced.fetch_add(len, Relaxed);
+        let absent = self.absent_page.load(Relaxed);
+        if absent < dst as usize + len && absent + 4096 > dst as usize { self.absent_page.store(0, Relaxed); }
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
     }
     fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         use core::sync::atomic::Ordering::Relaxed;
         let n = if self.fail_copy_to.load(Relaxed) { 0 } else if self.absent_dst.load(Relaxed) { len / 2 } else { len };
+        let absent = self.absent_page.load(Relaxed);
+        let n = if absent < dst as usize + n && absent + 4096 > dst as usize { absent.saturating_sub(dst as usize) } else { n };
         unsafe { core::ptr::copy_nonoverlapping(src, dst, n); }
         if n < len { len - n + 63 } else { 0 }
     }

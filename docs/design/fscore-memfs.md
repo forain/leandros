@@ -306,8 +306,9 @@ Written from reading the hot paths, not measured yet. What a call no longer does
   pages in one lock hold and copy once; pages that lie one after the other are a single copy (`filemap::read_ex`). `1` does the
   same for all file systems. It needs the reference array (`mm.prefarr`, on by default).
   No page is brought in while the pins are held: a thread that sleeps in that fault can be removed there with its process, and
-  the pages would stay pinned for good. An absent page of the reader ends the copy, the pins go, and the rest of the read takes the
-  buffer. The size of a file in memory is read again after the pins, so a read beside a truncate ends at the new end.
+  the pages would stay pinned for good. An absent page of the reader ends the copy, the pins go, and the next 8 KiB take the
+  buffer, which brings the page in; then the read pins again (since 2026-12-30; before, the whole rest took the buffer). Each time
+  the pins bring no more than 8 KiB the part that takes the buffer doubles, so a buffer that is absent as a whole costs a few pins. The size of a file in memory is read again after the pins, so a read beside a truncate ends at the new end.
 * **An overwrite inside one cached page** asks for the size and copies in one lock hold, not two (`filemap::write_pages`).
   That is every policy, f2fs too.
 * **A read of cached bytes** (at most 8 KiB, or any length without `fscore.readpin`) no longer asks the page cache for the file's size

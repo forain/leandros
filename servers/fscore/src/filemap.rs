@@ -543,10 +543,14 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
-    let mut pinrun = readpin(fm.policy) && st.pins_cheap();
-    // A page of the reader was absent: from there on nothing is copied to it while pins are held.
-    let mut buffered = false;
-    let lim = if pinrun { PIN_RUN } else { 16 };
+    let pinrun = readpin(fm.policy) && st.pins_cheap();
+    // Copies that go through the buffer before the next pins: a page of the reader was absent, and nothing may be brought in while
+    // pins are held. `ALL`: the rest of the read. With `pinrun` one such copy, which brings the page in, then twice as many each
+    // time the pins again gave no more than such a copy does (a buffer that is absent as a whole).
+    const ALL: u32 = u32::MAX;
+    let mut buffered = 0u32;
+    let mut again = 1u32;
+    let mut lim = if pinrun { PIN_RUN } else { 16 };
     let mut retries = 0u32;
     // There was no room for a page of a file in memory: no further fill in this call, each may look through the whole cache.
     let mut dry = false;
@@ -559,12 +563,13 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
         // SAFETY: only the `got` bytes `read_copy` wrote are read back.
         let buf = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, want) };
         // Reads up to one bounce (a 4 KiB pread) keep the one-lock copy: pin + unpin costs more than it saves.
-        if let Some(got) = if pinrun && (end - cur) as usize > BOUNCE { None } else { st.read_copy(key, cur, buf) } {
+        if let Some(got) = if pinrun && buffered == 0 && (end - cur) as usize > BOUNCE { None } else { st.read_copy(key, cur, buf) } {
             if got != 0 {
                 retries = 0;
                 let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
                 if left != 0 { cur += (got - left) as u64; return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
                 cur += got as u64;
+                if buffered != ALL { buffered = buffered.saturating_sub(1); }
                 continue;
             }
         }
@@ -578,7 +583,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
             }
         }
         // Pin no more frames than this read touches (a 4 KiB pread pins one, not 64).
-        let need = (((end - pg * PAGE + PAGE - 1) / PAGE) as usize).min(if buffered { BOUNCE / PG + 1 } else { lim });
+        let need = (((end - pg * PAGE + PAGE - 1) / PAGE) as usize).min(if buffered != 0 { BOUNCE / PG + 1 } else { lim });
         match st.pin_run(key, pg, &mut frames[..need]) {
             Run::Hit(n) => {
                 retries = 0;
@@ -592,7 +597,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                         cur = cur.min(end.max(pos));
                     }
                 }
-                if buffered {
+                if buffered != 0 {
                     // The same for a store without `read_copy`: into the buffer, the pins go, and then to the reader.
                     let mut got = 0usize;
                     for (i, &phys) in frames[..n].iter().enumerate() {
@@ -608,8 +613,10 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                     let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
                     cur += (got - left) as u64;
                     if left != 0 { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                    if buffered != ALL { buffered -= 1; }
                     continue;
                 }
+                let from = cur;
                 let mut short = false;
                 let mut i = 0;
                 while i < n {
@@ -628,7 +635,14 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                     if left != 0 { short = true; break; }
                 }
                 st.unpin(&frames[..n]);
-                if short { pinrun = false; buffered = true; }
+                if !pinrun {
+                    if short { buffered = ALL; }
+                } else {
+                    if cur - from > BOUNCE as u64 { again = 1; }
+                    // Few pins until a run of them is copied to its end: the next page may be absent too.
+                    lim = if short { 16 } else { PIN_RUN };
+                    if short { buffered = again; again = again.saturating_mul(2).min(1024); }
+                }
             }
             Run::Busy => {
                 // Somebody else's fill, for as long as the filesystem likes.
