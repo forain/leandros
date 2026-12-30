@@ -107,9 +107,13 @@ pub fn several(what: &str, names: &[String]) -> alloc::vec::Vec<Request> {
     let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
     for r in abi::batches(&[path, "-q", "-a", "--"], &ENV, names) {
         let part = &names[r];
-        if let Ok(req) = launch(|| (alloc::format!("{what} ({} names)", part.len()), part.to_vec()), true) {
-            if out.try_reserve(1).is_ok() { out.push(req); }
+        let mut list = alloc::vec::Vec::new();
+        if list.try_reserve_exact(part.len()).is_err() || out.try_reserve(1).is_err() {
+            log(&alloc::format!("[kmod] {what}: not asked for: no memory\n"));
+            continue;
         }
+        list.extend(part.iter().cloned());
+        if let Ok(req) = launch(|| (alloc::format!("{what} ({} names)", list.len()), list), true) { out.push(req); }
     }
     out
 }
