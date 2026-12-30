@@ -12,7 +12,6 @@ lists the gaps and why each exists. The
   work; programs get plain `file://` addresses.
 - **No sleep states.** Suspend, hibernate and hybrid sleep answer `NotSupported`. Power
   management is shut down and restart.
-- **No screen locker.** Lock in the power applet does nothing.
 - **Shutdown inhibitors are not enforced.** logind "block" inhibitors are accepted only.
 - **Services run as the session user**
   ([session.md](session.md#services-as-the-session-user-refusing-honestly)), so
