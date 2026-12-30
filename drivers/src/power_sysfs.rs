@@ -281,7 +281,7 @@ pub fn battery_inputs() -> (Vec<BatteryInfo>, bool) {
 
 pub fn writable(class: &str, dev: &str, attr: &str) -> bool {
     fake_pwr_attr(class, dev, attr) && attrs_of(class, dev).is_some() || (class == "backlight" && attr == "brightness"
-        || class == "leds" && (attr == "brightness" || attr == "brightness_hw_changed" && fake() && KBD.lock().is_none()))
+        || class == "leds" && (attr == "brightness" || attr == "brightness_hw_changed" && fake()))
         && attrs_of(class, dev).is_some()
 }
 
