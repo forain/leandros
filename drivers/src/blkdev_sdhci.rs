@@ -22,6 +22,10 @@ pub fn info(dev_idx: usize) -> Option<crate::BlkDevInfo> { if up(dev_idx) { reg:
 pub fn read_only(dev_idx: usize) -> bool { if up(dev_idx) { reg::read_only(dev_idx) } else { crate::sdhci::read_only(dev_idx) } }
 /// Read-only by itself, not through a fence: an SD card has no fence.
 pub fn read_only_disk(dev_idx: usize) -> bool { if up(dev_idx) { reg::read_only_disk(dev_idx) } else { crate::sdhci::read_only(dev_idx) } }
+/// The SD card has a write window instead (`sdhci`); every other disk as on the other boards.
+pub fn set_access(idx: usize, a: crate::blockdev::Access) -> bool { up(idx) && reg::set_access(idx, a) }
+/// The root is on the SD card here.
+pub fn boot_root_access(_idx: usize, _cmdline: Option<&str>, _boot: Option<BootDisk>) {}
 
 const SD_BLOCK: usize = 4096;
 /// SD I/O lights the Pi 5 ACT LED (DTB `led-act` trigger `mmc0`).

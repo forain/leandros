@@ -3,7 +3,8 @@
 //! scan, `add_disk`); the boot-log partition is re-searched for a disk that shows up late.
 
 use super::*;
-use drivers::blockdev::{BlkErr, BlockDevice};
+use core::sync::atomic::Ordering;
+use drivers::blockdev::{Access, BlkErr, BlockDevice};
 use kmod_abi::{KBlkDesc, KBlkOps};
 
 struct ModDisk {
@@ -12,7 +13,8 @@ struct ModDisk {
     ss: u32,
     nsectors: u64,
     removable: bool,
-    read_only: bool,
+    /// What the driver said last (`KBlkOps::set_access`), else what the descriptor said.
+    read_only: core::sync::atomic::AtomicBool,
     class: &'static str,
     name: Option<&'static str>,
     /// `kmod_abi::KBLKF_*`.
@@ -48,6 +50,14 @@ impl ModDisk {
             None => f(),
             Some(g) => g.call(crate::kmod::gate::Class::Upper, f).unwrap_or(-19),
         }
+    }
+    /// `KBlkOps::set_access`: is the disk read-only now? `None`: no such operation, refused, or the module has gone.
+    fn access(&self, op: u32) -> Option<bool> {
+        let f = self.ops.set_access?;
+        let r = self.up(|| f(self.ctx, op));
+        if r < 0 { return None; }
+        self.read_only.store(r != 0, Ordering::Release);
+        Some(r != 0)
     }
     fn io(&self, f: kmod_abi::blk::KBlkIo, lba: u64, p: *mut u8, len: usize) -> Result<(), BlkErr> {
         if len == 0 || len % self.ss as usize != 0 { return Err(BlkErr::BadBuffer); }
@@ -102,11 +112,28 @@ impl BlockDevice for ModDisk {
     }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { self.class }
-    fn read_only(&self) -> bool { self.read_only }
+    // Asked each time: a driver's flag may cover several disks (NVMe: every namespace of the controller).
+    fn read_only(&self) -> bool {
+        match self.access(kmod_abi::KBLK_ACC_QUERY) { Some(ro) => ro, None => self.read_only.load(Ordering::Acquire) }
+    }
+    fn set_access(&self, a: Access) -> bool {
+        self.access(match a {
+            Access::ReadOnly => kmod_abi::KBLK_ACC_RO,
+            Access::Writable => kmod_abi::KBLK_ACC_RW,
+            Access::BootRoot => kmod_abi::KBLK_ACC_BOOT_ROOT,
+        }).is_some()
+    }
     fn disk_name(&self) -> Option<&'static str> { self.name }
     fn special(&self) -> bool { self.flags & kmod_abi::KBLKF_SPECIAL != 0 }
     fn logical_sector_size(&self) -> u32 { if self.flags & kmod_abi::KBLKF_LBS512 != 0 { 512 } else { self.ss } }
 }
+
+/// Held while an NVMe disk is registered and the boot-root rule is applied to it.
+static BOOT_ROOT_RULE: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// Wait until the boot-root rule has been applied to every disk that can be found now: a mount of the root in between would
+/// see it read-only.
+pub fn boot_root_rule_done() { drop(BOOT_ROOT_RULE.lock()); }
 
 /// Register a disk. Returns its registry index, or a negative errno.
 #[no_mangle]
@@ -139,10 +166,15 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
     let gate = Some(gate);
     let md = alloc::sync::Arc::new(ModDisk {
         ops: o, ctx, ss: d.sector_size, nsectors: d.nsectors, removable: d.removable != 0,
-        read_only: d.read_only != 0, class, name: keep_str(&d.name), flags: d.flags, gate,
+        read_only: (d.read_only != 0).into(), class, name: keep_str(&d.name), flags: d.flags, gate,
         place: if d.usb_handle == 0 { Default::default() } else { super::usbfn::disk_place(d.usb_handle).unwrap_or_default() },
     });
-    match drivers::blkdev::register_plugged(md) {
+    let rule = (class == "nvme").then(|| BOOT_ROOT_RULE.lock());
+    let r = drivers::blkdev::register_plugged(md);
+    // As for the built-in driver at boot (`init`).
+    if let (Some(_), Ok(idx)) = (&rule, &r) { drivers::blkdev::boot_root_access(*idx, crate::boot_cmdline(), crate::boot_disk()); }
+    drop(rule);
+    match r {
         Ok(idx) => {
             crate::kmod::registry::note_registration(owner, RegKind::BLK, idx as u64);
             crate::kmod::log(&alloc::format!("[kmod] blk registered idx {} owner {}\n", idx, owner.0));

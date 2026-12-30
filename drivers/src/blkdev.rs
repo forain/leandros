@@ -901,6 +901,23 @@ pub fn read_only_disk(dev_idx: usize) -> bool {
     get(dev_idx).map_or(false, |e| e.dev.read_only() || (e.parent.is_some() && policy_ro(dev_idx)))
 }
 
+/// Change the write access of whole disk `idx` until the next boot ([`BlockDevice::set_access`]). False: no such disk, a
+/// partition, or its driver refuses.
+pub fn set_access(idx: usize, a: crate::blockdev::Access) -> bool {
+    get(idx).map_or(false, |e| e.parent.is_none() && e.dev.set_access(a))
+}
+
+/// Tell the driver of whole disk `idx` when the booted root is on it (`root=`, or the disk the kernel came from): it may
+/// then let the disk be written ([`crate::blockdev::Access::BootRoot`]).
+pub fn boot_root_access(idx: usize, cmdline: Option<&str>, boot: Option<BootDisk>) {
+    // The root that is mounted already, else what `root=` names now. Nothing is recorded: this disk may not be it.
+    let root = Some(ROOT_IDX.load(Ordering::Acquire)).filter(|&r| get(r).is_some())
+        .or_else(|| resolve_root_inner(cmdline, boot).ok());
+    let holds = root.and_then(disk_of) == Some(idx) || (boot.is_some() && disk_id_of(idx) == boot);
+    // The VFS may have read the old answer since the disk was registered.
+    if holds && set_access(idx, crate::blockdev::Access::BootRoot) { REG_GEN.fetch_add(1, Ordering::AcqRel); }
+}
+
 /// Write one 4096-byte block to device `dev_idx` at logical block `blk`.
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let io = io_enter();
@@ -1553,10 +1570,10 @@ pub fn dev_path(idx: usize) -> &'static str {
     get(idx).map_or("/dev/?", |e| e.path)
 }
 
-/// Name, parent and geometry of entry `idx`, without any I/O.
 /// Partition-table identity (MBR signature / GPT GUID) of whole disk `idx`.
 pub fn disk_id_of(idx: usize) -> Option<BootDisk> { get_any(idx).and_then(|e| e.disk_id) }
 
+/// Name, parent and geometry of entry `idx`, without any I/O.
 pub fn describe(idx: usize) -> Option<DiskDesc> {
     let e = get_any(idx)?;
     let tb = test_bootfat(&e);

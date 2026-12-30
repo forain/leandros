@@ -416,8 +416,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
-                core::str::from_utf8(&d.name[..d.nlen as usize])
-                    .map_or(false, |n| drivers::nvme::set_writable(n)),
+                drivers::blkdev::set_access(i, drivers::blockdev::Access::Writable),
             // SD whole-card node: stays read-only; true only on LeandrOS's own
             // (granted) card, so BLKWRWIN may open a window there (window-only).
             #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
@@ -429,8 +428,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
         set_ro: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
-                core::str::from_utf8(&d.name[..d.nlen as usize])
-                    .map_or(false, |n| drivers::nvme::set_read_only(n)),
+                drivers::blkdev::set_access(i, drivers::blockdev::Access::ReadOnly),
             _ => false,
         },
     };
@@ -543,15 +541,14 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // NVMe SSDs (read-only unless nvme.rw=1): registered before klog::init so
     // the bring-up diagnostics reach the stick's log partition.
     if drivers::nvme::init(crate::boot_cmdline().unwrap_or("")) != 0 { vfs_server::set_proc_nvme(drivers::nvme::proc_text); }
-    // Amazon (EBS) controller holding the booted root: writable without nvme.rw=1.
+    // Amazon (EBS) controller holding the booted root: writable without nvme.rw=1. Disks of the module: `kapi_blk_register`.
     {
-        let boot = crate::boot_disk();
-        let root_disk = drivers::blkdev::resolve_root(crate::boot_cmdline(), boot).ok()
-            .and_then(|r| drivers::blkdev::describe(r).map(|d| d.parent.unwrap_or(r)));
-        drivers::nvme::amazon_root_writable(&|n| match drivers::blkdev::lookup_name(n) {
-            Some(i) => Some(i) == root_disk || (boot.is_some() && drivers::blkdev::disk_id_of(i) == boot),
-            None => false,
-        });
+        let _ = drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk());
+        for i in (0..drivers::blkdev::device_count()).filter_map(drivers::blkdev::id_at) {
+            if drivers::blkdev::describe(i).map_or(false, |d| d.class == "nvme" && d.parent.is_none()) {
+                drivers::blkdev::boot_root_access(i, crate::boot_cmdline(), crate::boot_disk());
+            }
+        }
     }
     crate::kmod::exports::set_boot_fb(boot_info.framebuffer_base, boot_info.framebuffer_width, boot_info.framebuffer_height, boot_info.framebuffer_pitch_bytes() as u32);
     drivers::i915::run(&drivers::i915::BootEnv { fb_phys: boot_info.framebuffer_base, fb_width: boot_info.framebuffer_width, fb_height: boot_info.framebuffer_height, fb_pitch: boot_info.framebuffer_pitch_bytes() as u32 }); // Intel Gen9 GPU probe (+ `i915.*` bring-up)

@@ -14,7 +14,10 @@ virtio-net card, HD Audio, a USB keyboard and mouse, virtio-gpu. Checked:
 - network through the modules; mount of a file system that is a module loads it; /dev/fuse and /dev/kvm are there before
   their modules, and opening /dev/fuse loads fuse;
 - second boot with modules.blacklist=e1000e,hda: modprobe leaves them out, the rest comes as before;
-- third boot with a display driver that needs 45 s and a PCI driver that does not end: the keyboard is there at once and
+- an NVMe disk without nvme.rw=1 is read-only; root clears the flag (BLKROSET, as the installer does), a user cannot, and
+  root can set it again; a controller with Amazon's behaviour (nvme.quirks=amzn) makes the disk of the root writable and
+  no other;
+- a boot with a display driver that needs 45 s and a PCI driver that does not end: the keyboard is there at once and
   every other device gets its driver;
 - a boot that does not find its root (modules.blacklist=nvme): the console names the disk controllers without a driver.
 
@@ -66,6 +69,7 @@ def main():
     rid = f"{caller}-pcmod" if caller else "pcmod"
     boot = os.path.join(REPO, f"pcmod-boot-{rid}.img")
     root = os.path.join(REPO, f"pcmod-root-{rid}.img")   # a copy: the test writes to /etc/modprobe.d
+    data = os.path.join(REPO, f"pcmod-data-{rid}.img")   # the NVMe disk of the boots without nvme.rw
     env = dict(os.environ, LEANDROS_RUN_ID=rid, LEANDROS_ROOTFS_BUS="nvme", LEANDROS_NIC="e1000e", LEANDROS_NIC2="1",
                LEANDROS_SND="hda", LEANDROS_USB_INPUT="kbd,mouse", LEANDROS_ROOT_IMAGE=root)
     root_src = os.environ.get("LEANDROS_ROOT_IMAGE") or os.path.join(REPO, f"f2fs-data0-{arch}.img")
@@ -112,7 +116,7 @@ def main():
     src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
 
     def start(what, cmdline, login=True):
-        """Boot a copy of the boot image with `cmdline` (NVMe is read-only without nvme.rw=1, and the root is on it)."""
+        """Boot a copy of the boot image with `cmdline` (NVMe is read-only without nvme.rw=1)."""
         d("stop", timeout=60)
         if os.path.exists(boot):
             os.unlink(boot)
@@ -234,7 +238,55 @@ def main():
             fails.append("second boot")
             slow = False
 
-        # ---- third boot: a slow display driver, and a PCI driver that does not end ---------------------------
+        # ---- without nvme.rw: read-only until root clears the flag, and the disk of an Amazon root ---------------
+        def ro(disk):
+            return num(f"cat /sys/class/block/{disk}/ro")
+
+        def wtest(disk, mib):
+            return "WTEST OK" in sh(f"/bin/lsblk --wtest /dev/{disk} {mib << 20}")
+
+        def on_disk(mib):
+            with open(data, "rb") as f:
+                f.seek(mib << 20)
+                return f.read(4096) == b"\xa5" * 4096
+
+        with open(data, "wb") as f:
+            f.truncate(64 << 20)
+        extra = env.get("LEANDROS_QEMU_EXTRA")
+        env["LEANDROS_QEMU_EXTRA"] = f"-drive if=none,id=nv,format=raw,file={data} -device nvme,serial=pcmod0,drive=nv"
+        env["LEANDROS_ROOTFS_BUS"] = "virtio"
+        if start("no nvme.rw", ""):
+            check("nvme is a module here too", modules().get("nvme", ("", 0))[0] == "Live")
+            check("the NVMe disk is read-only", ro("nvme0n1") == 1)
+            check("a write to it is refused", not wtest("nvme0n1", 1))
+            o = sh("chmod 666 /dev/nvme0n1; su leandro -c '/bin/lsblk --setrw /dev/nvme0n1' 2>&1")
+            check("a user may not clear the flag", "BLKROSET(0) = -" in o and ro("nvme0n1") == 1, o[-300:])
+            o = sh("/bin/lsblk --setrw /dev/nvme0n1 2>&1")
+            check("root clears the flag", "BLKROSET(0) = 0" in o and ro("nvme0n1") == 0, o[-300:])
+            check("a write is accepted then", wtest("nvme0n1", 2))
+            o = sh("/bin/lsblk --setro /dev/nvme0n1 2>&1")
+            check("root sets the flag again", "BLKROSET(1) = 0" in o and ro("nvme0n1") == 1, o[-300:])
+            check("and a write is refused again", not wtest("nvme0n1", 3))
+            no_panic("no nvme.rw")
+            d("stop", timeout=60)
+            check("only the accepted write is on the disk", [on_disk(i) for i in (1, 2, 3)] == [False, True, False])
+        else:
+            fails.append("boot without nvme.rw")
+        env["LEANDROS_ROOTFS_BUS"] = "nvme"
+        if start("Amazon root", "nvme.quirks=amzn"):
+            check("the disk of the root is writable without nvme.rw", ro("nvme0n1") == 0)
+            o = sh("echo x > /root/pcm.rw && sync && rm /root/pcm.rw && echo RW_$((40+2))")
+            check("the root file system takes a write", "RW_42" in o, o[-300:])
+            check("the other NVMe disk stays read-only", ro("nvme1n1") == 1 and not wtest("nvme1n1", 1))
+            no_panic("Amazon root")
+        else:
+            fails.append("boot with an Amazon root")
+        if extra is None:
+            del env["LEANDROS_QEMU_EXTRA"]
+        else:
+            env["LEANDROS_QEMU_EXTRA"] = extra
+
+        # ---- a slow display driver, and a PCI driver that does not end ---------------------------
         # The first driver of the pci stage hangs, so all the others come after it.
         order = [m for m in re.findall(r"\[kmod\] (\w+) loaded id", log[pos[2]:]) if m in PRESENT and m not in ("virtio_gpu", "usb_hid")]
         if slow:
@@ -243,7 +295,7 @@ def main():
             hang = order[0]
             o = sh("mkdir -p /etc/modprobe.d && printf 'install virtio_gpu sleep 45; exec modprobe -i virtio_gpu\\ninstall "
                    f"{hang} exec sleep 900\\n' > /etc/modprobe.d/pcm.conf && sync && echo CONF_$((40+2))")
-            check("the configuration for the third boot is written", "CONF_42" in o, o[-300:])
+            check("the configuration for the hanging driver is written", "CONF_42" in o, o[-300:])
             if start(f"hanging {hang}", "nvme.rw=1"):
                 log = sh("dmesg | grep -a 'kmod\\]'", 90)
                 again = "modprobe has not ended after"
@@ -256,9 +308,9 @@ def main():
                         check(f"{m} is loaded although {hang} hangs",
                               until(f"grep -c '^{m} .*Live' /proc/modules", lambda v: v == 1, 90) == 1)
                 check(f"{hang} is not loaded", num(f"grep -c '^{hang} ' /proc/modules") == 0)
-                no_panic("third boot")
+                no_panic("hanging driver")
             else:
-                fails.append("third boot")
+                fails.append("boot with a hanging driver")
 
         # ---- the disk controller of the root has no driver: the console says so ------------------------------
         if start("no root", "rootwait=5 modules.blacklist=nvme", login=False):
@@ -280,7 +332,7 @@ def main():
             fails.append("boot without a root")
     finally:
         d("stop", timeout=60)
-        for f in (boot, root):
+        for f in (boot, root, data):
             if os.path.exists(f):
                 os.unlink(f)
     print("pcmod: " + ("FAIL " + ", ".join(fails) if fails else "PASS"))

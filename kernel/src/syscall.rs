@@ -13966,6 +13966,8 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     } else {
         return Err(-22); // EINVAL
     };
+    // Read-only or not is settled then, for a disk that its module has just registered too.
+    crate::kmod::exports::boot_root_rule_done();
 
     // The device, the whole disk of a partition or the partitions of a disk, and what a loop device shares its file with.
     let relatives = || drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])

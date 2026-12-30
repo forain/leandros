@@ -53,6 +53,19 @@ extern "C" fn start_stop(ctx: usize, op: u32) -> i32 {
     match dev(ctx).start_stop(op as u8) { None => -25, Some(Ok(left)) => left as i32, Some(Err(e)) => code(Err(e)) }
 }
 
+extern "C" fn set_access(ctx: usize, op: u32) -> i32 {
+    use crate::blockdev::Access;
+    let d = dev(ctx);
+    let a = match op {
+        kmod_abi::KBLK_ACC_QUERY => return d.read_only() as i32,
+        kmod_abi::KBLK_ACC_RO => Access::ReadOnly,
+        kmod_abi::KBLK_ACC_RW => Access::Writable,
+        kmod_abi::KBLK_ACC_BOOT_ROOT => Access::BootRoot,
+        _ => return -22,
+    };
+    if d.set_access(a) { d.read_only() as i32 } else { -95 }
+}
+
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
     read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
@@ -60,6 +73,7 @@ static OPS: KBlkOps = KBlkOps {
     discard: Some(discard),
     discard_limits: Some(discard_limits),
     start_stop: Some(start_stop),
+    set_access: Some(set_access),
 };
 
 fn put(dst: &mut [u8], s: &str) {
