@@ -135,15 +135,13 @@ fn payer_of(uid: u32, mut ns: crate::ns::NsId, lifts: bool) -> crate::share::Pay
     }
 }
 
-/// Permission and existence check for a process-directed signal (`kill(pid)`,
-/// `rt_sigqueueinfo`). 0 = allowed, else -ESRCH / -EPERM. `sig == 0` (the
-/// existence probe) is checked like any other signal, as on Linux.
-pub fn kill_check(tgid: Pid, sig: u32) -> isize { let r = kill_check_ns(tgid, sig).0; if r == DROPPED { 0 } else { r } }
-
 /// Internal marker: permitted but silently dropped (namespace init).
 const DROPPED: isize = isize::MIN;
 
-/// `kill_check` plus the target's pid namespace and the caller's (for `si_pid`).
+/// Permission and existence check for a process-directed signal (`kill(pid)`,
+/// `rt_sigqueueinfo`). 0 = allowed, else -ESRCH / -EPERM. `sig == 0` (the
+/// existence probe) is checked like any other signal, as on Linux.
+/// With the target's pid namespace and the caller's (for `si_pid`).
 /// A target outside the caller's namespace subtree does not exist (ESRCH).
 fn kill_check_ns(tgid: Pid, sig: u32) -> (isize, crate::ns::NsId, Option<Caller>) {
     let rq = RUN_QUEUE.lock();
@@ -466,9 +464,6 @@ pub fn sched_get(pid: Pid) -> Option<(crate::rt::Policy, i8)> {
     RUN_QUEUE.lock().find_pid(pid).map(|t| (t.sched, t.priority))
 }
 
-/// sched_setaffinity(2) admission: the target must exist and share our owner.
-pub fn sched_affinity_check(pid: Pid) -> isize { sched_setaffinity(pid, None) }
-
 /// sched_setaffinity(2): store `mask` (`None` = admission check only) on
 /// thread `pid` (0 = the caller), for sched_getaffinity to report.
 pub fn sched_setaffinity(pid: Pid, mask: Option<u64>) -> isize {
@@ -681,10 +676,4 @@ fn proc_answer(r: isize) -> isize { if r == EPERM { EACCES } else { r } }
 /// them. Without the capability to override, which the caller looks at.
 pub fn proc_owner_or_self(who: Pid, fsuid: u32, target: Pid) -> bool {
     crate::tgid_of(who) == crate::tgid_of(target) || proc_dump_owner(target).0 == fsuid
-}
-
-/// True when the calling thread is privileged (euid 0) — the gate for the
-/// Leandros-private debug/bring-up syscalls (SYS_SPAWN, SYS_DBG_SERIAL_WRITE).
-pub fn current_is_root() -> bool {
-    RUN_QUEUE.lock().find_pid(current_pid()).map(|t| t.euid == 0 && t.userns.id() == 0).unwrap_or(false)
 }

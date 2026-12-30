@@ -32,11 +32,6 @@
 #define WRITE_FILE (1u << 1)
 #define READ_FILE (1u << 2)
 #define READ_DIR (1u << 3)
-#define REMOVE_DIR (1u << 4)
-#define REMOVE_FILE (1u << 5)
-#define MAKE_DIR (1u << 7)
-#define MAKE_REG (1u << 8)
-#define MAKE_SYM (1u << 12)
 #define ALL ((1u << 13) - 1)
 
 struct __attribute__((packed)) beneath { uint64_t allowed; int32_t fd; };

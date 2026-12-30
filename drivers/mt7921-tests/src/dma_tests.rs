@@ -602,7 +602,7 @@ fn tx_free_parser_handles_pairs_status_and_truncation() {
 #[test]
 fn rx_header_minimal_group3_and_full_groups_parse_the_same_frame() {
     let fr = mgmt_frame(8, &[0xff; 6], &AP, &AP, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    // minimal: what mk_rx_frame builds (P-RXV only)
+    // minimal: what mk_rx_frame_ch builds (P-RXV only)
     let a = mk_rx_frame_ch(&fr, -61, 36);
     let ra = parse_rx_normal(&a).unwrap();
     assert_eq!((ra.frame_off, ra.chfreq, ra.wlan_idx, ra.unicast), (32, 36, 0, false));

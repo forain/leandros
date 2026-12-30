@@ -91,8 +91,6 @@ pub fn prog_put(id: u32) { let mut st = STATE.lock(); drop_ref(&mut st, id); }
 /// Live programs (for /proc/kobjcount).
 pub fn prog_count() -> usize { STATE.lock().progs.len() }
 
-pub fn prog_exists(id: u32) -> bool { STATE.lock().progs.contains_key(&id) }
-
 /// PROG_ATTACH. `prog` and `replace` are program ids resolved from fds.
 pub fn attach(cg: CgId, prog: u32, flags: u32, replace: Option<u32>) -> Result<(), i32> {
     if flags & !(BPF_F_ALLOW_OVERRIDE | BPF_F_ALLOW_MULTI | BPF_F_REPLACE) != 0 { return Err(EINVAL); }

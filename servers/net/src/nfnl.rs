@@ -41,7 +41,6 @@ const NLM_F_MATCH: u16 = 0x200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_EXCL: u16 = 0x200;
-const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_APPEND: u16 = 0x800;
 const NLA_F_NESTED: u16 = 0x8000;
 
@@ -1350,8 +1349,6 @@ fn set_in_use(t: &Table, name: &[u8]) -> bool {
     t.chains.iter().flat_map(|c| &c.rules).any(|r| r.sets.iter().any(|n| n == name))
 }
 
-#[allow(dead_code)]
-const _: u16 = NLM_F_CREATE;
 
 // ---- evaluation ------------------------------------------------------------
 

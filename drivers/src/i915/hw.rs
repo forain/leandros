@@ -72,8 +72,6 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// Graphics IP version (all supported parts are 9).
-    pub fn graphics_ver(&self) -> u8 { 9 }
     /// Has a shared last-level cache with the CPU (coherent GPU access to
     /// cached system memory).
     pub fn has_llc(&self) -> bool { !self.family.is_lp() }

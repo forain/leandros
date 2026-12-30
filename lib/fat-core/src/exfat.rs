@@ -258,9 +258,6 @@ impl<D: BlockDev> ExfatVolume<D> {
     pub fn label(&self) -> Option<&[u16]> {
         self.label.as_deref()
     }
-    pub fn into_dev(self) -> D {
-        self.dev
-    }
 
     /// A metadata stream (bitmap, upcase): by its FAT chain, or contiguous when the FAT has nothing for it.
     fn meta_stream(&self, start: u32, len: u64) -> Result<Stream> {

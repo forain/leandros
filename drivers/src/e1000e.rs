@@ -629,7 +629,6 @@ impl Hw {
     }
 
     fn phy_read(&mut self, off: u32) -> Result<u16, PhyErr> { self.locked(|h| h.phy_read_l(off))? }
-    fn phy_write(&mut self, off: u32, v: u16) -> Result<(), PhyErr> { self.locked(|h| h.phy_write_l(off, v))? }
     fn phy_modify(&mut self, off: u32, clear: u16, set: u16) -> Result<u16, PhyErr> {
         self.locked(|h| {
             let v = h.phy_read_l(off)?;

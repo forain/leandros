@@ -529,53 +529,6 @@ fn probe_function(c: &mut ScanCtx, bus: u8, dev: u8, func: u8, recurse: bool) {
         }
 }
 
-/// Devices on PCI segments other than 0, found through the ACPI MCFG records
-/// (x86_64; ECAM only, flat probe of every bus the record covers, no bridge
-/// walk). Kept apart from [`scan`] so segment-0 users never see them: the
-/// legacy-addressed free functions here cannot reach another segment. Use
-/// [`PciDevice::function`] for access. Empty without such records. Task context.
-pub fn scan_extra_segments() -> Vec<PciDevice> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if let Some(d) = EXTRA_DEVICES.lock().as_ref() { return d.clone(); }
-        let mut out = Vec::new();
-        for r in boot::acpi_a64::extra_segment_regions(boot::acpi::mcfg_regions()) {
-            for bus in r.start_bus..=r.end_bus {
-                // One 1 MiB mapping per bus; devices found are re-mapped per page on first access.
-                let phys = r.base + (((bus - r.start_bus) as u64) << 20);
-                let va = match mm::kva::ioremap(phys, 1 << 20, mm::kva::CacheMode::Uncached) { Some(v) => v, None => continue };
-                for devfn in 0..=255u8 {
-                    let id = unsafe { leandros_lib::mmio::read((va + ((devfn as usize) << 12)) as *const u32) };
-                    if id == 0xFFFF_FFFF || id == 0 { continue; }
-                    let (dev, func) = (devfn >> 3, devfn & 7);
-                    let f = PciFunction::new_seg(r.segment, bus, dev, func);
-                    let page = va + ((devfn as usize) << 12);
-                    let rd = |o: usize| unsafe { leandros_lib::mmio::read((page + o) as *const u32) };
-                    let class_rev = rd(0x08);
-                    let htype = (rd(0x0C) >> 16) as u8 & 0x7f;
-                    let nbars = match htype { 0 => 6, 1 => 2, _ => 0 };
-                    let mut bars = [0u32; 6];
-                    for i in 0..nbars { bars[i] = rd(0x10 + i * 4); }
-                    out.push(PciDevice {
-                        segment: f.segment, bus, dev, func,
-                        vendor_id: id as u16, device_id: (id >> 16) as u16,
-                        class: (class_rev >> 24) as u8, subclass: (class_rev >> 16) as u8,
-                        prog_if: (class_rev >> 8) as u8, bars,
-                    });
-                }
-                mm::kva::iounmap(va);
-            }
-        }
-        *EXTRA_DEVICES.lock() = Some(out.clone());
-        out
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    Vec::new()
-}
-
-#[cfg(target_arch = "x86_64")]
-static EXTRA_DEVICES: Mutex<Option<Vec<PciDevice>>> = Mutex::new(None);
-
 pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
     scan().into_iter().find(|d| d.vendor_id == vendor_id && d.device_id == device_id)
 }
@@ -685,9 +638,6 @@ impl PciDevice {
 
 impl PciFunction {
     pub const fn new(bus: u8, dev: u8, func: u8) -> Self { Self { segment: 0, bus, dev, func } }
-
-    /// A function on PCI segment `segment` (config access via that segment's MCFG ECAM window).
-    pub const fn new_seg(segment: u16, bus: u8, dev: u8, func: u8) -> Self { Self { segment, bus, dev, func } }
 
     /// Cache key across segments.
     #[cfg(target_arch = "x86_64")]

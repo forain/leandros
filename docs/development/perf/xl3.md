@@ -1,114 +1,49 @@
-# xl3: cross-L3 cache-line bouncing on the syscall / fs path (2026-12-10)
+# Cross-L3 effects
 
-> **Historical numbers** (2026-12-10). The profiling method is still valid.
+When the two vCPUs of a guest run on host cores that do not share an L3 cache, every cache line that both vCPUs write costs about twice as much. Rows with four threads on two vCPUs then run two to three times slower, while single-thread rows stay the same. This page says how to avoid that in a measurement, how much it costs, and which shared lines have been removed.
 
-Evidence from lane t4mode: with a guest's two vCPUs on different L3 domains (host 7950X, CCD 0-7 / 8-15) our
-4-thread stat/open rows were 1.8-3.5x slower than same-L3 (Linux 1.1-1.5x). Goal: find the shared written lines.
+## What it looks like
 
-## Method (works, reusable)
+The numbers of one boot are steady (spread below 2%), but the 4-thread rows of different boots fall into a fast and a slow group. On 2026-12-10, f2fs `stat_hot_t4` read either 8.9 µs or 34 µs for each boot, `open_close_t4` 12.5 or 41 µs, and `create_unlink_t4` 85 or 185 µs. `exec_small` and the fault rows were about 1.4 times slower in the slow boots. The slow boots were the ones whose vCPUs sat on different L3 domains of the host (a desktop CPU with two domains of eight cores).
 
-* Guest booted by `scripts/perfab/perfab.sh --no-a --groups fs up` with `PERFAB_CPUS="0 1 2 7 15 6"` (cross: vCPUs
-  on host cpus 7 and 15). Same-L3 = `taskset -cp 5 <tid of "CPU 1/KVM">` on the live guest (no reboot).
-* Rows run by hand in the guest: `EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench fs stat_hot4 /mnt/... 3` after mounting the
-  f2fs NVMe / a tmpfs (what perfab-guest.sh does).
-* **Profile that sees guest kernel time**: `perf kvm --guest --guestkallsyms=<nm of target/final-x86_64/kernel,
-  t/T/d/D/b/B/r/R lines> --guestmodules=/dev/null record -e cycles:HG -c 200000 -C 7,15 -- sleep 5`, then
-  `perf kvm ... report --stdio --sort sym` and bucket the guest addresses with `nm -n` (Rust symbols have
-  hashes; fold to the last path components). Plain `cycles:G` and IBS (`ibs_op//`) give only host kvm.ko addresses or
-  skid after VM exits; `cycles:HG` through `perf kvm --guest` is the one that works.
-* Per-stat counts of lock acquisitions: delta of `/proc/lockstat` and `/proc/rqhold` around one row.
+## What to do
 
-## What the profile showed (tmpfs stat_hot_t4, cross-L3, before)
+- `perfab-host.py pick` puts each guest, its vCPUs and the core for QEMU's other threads, inside one L3 domain, and the second guest on the other domain if it can. It reads the domains from `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`.
+- When you set `PERFAB_CPUS="a0 a1 aux l0 l1 aux"` by hand, keep each guest inside one domain.
+- To measure the effect itself, boot a guest across two domains and move one vCPU thread while it runs: `taskset -cp <cpu> <tid of "CPU 1/KVM">`. No reboot is needed between the two cells.
 
-slab alloc/free/account 56 %, fscore `Serve::iview` 6 %, tracked-lock lock/unlock 3-10 %, lockwatch census, vfs
-callctx. f2fs (legacy path): TrackedMutex 12 %, monotonic_ns 7 % (lockwatch stamps), the F2FS_MOUNTS sleeping lock
-parked on 36 % of the stats, and ~8.5 RUN_QUEUE holds per stat.
+## How much it costs
 
-## Fixes (one commit each) and numbers
+Measured 2026-12-11, ns for each operation and thread, median of 3, host shared with other work (about 10% noise). These numbers are older than the typed stat and open paths, so read the ratios, not the times.
 
-ns per op per thread, 4 threads on 2 vCPUs, cross-L3 / same-L3 (host shared with other lanes: +-10 % noise):
+| Row | Cross-L3 | Same L3 | Ratio |
+|---|---:|---:|---:|
+| tmpfs `stat_hot_t4` | 7919 | 5207 | 1.5 |
+| tmpfs `open_close_t4` | 19119 | 8242 | 2.3 |
+| f2fs `stat_hot_t4` | 17486 | 7188 | 2.4 |
+| f2fs `open_close_t4` | 20325 | 9137 | 2.2 |
+| tmpfs `stat_hot_t1` | 2332 | 2364 | 1.0 |
 
-| row | start | sched gates | slab magazines | percpu counters | lookup cache + callctx shards | spin 25 us (final) |
-|---|---|---|---|---|---|---|
-| f2fs stat_hot_t4 | 31800 / 8500 | 24700 / 8600 | 19700 / 8000 | 17000 / 8600 | 21000 / 8300 | 18100 / 8800 |
-| f2fs open_close_t4 | - / - | 39000 / 12600 | 34500 / 11700 | 31600 / 11500 | 31200 / 11300 | 20000-25000 / 8300-12400 |
-| tmpfs stat_hot_t4 | 41000 / 12000 | 42300 / 11950 | 16300 / 6800 | 13300 / 6600 | 9300 / 5400 | 9300 / 5700 |
-| tmpfs open_close_t4 | - / - | 53000 / 15100 | 28600 / 10050 | 25000 / 9800 | 22400 / 9000 | 23200 / 9000 |
+Linux on the same cores loses 1.1 to 1.5 times. The aim is 1.5 or less; only tmpfs `stat_hot_t4` reaches it. The f2fs rows are noisy (three repetitions of `stat_hot_t4` ranged from 11 to 20 µs).
 
-1. `sched`: userns_of / mntns_of / root_arc_of / set_strict_links(false) skip the RUN_QUEUE hold while no
-   non-initial namespace / root / strict flag exists (sticky flags). Helps a plain boot; a guest that has ever used a
-   chroot or a user namespace (the ssh session here) falls back to the old holds.
-2. `mm::slab`: per-CPU magazines (`busy` try-lock slot as the buddy pcp lists) and per-CPU live-object accounting. One
-   global `CACHES` spin lock plus 2-3 shared counters per alloc/free was the biggest bouncer. `mm.mag=0` restores the
-   global path; `mag_drain_all` runs from `pcp_drain_all`.
-3. Per-CPU/padded diagnostics: lockwatch hold census + TASKS row per CPU, one cache line per tracked-lock id for the
-   holder byte (all ids shared one line), fscore `Serve` stats sharded, slab accounting without RMW.
-4. fscore per-CPU `lookup_child` result cache validated by a generation (`cgen`) bumped at every dcache/icache change
-   (invalidation, iput, dput); only never-expiring local entries without ACL. vfs `CALLCTX` sharded by pid.
-5. `IoMutex` adaptive spin 4 -> 25 us: a cross-L3 hold of the f2fs mount lock outlasts 4 us.
+## Shared lines that were removed
 
-Result: cross/same penalty tmpfs stat 3.4x -> 1.6x, f2fs stat 3.7x -> 2.1x; same-L3 absolute numbers improved too
-(tmpfs stat 12.0 -> 5.7 us). Target (<= 1.5x) not yet met.
+Before this work the penalty was 3.4 times for tmpfs `stat_hot_t4` (41 µs against 12 µs) and 3.7 times for f2fs.
 
-## Still open (next steps)
-
-* RUN_QUEUE is still taken ~5x per stat (`current_fs_ctx`, `cred_snap_of`, `root_arc_of`, `userns_of`, kwait park of
-  the f2fs mount lock): lock-free per-task fs/cred snapshot (generation counter bumped by every writer: setuid family,
-  chroot, chdir, setns, unshare, exec, exit/pid reuse) would remove them. Also `Arc` clones of root/cwd per call.
-* f2fs legacy path serialises every op on F2FS_MOUNTS (hold ~3 us same-L3, ~10 us cross-L3): the real fix is moving
-  f2fs to fscore (`fscore.fs=f2fs`).
-* PORT_TABLE spin lock (1 hold per stat), `kapi_spin_held` hook, `monotonic_ns` stamps in the RUN_QUEUE census
-  (two `rdtsc` per hold) remain.
-
-## Follow-up (lane credsnap, 2026-12-11): lock-free per-task fs / credential snapshot
-
-Measured in the guest with `/proc/rqhold` (holds per op) after one `unshare -r` + `chroot` (the sticky gates then
-no longer help):
-
-| row | RUN_QUEUE holds per op before | after |
+| What bounced | What replaced it | Switch |
 |---|---|---|
-| tmpfs / f2fs `stat_hot1` | 3.0 (`current_fs_ctx`, `root_arc_of`, `cred_snap_of`) | 0.00 |
-| tmpfs `open_close1` | ~5 (the 3 above, measured; +2 `umask` and `netns_of` seen after step 1) | 0.01 |
+| The global slab lock and two or three shared counters for each allocation and free: 56% of the cycles of a tmpfs stat | Per-CPU magazines and per-CPU accounting in `mm::slab` | `mm.mag=0` |
+| The run-queue lock, taken three to five times for each stat or open to read root, cwd, namespaces and credentials | A published copy of these values in each task slot, read under the slot's own lock (`sched/src/fsctx.rs`). Holds of the run-queue lock for each stat: 3.0 to 0.00, measured with `/proc/rqhold`. A tick checker compares each copy with its task and counts `fsctx_miss`, which must stay 0. | `sched.fsctx=0` |
+| Diagnostic counters: the hold census of the lock watch, one line for the holder bytes of all tracked locks, the statistics of a `Serve` | Per-CPU or padded counters | |
+| The dentry and inode cache buckets on every walk | A per-CPU cache of lookup results in fscore, valid by generation counters; the per-call context of the VFS is sharded by pid | |
+| Sleeping on the f2fs mount lock, whose holder on the other L3 keeps it longer than the old spin time | `IoMutex` spins for 25 µs (`SPIN_NS`) before it queues | |
+| The table of open file descriptions and `Serve.files` | 8 shards each, chosen by CPU ([Fast stat and open paths](vfast.md)) | |
 
-Design (`sched/src/fsctx.rs`): every task slot owns a published copy of root, cwd, mount / net / ipc namespace ids,
-umask and the whole `CredSnap` (uids, gids, groups, user namespace, capability sets). The reader is the running
-task: it finds its slot through the per-CPU `CURRENT_SLOT`, takes the slot's own spin lock (IRQs off, a line private
-to the CPU the task runs on) and clones the `Arc`s / copies the values out. No RUN_QUEUE, no shared line. Writers
-keep RUN_QUEUE as the authority: every site that changes a mirrored `Task` field calls `fsctx::publish(t)` right
-after, still under RUN_QUEUE (order RUN_QUEUE -> cell): chdir / chroot / pivot rebase (`for_fs_group`, so CLONE_FS
-threads see it), umask, the set*id family (`commit_id_change`), setgroups, exec ids, capset / prctl caps, unshare /
-setns (`ns::join`, `unshare_user`, `unshare_flat`, `swap_mntns`); a new task publishes in `slot::on_insert`, and
-`on_remove` drops the cell's clones. Credentials stay per thread (the cell of the calling thread), cwd / root are
-shared through the existing `fs_id` group. Reclamation is trivial: the cell owns its own `Arc` clones, taken and
-dropped under the cell lock, and a reader clones under that lock, so nothing it holds can be freed under it; a
-replaced `Arc` is dropped after the cell lock is released.
+## What is left
 
-Safety net: the tick checker (`slot::scan_check` -> `fsctx::check`) compares each cell with its task, heals it and
-counts `fsctx_miss` (`/proc/rqhold`, `# percpu` line; the first 8 misses log `[fsctx] stale cell ... pid=N` on the
-serial console). It stayed 0 over ns / mnt / vfs / idmap / nsrun / svc / chroottest / sudotest / proctest / memfs /
-ksync. `sched.fsctx=0` on the kernel command line restores the RUN_QUEUE readers (A/B switch).
+- The port table's spin lock is taken once for each stat on the message path.
+- Servers built as modules call the spin-lock accounting hook `kapi_spin_held` through a pointer on every lock and unlock.
+- Every f2fs operation takes the one f2fs mount lock; see the slow spots in [File-system baseline](fs-baseline.md#known-slow-spots).
+- The single-field getters of a task (`strict_links()`, `rlimit_of`, `fsuid_of` and their like) still take the run-queue lock; they are not on the stat or open path.
 
-Also: vfs open no longer evaluates `netns_of(pid)` (one RUN_QUEUE hold) for every path, only under
-`/proc/sys/net/`.
-
-Numbers (ns per op per thread, median of 3, `PERFAB_CPUS="0 1 2 7 15 6"` cross-L3 = vCPUs on host cpus 7 and 15,
-same-L3 = vCPU 1 moved to host cpu 5; host shared with other lanes, +-10 %), before -> after:
-
-| row | cross-L3 | same-L3 |
-|---|---|---|
-| tmpfs stat_hot_t1 | 2531 -> 2332 | 2455 -> 2364 |
-| tmpfs stat_hot_t4 | 9978 -> 7919 | 5594 -> 5207 |
-| tmpfs open_close_t1 | 3623 -> 3261 | 3533 -> 3377 |
-| tmpfs open_close_t4 | 23423 -> 19119 | 8913 -> 8242 |
-| f2fs stat_hot_t1 | 2507 -> 2331 | 2414 -> 2322 |
-| f2fs stat_hot_t4 | 13322 -> 17486 (3 reps 11-20 k) | 7605 -> 7188 |
-| f2fs open_close_t1 | 3701 -> 3408 | 3540 -> 3350 |
-| f2fs open_close_t4 | 20101 -> 20325 | 7743 -> 9137 (noisy) |
-
-tmpfs cross/same penalty: stat_t4 1.78x -> 1.52x, open_close_t4 2.63x -> 2.32x. f2fs t4 rows are dominated by the
-legacy `F2FS_MOUNTS` lock (below) and by host noise, they did not move. Removing the holds saves ~200-300 ns per
-op single-threaded (the old holds were uncontended there); the gain is in the contended 4-thread rows.
-
-Still open: the f2fs legacy path (F2FS_MOUNTS) and PORT_TABLE, slab accounting; the same-L3 4-thread rows are still
-~3x Linux. `strict_links()` and the `rlimit_of` / `fsuid_of` style single-field getters keep their RUN_QUEUE hold
-(not on the stat / open path).
+To find more shared lines, profile the guest kernel from the host while a 4-thread row runs across two domains; the command is in [Performance notes](README.md#profile-of-the-guest-kernel-from-the-host). Count lock acquisitions for each operation from two reads of `/proc/lockstat` and `/proc/rqhold`.

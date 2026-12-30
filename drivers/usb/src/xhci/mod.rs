@@ -310,9 +310,8 @@ impl Xhci {
         let cmd = ProducerRing::new(dma32).ok_or("oom: command ring")?;
         let evt = EventRing::new(dma32).ok_or("oom: event ring")?;
         crate::dma::dma_wmb();
-        usb_dbg!("[XHCI] bus {}: DCBAA {:#x}, command ring {:#x}, event ring {:#x}, ERST {:#x}{}\n",
-                 bus, dcbaa.phys(), cmd.phys(), evt.seg_phys(), evt.erst_phys(),
-                 if crate::platform::force_dma32() { " (forced below 4 GiB)" } else { "" });
+        usb_dbg!("[XHCI] bus {}: DCBAA {:#x}, command ring {:#x}, event ring {:#x}, ERST {:#x}\n",
+                 bus, dcbaa.phys(), cmd.phys(), evt.seg_phys(), evt.erst_phys());
 
         regs.set_op64(OP_DCBAAP, dcbaa.phys());
         regs.set_op64(OP_CRCR, cmd.dequeue_ptr());
@@ -1768,20 +1767,6 @@ pub fn controller_dead(hc: &Hc) -> bool { hc.lock().dead }
 pub fn root_ports(hc: &Hc) -> u8 {
     let x = hc.lock();
     if x.dead { 0 } else { x.max_ports }
-}
-
-/// Free every device slot on root `port` after its device went away: Disable
-/// Slot, then the slot's contexts and rings are dropped (`disable_slot`).
-/// The caller makes sure no class driver still issues transfers on them.
-pub fn release_root_port(hc: &Hc, port: u8) -> usize {
-    let ids: Vec<(u8, u32)> = {
-        let x = hc.lock();
-        x.slots.iter().enumerate()
-            .filter_map(|(i, s)| s.as_deref().filter(|s| s.port == port).map(|s| (i as u8, s.serial)))
-            .collect()
-    };
-    for &(id, serial) in &ids { disable_slot(hc, id, serial); }
-    ids.len()
 }
 
 /// Enumerate a device that appeared on root `port` after boot (debounce

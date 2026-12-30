@@ -191,7 +191,7 @@ pub struct RunQueue {
     /// Wake-scan candidate set: a SUPERSET of the tasks parked where a wake
     /// scan must find them — on a port or wait channel (`blocked_on`, whose
     /// only writer is `block_on_port_until`, which sets the bit) or in a timed
-    /// futex wait (`note_timed_wait`). The port wakes, `widen_port_masks` and
+    /// futex wait (`note_timed_wait_idx`). The port wakes, `widen_port_masks` and
     /// the deadline tick walk this set instead of every task, so they cost the
     /// parked pollers, not the threads parked in untimed futex waits (most of
     /// a parallel build's thousands). A bit is cleared lazily by those walks
@@ -213,7 +213,7 @@ pub struct RunQueue {
     pub defer_flush: bool,
     /// Park mirror (lane deskbusy2): the `blocked_on` port, `poll_mask` and
     /// `poll_deadline` each slot's task registered at its LAST park
-    /// (`block_on_port_until*`, `widen_port_masks`, `note_timed_wait` — the
+    /// (`block_on_port_until*`, `widen_port_masks`, `note_timed_wait_idx` — the
     /// only writers of those fields that leave a task parked), packed
     /// densely so the wake and deadline scans filter the ~600 parked tasks
     /// of a desktop without dereferencing each boxed `Task` (a cache miss
@@ -1327,14 +1327,8 @@ impl RunQueue {
         }
     }
 
-    /// `pid` parked in a timed futex wait (`poll_deadline` set, not on a
+    /// The task of slot `idx` parked in a timed futex wait (`poll_deadline` set, not on a
     /// port): the deadline tick must find it. See `parked`.
-    pub fn note_timed_wait(&mut self, pid: Pid) {
-        if let Some(idx) = self.find_pid_idx(pid) { self.note_timed_wait_idx(idx); }
-    }
-
-    /// [`note_timed_wait`](Self::note_timed_wait) for a slot the caller
-    /// already looked up (futex commit, lane playcost6).
     pub fn note_timed_wait_idx(&mut self, idx: usize) {
         {
             { self.parked[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
@@ -2009,13 +2003,6 @@ impl RunQueue {
             }
         }
         min
-    }
-
-    /// Mark a task as Zombie (terminal; will not be scheduled again).
-    pub fn mark_zombie(&mut self, pid: Pid) {
-        if let Some(task) = self.find_pid_mut(pid) {
-            task.set_state(TaskState::Zombie);
-        }
     }
 
     /// Remove the task at `idx` from the run queue and return it so the caller

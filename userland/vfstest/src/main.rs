@@ -307,8 +307,6 @@ fn contains_name(buf: &[u8], len: usize, name: &[u8]) -> bool {
 const ACL_USER_OBJ:  u16 = 1;
 const ACL_USER:      u16 = 2;
 const ACL_GROUP_OBJ: u16 = 4;
-#[allow(dead_code)]
-const ACL_GROUP:     u16 = 8;
 const ACL_MASK:      u16 = 0x10;
 const ACL_OTHER:     u16 = 0x20;
 const ACL_UNDEFINED_ID: u32 = 0xFFFFFFFF;

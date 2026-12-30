@@ -62,7 +62,7 @@ One spin lock per kind. No user copy, address-space lock, run-queue lock or larg
 
 ## Differences from Linux
 
-- `kernel.shmall` is half of the memory by default; Linux has no real limit there. A segment outlives its processes, there is no swap, and no memory cgroup controller yet that could be charged ([namespaces.md](namespaces.md#cgroup-v2)), so nothing else would stop a program that creates segments and leaves them.
+- `kernel.shmall` is half of the memory by default; Linux has no real limit there. A segment outlives its processes, there is no swap, and the memory limit of cgroups is off by default (`memcg=1`, [namespaces.md](namespaces.md#cgroup-v2)), so nothing else would stop a program that creates segments and leaves them.
 - `kernel.sem` takes no more than 65536 semaphores in a set and 32000 operations in a call (`EINVAL`); Linux takes any number. All semaphores have one lock, so these bound how long a call can hold it.
 - `IPC_SET` that takes away the write permission of a sender waiting for room ends its call at once with `EACCES`; on Linux that comes when there is room.
 - `SHM_EXEC` together with write access is `EINVAL`, as for `mmap` (W^X).

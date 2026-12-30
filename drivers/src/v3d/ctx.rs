@@ -92,8 +92,6 @@ impl<M: PtMem> Ctxs<M> {
         }
     }
 
-    pub fn kernel_pa(&self) -> u64 { self.kernel_pa }
-
     /// Contexts alive (zombies included) excluding the kernel one.
     pub fn live(&self) -> usize { self.slots.iter().filter(|s| s.used).count() }
 

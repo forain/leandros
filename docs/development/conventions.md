@@ -1,18 +1,18 @@
 # Conventions
 
-The standing rules for contributing to LeandrOS. Most exist because breaking them once cost real time; the reason is given with each.
+The standing rules for changing LeandrOS. Most exist because breaking them once cost real time; the reason is given with each.
 
 ## Release builds only
 
-Always build and test **release** targets (`./scripts/build-all.sh` builds nothing else). Debug builds hang or crash early in boot — they need far larger kernel stacks, and their symbols desynchronise from the running image. Never use a debug build for testing, and do not trust a result obtained on one. See [building](../getting-started/building.md#release-builds-only).
+Always build and test **release** targets (`./scripts/build-all.sh` builds nothing else). Debug builds hang or crash early in boot: they need far larger kernel stacks, and their symbols do not match the running image. Never trust a result obtained on one ([building](../getting-started/building.md#release-builds-only)).
 
 ## Limine boot protocol revision 6 or newer
 
-The kernel's Limine requests require base revision **6** at minimum. Never downgrade the revision, under any circumstances — including as a workaround for a bootloader problem. When Limine 11.4.1 wedged on FEAT_LPA2 under TCG, the fix went into the QEMU CPU model (`-cpu max,lpa2=off`), not into the protocol revision. See [boot](../kernel/boot.md).
+The kernel's Limine requests require base revision **6** at minimum. Never lower it, not even as a workaround for a bootloader problem: when Limine wedged on FEAT_LPA2 under TCG, the fix went into the QEMU CPU model (`-cpu max,lpa2=off`). See [boot](../kernel/boot.md).
 
 ## Both architectures, after every change
 
-Every change is built and run on **x86-64 and AArch64** in QEMU before it is called done:
+Every change is built and run on **x86-64 and AArch64** before it is called done. A lane may test one architecture first and run only the suites for the code it touched; the merge queue runs the full regress on both ([workflow](workflow.md#locks-the-regress-farm-and-lane-discipline)). By hand:
 
 ```sh
 ./scripts/build-all.sh
@@ -20,67 +20,78 @@ Every change is built and run on **x86-64 and AArch64** in QEMU before it is cal
 ./scripts/run-qemu.sh x86_64
 ```
 
-plus the relevant regression suites ([testing](testing.md)). If one architecture could only be tested on a slow accelerator, say so explicitly with the result. Report results by accelerator (HVF, KVM, TCG), not only by architecture ([methodology](methodology.md#the-accelerator-is-not-the-architecture)). For changes to early boot, MMU/cache setup, linker scripts or locks reachable before userspace, QEMU is not enough evidence for real hardware ([methodology](methodology.md#qemu-cannot-catch-arm-hardware-bugs)).
+Report results by accelerator (HVF, KVM, TCG), not only by architecture ([methodology](methodology.md#the-accelerator-is-not-the-architecture)). For changes to early boot, MMU or cache setup, linker scripts or locks reachable before userspace, QEMU is not enough evidence for real hardware ([methodology](methodology.md#qemu-cannot-catch-arm-hardware-bugs)); kernel and driver changes also pass `scripts/check-rpi5.sh`.
 
 ## Rust-only
 
-The kernel, servers, drivers and in-tree programs are Rust. Do not commit C sources for new probes or tests, and do not teach the build system a C compilation path to make an import convenient. A C probe that has delivered its finding stays outside the repository (its build script may be kept as documentation); a capability worth keeping is rewritten as a `no_std` Rust crate under `userland/` and joins the existing regression suites — permanent tests belong there, not in a side directory. `artifacts/.gitignore` blocks `*.c`/`*.h` so a careless drop cannot reintroduce them.
+The kernel, servers and drivers are Rust, and so is every new in-tree program. Do not commit C sources for new probes or tests, and do not teach the build a C compilation path to make an import convenient. A capability worth keeping is written as a Rust crate under `userland/` and joins the regression suites. `artifacts/.gitignore` blocks `*.c` and `*.h`.
 
-The C that does exist is there because it *is* the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files. The complete list of tracked C files is kept in [userland](../userland/README.md).
+The C that exists is there because it is the interface: ABI shims for third-party C libraries (`ports/input-stack/shims`, `ports/openrm/glue`, port glue for Mesa, PipeWire and Firefox), vendored third-party files, and about 70 older programs and tests under `userland/` that wait for their port (`git ls-files 'userland/*.c'` lists them; see [userland](../userland/README.md)).
 
 ## Linux semantics win
 
-When LeandrOS and Linux behave differently, LeandrOS changes — error codes and their ordering included. Do not patch ported software to accommodate the kernel, and never patch COSMIC to hide a problem of our own: the few patches in `ports/cosmic-comp` and `ports/cosmic-idle` fix upstream bugs and were approved individually. COSMIC renders on the GPU; do not tune for, or patch around, software-rendering cost. See [design principles](../overview/design-principles.md).
+When LeandrOS and Linux behave differently, LeandrOS changes, error codes and their order included. Do not patch ported software to accommodate the kernel, and never patch COSMIC to hide a problem of our own: the few patches in `ports/cosmic-comp` and `ports/cosmic-idle` fix upstream bugs. COSMIC renders on the GPU; do not tune for software rendering. See [design principles](../overview/design-principles.md).
 
 ## Kernel code
 
 The full list is in [kernel invariants](../kernel/invariants.md). In short:
 
 - No bare `static mut` outside the boot parsers and arch stubs; wrap shared state in `spin::Mutex` or atomics.
-- Never touch user memory while holding a scheduler spinlock; copy through `AddressSpace::read_user_buf`/`write_user_buf` outside it.
+- Never touch user memory while holding a scheduler spinlock.
 - Use checked arithmetic at memory boundaries; round time conversions up; program timers as absolute deadlines.
-- Keep kernel stack frames small: the build fails above 48 KiB. Large structures are built in place (`Box::new_uninit()`), because `Box::new(Struct { .. })` materialises the struct on the stack first; compile-time size assertions guard the largest ones.
+- Keep kernel stack frames small: the build fails above 48 KiB. Build large structures in place (`Box::new_uninit()`), because `Box::new(Struct { .. })` makes the struct on the stack first.
 - Every `ENOMEM` goes through `enomem_site()`.
-- New debug output is gated behind a constant that defaults to off. After gating a helper, look for local copies of it and diff a live serial log before and after.
-- MMIO register accesses are volatile (`addr_of_mut!(…).write_volatile(…)`). Non-volatile writes to adjacent fields of a packed register block let LLVM merge them into a store-pair instruction that HVF cannot decode.
+- New debug output is gated behind a constant that defaults to off.
+- MMIO register accesses are volatile (`addr_of_mut!(…).write_volatile(…)`). LLVM can merge non-volatile writes to adjacent fields into a store-pair instruction that HVF cannot decode.
+- Interrupt and panic paths do not allocate, sleep or take a lock that an interrupt takes. The lock checker (`lockdep=1`) and `ksync.atomic_sleep=strict` find violations ([debugging](debugging.md#the-lock-checker)).
 
 ## Tests
 
-- Show a new guard failing on the unfixed code before trusting it passing, against a prediction written in advance ([testing](testing.md#show-a-new-guard-failing-before-you-trust-it-passing)).
+- Show a new guard failing on the unfixed code before trusting it passing ([testing](testing.md#show-a-new-guard-failing-before-you-trust-it-passing)).
+- Tests wait for conditions, not for time; a memory hog runs in a child.
 - Run suites that matter on fresh images.
-- A result is quoted with its date, commit, architecture and accelerator; numbers measured before a fix to the measuring substrate (such as the 2026-09-16 clock fix) are stale.
+- Quote a result with its commit, architecture and accelerator.
+- A new suite is in `regress`, in `alonenight`, or listed as by hand with a reason; the harness test fails otherwise.
 
 ## Commit hygiene
 
-- Commit messages describe the change and its reason in the project's voice: a subsystem prefix (`sched:`, `drm:`, `ports/firefox:`, `notes:`) and a subject that states what was wrong or what now holds — for example `futex: FUTEX_WAIT_BITSET takes an absolute deadline, not an interval`.
-- Keep history clean and professional. No tool, assistant or session attribution in commit messages, trailers or authorship; check before pushing.
-- Merge lanes one at a time into an integration branch and build the merged tree on both architectures before `main` moves ([workflow](workflow.md#lanes-and-waves)).
-- Record investigations in `artifacts/notes/lane-<name>-<date>.md`; work items live on the [project board](https://github.com/users/forain/projects/1) (see [workflow.md](workflow.md#work-items-and-the-board)): a finished item is moved to Done there, and `git log` is the record of what happened.
+- Commit messages state what was wrong or what now holds, in plain words, for example `futex: FUTEX_WAIT_BITSET takes an absolute deadline, not an interval`.
+- No tool, assistant or session attribution in commit messages, trailers or authorship; check before pushing.
+- `main` moves only through the merge queue, to a commit that was tested on both architectures.
+- Work items live on the [project board](workflow.md#work-items-and-the-board); `git log` is the record of what happened.
 - Use the latest major versions of any GitHub Actions a workflow references.
+- The repository is public: no real host names, addresses, serials, logins or keys in code, docs or commit messages.
 
 ## Worktrees and shared state
 
-- Development worktrees are siblings of the repository root (`../leandros-<name>`), never nested; the build resolves sibling repositories relative to the tree.
+- Development worktrees are siblings of the repository root, never nested.
 - Never run `build-all.sh` while a QEMU booted from the same tree is running.
 - Give each concurrently driven QEMU its own `LEANDROS_RUN_ID`.
 - Keep the brush sibling on its pin (`ports/brush/sync.sh apply ../brush`).
+- Never `git stash`; never switch the branch of the main checkout.
 
 See [workflow](workflow.md).
 
+## Two artifact trees
+
+`artifacts/` in the repository is the tracked tree: design notes and the notes that the code or the handbook names, small tools and the sources of staged payloads. `~/code/leandros-artifacts` is an unversioned host directory beside the checkout, from which the image build reads prebuilt blobs (`m4-input-ship`, `m3-gl-stack`, `m5-session-ship`, `s1-musl-spike`, …). Neither tree is a superset of the other. The repository copy is canonical for anything the build verifies against tracked sources; the host directory is canonical for binary blobs, which are never committed. Diff the two before trusting either (`diff -rq ~/code/leandros-artifacts artifacts`).
+
+Session binaries that the ports build are staged per tree in `<tree>/target/m6-out` (`LEANDROS_M6_OUT` overrides; `scripts/lib/m6out.sh`). The image build reads that first and falls back per file to the shared `leandros-artifacts/m6-session-bins/out`.
+
+## Build guards
+
+The image build fails when `libseat.so.1`, `libudev.so.1`, `/bin/brush` or `/bin/coreutils` cannot be staged, and `build-all.sh` fails when the `../crossterm` sibling that brush needs is absent. `LEANDROS_ALLOW_PARTIAL_IMAGE=1` turns the image checks into warnings for kernel-only work. A bare `cargo build` of a musl-linked test gets `-C relocation-model=static` from `.cargo/config.toml`.
+
+## Alpine
+
+LeandrOS tracks Alpine **edge**. Every port and container script takes its release from `ports/alpine/toolchain.lock` through `scripts/lib/alpine-release.sh`. To move to the packages edge serves now: `alpine-lock.py refresh aarch64|x86_64`, then `toolchain/toolchain-lock.py refresh`, `alpine-dev.py lock <arch>` and `alpine_firmware.py refresh`. `LEANDROS_ALPINE_PIN=1` keeps the current release; numbered releases still work. Never merge the lock files by hand.
+
 ## Documentation
 
-This handbook describes the current design; dated history goes in [history](../overview/history.md), and investigation records stay in `artifacts/notes/`. When a change alters a design decision, update the handbook page that states it, with the evidence.
+The handbook describes the current design; dated milestones go in [history](../overview/history.md). Design notes, and notes that the code or the handbook names, stay in `artifacts/`; older lane notes are in the git history only, and the history of design decisions and the roadmap is kept outside this repository. When a change alters a design decision, update the handbook page that states it.
 
 ## See also
 
 - [Workflow](workflow.md)
 - [Testing](testing.md)
 - [Design principles](../overview/design-principles.md)
-
-## Two artifact trees
-
-`artifacts/` in the repository is the tracked tree: notes, small tools and the sources of staged payloads. `~/code/leandros-artifacts` is an unversioned host directory beside the checkout; the image build reads its prebuilt blobs from there (`m4-input-ship`, `m3-gl-stack`, `m5-session-ship`, `s1-musl-spike`, ...). Neither tree is a superset: as of 2026-11-11 about 1,000 paths exist only in each, and seven shared files differ (`driver_nobreak.py`, the two `m5-session-ship/*/usr/share/dbus-1/session.conf`, `m6-session-bins/build-greeter.sh`, `m6-session-data/{m12c-input,m4-vkwl,start-cosmic-leandros}`). The rule: the repository copy is canonical for anything the build verifies against tracked sources (the D-Bus staging check in `mkfs-f2fs-populated.py` compares against `ports/`); the host directory is canonical for binary blobs, which are never committed. Diff the two before trusting either (`diff -rq ~/code/leandros-artifacts artifacts`).
-
-## Build guards
-
-The image build fails (it does not warn) when `libseat.so.1`, `libudev.so.1`, `/bin/brush` or `/bin/coreutils` cannot be staged, and `build-all.sh` fails when the `../crossterm` sibling that brush needs is absent. `LEANDROS_ALLOW_PARTIAL_IMAGE=1` downgrades the image checks to warnings for kernel-only work. `/bin/wl-globals` is a measurement tool nothing depends on; its absence is logged as a note. A bare `cargo build` of a musl-linked test now gets `-C relocation-model=static` from `.cargo/config.toml`.

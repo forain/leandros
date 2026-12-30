@@ -131,11 +131,8 @@ pub fn kernel_may_feed() -> bool {
 }
 /// A shutdown is running against its deadline (`kernel_may_feed` false = it is late).
 pub fn shutdown_bounded() -> bool { SHUTDOWN_MS.load(Ordering::Acquire) != 0 }
-/// Userspace owns the watchdog (opened, not magic-closed).
-pub fn user_armed() -> bool { ARMED.load(Ordering::Acquire) }
 /// Softdog expiry (no hardware backend): the kthread restarts the machine.
 pub fn soft_expired() -> bool { !has_hw() && !kernel_may_feed() }
-pub fn deadline_secs_left() -> u64 { DEADLINE_MS.load(Ordering::Acquire).saturating_sub(now_ms()) / 1000 }
 
 pub use wdtcore::{support, WDIOC_GETBOOTSTATUS, WDIOC_GETSTATUS, WDIOC_GETSUPPORT, WDIOC_GETTIMELEFT, WDIOC_GETTIMEOUT,
                   WDIOC_KEEPALIVE, WDIOC_SETOPTIONS, WDIOC_SETTIMEOUT};

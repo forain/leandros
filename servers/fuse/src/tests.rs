@@ -66,7 +66,7 @@ impl FuseTransport for Daemon {
         Ok(r)
     }
     fn post(&self, _: u32, _: u64, _: &Cr, _: &[&[u8]]) {}
-    fn init(&self) -> InitInfo { InitInfo { done: true, minor: 31, max_write: 1 << 17, max_pages: 32, flags: self.flags, ..InitInfo::default() } }
+    fn init(&self) -> InitInfo { InitInfo { minor: 31, max_write: 1 << 17, flags: self.flags, ..InitInfo::default() } }
     fn dead(&self) -> bool { false }
 }
 impl Daemon {

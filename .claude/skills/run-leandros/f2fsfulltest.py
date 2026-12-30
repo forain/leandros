@@ -106,9 +106,6 @@ def main(argv):
     def mount():
         return "MOUNT_OK" in run(f"mkdir -p /mnt/cr && mount -t f2fs LABEL={cr.LABEL} /mnt/cr && echo MOUNT_OK", 120)
 
-    def bad_lines(log):
-        return [l for l in log.splitlines() if driver.full_log_has(l, "F2FS") and (driver.full_log_has(l, "in place") or driver.full_log_has(l, "refused") or driver.full_log_has(l, "emergency") or driver.full_log_has(l, "read-only") or driver.full_log_has(l, "impossible"))]
-
     if large:
         try:
             boot(None)

@@ -1,350 +1,410 @@
 # Memory management
 
-The `mm` crate owns physical memory (a buddy allocator with an O(1)-coalesce bitmap and release-time sanity checks, a slab allocator on top of it, and an IRQ-safe pool), per-process virtual memory (an `AddressSpace` holding a list of VMAs, demand paging, lazy copy-on-write fork, a shared page cache for file pages), and the kernel's own device mappings. This page also covers how the kernel touches user memory, W^X, and the `ENOMEM` sites that say which limit they hit.
+The `mm` crate owns physical memory (buddy allocator, slab heap, a pool for interrupt context), the virtual memory of each process (an `AddressSpace` with a list of mappings, demand paging, copy-on-write fork, a page cache shared by `read(2)` and `mmap`), and the kernel's own device mappings. All of it is in use on both architectures. There is no swap (a design exists: [design/swap.md](../design/swap.md)), no huge pages for programs and no address-space randomisation.
 
-## Overview
+## Layers
 
-| Layer | Code | One-line summary |
+| Layer | Code | Summary |
 |---|---|---|
-| Physical pages | [mm/src/buddy.rs](../../mm/src/buddy.rs) | Power-of-two blocks, order 0–18 (4 KiB – 1 GiB), doubly-linked free lists, a free-head bitmap for O(1) coalescing, every `free()` checked |
-| Kernel heap | [mm/src/slab.rs](../../mm/src/slab.rs) | Size classes 16 B – 4 KiB; larger requests go to the buddy allocator; empty pages returned beyond a 4-page reserve per class |
-| IRQ-context heap | [mm/src/atomic_pool.rs](../../mm/src/atomic_pool.rs) | 256 KiB carved at boot; never blocks; used automatically by the global allocator in hard-IRQ context |
-| Address spaces | [mm/src/vmm.rs](../../mm/src/vmm.rs) | `AddressSpace` = page-table root + `Vec<Option<VmaRegion>>` + heap break + a `busy` flag |
-| Fork | [mm/src/cow.rs](../../mm/src/cow.rs) | `clone_as`: share every private page copy-on-write, copy nothing |
-| Sharing bookkeeping | [mm/src/pageref.rs](../../mm/src/pageref.rs), [mm/src/pagecache.rs](../../mm/src/pagecache.rs) | Refcounts for shared frames; one cached frame per (file, page) for private file mappings |
-| Frame tables | [mm/src/pagevec.rs](../../mm/src/pagevec.rs) | Chunked per-VMA table of faulted frames, so a sparse reservation of any size pays for what it touches |
-| Kernel device mappings | [mm/src/kva.rs](../../mm/src/kva.rs), `map_kernel_device` in [mm/src/paging.rs](../../mm/src/paging.rs) | `ioremap`/`vmap` in a 256 GiB window with per-mapping cache type |
-| Arch page tables | [arch/x86_64/src/paging.rs](../../arch/x86_64/src/paging.rs), [arch/aarch64/src/paging.rs](../../arch/aarch64/src/paging.rs) | 4-level, 4 KiB leaves, TLB shootdown |
+| Physical pages | [mm/src/buddy.rs](../../mm/src/buddy.rs) | Blocks of 4 KiB to 1 GiB (order 0 to 18), per-CPU lists of single pages, every `free()` checked |
+| Kernel heap | [mm/src/slab.rs](../../mm/src/slab.rs), [mm/src/vheap.rs](../../mm/src/vheap.rs) | Size classes 16 B to 4 KiB; larger requests are buddy blocks, or scattered pages mapped side by side |
+| Heap for interrupts | [mm/src/atomic_pool.rs](../../mm/src/atomic_pool.rs) | 256 KiB set aside at boot; never blocks |
+| Address spaces | [mm/src/vmm.rs](../../mm/src/vmm.rs), [mm/src/vmaindex.rs](../../mm/src/vmaindex.rs), [mm/src/pagevec.rs](../../mm/src/pagevec.rs) | Page-table root, table of mappings with a sorted index, per-mapping table of frames |
+| Fork | [mm/src/cow.rs](../../mm/src/cow.rs) | `clone_as` shares private pages copy-on-write |
+| Sharing | [mm/src/pageref.rs](../../mm/src/pageref.rs), [mm/src/pagecache.rs](../../mm/src/pagecache.rs), [mm/src/shmem.rs](../../mm/src/shmem.rs) | Reference count per frame; one cached frame per (file, page); objects behind shared anonymous memory |
+| Limits | [mm/src/memcg.rs](../../mm/src/memcg.rs), [sched/src/oom.rs](../../sched/src/oom.rs), [kernel/src/mlock.rs](../../kernel/src/mlock.rs) | Memory limit per cgroup, OOM killer, locked memory |
+| Kernel mappings | [mm/src/kva.rs](../../mm/src/kva.rs), [mm/src/paging.rs](../../mm/src/paging.rs) | `ioremap`/`vmap` in a 256 GiB window, cache type per mapping |
+| Page tables | [arch/x86_64/src/paging.rs](../../arch/x86_64/src/paging.rs), [arch/aarch64/src/paging.rs](../../arch/aarch64/src/paging.rs) | 4 levels, 4 KiB leaves, TLB invalidation |
+| User copies | [sched/src/uaccess.rs](../../sched/src/uaccess.rs) | The only way from kernel code into user memory |
 
-`mm::init_with_map` ([mm/src/lib.rs](../../mm/src/lib.rs)) runs once from `kernel_main`, before arch init ([boot.md](boot.md#kernel_main-in-order)): HHDM offset, buddy from the boot memory map, per-call-site page tags, slab, atomic pool. All physical memory is reached through the higher-half direct map (`mm::phys_to_virt`).
+`mm::init_with_map` ([mm/src/lib.rs](../../mm/src/lib.rs)) runs once from `kernel_main`, before the architecture is set up ([boot.md](boot.md)). All RAM is reached through the higher-half direct map (HHDM, `mm::phys_to_virt`).
 
-## How it works
+## Boot options and `/proc` files
+
+| Option | Default | Effect |
+|---|---|---|
+| `pcache=0` | on | `read(2)` is not cached; file pages are cached only while mapped |
+| `pcache.max_mb=N` | half of RAM | Cap of the page cache |
+| `mm.pcp=0` | on | No per-CPU lists of single pages |
+| `mm.mag=0` | on | No per-CPU slab magazines |
+| `mm.prefarr=0` | on | Reference counts in a tree instead of one counter per frame |
+| `mm.refaudit=1` | off | `/proc/lockstat` recounts page-table references against the counters |
+| `mm.forkskip=0` | on | Fork shares clean file pages too instead of leaving them to the child's faults |
+| `mm.fawin=N` | 16 | Fault-around window of file mappings, in pages |
+| `mm.faalign=1` | off | Align that window |
+| `mm.faadapt=1` | off | The window grows with sequential faults |
+| `mm.farun=1` | off | Cached neighbours of a file fault are mapped as one run |
+| `mm.tmplazy=1` | off | Every private mapping of a tmpfs file is copy-on-write and demand-paged (otherwise only those above 256 MiB) |
+| `memfd.memfs=1` | off | Memfds are files of memfs and use the page cache ([servers/vfs.md](../servers/vfs.md)) |
+| `mm.shmmax_mb=N` | 0, no limit | Limit for shared anonymous memory, System V segments, memfds and built-in tmpfs together |
+| `mm.kshrink=1` | off | File systems give back names and metadata when memory stays short |
+| `memcg=1` | off | `memory.max` of cgroups is enforced |
+| `kalloc.kill=1` | off | A failed allocation without an error path ends the process, not the machine |
+| `mm.failinj=1`, `kmem.failinj=1` | off | Failure injection for tests: `/proc/sys/vm/failnth`, `/proc/sys/vm/kfail` |
+| `mm.reserve=a-b[,…]` | none | Physical ranges kept out of the allocator |
+| `mm.hhdmfill=0`, `mm.nomap=0` | on | See [HHDM contract](#hhdm-contract) |
+| `pan=strict\|audit\|off` | `strict` | See [SMEP/SMAP and PAN](#smepsmap-and-pan-are-on-uaccess-is-the-only-way-in) |
+
+| File | Content |
+|---|---|
+| `/proc/meminfo` | Linux fields; `Cached`, `Dirty`, `Shmem` and `MemAvailable` are real, `Mlocked` and the swap fields are not counted |
+| `/proc/kmemstat` | Kernel allocator counters: `scattered_heap_*`, `tlb_lost_pages`, `oom_*`, `kfail_locked` |
+| `/proc/pcache` | Page cache: `cached_pages`, `cap_pages`, `dirty_pages`, `memory_file_pages`, `hits`, `misses`, `readahead`, `fills`, `mkclean_ptes`, … |
+| `/proc/leandros_shrink`, `/proc/vmstat` | Shrinker counters; a minimal `vmstat` |
+| `/proc/leandros_asfree` | The last 256 address-space teardowns, and root-only switches that tests use to hold one up |
+| `/proc/<pid>/status`, `smaps`, `smaps_rollup` | `VmRSS` split, `VmPTE` (page tables only), `VmLck`, `Locked`, `Pss` |
+
+Ctrl-T on the console prints a census of the buddy allocator by allocating source line.
+
+## Physical memory
 
 ### Buddy allocator
 
-- **Orders 0..`MAX_ORDER`=19**, i.e. blocks of 4 KiB up to 1 GiB, naturally aligned. (Older documentation said "up to 4 MiB, order 0–10"; the limit was raised.)
-- **Initialised from the boot map** minus everything below 1 MiB (page 0 is the free lists' null sentinel; the first megabyte holds the AP trampoline and firmware structures) and minus up to 8 explicitly reserved ranges (`reserve_range`, used by the direct-boot paths for the kernel image, initrd and the Pi framebuffer). `PHYS_END` records the top of managed RAM.
-- **Intrusive doubly-linked free lists.** A free block stores `next`, `prev` and its order in its own first words, through the HHDM, so unlinking an arbitrary block is O(1).
-- **O(1) coalescing.** The free-head bitmap (`head_bit`) is one bit per physical page — set while that page heads a free block. `free()` asks "is my buddy a free head, and at my order?" with one bit test and one read of the buddy's stored order. The bitmap is sized from the real RAM: `init_from_map` carves it (1 bit per page) from the first usable region that fits and excludes it from the pool. It used to be a static 16 GiB array, and above that `free()` fell back to a list walk per coalesce step under `FREE_LISTS` with interrupts off, so tearing down a big address space on a machine with more than 16 GiB (the 32 GiB PC) wedged a CPU for tens of seconds (lane buddyhigh). The list-walk fallback remains, with a loud warning, only if no region fits the bitmap.
-- **Release-time sanity checks, on in release builds.** Every `free(addr, order)` checks bounds, alignment, reserved ranges and double frees (the head bit), and every link the allocator follows is validated against `[0, PHYS_END)`. A refused free is **leaked and reported** (`[BUDDY] BAD FREE refused: … from file:line`), never applied; a corrupt link panics at the node that is corrupt (`[BUDDY] CORRUPT LINK`). The Ctrl-T census prints the count of refused frees.
-- **Per-call-site accounting.** `alloc` is `#[track_caller]`; a per-page tag array charges live and peak pages to the allocating source line (`site_census`), which is how leaks are attributed.
-- **`alloc_below(order, limit)`** walks the free lists for a block under a physical limit, for DMA engines that address only part of RAM (an xHCI controller without 64-bit addressing).
+- **Orders 0 to 18** (`MAX_ORDER` = 19): blocks of 4 KiB to 1 GiB, naturally aligned.
+- **Built from the boot memory map**, without the first megabyte (page 0 is the null of the free lists; the AP trampoline and firmware tables live there) and without the reserved ranges (`reserve_range`: kernel image, initrd, Pi framebuffer, `mm.reserve=`). `PHYS_END` is the top of managed RAM.
+- **Free lists are linked through the free blocks themselves.** A bitmap with one bit per page marks the head of each free block, so `free()` finds its buddy with one bit test. The bitmap is sized from the real RAM and carved from the first region that fits.
+- **Every free is checked, in release builds too**: bounds, alignment, reserved ranges, double free. A bad free is refused, leaked and reported (`[BUDDY] BAD FREE refused: … from file:line`); a corrupt list link stops the kernel at the corrupt node (`[BUDDY] CORRUPT LINK`). *Why:* a double free once corrupted the lists and faulted much later in unrelated code.
+- **Per-CPU lists**: each CPU keeps up to 64 free single pages and moves 32 at a time, so the global lock is taken once per 32 pages. A failed allocation drains all lists first. A bitmap marks parked frames, so their double free is refused as well.
+- **Accounting per source line**: `alloc` is `#[track_caller]` and charges live and peak pages to its caller (`site_census`).
+- **`alloc_below(order, limit)`** serves devices that address only part of RAM.
 
-### Slab and kernel heap
+### Kernel heap
 
-The global allocator is `mm::slab::SlabAllocator`. Nine power-of-two classes, 16 B to 4 KiB (8-byte requests use the 16-byte class: each free slot holds both a `next` and a `prev` link); anything larger is a direct buddy allocation. Each class keeps a doubly-linked free list and a per-page live-object count (a `u16` per physical page). When a page's last object is freed and the class already holds `EMPTY_RESERVE`=4 empty pages, the page goes back to the buddy allocator — until 2026-09-26 no slab page was ever returned, so every burst of kernel allocations stayed charged to the slab for the rest of the boot.
+The global allocator is `mm::slab::SlabAllocator`: nine classes from 16 B to 4 KiB, with per-CPU magazines. A page whose last object is freed goes back to the buddy allocator once its class holds 4 empty pages (`EMPTY_RESERVE`).
 
-**Large requests on fragmented memory** ([mm/src/vheap.rs](../../mm/src/vheap.rs), December 2026). A request above 4 KiB first asks the buddy allocator for one block. When there is none, it gets single pages mapped side by side in a window of their own (2 GiB of addresses below the task tables, at most a quarter of RAM in use, page tables made at boot, one guard page after each block). A caller that may sleep reaches the reclaim path only when that fails too. Such memory is contiguous for the CPU only: `virt_to_phys_range` answers for a range inside one page and refuses, with a log line, one that crosses to a page that is not adjacent; modules get no physical address at all. **DMA buffers come from `buddy` or `atomic_pool`, never from the heap.** Freed blocks are queued without a lock from any context and collected in batches (a caller that may sleep waits for the flush when more than 512 pages are queued); pages and addresses are used again only after every CPU has confirmed a flush. Hard-IRQ context, a panicking kernel and a kernel that is being replaced get no new blocks. Counters: `scattered_heap_*` in `/proc/kmemstat`. Tests: suites `vheap` (`ktest=vheap`), `oomkscatter`, `oomkfrag`; the `kfail` commands `scatter K` and `scatterfail N` force the path and its failures.
+A request above 4 KiB is one buddy block. When memory is too fragmented for that, it gets single pages mapped side by side ([mm/src/vheap.rs](../../mm/src/vheap.rs): a 2 GiB window, at most a quarter of RAM, a guard page after each block). Such memory is contiguous for the CPU only, so **DMA buffers come from `buddy` or `atomic_pool`, never from the heap**; `virt_to_phys_range` refuses a range that crosses to a page that is not adjacent. Hard-interrupt context and a panicking kernel get no such block. Tests: suites `vheap`, `oomkscatter`, `oomkfrag`.
 
-In hard-IRQ context the global allocator tries the [atomic pool](../../mm/src/atomic_pool.rs) first: one 256 KiB block carved into per-class free lists (32 B … 4 KiB, ~216 KiB usable), whose lock is only taken with IRQs masked, so an interrupt can never spin on an allocator lock its own CPU holds. It never grows; an exhausted class logs once.
+In hard-interrupt context the allocator uses the [atomic pool](../../mm/src/atomic_pool.rs) first: 256 KiB in classes of 32 B to 4 KiB, whose lock is only taken with interrupts masked. It never grows; an empty class logs once.
 
-### Address spaces and VMAs
+**What happens when the heap finds no memory:**
 
-An `AddressSpace` ([mm/src/vmm.rs](../../mm/src/vmm.rs)) is a page-table root, a table of VMAs (`Vec<Option<VmaRegion>>`, 24 slots to start, grows) with a sorted index over it ([mm/src/vmaindex.rs](../../mm/src/vmaindex.rs): the VMA of an address, the VMAs of a range and the first free gap in O(log n); neighbouring private anonymous VMAs that are equal are joined after `mmap` and `mprotect`, but for the last 8 ranges whose protection goes back and forth: they stay VMAs of their own until others take their place or `mremap` needs the range), `heap_start`/`heap_end`, `stack_top`, RSS high-water marks, and `busy` — the per-address-space exclusive-access flag held around every mutation (fault service, `mmap`/`munmap`/`mprotect`/`brk`, fork's clone) **instead of** the scheduler lock. Threads of a process share one `Arc<AddressSpace>`; the running task's own pointer is published per CPU (`CURRENT_AS`) so its own faults and mm syscalls take only `busy`, not `RUN_QUEUE` ([scheduler.md](scheduler.md#lock-free-per-cpu-identity)).
+- A small request (up to 32 KiB) from a context that may sleep waits for reclaim and the OOM killer and tries again. One under a spin lock, or a larger one, answers null at once.
+- Paths whose size a program chooses use `try_reserve` and answer `ENOMEM` or `ENOBUFS`, drop the packet, or use a smaller buffer. `scripts/alloclint.py` counts the variable-size sites without an error path per crate and refuses new ones.
+- Code that must not fail halfway (an XFS transaction) reserves a pool first (`mm::slab::nofail`). Trees that grow under a spin lock take nodes from a stock filled before (`fscore::stock`); the frame table of a mapping grows through `mm::spare` (the fault handler gets the block without the lock and the access is tried again).
+- `kalloc.kill=1` ends the current process instead of the machine when an allocation without an error path fails and the task holds no lock (`oom_kalloc_kills`). It leaks what the system call held; it is for finding such sites (suite `oomkfailkill`).
+- With `kmem.failinj=1`, `/proc/sys/vm/kfail` makes chosen allocations fail. A failure asked for under a lock is logged (`[kfail] under a lock`, `kfail_locked`) and not carried out, unless `locked 1` is written: then every allocation of the writer under a spin lock is refused (suite `oomklocked`).
 
-A `VmaRegion` records `start..end`, arch-neutral `PageFlags`, POSIX `prot` and `map_flags`, and its backing:
+### The reserve and the OOM killer
 
-| Kind | `lazy` | `file_cap` | Backing |
-|---|---|---|---|
-| Eager anonymous (`map`) | false | 0 | One contiguous buddy block, zeroed. Used by the ELF loader's eager path and a few kernel callers. |
-| Demand-paged anonymous (`map_lazy`) | true | 0 | Frames appear in `lazy_pages` (a [`PageVec`](../../mm/src/pagevec.rs)) one 4 KiB page per fault, zero-filled. Heap, stacks, anonymous `mmap`. |
-| Shared anonymous (`map_lazy`, shared) | true | 0 | Like the above, but every absent page is resolved through the VMA's `shm` object, so all mappings of it, in every process, get the same frame. `MAP_SHARED\|MAP_ANONYMOUS` and `MAP_SHARED` of `/dev/zero`; see [shared anonymous memory](#shared-anonymous-memory). |
-| Private file (`map_private_file`, demand-paged exec images) | true | registry token | Faults read the file through a kernel hook, 16 pages of fault-around; clean pages may come from the page cache. `MAP_EOF_SIGBUS` (kernel bit 30) makes a page wholly past EOF raise `SIGBUS`. |
-| Shared tmpfs/memfd (`map_shared_frames`) | true | 0 | The file's own frames, pre-filled and pinned; see [VMOs](#shared-tmpfs-and-memfd-mappings-vmos). |
-| Device (`map_device`) | false | `usize::MAX` | An MMIO or host-visible range, aliased (never copied, never freed) across fork. |
+| Free memory | Who may still allocate |
+|---|---|
+| above RAM/8 | everyone; below it the page cache gives pages back (up to RAM/6) |
+| below the reserve: RAM/32, 8 to 256 MiB (`buddy::reserve_pages`) | The kernel only. User pages, page tables for programs, and fills of the page cache, tmpfs, memfds and shared memory stop here |
+| below a quarter of the reserve (`buddy::kernel_low`) | Only what cannot wait: interrupts, code under a spin lock, kernel threads, nofail scopes. A kernel request that may sleep reclaims and waits, and gets a page here only after 10 s (`oom_kslow_dips`) |
 
-`AddressSpace::drop` frees every frame (`pageref::unref_or_free` for lazy pages), releases file references, then frees **the whole page-table tree** and the root. Until 2026-09-18 only the root was returned and every intermediate table leaked — about 50 pages per `brush -c true`, about 1000 per greeter chain.
+A user allocation that meets the reserve ends in the OOM policy ([sched/src/oom.rs](../../sched/src/oom.rs)): `fork` and `clone` answer `ENOMEM`, a tmpfs write waits, other fills answer `ENOMEM`, and a page fault calls the killer.
+
+- **Before a victim is chosen** the pages behind a late TLB flush are collected, and dirty file data is written back so that it can be reclaimed: XFS and FUSE mounts write everything, f2fs the pages no mapping holds. The wait ends when a round finds nothing to write, 2 s after the last progress, and after 30 s in any case (4 s when a kernel allocation or the holder of a sleeping lock waits).
+- **The victim** is the process with the largest footprint: resident pages, kernel stacks, the tables of its mappings and its page tables, plus `oom_score_adj` scaled to RAM. Never pid 1, a kernel thread or `oom_score_adj` −1000. It gets `SIGKILL` and a line in Linux's words (`Out of memory: Killed process N (name) …`). No second victim is chosen while the first is still releasing memory.
+- **A process being killed** may take user pages down to the last quarter of the reserve and kernel memory to the end, so it reaches its exit instead of a second program being stopped (`oom_dying_took`).
+- init has a guard of its own that ends the largest program when free memory falls under RAM/10 ([userland/init/src/memguard.rs](../../userland/init/src/memguard.rs)).
+
+Tests: `runtests --suite oomtest` (1 GiB guest; `oomtest16` in 16 GiB), `oomfloor`, `oomtables`, `oomkheap`, `oomkslow`, `oomknofail`, `oomkfail`, `oomfail`.
+
+<a id="page-references-fault-around-and-limits-december-2026"></a>
+### Limits per cgroup and for the machine
+
+**`memcg=1`** ([mm/src/memcg.rs](../../mm/src/memcg.rs)). A table with two bytes per frame names the cgroup each page is charged to, from allocation to release. A process that moves leaves its charges behind; `rmdir` hands what is left to the parent.
+
+- Charged: anonymous memory, shared memory (tmpfs, memfd, shared anonymous, System V), page cache, page tables, socket buffers (a listener's count for the cgroup that called `listen`), kernel stacks and pipe buffers. Other kernel memory is not charged.
+- `memory.stat` has `anon`, `file`, `shmem`, `pagetables`, `kernel_stack`, `sock` and `kernel`; `memory.current`, `memory.peak` and `memory.events` read the counters. `memory.high`, `memory.low` and `memory.min` are stored only.
+- At `memory.max` of the cgroup or an ancestor, clean cache pages of that subtree go first and dirty ones are written back. Only then the OOM killer chooses among the processes below that node (`memory.oom.group` ends them together). A dying task may pass the limit.
+- `fork`, `pipe` and the first use of a socket wait for room as a page fault does. A listener's next socket is made only within the limit; SYNs are dropped while there is no room.
+- There are 1023 cgroup numbers. A removed cgroup keeps its number while a pipe or socket made in it is open; such cgroups are `nr_dying_descendants` and, unlike on Linux, count for `cgroup.max.descendants`.
+
+Test: `runtests --suite memcg`.
+
+**For the whole machine**, off by default: `mm.shmmax_mb` for shared memory without a `size=` of its own, `net.maxmem_mb` for socket buffers (`sockmem:` in `/proc/net/nic`). Test: `runtests --suite memlimits`.
+
+### Shrinkers and `drop_caches`
+
+`mm::shrink` ([mm/src/shrink.rs](../../mm/src/shrink.rs)) is a fixed table of callbacks that give memory back: `register`, `unregister`, `shrink_all(level, reason, want)`. A full table refuses a new shrinker and tells the caller.
+
+| Level | What goes |
+|---|---|
+| 0 | Cached names and inodes |
+| 1 | Page cache, and the f2fs block cache (what it holds is page cache on Linux) |
+| 2 | File-system metadata |
+| 3 | Block layer |
+
+Writing to `/proc/sys/vm/drop_caches` is `shrink_all`, done before the write returns, so a read afterwards is cold. With `mm.kshrink=1` the thread `kshrink` also runs levels 0 and 2 when free memory stays under the low mark although the page cache gave what it could, at most every ten seconds. The file-system side is in [servers/fscore.md](../servers/fscore.md). Test: `runtests --suite droptest`.
+
+## Address spaces
+
+An `AddressSpace` is a page-table root, a table of mappings (VMAs) with a sorted index (the VMA of an address, the VMAs of a range and the first free gap in O(log n)), the heap break, and `busy`: the flag that gives exclusive access for every change (fault, `mmap`, `munmap`, `mprotect`, `brk`, fork). `busy` is held **instead of** the run-queue lock. The threads of a process share one `Arc<AddressSpace>`; the running task's pointer is published per CPU (`CURRENT_AS`), so its own faults take only `busy` ([scheduler.md](scheduler.md)).
+
+Equal neighbouring private anonymous VMAs are joined after `mmap` and `mprotect`, except the last 8 ranges whose protection goes back and forth. `vm.max_map_count` is 65530. Growing the table can fail with `ENOMEM` and leaves no partial state.
+
+| Kind of mapping | Backing |
+|---|---|
+| Anonymous, demand-paged (`map_lazy`) | One zeroed 4 KiB frame per fault, recorded in the VMA's `PageVec`. Heap, stacks, anonymous `mmap` |
+| Anonymous, eager (`map`) | One contiguous zeroed block. ELF loader's eager path and a few kernel callers |
+| Shared anonymous | Pages come from the VMA's object ([shared anonymous memory](#shared-anonymous-memory)) |
+| Private file (`map_private_file`) | Faults read the file or take the page cache's frame, copy-on-write |
+| Shared file | The page cache's frames ([page cache](#the-unified-page-cache)) |
+| tmpfs file, memfd | The file's own frames ([VMOs](#shared-tmpfs-and-memfd-mappings-vmos)) |
+| Device (`map_device`) | An MMIO range; aliased across fork, never copied or freed, never split |
+
+Anonymous and private-file mappings can be 64 GiB each. Mappings that are populated at `mmap` time (device ranges, eager copies) are limited to 256 MiB. The kernel memory of a mapping (frame table, bitmap of written pages, page tables) counts for its process in the OOM score.
 
 ### User address-space layout
 
-| Region | Address | Source |
-|---|---|---|
-| ET_EXEC image / ET_DYN main executable + `brk` heap | from `0x20_0000` (2 MiB), heap grows up | `MAIN_DYN_BASE`, ELF loader |
-| Dynamic interpreter (`ld-musl`) | `0x3000_0000` (768 MiB) | `INTERP_BASE` |
-| `mmap` without a usable (free) hint | lowest free range of the process in `0x4000_0000..0x7f00_0000_0000`, first fit, freed ranges reused | `AddressSpace::find_free_range` (`MMAP_BASE`/`MMAP_TOP`) |
-| AArch64 sigreturn trampoline | `0x7fff_ff00_0000` | [sched/src/signal.rs](../../sched/src/signal.rs) |
-| Main-thread stack | 8 MiB below `0x7fff_ffff_f000`, demand-paged | `USER_STACK_SIZE` |
-| End of user space and of all mappings | below `0x7fff_ffff_f000` on x86-64 (as Linux, the last page of the user half stays free), below `0x8000_0000_0000` on AArch64 | `USER_VA_END` in [mm/src/vmm.rs](../../mm/src/vmm.rs), `USER_SPACE_END` in the syscall code is the same |
+| Region | Address |
+|---|---|
+| Program image and `brk` heap | from `0x20_0000` (`MAIN_DYN_BASE`), heap grows up |
+| Dynamic loader | `0x3000_0000` (`INTERP_BASE`) |
+| `mmap` without a usable hint | lowest free range in `0x4000_0000..0x7f00_0000_0000`, first fit (`find_free_range`) |
+| AArch64 signal-return page | `0x7fff_ff00_0000` |
+| Main stack | 8 MiB below `0x7fff_ffff_f000` |
+| End of user space (`USER_VA_END`) | `0x7fff_ffff_f000` on x86-64 (the last page stays free, as on Linux), `0x8000_0000_0000` on AArch64 |
 
-The exec'd stack VMA is fixed at 8 MiB (the Linux `ulimit -s` default) and **demand-paged**: only the pages holding argv/envp/auxv plus a 4-page prefault below the initial SP are populated at exec, and nothing is mapped below the VMA, so running off its bottom faults outside any VMA and raises `SIGSEGV`. Until 2026-09-26 all 8 MiB were allocated eagerly at every exec — about 8 MiB of untouched RSS per process, ~250 MiB across a COSMIC session. Anonymous and private-file mappings can be up to 64 GiB each (SpiderMonkey reserves ~2 GiB of JIT space and up to ~8 GiB per wasm memory with `MAP_NORESERVE`); paths that populate at map time (device apertures, shared VMO frames, the eager private-copy fallback) stay limited to 256 MiB. The ELF and exec side of this is in [processes.md](processes.md#the-elf-loader).
+The main stack is one demand-paged 8 MiB mapping. `execve` populates the pages with the arguments and 4 pages below the stack pointer. Nothing is mapped below it, so running off its end is `SIGSEGV`. The ELF side is in [processes.md](processes.md).
 
 ### Demand paging and the fault path
 
-Both architectures' fault handlers call `sched::handle_page_fault(addr, is_write)` ([sched/src/lib.rs](../../sched/src/lib.rs)), for user faults **and** for kernel-mode faults on user addresses (a syscall touching a lazy page):
+Both architectures call `sched::handle_page_fault(addr, is_write)`, for faults from user mode and for kernel faults on user addresses (a system call that touches a page not yet present).
 
-1. Take the faulting process's address space with `lock_leader_address_space` (per-CPU fast path for the running task).
-2. `AddressSpace::plan_user_page_fault` decides: zero-fill, copy-on-write promotion, a page-cache hit, segfault, or **a file read to do**.
-3. A file read is done with the address space **unlocked**: the file cap is pinned with an extra reference, `busy` is released, the window is read into a bounce buffer, then the lock is retaken and `install_file_fault` re-validates (same cap, same offset, page still absent) before installing. A concurrent `munmap`/`MAP_FIXED`/`mprotect` costs at most a retried access.
-4. The outcome is `Handled`, `Segv` (with a one-line `report_segv` naming the pid, address, PC and the neighbouring VMAs) or `Bus` (a per-CPU flag the arch handler turns into `SIGBUS`/`BUS_ADRERR`).
+1. Take the address space (`lock_leader_address_space`).
+2. `AddressSpace::plan_user_page_fault` decides: zero-fill, copy-on-write, a page-cache hit, a page of an object, a file read, or no access.
+3. A file read is done with the address space **unlocked**: the file is pinned, the window is read, the lock is taken again and `install_file_fault` checks that the mapping is still the same before it installs. *Why:* a file read under `busy` stalled every sibling thread's faults for as long as the disk took.
+4. The result is handled, `SIGSEGV`, `SIGBUS` (past the end of the file, or a read error), or out of memory (the fault waits or calls the OOM killer, and the access is repeated).
 
-A task already marked Zombie by `exit_group` yields instead of being killed a second time; that double entry into the group kill used to wedge two CPUs against each other (`[PF] no address space for faulting task` + `[WDOG]`).
+**Fault-around.**
 
-**When a fault kills the task.** An unhandled user page fault logs two lines before the signal is delivered (`sched::log_user_fault_kill`): `[FAULTVMA] pid=.. tid=.. comm=.. addr=.. pc=.. vma=<start>-<end> <rwx><s|p> <anon|file(cap,off)>` (or `vma=none`) and `[FAULTVMA] prev=.. next=..` with the neighbouring VMAs. Both architectures, written to the kernel log (and echoed to the console), at most 64 per boot. It answers "what was at that address" without a debugger. Guard: `sigtest faultvma`.
+- File mappings: a window of 16 pages (`mm.fawin`); cached neighbours are mapped without a read. Each VMA keeps its own state: `MADV_RANDOM` turns the window off, `MADV_SEQUENTIAL` widens it, `MADV_NORMAL` resets it.
+- Anonymous memory: a first touch whose previous page is resident takes one aligned block of up to 64 pages (`ANON_AROUND`), zeroed and mapped in the same fault. Sparse touches get one page. `minflt` counts pages, not exceptions.
+- tmpfs files and memfds: 32 pages (`VMO_FAULT_AROUND`).
+
+**When a fault kills the task** the kernel log gets two lines (`sched::log_user_fault_kill`), at most 64 per boot: `[FAULTVMA] pid=.. tid=.. comm=.. addr=.. pc=.. vma=<start>-<end> <rwx><s|p> <anon|file(cap,off)>` and `[FAULTVMA] prev=.. next=..`. Test: `sigtest faultvma`.
 
 ### Copy-on-write fork
 
-`cow::clone_as` builds the child's address space:
+`cow::clone_as` builds the child's address space and copies no page:
 
-- **Private pages** (writable or not) are mapped read-only in **both** parent and child and their refcount is raised in `pageref`; a write fault later promotes just that page. Nothing is copied at fork.
-- **Clean pages of a private file mapping** that are still the page cache's (or a tmpfs object's) own frames are left out: the child faults them in again from the cache, which spares the copy of thousands of table entries when a program with big libraries forks. `mm.forkskip=0` shares them like any other page.
-- **`MAP_SHARED`** pages keep full permissions on both sides, refcounted so teardown frees each frame once. A shared anonymous VMA also hands its `shm` object to the child, so a page neither side had touched before the fork is still one page afterwards.
+- **Private pages** become read-only in parent and child and get a reference; a write fault copies that one page.
+- **Clean pages of a private file mapping** that still are the cache's frames are left out; the child faults them in from the cache. This is decided once per mapping. `mm.forkskip=0` shares them like any page.
+- **Shared mappings** keep their rights; a shared anonymous VMA hands its object to the child.
 - **Device mappings** are aliased.
-- **`MADV_DONTFORK`** (and `MADV_DOFORK` to undo it) marks the VMA with `MAP_DONTFORK` (`AddressSpace::set_dontfork`), in every build, not only with KVM: `clone_as` gives the child nothing for such a region, so guest RAM or a DMA buffer a process registered does not follow a `fork`. Semantics follow Linux: the VMAs are split at the range edges, a partly unmapped range returns `ENOMEM` after updating the mapped parts, and a range that cuts a device mapping is `EINVAL` (device mappings are never split). Guard: `forktest madv_dontfork`.
-- **`MADV_WIPEONFORK`** (and `MADV_KEEPONFORK`) marks private anonymous memory with `MAP_WIPEONFORK`: the child gets the mapping without its pages, which read as zeros there. Guard: `forktest madv_wipeonfork`.
-- **Never-faulted pages** stay absent on both sides. For a private mapping either side faults its own zero page; for shared anonymous memory the first to fault allocates the object's frame and the other maps that same frame.
+- **Pinned pages** (DMA, a KVM guest: `pin_user_page`) are copied for the child at fork, as Linux does. A pin is counted apart from sharers, so a pinned page with one owner is written in place.
+- **`MADV_DONTFORK`**: the child gets nothing for the range. **`MADV_WIPEONFORK`**: the child gets the mapping without its pages. Locks of `mlock` are not handed down.
 
-A promotion is **break-before-make with exactly one flush**: unmap, shoot down, map the new frame, and only then drop the shared frame's refcount. `COW_LOCK` serialises every compound `pageref` transaction (fork's inc-and-downgrade sweep, a promotion's get-copy-dec), because parent and child hold *different* `busy` flags and could otherwise both decide "sole owner, reuse in place". A fork from a multithreaded process first **quiesces** its sibling threads (dispatch suspended, mid-flight siblings IPI'd off their CPUs), so a sibling with a stale writable TLB entry cannot write into a frame the child now shares ([processes.md](processes.md#fork-and-clone)).
+A write fault replaces the entry in this order: unmap, flush, map the new frame, drop the reference of the shared one. `COW_LOCK` serialises all compound reference changes, because parent and child hold different `busy` flags. A fork from a process with threads first stops its siblings, so none can write through a stale TLB entry into a frame the child shares ([processes.md](processes.md)). Kernel stores go through the direct map and would pass a read-only entry, so `write_user_buf` unshares a page before every store.
 
-Kernel stores into user memory go through the HHDM and so bypass a read-only PTE; `write_user_buf` therefore **unshares a CoW page before every store**, and `prefault_range` unshares writable CoW pages so "prefaulted ⇒ no later fault" still holds.
+`fork` fails with `ENOMEM` when memory is short; it does not panic. A fork whose copy is disturbed begins it anew (suite `forkrestart`).
 
-### The unified page cache
+*Why lazy:* an eager copy of all writable memory was tried and cost 90 ms for a compositor's fork against 13 ms. The lost writes it was meant to cure had two other causes, both closed above.
 
-[mm/src/pagecache.rs](../../mm/src/pagecache.rs) (lane pagecache, 2026-10-11; before it, from 2026-10-02, the cache held only the pages of files that were mapped and dropped them with the last mapping, and `read(2)` had no cache at all, so every `exec` re-read its binary and libraries from the stick). It is now a cache of regular-file data keyed by **(file key, page index)**, where the filesystem chooses the key: (mount, inode) for f2fs (`f2fs_server::page_cache_key`), never 0. Rename does not change it, hard links share it, and the filesystem drops it before an inode number can be reused. One frame serves `read(2)`/`pread`/`readv` and every mapping fault, and it stays after close and after the last unmap; memory pressure, the cap or the file going away is what frees it.
+Tests: `forktest` (`cow_isolation`, `cow_kernel_write`, `cow_threads_fork`, `cow_socket_fork`, `cow_fork_cost`, `madv_dontfork`, `madv_wipeonfork`).
 
-- **Reads.** A hit copies out of pinned frames without taking the filesystem lock (the open file's offset lives in a per-slot sleeping lock for the same reason). A miss inserts `FILLING` placeholders for the pages it will read, reads the whole run into fresh contiguous frames with the lock dropped, and publishes them; concurrent misses on a page wait for that one fill. Sequential misses double a readahead window up to 2 MiB, so a cold read becomes large commands on the device. A mapping that faults on a cached page maps it, and the fault-around window maps the following cached pages without a read; private mappings get copy-on-write because the frame has more than one owner. Pages never shared that way: a segment's partial last page (its tail is BSS) and the partial page at EOF.
-- **Coherency is write-through.** Every data change runs under the filesystem lock, and at the end of the request the filesystem applies it to the cached pages in place, so writes reach the cache in order and a `MAP_SHARED` mapping of the frame sees them. A write or truncate that meets a fill in flight marks it stale and the fill discards that page. A truncate frees the pages past EOF and zeroes the new tail; a write past EOF zeroes the gap in the old last page; unlink of an open file keeps its pages until the last close; the file size lives in the cache entry. *Invalidate-on-write was the alternative and is wrong here:* without a reverse map a mapped frame cannot be taken away from the processes that map it, so dropping it from the cache would split the file into the mapping's stale copy and the filesystem's new one.
-- **Writable `MAP_SHARED`.** A shared mapping of a file opened `O_RDWR` maps the cached frames, read-only until the first store; the write fault marks the page dirty and makes it writable. Stores are visible to `read(2)` at once. Dirty pages are never evicted; they are written back by `msync` (now implemented), `fsync`/`sync`, shutdown, and the background task once nothing maps them. A writable `MAP_SHARED` of a descriptor **not** open `O_RDWR` is `EACCES`, as on Linux. Read-only shared mappings of f2fs files are demand-paged through the cache instead of copied whole per process (fontdb maps every font in every COSMIC process; the copy was the session-start I/O storm).
-- **Block devices are not in the cache.** A private or read-only mapping of `/dev/vda` and the like is a copy made by `mmap`. A writable `MAP_SHARED` is refused with `ENODEV`, and `mprotect(PROT_WRITE)` on a read-only shared one with `EACCES` (Linux allows both): stores could not reach the device. Use `pwrite` there.
-- **Eviction** is a clock over clean, unmapped, unpinned pages; a page referenced since the hand last passed gets a second chance. It runs before every fill (cap: half of RAM, or `pcache.max_mb=N`; plus a free-memory low watermark of RAM/8, giving back up to RAM/6), from a 100 ms background task, and from the buddy allocator's failure path (`emergency_reclaim`: try-locks only, no heap traffic). The background task works with interrupts masked and the emergency path masks them itself, so the cache's spin lock is never held across a context switch; the emergency path's first sweep skips pages referenced since the clock last passed (a fill just published for a fault about to map it). Lock order: `CACHE` -> `pageref` -> buddy/slab.
-- **Observability.** `/proc/pcache` (`name value` lines: `enabled`, `cached_pages`, `cap_pages`, `dirty_pages`, `memory_file_pages` (those of them that are the data of memfs files: they count as used memory but not toward the cap, not as `Dirty:`, and reclaim passes such a file in one step), `filling_pages`, `files`, and cumulative `hits`, `misses`, `readahead`, `fills`, …; `attr_overtaken`: lookups whose attributes were not cached because the mount changed meanwhile), `Cached`, `Dirty` and `MemAvailable` in `/proc/meminfo`, and a `[pcache]` line every 5 s while the cache has been used. `pcache=0` on the kernel command line restores uncached `read(2)` and the old mapping-lifetime caching, for A/B runs.
+### `madvise`, `mprotect`, `mremap`
 
-On AArch64, every page entering the cache is cleaned to the point of coherency, and a hit in an executable mapping does `ic ialluis`. Executable images are registered by inode, so one binary run by fifty processes has one set of text pages.
+| Call | Behaviour that differs from what one might expect |
+|---|---|
+| `MADV_DONTNEED` | Private anonymous memory reads as zeros afterwards. Shared anonymous memory keeps its data (the next touch maps the same frame). tmpfs, memfd and page-cache mappings are left alone. Refused for locked memory; `MADV_DONTNEED_LOCKED` exists |
+| `MADV_FREE` | Drops the pages at once, like `MADV_DONTNEED`; private anonymous memory only. Linux frees lazily. `/bin/memfdbench free` measures what that costs |
+| `MADV_REMOVE` | Punches a hole into shared anonymous memory, a System V segment, a tmpfs file or a memfd, in every process. A file of a mounted volume answers `EOPNOTSUPP`; use `fallocate` |
+| `MADV_POPULATE_READ`/`WRITE` | Fault the range in by the ordinary path |
+| `MADV_GUARD_INSTALL`/`REMOVE` | Private anonymous memory. A guard is a VMA without rights (`MAP_GUARD`), not a mark in the page table: it costs a VMA, shows in `/proc/<pid>/maps`, and `mremap` of a range that contains one is `EFAULT` |
+| `mprotect` | Over a hole: changes the part before the hole and answers `ENOMEM`. Private pages that become writable count for `RLIMIT_DATA` |
+| `mremap` | Never copies: growth extends the VMA, a move carries the page-table entries, for every kind of mapping. `MREMAP_FIXED` and `MREMAP_DONTUNMAP` (private anonymous, equal sizes) work. The old range must lie in one VMA (`EFAULT`); `old_size == 0` is `EINVAL` |
+| `mincore` | `ENOMEM` means "not mapped" |
 
-### Shared tmpfs and memfd mappings (VMOs)
+### Locked memory
 
-`MAP_SHARED` of a tmpfs file or memfd is genuinely shared: the VFS keeps the file's bytes in a per-inode frame store (`TmpVmo`), and `sys_mmap` maps those very frames with `map_shared_frames` — a VMA shaped like an already-faulted anonymous shared region. `read()`/`write()` operate on the same frames through the HHDM, so read↔mmap coherence is free: the pages *are* the file. Fork, `munmap`, partial `munmap`, exit and `mprotect` needed no changes, because the existing `MAP_SHARED` paths already handle refcounted frames. One refcount rule: the VMO holds one reference, each mapping one more. Lock order: pin frames under the VFS locks first, then take `busy` to map; never nest the VFS lock inside `busy`. Seals (`F_ADD_SEALS`/`F_GET_SEALS`, with `F_SEAL_SHRINK` enforced) live in the VMO. This is what Wayland `wl_shm` pools need; the design record is in the K1 lane notes and the server side in [servers/vfs.md](../servers/vfs.md).
+`mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall` ([kernel/src/mlock.rs](../../kernel/src/mlock.rs)) set a flag on the mapping, which is split and joined with it, and a count per address space.
 
-**Lazy mapping (lane mmapB, 2026-10-29).** `sys_mmap` of a tmpfs/memfd no longer walks the object. It calls `vfs::vmo_lazy_prepare` (promote the file to a VMO, assign it an id, touch no frame) and creates only the VMA (`AddressSpace::map_shared_vmo_lazy`). Pages arrive through the normal fault path as `FaultPlan::Vmo`, with the address space unlocked, so the `TMP_FILES`/`TMP_VMOS` locks are never held across a range and never nest under `busy`. Before this a 4 MiB memfd `mmap` cost 65 us and `munmap` 51 us because every page was acquired and mapped eagerly; now they cost 2.6 us and 2.2 us (aarch64/HVF), and the cost moved to first touch. Because the fd is usually closed right after `mmap`, the object could die with unfaulted pages; VMAs therefore count themselves on the object (`vmo_retain`/`vmo_release` on `set_vmo`, fork clone, split, unmap and address-space drop), and an object destroyed while mapped moves to `TMP_ZOMBIES` and is served from there until the last VMA goes. A range may reach past EOF: an access there is `SIGBUS`, allocates nothing and works once the file has grown. Dmabuf and borrowed objects keep the eager path. A `MAP_PRIVATE` map above 256 MiB is lazy in the same way (`map_private_vmo_lazy`, copy-on-write).
+- `mlock` and `mlockall` bring the pages in; `MLOCK_ONFAULT` and `MCL_ONFAULT` only mark. `MCL_FUTURE` and `MAP_LOCKED` cover new mappings, `brk`, `shmat` and growth by `mremap`.
+- `RLIMIT_MEMLOCK` holds unless the caller has `CAP_IPC_LOCK` (`EPERM`, `ENOMEM` or `EAGAIN` as on Linux). It is checked in the same hold that adds to the count, so `VmLck` never passes it.
+- `fork` does not hand locks down; `execve` drops them.
+- `madvise` `DONTNEED`, `FREE`, `COLD`, `PAGEOUT` and `msync(MS_INVALIDATE)` refuse locked memory.
+- `VmLck` in `/proc/<pid>/status` and `Locked` in `smaps` are real.
 
-**Fault-around (lane faultaround, 2026-10-29).** A single-page fault per VMO page made a touched 4 MiB memfd ten times slower than the eager map (1.17 ms against 127 us). `FaultPlan::Vmo` now carries an aligned window of `VMO_FAULT_AROUND` = 32 pages, clamped to the VMA, and `vfs::vmo_fault_frames` acquires the whole window in one `TMP_VMOS` round trip (existing pages referenced, holes allocated zeroed, stop at EOF or OOM; a first page past EOF is `SIGBUS`, one without memory goes to the OOM killer). `install_vmo_fault` revalidates sequence, VMA, VMO and offset with the address space locked and drops the reference of any page already mapped. The same bench now reads 161 us touched, with untouched `mmap` at 3.1 us. `shmtest memfd_lazy` and `shmtest bench` cover it.
+Not as on Linux: a call that takes several holds and meets the limit late keeps what it locked before. `mlockall` counts the main stack from its lowest used page up (at least 33 pages); later growth of the stack is neither counted nor locked until the next `mlockall`. `Mlocked` in `/proc/meminfo` is not counted. There is no swap, so today a lock only brings pages in and holds them against `MADV_DONTNEED`.
 
-**Private maps.** `MAP_PRIVATE` of a tmpfs file is a copy made at mmap time, up to 256 MiB; larger ones, and all of them with `mm.tmplazy=1`, are copy-on-write aliases of the file's frames (`map_private_vmo_lazy`): nothing is copied at mmap time, later writes to the file show in pages the mapping has not stored to, `MADV_DONTNEED` gives the file's bytes again, and past EOF the touch is `SIGBUS`. A truncate drops the pages past the new end, private copies included; a hole punch leaves the private copies.
-
-### Shared anonymous memory
-
-`mmap(MAP_SHARED | MAP_ANONYMOUS)` and `MAP_SHARED` of `/dev/zero` give a VMA that names an [`mm::shmem::ShmObj`](../../mm/src/shmem.rs), the kernel's version of the Linux shmem file behind such a mapping. The object is a sparse map from page offset to frame. The VMA holds an `Arc` to it and records `shm_pgoff`, the object page of its first page. Fork and `split_at` (partial `munmap`, `mprotect` of a sub-range, `MAP_FIXED` overlays) clone the `Arc`, and the tail VMA's `shm_pgoff` is moved by the split. An absent page faults through `ShmObj::get_or_alloc`, which allocates and zeroes the frame the first time and takes a `pageref` for the mapping every time, so all mappings of the page share one frame. Refcounting works as for VMOs: the object holds one reference per frame and each mapping holds one more. The object frees its frames when the last VMA naming it goes, whether by `munmap`, exit, or `execve` of the last process that maps it. Until then it keeps every page it ever allocated, as Linux does. Lock order is `busy`, then the object lock, then `pageref`.
-
-- **`MADV_DONTNEED`** zaps a shared anonymous range: the PTEs and this mapping's references go, and the next touch maps the same frame again, so the data survives as it does on Linux. Private anonymous memory still reads back as zeros. tmpfs/memfd and page-cache mappings are left alone, because they cannot refault.
-- **`MADV_REMOVE`** punches a hole into the object of a shared mapping: shared anonymous memory, a System V segment, a tmpfs file or a memfd. The object gives the pages back first and then every process loses them (`sched::zap_shm_all`, `vfs::vmo_punch_hole`). A file of a mounted volume answers `EOPNOTSUPP`; `fallocate` punches it.
-- **`MADV_FREE`** drops the pages at once, like `MADV_DONTNEED`, and takes private anonymous memory only. Linux keeps them until memory is short, so a program that uses the memory again soon pays no fault there. What that costs here is not measured yet. `/bin/memfdbench free` writes an extent again and again (64 KiB and 4 MiB) and prints ns for each round: `reuse_*_keep` without advice, `reuse_*_free` and `reuse_*_dontneed` with it. Run it on LeandrOS and on Linux on the same machine; here `free` and `dontneed` should be level, and `free` on LeandrOS against `free` on Linux is what lazy freeing would save at most. For real programs: a Go program with `GODEBUG=madvdontneed=0` against `=1`, and one linked with jemalloc with `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:10000` against `dirty_decay_ms:0,muzzy_decay_ms:0` (time and peak RSS).
-- **`MADV_POPULATE_READ`/`WRITE`** fault every page of the range in, by the ordinary fault path.
-- **`MADV_GUARD_INSTALL`/`REMOVE`** (private anonymous memory) make a range fail with `SIGSEGV` until the guard is removed. `mprotect`, `MADV_DONTNEED` and `fork` leave it. A guard is a VMA without access rights that remembers its protection (`MAP_GUARD`); on Linux it is a mark in the page table, so there a guard costs no VMA, `/proc/<pid>/maps` does not show it, and `mremap` moves a range that contains one, which is `EFAULT` here.
-- **`mremap`** never copies (since 2026-10-19; shared mappings since lane shmfork): growing in place extends the VMA (`mremap_grow`), and a move carries the VMA's page-table entries to the new range (`mremap_move`), for every kind of mapping, so the frames and backing stay: shared anonymous memory, shared files and tmpfs/memfd objects keep sharing, private memory keeps its pages and copy-on-write state. A grown tail is demand-paged from the object or the file, a tmpfs/memfd VMA's too (`VmaRegion::vmo` names the object; past its end the access is SIGBUS and nothing is allocated). `MREMAP_FIXED` moves to exactly `new_addr`, unmapping what was there (EINVAL without `MAYMOVE` or for overlapping ranges); `MREMAP_DONTUNMAP` (private anonymous, equal sizes) leaves the old range mapped and empty; the old range must lie in one VMA (EFAULT). `old_size == 0` (duplicating a shared mapping) is EINVAL.
-- **`mprotect`** over a hole changes the part before the hole and answers ENOMEM, as on Linux. Private pages that become writable, and the growth of a private writable mapping by `mremap`, count for RLIMIT_DATA.
-- **Locked memory** ([kernel/src/mlock.rs](../../kernel/src/mlock.rs)). `RLIMIT_MEMLOCK` is checked in the hold that adds to the count, so `VmLck` never passes it. A call that takes several holds and meets the limit in a later one keeps what it locked before (Linux locks nothing then). The main stack is one mapping of its largest size from `execve` on: `mlockall` counts and locks it from its lowest used page up, at least 33 pages. What it grows by later is neither counted nor locked until the next `mlockall`; Linux checks the limit as the stack grows. Everything else counts in full.
-- **Accounting.** The pages are `RssShmem`. In `smaps`, a frame's backing reference (from the object, the VMO or the page cache) is not counted as a mapper, so a shared page that only one process maps is `Private_*` and `Pss` divides by the number of mappers, as Linux's mapcount does. `/proc/meminfo` `Shmem:` is the number of frames held by live objects, by tmpfs and by memfds, whichever of the two implementations holds them.
+Test: `syscalltest --mlock`.
 
 ### Long walks are done in bounded holds
 
-Work on a range of an address space is split into holds of its lock of about `WALK_BUDGET` pages, with interrupts let in between: `madvise`, `mprotect`, `mincore`, `munmap`, `brk`, `mremap` and `fork`. What a sibling thread sees between two holds is what it could have seen just before or just after the call.
-
-- **`munmap`, a shrinking `brk`** (`unmap_chunked`): `drop_pages` takes the pages that a touch would bring back, `unmap_tail` removes the VMAs from the top down (a large tmpfs or file mapping loses its tail in each hold), and `prune_step` frees the page tables of a range above 1 GiB. The break itself moves last.
-- **`mremap`** of a large mapping: `drop_entries` takes the page-table entries (a touch puts one back), one short hold moves the VMA, and `mprotect_pages` puts the entries in at the new place. More than `WALK_BUDGET` new pages of a tmpfs/memfd mapping are left to the page faults.
-- **`fork`**: a lock taken by somebody else between two holds restarts the copy, twice. After that only a change of the VMAs (`AddressSpace::shape`) does, and the fork mark is taken before the copy (`sched::aswalk`).
-- **Still in one hold:** a device range and an eager block (at most 256 MiB), and one split of a large VMA at an address that isn't a multiple of 2 MiB from its start.
-
-Guards: `memtest` `range_calls` and `range_moves`.
+Work on a range is split into holds of `busy` of about `WALK_BUDGET` (2048) pages, with interrupts let in between: `madvise`, `mprotect`, `mincore`, `munmap`, `brk`, `mremap`, `fork` and the teardown at exit. What a sibling thread sees between two holds is what it could have seen just before or just after the call. Still in one hold: a device range, an eager block (at most 256 MiB), and one split of a large VMA at an address that is not a multiple of 2 MiB from its start. Tests: `memtest range_calls`, `range_moves`.
 
 ### `MAP_FIXED` and `MREMAP_FIXED` leave no hole
 
-A fixed mapping over a large range is replaced in chunks, so the address-space lock is not held for the whole teardown (`unmap_chunked` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs)). That used to leave the range unmapped between the last chunk and the map that follows, and a sibling thread's unhinted `mmap` could be placed in it and then silently replaced (a `cosmic-store` SIGSEGV on a `libgallium` `dlopen`). `unmap_chunked_reserve` is the variant for `MAP_FIXED`/`MREMAP_FIXED` destinations: each hold that removes VMAs leaves a `PROT_NONE` placeholder VMA, which the caller's in-hold `unmap_range` plus map then replaces atomically. A failed map still leaves the range unmapped, as on Linux. Guard: `/bin/mmapfixrace` (400 iterations on both architectures; red at iteration 1 before the fix).
+A fixed mapping over a large range is replaced in several holds. Each hold that removes VMAs leaves a `PROT_NONE` placeholder (`unmap_chunked_reserve`), which the final map replaces atomically. *Why:* without it a sibling thread's `mmap` could be placed in the gap and then silently replaced. A failed map leaves the range unmapped, as on Linux. Test: `/bin/mmapfixrace`.
 
-Before lane shmfork (2026-10-18), shared anonymous memory had no object. It was a per-VMA lazy region, so a page first touched after `fork()` was faulted separately in each process and writes stopped crossing the fork; only pages touched before the fork were shared. `MAP_SHARED` of `/dev/zero` was an eager private copy of the device's zeros, and `mremap` of any shared mapping copied it into private memory. `shmtest` covers all of these cases.
+<a id="teardown-is-the-owners-decision-not-the-last-arcs"></a>
+### Teardown
 
-### Kernel mappings, device memory and the KVA window
+An exiting or exec-ing process closes its address space itself: `closed` is set under `busy`, then `release_contents()` frees the mappings, pages and the whole page-table tree. This happens **before** the task becomes a zombie, so memory is back when `wait4` returns. *Why not the last `Arc`:* a stray reference (a `/proc` reader) used to postpone the free, and `sysinfo` right after `wait4` showed a leak that was none.
 
-- **HHDM** — all RAM, mapped by the loader (1 GiB/2 MiB blocks). The kernel never splits those huge entries (`ensure_table` refuses), so the HHDM cannot be used to give a range a different cache type.
-- **`map_kernel_device`** — the early device mappings (LAPIC, UART, GIC, ECAM, framebuffer) at `phys + HHDM offset`, with device attributes; it also exposes the root for DRM's device mmaps.
-- **KVA window** ([mm/src/kva.rs](../../mm/src/kva.rs), 2026-10-07) — `0xffff_f000_0000_0000`, 256 GiB, top-level slot 480 on both architectures, mapped with 4 KiB PTEs. `ioremap(phys, len, Uncached|WriteCombining|WriteBack)`, `vmap(pages, mode)` for scattered pages, next-fit with a one-page guard after each mapping, and a freed range is reused as soon as its unmap flush was acknowledged by every CPU (first fit, adjacent free ranges coalesced), so a module that loads and unloads repeatedly no longer consumes fresh VA and page-table pages (`nvmodtest` bounds the residue). A range whose x86 shootdown acknowledgement is late is parked with its frames until every CPU has acknowledged that very flush. Parked kernel mappings and kernel stacks stay in a list all CPUs can see, also while one of them waits, so a CPU short of memory finds them; stacks use a fixed table of at most 16 batches (64 MiB, or 1/64 of RAM), and with it full nothing more is unmapped. On x86-64 every user PML4 *copies* the kernel half when created, so `kfacil_init` creates the window's top-level entry before the first user process.
-- **Cache types.** `PageFlags::NOCACHE`/`MMIO` give strongly-ordered device memory (Device-nGnRnE / UC-); `WRITECOMBINE` gives non-cached *Normal* memory (MAIR index 2, Normal-NC, on AArch64; PAT PA5 = WC on x86-64). They are deliberately not merged: Device memory faults on the first unaligned access, so a GPU blob userspace `memcpy`s through must be Normal-NC, while a sound card's registers must never become speculatively readable Normal memory. See [arch-aarch64.md](arch-aarch64.md#memory-attributes-mair) and [arch-x86_64.md](arch-x86_64.md#pat-identical-on-every-cpu).
+- Readers of another process (`/proc/<pid>/smaps`, `status`, `cmdline`) keep only a `Weak` reference while they wait, spin on `busy` for 50 µs, then sleep 1 ms at a time, and give up after 2 s or on `SIGKILL`.
+- Processes in different thread groups that share one space (`vfork`): the last user frees it, so `wait4` of the other promises nothing.
+- On AArch64 a CPU that leaves a task loads an all-zero user root, so no CPU keeps a freed root ([arch-aarch64.md](arch-aarch64.md)).
 
-- **`/dev/mem`** (char 1:1, Linux `STRICT_DEVMEM`). The file offset is the physical address; `CAP_SYS_RAWIO` (in the initial namespace) is checked at open. Any range that touches RAM is refused with `EPERM` for `read`, `write` and `mmap`: the buddy allocator's RAM *and* every firmware-reported RAM range (device-tree `/memory` including its reserved low RAM; Limine usable, reclaimable and kernel ranges), see `mm::buddy::is_devmem_ram`. Device ranges are read and written through an uncached mapping made per access, and `mmap` maps them uncached (offset must be page-aligned; offset 0 is `EINVAL`). There is no `/dev/kmem`. A kexec carries the firmware RAM list to the next kernel in the FDT as `/chosen/leandros,fw-ram`. Guard: `devmemtest` (`runtests --suite devmem`).
+Test: `memtest wait_releases_memory_exactly`; `killmt` for deaths with many threads.
 
-### TLB shootdown
+## Shared memory
 
-Every unmap, protection downgrade and CoW promotion flushes **only its range** of **only the affected address space**:
+### The unified page cache
 
-- **x86-64:** `LOADED_ROOT[cpu]` is published at every CR3 write; the shootdown IPI (vector 0xFD) goes only to CPUs that have the flushed root loaded — none for a single-threaded process, which gets a local `invlpg`. Acknowledgements are per-CPU flush generations (no global TLB lock), and every IRQ-masked spinner (on `busy`, on a tracked lock, or waiting for an ack) services pending flushes itself.
-- **AArch64:** broadcast `tlbi vaae1is` + `dsb ish` per page, falling back to `vmalle1is` above 16 pages; no IPI.
+[mm/src/pagecache.rs](../../mm/src/pagecache.rs) caches the data of regular files by **(file key, page index)**. The file system chooses the key ((mount, inode) for f2fs): rename does not change it and hard links share it. One frame serves `read(2)` and every mapping of the page, and it stays after close and after the last unmap. Executable images are found by inode, so one binary run by fifty processes has one set of text pages.
 
-**The wait happens outside the address-space lock (x86-64, lane mmapA, 2026-10-29).** `flush_remote` is split into `flush_remote_start` (send the IPIs, no wait), `flush_remote_poll` and `flush_remote_wait` (bounded; returns false on timeout), and `mm::paging` wraps them in a `FlushTicket`. `unmap_range`, `strip_range` and the zero-range and VMO-truncate paths start the flush and hand the frames, buddy blocks, device ranges and pruned page-table pages to `free_after_flush`: freed at once if every acknowledgement is already in, otherwise queued (without memory for the entry it waits right there) on a global deferred list (without memory for the entry it waits right there) that `drain_deferred(wait)` empties from `unmap_chunked` after the address-space lock is dropped. **A timed-out wait never frees:** the entry stays queued (`DEFERRED_FREES`, `DEFERRED_TIMEOUTS`), which also closes a latent use-after-free where an `ACK_SPINS` timeout freed frames a remote CPU could still reach through a stale TLB entry. `syscall_dispatch`, `copy_from_user`, `copy_to_user` and `uaccess::prefault` service pending flushes so a waiting initiator is not waiting on a CPU that is itself spinning. The motivation was Firefox on the laptop, whose siblings sit in `recvmsg`/`ioctl` and answer a shootdown late; the synthetic `mmapbench` on the KVM box (short-syscall siblings) does not reproduce that and showed before roughly equal to after, so the proof is the laptop run. Not converted, still waiting synchronously under the lock: `mprotect`, the CoW sites and `mremap` moves. A frame or page table that one of them gives up is kept for good when a CPU did not acknowledge the flush after several waits (`tlb_lost_pages` in `/proc/kmemstat`); the copy of a copy-on-write page waits once and then puts the old page on the deferred list. Deferred entries are drained by `munmap`, `madvise(MADV_DONTNEED)`, and the `mmap(MAP_FIXED)` and `mremap` that replaced a mapping, before the call returns. They are also drained by whoever is short of memory: before a user allocation or a fork is refused, a kernel allocation retries or the OOM killer picks a victim, `drain_deferred_pages` collects them (entries with device ranges stay for their owner). An entry stays on the list while somebody waits for its flush. Collecting what an unmap releases cannot fail for lack of memory (`vmm::Gone`): the frame lists have at most a page each, without memory for one the frames are flushed and released in small batches, and the pruned page tables are linked through their own first entries. AArch64 is unaffected (the broadcast `tlbi` is complete on return; its stubs return an already-done ticket).
+- **Reads.** A hit copies from pinned frames without the file-system lock. A miss puts `FILLING` placeholders in, reads the run with no lock held and publishes it; others who miss the same page wait for that fill. Sequential misses double a read-ahead window up to 2 MiB; a random miss reads what was asked.
+- **Writes go through the cache.** Every change runs under the file-system lock and is applied to the cached pages in place, so a shared mapping sees it. *Why not drop the page on write:* there is no reverse map, so a mapped frame cannot be taken from its processes, and the file would split into the mapping's old copy and the new one.
+- **Truncate** frees the pages past the end, zeroes the new tail, and removes those pages from every address space that maps them, private copies included; the next touch is `SIGBUS`. Not covered: `open(O_TRUNC)`.
+- **Writable shared mappings** need a descriptor open `O_RDWR` (else `EACCES`). The frame is mapped read-only until the first store, which marks it dirty. Stores are visible to `read(2)` at once.
+- **Write-back** by `msync`, `fsync`, `sync`, shutdown and a background task. Before it copies a dirty page that is mapped, it write-protects the page in every address space (`sched::wrprotect_cache_all`) and counts it clean only if no store came meanwhile. Every walk over all address spaces goes through `aswalk::for_each`, which also covers a child that a fork has not enqueued yet.
+- **Eviction** is a clock over clean, unmapped, unpinned pages. It runs before a fill (cap: half of RAM or `pcache.max_mb`; free memory below RAM/8), from a background task every 100 ms, and when the buddy allocator fails (`emergency_reclaim`: try-locks only, no allocation). Dirty pages are never evicted.
+- **Block devices are not cached.** A private or read-only mapping of `/dev/vda` is a copy made by `mmap`. A writable shared one is `ENODEV`, and `mprotect(PROT_WRITE)` on a read-only shared one `EACCES` (Linux allows both). Use `pwrite`.
+- **AArch64**: a page is cleaned for instruction fetch before it becomes executable, and a write to a file whose pages are mapped executable (also by a later `mprotect`) reaches instruction fetch.
 
-The KVA window and kernel stacks follow the same rule: a range whose flush was not acknowledged in time is parked, addresses and frames together, and freed later in order.
+Lock order: `CACHE` → `pageref` → buddy/slab. `CACHE` is one global lock, never held across I/O.
 
-Measured on x86-64/KVM during a COSMIC session start (lane cowtlb, 2026-09-25): IPIs ~24 k → 1.9–2.0 k, summed initiator ack wait 9–11 s → 32–66 ms, average CoW copy 3.5–4 ms → 9–18 µs, worst exec argument prefault 65–152 ms → 51–96 µs.
+Tests: `pcachetest` (coherency, `fork_writeback`, `fork_truncate`, `mprotect_wb`), `memtest execsync`.
 
-### How the kernel touches user memory
+### Shared tmpfs and memfd mappings (VMOs)
 
-There are three mechanisms, and which one applies depends on whether a lock is held:
+A tmpfs file or memfd keeps its bytes in a per-inode frame store (`TmpVmo`, [servers/vfs.md](../servers/vfs.md)). A shared mapping maps those very frames, and `read`/`write` work on them through the direct map, so both always agree. This is what Wayland `wl_shm` pools use.
 
-1. **Direct dereference after validation.** Syscall code checks `[ptr, ptr+len)` lies below `USER_SPACE_END` (`validate_user_buf`, with `checked_add`) and dereferences the user pointer. A fault on a valid lazy, CoW or file page is serviced exactly like a user fault. This is the common case, and it is only legal **with no spinlock held**.
-2. **`AddressSpace::read_user_buf` / `write_user_buf`** — walk the page tables and copy through the HHDM; they never fault (an absent page returns `false`, so callers prefault first) and `write_user_buf` unshares CoW pages. Used where the target is another task, or where a lock is unavoidable.
-3. **`sched::uaccess`** ([sched/src/uaccess.rs](../../sched/src/uaccess.rs), 2026-09-27) — `copy_from_user`/`copy_to_user`/`read_user`/`write_user` over one asm copy loop (`rep movsb` on x86-64, a word/byte loop on AArch64) whose faults are *expected*: an unresolvable fault inside it lands on a fixup address and the copy returns the bytes not copied, which the caller turns into `EFAULT` (Linux's `copy_{from,to}_user` contract). `prefault()` makes a buffer resident before a filesystem lock is taken.
+- **`mmap` touches no page.** It creates the VMA (`map_shared_vmo_lazy`); pages arrive by faults, 32 at a time, with the address space unlocked. The VMA counts itself on the object, so a memfd that is closed after `mmap` lives until its last mapping goes.
+- **Past the end of the file** an access is `SIGBUS`, allocates nothing, and works once the file has grown.
+- **Without memory** a fault calls the OOM killer; it does not raise `SIGBUS`.
+- **Private mappings** are a copy made at `mmap` up to 256 MiB. Larger ones, and all with `mm.tmplazy=1`, are copy-on-write aliases of the file's frames: later writes to the file show in pages the mapping has not stored to.
+- **Seals** (`F_ADD_SEALS`, `F_GET_SEALS`) live in the object. `F_SEAL_WRITE` waits for writable mappings to go.
+- Dmabufs and borrowed objects are mapped eagerly.
+- Lock order: pin frames under the VFS locks first, then take `busy`. Never the VFS lock inside `busy`.
 
-Before (3), an unresolvable kernel fault on a user address killed the task with its lock still held (AArch64) or halted the CPU (x86-64), wedging every later user of that lock — the unix-socket table after a `recv()` into a `PROT_NONE` page, for instance. The hard rule behind all of this is in [invariants.md](invariants.md#never-touch-user-memory-under-an-irq-off-spinlock).
+With `memfd.memfs=1` a memfd is a file of memfs instead and its pages are page-cache pages (`memory_file_pages`: they count as used memory, not toward the cap and not as `Dirty`). Suite `memfdmemfs`.
 
-### DMA pins, fork and the shrinker registry (December 2026)
+Tests: `shmtest memfd_lazy`, `scmtest`, `memfdtest`.
 
-- **Pins are not sharers.** A page pinned for DMA or by a KVM guest (`pin_user_page`) is counted separately from copy-on-write sharers: a pinned sole-owner frame is reused in place, never copied away. `fork` copies a pinned private page for the child (as Linux's `page_maybe_dma_pinned`) instead of sharing it, and a pinned page that cannot be copied (out of memory) fails the fork with `ENOMEM`. Pinning converts an eager VMA to per-page frames so `munmap`/`exit` honour the pin; `unpin_user_page` takes no COW lock (a fork's range-invalidate unpins under it).
-- **`mm.pcp=0`, `mm.mag=0`** switch the per-CPU page lists and the slab magazines off (A/B and debugging). A double free of a frame parked on a per-CPU list is refused like a buddy one (a pcp bitmap and an atomic claim before parking).
-- **Shrinker registry** (`mm::shrink`): `register`/`unregister`, `shrink_all(level, reason, want)`, levels 0 names, 1 page cache, 2 filesystem metadata, 3 block layer; `drop_caches` is `shrink_all`, synchronous. With `mm.kshrink=1` (off by default), when free memory stays under the low watermark although the page cache gave back what it could, a thread (`kshrink`) runs levels 0 and 2 as well, at most every ten seconds. Counters in `/proc/leandros_shrink`, a minimal `/proc/vmstat`. See [../servers/fscore.md](../servers/fscore.md#shrinkers-and-drop_caches).
-- **Early boot stack.** The boot CPU's early stack is 256 KiB with a boot-time high-water check (it was 64 KiB and overflowed into the saved command line, so `/proc/cmdline` once showed kernel pointers).
+### Shared anonymous memory
 
-### Page references, fault-around and limits (December 2026)
+`mmap(MAP_SHARED | MAP_ANONYMOUS)` and a shared mapping of `/dev/zero` name an [`mm::shmem::ShmObj`](../../mm/src/shmem.rs): a sparse map from page offset to frame. The VMA holds an `Arc` to it; fork and every split clone the `Arc`. An absent page comes from `ShmObj::get_or_alloc`, so all mappings of a page share one frame, also one first touched after the fork. The object holds one reference per frame and each mapping one more. It frees its frames when the last VMA that names it goes, and until then keeps every page it ever had, as Linux does. Lock order: `busy`, the object's lock, `pageref`.
 
-- **Per-frame reference counts.** A dense atomic counter per 4 KiB RAM frame (about 0.1% of RAM, allocated at boot in 4 MiB chunks) replaces the old reference map; it is on by default and `mm.prefarr=0` restores the map. Frees are checked in release builds too, so a bad free is reported instead of corrupting a neighbour. Measurements: [mmapfault](../development/perf/mmapfault.md).
-- **Fault-around.** Each VMA carries its own fault-around state. `madvise` `MADV_RANDOM` turns the window off, `MADV_SEQUENTIAL` widens it, `MADV_NORMAL` resets it, and the hint survives a VMA split. `mm.fawin=<pages>` and `mm.faalign=0|1` set the window and its alignment; `mm.faadapt=1` enables adaptive growth (off by default); `mm.farun=1` maps the cached neighbours of a fault as one run instead of page by page (off by default).
-- **Fallible growth.** Growing the VMA table returns `ENOMEM` without leaving partial state (splits reserve first), `vm.max_map_count` is 65530, and `fork` fails with `ENOMEM` instead of panicking.
-- **Reserve.** User-driven page-cache, tmpfs, memfd and shmem fills stop at the emergency reserve: a tmpfs write waits for memory to come back (reclaim and the OOM killer run meanwhile), other fills answer `ENOMEM`.
-- **Kernel heap requests** that find no block wait and retry in task context while memory can still come back, so running short stops neither the kernel nor the caller; places that must not fail halfway (an xfs transaction) reserve a pool first (`mm::slab::nofail`). `mm.failinj=1` and `kmem.failinj=1` add `/proc/sys/vm/failnth` and `/proc/sys/vm/kfail`, with which `oomtest` makes chosen allocations fail.
-- **Limit per cgroup** (`memcg=1`, off by default; `mm/src/memcg.rs`). A table with two bytes per frame names the cgroup each user page is charged to, from the page fault or populated mapping that allocated it to its release; a moved process leaves its charges behind and `rmdir` hands what is left to the parent, as on Linux. Charged are anonymous memory, shared memory (tmpfs, memfd, shared anonymous, System V), the page cache, page tables, and the kernel memory that a program can take much of: socket buffers (a listener's count for the cgroup that called `listen`), kernel stacks of threads and pipe buffers. `memory.stat` tells them apart (`anon`, `file`, `shmem`, `pagetables`, `kernel_stack`, `sock`, and `kernel` for tables, stacks and pipes together; the pages of tmpfs and memfds are in both `file` and `shmem`). When a charge would pass `memory.max` of the cgroup or an ancestor, clean cache pages charged below that node go first and changed ones are written back (`sched::oom::wb::group`: the cgroup waits as long as pages of its own are written, 2 s when nothing is written at all and 4 s when only pages of others are); only then the OOM killer starts among the processes below that node (`memory.oom.group` ends them together); a dying task may pass the limit. `memory.current`, `memory.peak` and `memory.events` read the counters. A read that finds no room is served without the cache. `fork`, `pipe` and the first use of a socket wait for that room as a page fault does; an AF_UNIX buffer that holds data and cannot grow makes the writer wait for the reader. A listener's next socket and the sockets of a wildcard UDP server on further interfaces are made only within the limit: page cache goes for the listener's, nobody is ended for either, and SYNs are dropped while there is no room. The number of a removed cgroup (there are 1023) stays taken while a pipe, socket or listener made in it is open anywhere; such cgroups are `nr_dying_descendants` in `cgroup.stat` and, unlike on Linux, count for `cgroup.max.descendants`, so set that for a subtree that is delegated. Other kernel memory is not charged: per-user shares limit it (`oomtest shares`); `memory.high`, `memory.low` and `memory.min` are stored only. Test: `runtests --suite memcg`.
-- **Limits for the whole machine**, off by default: `mm.shmmax_mb` for shared memory that has no `size=` of its own (`mm::shmem::over_limit`), `net.maxmem_mb` for socket buffers (`sockmem:` in `/proc/net/nic` shows what they take). Test: `runtests --suite memlimits`, which also puts load on memfds near that limit.
-- **The last quarter of the reserve** (about 1/128 of RAM, `buddy::kernel_low`) is for allocations that cannot wait: interrupts, code under a spin lock, kernel threads, nofail scopes. The kernel heap takes no page of it for a caller that may sleep; that one reclaims, waits for a victim of the OOM killer, and gets a page there only when 10 s of that did not help. Counted as `oom_kslow_dips` in `/proc/kmemstat`.
-- **A program being killed** may take user pages down to the last quarter of the reserve and kernel memory to the end (`buddy::alloc_user`, `sched::kalloc_may_dip`), so a victim that asked for memory inside a system call reaches its end at once instead of a second program being stopped (`oom_dying_took`; `oomtest hog_read`). Before a victim is chosen, the write-back threads of XFS and FUSE mounts are asked to write all dirty data, that of f2fs the changed pages no mapping holds (`oomtest f2fs_dirty`; a read-only volume, or one that is still locked 50 ms after the start of the round, is left out, and the round is repeated) (`sched::oom::wb`; it ends when a round finds nothing to write, or 2 s after the start or the last 4 MiB written that no mapping holds, and after 30 s in any case, 4 s when the kernel's own allocations wait or a system call that holds a sleeping lock (the reference that each file call of a threaded program holds on its file does not count: nobody waits for it); a write to a tmpfs or through the page cache that waits for memory gives up 5 s after the last progress or kill, 40 s in all; `oom_wb_rounds`, `oom_wb_pages`): written pages can be reclaimed.
-- **Allocations that cannot fail.** A small kernel allocation (up to 32 KiB) in a context that may sleep waits for reclaim and the OOM killer; one under a spin lock, or a larger one, answers null at once. Paths whose size a program chooses therefore use `try_reserve` and answer `ENOMEM` or `ENOBUFS`, drop the packet, or fall back to a smaller buffer; descriptor tables are grown or copied (`fork`) with memory taken before the table's lock. `scripts/alloclint.py` counts the variable-size sites left without an error path per crate and refuses new ones.
-- **`kalloc.kill=1`** (boot argument, off by default): when an allocation without an error path fails, the panic handler ends the current process instead of the machine, if the task holds no lock of any kind. What its system call held is leaked, so this is for finding such sites (`runtests --suite oomkfailkill`). `/proc/kmemstat` counts these as `oom_kalloc_kills`. An injected failure (`kmem.failinj=1`, `nth`) at a place under a lock, where the process cannot be ended, is not carried out: the kernel log gets `[kfail] under a lock` with the size and the call path, `kfail_locked` counts it and the allocation is served, so one run lists all such places (also those whose caller would cope with a refusal). For a real failure there the panic report names why the allocation could not wait. `locked 1` does carry it out: every allocation of the writer under a spin lock is refused, and a caller that does not cope stops the kernel (`runtests --suite oomklocked`). Trees that must grow under such a lock take their nodes from a small stock that is filled before (`fscore::stock`). The tables of a page fault (`mm::pagevec`) grow under the lock of the address space: a refused block is noted, the fault handler gets it without the lock and the access is tried again (`mm::spare`).
-- **aarch64 copies.** `__uaccess_copy` moves 64-byte `ldp`/`stp` blocks and reports the exact fault count on a fault.
+Accounting: the pages are `RssShmem`. In `smaps` the object's own reference is not a mapper, so `Pss` divides by the number of processes that map the page. `Shmem:` in `/proc/meminfo` counts the frames of live objects, tmpfs and memfds.
 
-## Design decisions
+Test: `shmtest`.
 
-<a id="wx-is-enforced-at-both-entry-points"></a>
-### W^X: no memory is writable and executable at once
+## Kernel mappings
 
-This is a decision (2026-12-25), not a gap: there is no exception for a program, no boot argument and no `personality` that turns it off. Linux allows such memory, so a few programs need a setting. *Why:* a bug that writes to memory cannot place code that runs.
+- **HHDM**: all RAM, mapped by the boot loader in 1 GiB and 2 MiB blocks. The kernel never splits those entries, so the HHDM cannot give a range another cache type.
+- **`map_kernel_device`**: the early device mappings (LAPIC, UART, GIC, ECAM, framebuffer) at `phys + HHDM offset`.
+- **KVA window** ([mm/src/kva.rs](../../mm/src/kva.rs)): 256 GiB at `0xffff_f000_0000_0000`, 4 KiB entries. `ioremap(phys, len, Uncached|WriteCombining|WriteBack)` and `vmap(pages, mode)`, with a guard page after each mapping. A freed range is used again once every CPU has confirmed its flush. On x86-64 every user root copies the kernel half when it is made, so the window's top-level entry is created before the first process.
+- **Cache types.** `NOCACHE`/`MMIO` is strongly ordered device memory. `WRITECOMBINE` is uncached *normal* memory. They are kept apart on purpose: device memory faults on an unaligned access, so a buffer that a program copies through must be normal memory, while a device's registers must never be readable by speculation. See [arch-aarch64.md](arch-aarch64.md) and [arch-x86_64.md](arch-x86_64.md).
+- **`/dev/mem`** (char 1:1) follows Linux `STRICT_DEVMEM`. The offset is the physical address; `CAP_SYS_RAWIO` in the initial namespace is checked at open. Any range that touches RAM is `EPERM` for `read`, `write` and `mmap` (`mm::buddy::is_devmem_ram`). Device ranges are mapped uncached. There is no `/dev/kmem`. Test: `runtests --suite devmem`.
 
-| Request | Answer |
-|---|---|
-| `mmap` with `PROT_WRITE\|PROT_EXEC`, any kind of mapping | `EINVAL` (`sys_mmap`, [kernel/src/syscall.rs](../../kernel/src/syscall.rs)) |
-| `mprotect` to `PROT_WRITE\|PROT_EXEC` | `EINVAL`, the protection stays as it was (`mprotect_begin`, [mm/src/vmm.rs](../../mm/src/vmm.rs)) |
-| `shmat` with `SHM_EXEC` and without `SHM_RDONLY` | `EINVAL` ([kernel/src/sysvipc.rs](../../kernel/src/sysvipc.rs)) |
-| `PT_LOAD` segment with `PF_W` and `PF_X`, in a program or its loader | no error: it is mapped without write, so a store into it is `SIGSEGV` ([elf/src/lib.rs](../../elf/src/lib.rs)) |
+### HHDM contract
 
-Errors that are found first (`EACCES` on a `noexec` mount, `ENOMEM` for a hole or a limit) are given instead. A shared library is mapped by the dynamic loader with `mmap`, so one with such a segment does not load, nor does one with text relocations (`DT_TEXTREL`).
+- Limine (base revision 6 requested) maps every entry of the memory map except reserved and bad memory. `early_hhdm_fill` checks this and fills gaps on x86-64 (`mm.hhdmfill=0` turns it off); AArch64 has the same in `boot/src/hhdm_a64.rs`.
+- AArch64 takes the device tree's `no-map` ranges out of the HHDM (`mm.nomap=0` turns it off).
+- A kernel started by kexec on x86-64 gets the ACPI tables as plain reserved memory, which is not mapped. `direct_hhdm::map_acpi` walks from the RSDP and maps just those pages (`direct.acpimap=0` turns it off). Test: `runtests --suite kexecacpi`.
 
-The rule is per mapping. A program that makes code at run time has two ways: write first, then `mprotect` to read and execute (and back); or map one memfd twice, once writable and once executable. Tests: `wx_*` in `memtest`, `wx_segment_*` in `exectest`.
+## TLB invalidation
 
-**Programs that need a setting.** "Run" means run on LeandrOS; the others are taken from the named source (read 2026-12-25) and were **not run here**.
+Every unmap, loss of rights and copy-on-write flushes only its range of only its address space.
 
-| Program | Setting | Source |
-|---|---|---|
-| QEMU with TCG | `-accel tcg,split-wx=on`; without it QEMU stops at the start. Run ([farmvm.md](../development/farmvm.md)) | QEMU manual, "split-wx" |
-| Firefox | `javascript.options.content_process_write_protect_code` = `true`; set in the shipped [policy](../../ports/firefox/leandros-policy.js). Run | `StaticPrefList.yaml` (off by default except on OpenBSD) |
-| Node.js, V8 | `--jitless`: no executable memory at run time. Much slower; V8's text says WebAssembly does not work with it. Not run | Node.js `cli.md`; v8.dev/blog/jitless |
-| WebKitGTK, JavaScriptCore | `JSC_useJIT=0` in the environment: no executable pages for the JIT. Slower. Not run | `OptionsList.h`, `Options.cpp` |
-| PHP, regular expressions | `pcre.jit=0`; PHP's own warning names it for this case. Not run | `ext/pcre/php_pcre.c` |
-| PHP, thread-safe build with the opcache JIT | `opcache.jit_buffer_size=0` (no JIT). A build without thread safety changes between writable and executable and needs nothing. Not run | `ext/opcache/jit/zend_jit.c` (`zend_jit_unprotect`), PHP manual |
+- **x86-64**: each CPU publishes the root it has loaded. The flush interrupt (vector 0xFD) goes only to CPUs that have this root; a process with one thread gets a local `invlpg`. Every CPU that spins with interrupts masked serves pending flushes itself.
+- **AArch64**: broadcast `tlbi vaae1is` per page, the whole space above 16 pages; no interrupt. Complete on return.
 
-**Leave these at their default**, which already keeps the rule according to the source; not run here: .NET (`EnableWriteXorExecute` is 1, `clrconfigvalues.h`), LuaJIT (`LUAJIT_SECURITY_MCODE` is not 0, `lj_mcode.c`), Erlang/OTP 26 or later (no `+JMsingle true` and no `+JPperf true`, which ask for memory with all three rights, `erl` manual).
+**Memory is given back only after every CPU has confirmed the flush** (x86-64). `munmap` and its relatives start the flush, hand frames and page tables to `free_after_flush`, and wait outside `busy`. A wait that times out never frees: the entry stays on a list that the next `munmap`, `madvise(MADV_DONTNEED)`, fixed `mmap` or `mremap` drains, and that anyone short of memory collects before an allocation is refused. `mprotect`, copy-on-write and `mremap` moves still wait under the lock; what they give up is kept for good if a CPU never answers (`tlb_lost_pages`). The KVA window and kernel stacks follow the same rule. *Why:* a timed-out wait that freed anyway left a remote CPU with a stale entry to a frame in new use.
 
-**No setting known:**
+## How the kernel touches user memory
 
-- OpenJDK (HotSpot): on Linux it takes the memory of its code cache with all three rights (`os_linux.cpp`, `commit_memory_impl`), and no option that changes this was found. Expect it not to start; not run.
-- Python `ctypes` callbacks (`CFUNCTYPE` around a Python function): `MemoryError`, run. CPython's own allocator asks for all three rights (`Modules/_ctypes/malloc_closure.c`); one built to use `ffi_closure_alloc` depends on libffi.
-- Libraries with text relocations or a writable and executable segment: they must be built again without.
-- Programs that map memory with all three rights once and never change it; none is known in the shipped software.
+1. **`sched::uaccess`** ([sched/src/uaccess.rs](../../sched/src/uaccess.rs)): `copy_from_user`, `copy_to_user`, `read_user`, `write_user`. A fault on a page that can be brought in is served like a user fault. One that cannot lands on a fixup address, and the copy returns the bytes not copied; the caller answers `EFAULT`. Only legal **with no spin lock held**; `prefault()` makes a buffer resident before a lock is taken, and `copy_raw_nofault` is the copy for under a lock (it comes up short instead of faulting).
+2. **`AddressSpace::read_user_buf` / `write_user_buf`**: walk the page tables and copy through the direct map. They never fault (an absent page returns `false`). For another task's memory.
+3. **Copies to a named task** (`sched::copy_to_task`, `copy_from_task`, `zero_task`; evdev, DRM): the caller's own process uses (1); another process goes through (2) under its `busy`, present pages only, with the VMA's rights honoured.
+
+**The result of a copy is never dropped.** A store that fails is `EFAULT` for the call (`poll` revents, `gettimeofday`, `getcpu`, `sendfile`'s offset, `rt_sigtimedwait`, direct reads of f2fs, DRM ioctls and others), or it is repeated after the page was brought in (the thread-id words of `clone` and thread exit, see [threads-and-futex.md](threads-and-futex.md)). Test: `syscalltest uaccess_readonly`, `uptrtest` (26 system calls on anonymous, file, copy-on-write and stack pages, plus `EFAULT` cases).
+
+The rule about locks is in [invariants.md](invariants.md#never-touch-user-memory-under-an-irq-off-spinlock).
 
 <a id="smap-is-a-discipline-here-not-a-hardware-feature"></a>
 ### SMEP/SMAP and PAN are on; `uaccess` is the only way in
 
-Until 2026-10-18 the kernel did not enable supervisor-mode access prevention: it dereferenced validated user pointers directly and relied on bounds-checked copies as a discipline. That is no longer true on either architecture, and the discipline is now enforced by hardware.
+The hardware refuses a kernel access to user memory outside a `uaccess` copy or a `UserAccess` window.
 
-- **AArch64** uses `PSTATE.PAN` (FEAT_PAN). `SCTLR_EL1.SPAN = 0`, so every exception entry sets PAN and the kernel cannot load from or store to a user page except inside a `sched::uaccess` copy or an explicit `UserAccess` window; each AP sets its own PAN on entry. The boot log prints `[MMU] PAN on (strict)`.
-- **x86-64** sets `CR4.SMEP` and `CR4.SMAP` on the BSP and every AP in `enable_sse`, each only when CPUID leaf 7 reports it (a BSP without SMAP drops the mode to off so no `stac`/`clac` runs, which would be `#UD`). `copy`/`cmpxchg32`/`load32` in `sched::uaccess` and the `UserAccess` windows `stac` before and `clac` after; `cpu_switch_to` saves RFLAGS and restores only `AC`, so a window survives blocking and preemption and never leaks into another task; `fault_common` clears `AC` on entry because interrupt gates do not.
-- **`pan=strict|audit|off`** (default `strict`, read in `kernel/src/main.rs` before arch init) drives both. A raw kernel access to user memory outside `uaccess` is, in `strict`, a task kill on AArch64 and a panic on x86-64 (`SMAP violation at <rip> addr <cr2>`; an instruction fetch from a user page is `SMEP violation`). `audit` logs the first sightings (`[SMAP] audit:` on x86-64, 64 of them) and lets the access through, which is how stray raw accesses are found. `off` is for bisecting. `sys_secprobe` and `privtest` (`kernel_smap_traps_raw_access`, `kernel_uaccess_under_smap_ok`, `kernel_smep_refuses_user_code`) pin the behaviour on both architectures.
-- **What it flushed out.** Every driver or server that dereferenced an ioctl argument directly broke under strict mode: the i915 uapi `read_user`/`write_user` helpers (49 uses), DRM and f2fs user copies, and the virgl `gpuprobe` SIGSEGV that looked like a Mesa bug (lanes uaccess2, smapx86, nvsmap). The fix is always the same: copy in with `sched::uaccess::copy_from_user`/`read_user`, work on a kernel buffer with no lock held, copy out with `copy_to_user`/`write_user` (the audit in [invariants.md](invariants.md#never-touch-user-memory-under-an-irq-off-spinlock)).
+- **AArch64**: `PSTATE.PAN`, set at every exception entry (`SCTLR_EL1.SPAN = 0`). User pages are never executable for the kernel (PXN).
+- **x86-64**: `CR4.SMEP` and `CR4.SMAP` on every CPU that has them; the copies run between `stac` and `clac`. A context switch saves the `AC` flag, so a window survives a block and never leaks to another task. `CR0.WP` is set, so kernel stores honour read-only entries.
+- **`pan=strict|audit|off`**. `strict` (default): a raw access kills the task on AArch64 and stops the kernel on x86-64 (`SMAP violation at <rip> addr <cr2>`, `SMEP violation`). `audit` logs the first 64 and lets them pass. `off` is for bisecting.
+- Copies to **another** task's memory go through the direct map, which is kernel memory and not checked.
 
-`CR0.WP` is also set on every CPU so supervisor stores honour read-only user PTEs (APs ran with `WP=0` until 2026-09-27). Execution of user pages in kernel mode is refused by SMEP on x86-64 and by PXN, set on every EL0 page, on AArch64.
+A driver handles an ioctl argument like this: copy in, work on the kernel buffer with no lock held, copy out. Tests: `privtest` (`kernel_smap_traps_raw_access`, `kernel_uaccess_under_smap_ok`, `kernel_smep_refuses_user_code`).
 
-### Lazy copy-on-write fork, not eager copies
+<a id="wx-is-enforced-at-both-entry-points"></a>
+## W^X: no memory is writable and executable at once
 
-*Choice:* share every private page at fork. *Alternative tried:* an eager copy of all writable private VMAs (`e9510cb`), adopted to work around lost writes in brush/tokio. *Why it was replaced:* the lost writes had two real causes — stale writable TLB entries in sibling threads (closed by the quiesce plus the final shootdown) and kernel stores through the HHDM bypassing the read-only PTE (closed by unsharing in `write_user_buf`) — so the eager copy was pure cost. Measured (aarch64/HVF, lane forkcow, 2026-09-25): a `cosmic-comp` fork went from 53,776 pages copied (210 MiB) in 90.3 ms to 0 copied, 71,392 shared, in 12.7 ms; a 128 MiB resident fork from 51 ms to 4.6–7.4 ms. The same lane found a long-latent AArch64 bug the lazy path exposed: a diagnostic stub used `PAR_EL1` as scratch for `x1`, which does not round-trip on real hardware or HVF ([arch-aarch64.md](arch-aarch64.md#exception-vectors-and-the-el1-fault-path)).
+There is no exception for a program, no boot option and no `personality` that turns this off. *Why:* a bug that writes to memory cannot place code that runs. Linux allows such memory, so a few programs need a setting.
 
-### Demand-paged private file mappings, read without the lock
+| Request | Answer |
+|---|---|
+| `mmap` with `PROT_WRITE\|PROT_EXEC`, any kind of mapping | `EINVAL` |
+| `mprotect` to `PROT_WRITE\|PROT_EXEC` | `EINVAL`; the protection stays as it was |
+| `shmat` with `SHM_EXEC` and without `SHM_RDONLY` | `EINVAL` |
+| `PT_LOAD` segment with `PF_W` and `PF_X`, in a program or its loader | No error: it is mapped without write, so a store into it is `SIGSEGV` |
 
-*Choice:* a `MAP_PRIVATE` mapping of an f2fs file is a lazy file-backed VMA; no read happens in `mmap`, and the fault reads with the address space unlocked. *Why:* the eager copy cost 12–17 ms per 17 MiB mapping on HVF and 75–120 ms on x86-64 TCG; the lazy path costs 0–30 µs (lane lazymmap, 2026-09-25). Reading with the lock dropped matters because the address-space census found one `busy` hold of 1.5 s during session start — every sibling thread's faults stalled behind a filesystem read (lane runqlock). The file is pinned by inode (`f2fs::pin_inode`) so `unlink` or rename-over cannot reclaim its blocks, and it consumes no open-file slot.
+An error found first (`EACCES` on a `noexec` mount, `ENOMEM`) is given instead. A shared library with such a segment, or with text relocations (`DT_TEXTREL`), does not load.
 
-### A shared page cache
+The rule is per mapping. A program that makes code at run time writes first and then calls `mprotect` to read and execute, or maps one memfd twice, once writable and once executable. Tests: `wx_*` in `memtest`, `wx_segment_*` in `exectest`.
 
-Before 2026-10-02 every process touching a library page got its own frame: 471 MiB of duplicated library pages with only the COSMIC desktop up, 987 MiB once Firefox's seven processes mapped the 143 MB `libxul.so` — enough to push a 2 GiB guest under init's memory-pressure floor. With the cache, a second process mapping a touched 512-page file allocates one page, and Firefox runs in 2 GiB on both architectures (lane ffmem). The first version tied the cache's lifetime to its mappers so it could never cost more memory than the copies it replaced. That is gone: the unified cache outlives its mappers (so a second `exec`, a second `read` and a Firefox restart cost no device I/O on a slow stick) and is bounded instead by the cap and the watermarks above, with init's memory-pressure floor (RAM/10) sitting below them so the guard sees memory the cache could still give back.
+**Programs that need a setting.** "Run" means run on LeandrOS; the others are taken from the program's source and were not run here.
 
-### O(1) buddy coalescing and checked frees
+| Program | Setting |
+|---|---|
+| QEMU with TCG | `-accel tcg,split-wx=on`; without it QEMU stops at the start. Run ([farmvm.md](../development/farmvm.md)) |
+| Firefox | `javascript.options.content_process_write_protect_code` = `true`, set in the shipped [policy](../../ports/firefox/leandros-policy.js). Run |
+| Node.js, V8 | `--jitless`. Much slower; no WebAssembly |
+| WebKitGTK, JavaScriptCore | `JSC_useJIT=0` in the environment. Slower |
+| PHP, regular expressions | `pcre.jit=0` |
+| PHP, thread-safe build with the opcache JIT | `opcache.jit_buffer_size=0`. A build without thread safety needs nothing |
+| .NET, LuaJIT, Erlang/OTP 26 or later | Leave the defaults (`EnableWriteXorExecute` 1; `LUAJIT_SECURITY_MCODE` not 0; no `+JMsingle true`, no `+JPperf true`) |
+| OpenJDK (HotSpot) | No setting known: its code cache asks for all three rights. Expect it not to start |
+| Python `ctypes` callbacks | No setting known: `MemoryError`. Run |
+| Libraries with text relocations or a writable and executable segment | Build them again without |
 
-The coalesce check used to walk the whole order-0 list per freed page. Fork's eager copies fragmented RAM fast (2,285 order-0 blocks after 40 fork+exec cycles) and exec-time teardown of a forked child went from 50 ms to seconds, growing with uptime. The bitmap makes it one bit test. The release-time checks exist because a real double free — a fork rollback path freeing the child's page-table root twice — corrupted the intrusive lists and faulted much later in an unrelated `free()`; now such a free is refused at the call that made it.
+## `ENOMEM` must name its cause
 
-### Exit releases the address space before the zombie is visible
+`ENOMEM` from this kernel has many causes, few of them about RAM; two investigations hunted a leak that was a full fixed table. Every `ENOMEM` in the memory, address-space and exec paths therefore returns through `enomem_site("…")` or `enomem_map_site("…")` ([kernel/src/syscall.rs](../../kernel/src/syscall.rs)). With `DBG_ENOMEM` built in (committed `false`; 64 lines at most) they print the site and, for a failed mapping, `mm::vmm::last_map_fail()`: `vma-overlap`, `buddy-order-unavailable`, `va-overflow`, `pte-install`, `no-heap`, `bad-filecap`. `sys_brk` is covered although `brk` has no errno (a heap that cannot grow answers the old break). `sys_mincore` is not: its `ENOMEM` is a normal answer. Fixed tables say when they are full in one line (`[IPC] port::create failed`, `[SCHED] task table FULL`).
 
-`exit()` drops the last thread's address space (detach CR3/TTBR0 under `RUN_QUEUE`, then drop once `busy` clears) **before** the task is marked Zombie, as Linux's `exit_mm` runs before `exit_notify`. Before this, `wait4` could return while the reaping CPU still held the child's 8–15 MiB, so `sysinfo` read right after `wait4` "leaked" a child that was simply not yet freed. The two premised exec leaks were refuted the same way, by reading the buddy census before and after with the greeter killed; one real leak, ~56 B of `Box<AddressSpace>` per exec, was fixed (lane execleak, 2026-09-24).
+## Limits
 
-### Teardown is the owner's decision, not the last `Arc`'s
-
-**Choice.** An exiting or exec-ing process closes its address space itself: `closed` is set under `busy`, then `release_contents()` frees the VMAs, backing pages and page-table tree (idempotent: the regions are taken and the root is zeroed after it is freed). "No run-queue slot still holds this space" is decided by a scan in the removing `RUN_QUEUE` hold (`removed_space_unshared`), not by the `Arc` count; `execve` uses the same helper for the image it displaces. `Drop` calls `release_contents()` too, for every other last reference.
-
-**Why.** A stray strong reference (a `/proc` reader inside its busy wait, a debug hold) used to postpone the free until it was dropped, so `wait4` returned while the child's memory was still allocated and `sysinfo` right afterwards "leaked" it. Observers of another process now keep only a `Weak` across their busy waits (`acquire_foreign_as`): one attempt upgrades the `Weak`, takes `busy` and, if the space is `closed`, gives up (final, not a retry); a strong reference is never held while parked (`with_foreign_task_as`, `/proc` readers; lane pcwait). When no task shares the space but a transient mm holder is still active, `release_exiting_address_space` waits up to 20 ms for it. On aarch64 the dead TTBR0 root may stay loaded on the CPU until its next user dispatch; that is sound because kernel code runs from TTBR1 and reaches a foreign task's memory through the HHDM, so only the speculative walker can see it and nothing consumes its TLB entries before the next TTBR0 write flushes them (`reap_close_space`).
-
-**Limit.** For `CLONE_VM` sharers in different thread groups (a vfork child and its parent), the last user does the free, so `wait4` of a group that was not the last user of its space promises no teardown.
-
-**Measuring it.** `/proc/leandros_asfree` shows a 256-entry teardown ring (sequence, owner tgid, pages whose refcount reached zero, page-table pages freed), written seqlock-style with an explicit `fence(Release)` after the zeroing store and `fence(Acquire)` before the re-check, because aarch64 may otherwise reorder the field stores past the sequence word. `unref_or_free` returns whether it freed the block, which is what counts a page. Root-only knobs (`hold`, `busyhold`, `release`, `legacy <pid>`) inject the races; memtest `wait_releases_memory_exactly` measures a child's own teardown with no polling, including with a `/proc` hammer running against it (lanes memexact, pcwait, pcflake).
-
-### `ENOMEM` must name its cause
-
-`ENOMEM` from this kernel used to mean about a dozen unrelated things, two of them about RAM. Two investigations started from errno 12 and hunted a leak while the guest reported more than a gigabyte free; the real cause was a 64-entry IPC port table ([ipc.md](ipc.md#live_buckets-the-ceiling-that-looked-like-ram-history-the-table-is-a-slab-since-2026-10-19)). Now every `ENOMEM` in the memory, address-space and exec paths returns through `enomem_site("…")` or `enomem_map_site("…")` (27 sites), which print the site — and, for mapping failures, `mm::vmm::last_map_fail()`: `vma-overlap`, `buddy-order-unavailable`, `va-overflow`, `pte-install`, `no-heap`, `bad-filecap` — when `DBG_ENOMEM` is on (committed `false`, with a 64-line budget, because the console costs ~0.19 s per line). `sys_brk` is instrumented even though `brk(2)` has no errno: a heap that cannot grow answers with the old break, musl turns that into a `NULL` from `malloc`, and it was otherwise invisible. `sys_mincore` is deliberately not instrumented: its `ENOMEM` means "not mapped" and is a normal answer to a pointer probe. Fixed tables elsewhere say when they are full in one ungated line (`[IPC] port::create failed`, `[SCHED] task table FULL`).
-
-## Limitations and open work
-
-- **HHDM accessors are not PAN-checked, by design:** a copy to *another* task's memory goes through that task's page tables via the HHDM, which is a kernel mapping and never PAN-checked. Only the current task's own user addresses are policed.
-- **No ASLR** (KASLR is off too): mmap placement is first fit per address space, so two processes running the same code get the same layout. `munmap` frees the page-table nodes a range leaves empty (since 2026-10-19).
-- **No huge pages** for user mappings or the KVA window (a 256 MiB BAR costs 512 KiB of page tables).
-- **A private mapping of a non-f2fs file** (tmpfs `MAP_PRIVATE`, the eager copy) counts every page as `RssFile`, written or not; demand-paged f2fs mappings track written pages and count them `RssAnon` (543d02f0).
-- **Copies to a named task** (evdev, DRM: `sched::copy_to_task` / `copy_from_task` / `zero_task`, 2026-10-19). The pid is the caller's own process in practice, and then the copy is the fault-tolerant `uaccess` copy: not-present pages fault in as usual and a bad pointer answers `EFAULT` (the old raw copy under `with_task_address_space` killed the caller with SIGSEGV instead). Another process's memory goes through its page tables via the HHDM under its `busy` flag, present pages only, VMA protection honoured; no root switch.
-- **Kernel memory of the mappings** counts for its process: the frame tables (`PageVec`, 24 bytes per 2 MiB of the first 2 GiB up to the highest touched page, beyond that 6 KiB per touched 512 MiB and 12 KiB per touched 256 GiB, and up to 4 KiB per touched 2 MiB), the bitmaps of written pages and the VMA table are known at once, the page tables are counted by a walk of the upper levels in bounded parts (`proc_page_tables`). Both are in the score of the OOM killer; `VmPTE` of `/proc/<pid>/status` and `pgtables:` in the killer's message are the page tables alone, as on Linux.
-- **Observers of another process** (`/proc/<pid>/smaps`, `status`, `cmdline`: `with_process_as`) spin on its `busy` flag for at most 50 µs, then park 1 ms at a time, and give up after 2 s or on SIGKILL (`[AS] observer gave up ...`). A wedged holder can no longer take the reader's CPU with it.
-- **Teardown** (`Drop for AddressSpace`) passes a `cond_resched` point every 512 freed pages, so a multi-GiB exit no longer holds its CPU with IRQs masked. Still one hold: `munmap`/`mremap`/`mincore` of a huge range under `busy`.
-- **Write-back of a mapped page visits every process** (since 2026-10-23, lane dirtywp). Before copying a dirty page a mapping holds, write-back write-protects it in every address space (`sched::wrprotect_cache_all`, Linux's `page_mkclean`), and cleans it only if no store faulted since (`seq` per cached page); a later store re-marks it dirty. There is no reverse map, so the walk is per file per write-back batch, skipped when no mapping holds the pages. `/proc/pcache` `mkclean_ptes` counts the PTEs write-protected. The child of a fork is in no slot of the run queue between the copy of the address space and its enqueue, so the walk cannot find it; the fork notices that a walk ran (`sched::aswalk::ForkMark`) and write-protects the child's written shared file pages itself before the enqueue, and does the like for truncate, hole punch and invalidation. Every new walk over all address spaces must go through `aswalk::for_each`. Tests: `pcachetest` `fork_writeback`, `fork_truncate` (knob `forkhold` in `/proc/leandros_asfree`), `mprotect_wb`.
-- **Truncate under a live mapping** (since 2026-10-19): `ftruncate`/`truncate` shrinking an f2fs file or a tmpfs/memfd object, and a tmpfs hole punch, drop the pages past the new end from every address space that maps them (`AddressSpace::zap_backing`, through `sched::zap_backing_all`), private copy-on-write copies included as on Linux, so the next touch is `SIGBUS`. There is no reverse map: every process is visited, and only when the object is known to be mapped (a registered cap, a VMO with an identity). Not covered: `open(O_TRUNC)`, the eager-copy mappings (tmpfs `MAP_PRIVATE`, which are private snapshots anyway), and a fault whose unlocked file read raced the truncate (it may still install one stale page past the end). A tmpfs/memfd page dropped this way stays `SIGBUS` even if the file grows again (its VMA cannot refault: the frames are installed at map time).
-- The cache is one global lock (`CACHE`); it is held briefly and never across I/O, but its contention under many CPUs has not been measured.
-- **A shared anonymous object never shrinks while it is mapped.** A page stays in the object, even after every process has unmapped that range, until the last VMA naming the object goes (as on Linux). `MADV_REMOVE` gives pages back: it visits every process, because there is no reverse map.
-- **Shootdown conversion is partial** (see above): only the unmap family frees after the flush; the other `tlb_flush_range` callers still wait under `busy`, and `munmap` of an anonymous 4 MiB range is dominated (about 300 us) by freeing 1024 pages one at a time. A batched free is the next item.
+- **No swap.** [design/swap.md](../design/swap.md) is the plan.
+- **No address-space randomisation**, for programs or the kernel: two processes that run the same code get the same layout.
+- **No huge pages** for programs or the KVA window (a 256 MiB BAR costs 512 KiB of page tables).
+- **No reverse map.** Truncate, hole punch, write-back and `MADV_REMOVE` visit every process, and only when the object is known to be mapped.
+- **A fault whose file read raced a truncate** may still install one stale page past the new end.
+- **An eager private copy** (a tmpfs private mapping up to 256 MiB) counts every page as `RssFile`, written or not, and does not follow a truncate.
+- **`MADV_FREE` is not lazy**, and guards cost a VMA (see the table above).
 
 ## Code and tests
 
 | What | Where |
 |---|---|
-| Physical allocators | [mm/src/buddy.rs](../../mm/src/buddy.rs), [mm/src/slab.rs](../../mm/src/slab.rs), [mm/src/atomic_pool.rs](../../mm/src/atomic_pool.rs) |
-| Address spaces, faults, accounting | [mm/src/vmm.rs](../../mm/src/vmm.rs), [mm/src/pagevec.rs](../../mm/src/pagevec.rs) |
+| Physical allocators | [mm/src/buddy.rs](../../mm/src/buddy.rs), [mm/src/slab.rs](../../mm/src/slab.rs), [mm/src/vheap.rs](../../mm/src/vheap.rs), [mm/src/atomic_pool.rs](../../mm/src/atomic_pool.rs) |
+| Address spaces, faults, accounting | [mm/src/vmm.rs](../../mm/src/vmm.rs), [mm/src/vmaindex.rs](../../mm/src/vmaindex.rs), [mm/src/pagevec.rs](../../mm/src/pagevec.rs) |
 | Fork and sharing | [mm/src/cow.rs](../../mm/src/cow.rs), [mm/src/pageref.rs](../../mm/src/pageref.rs), [mm/src/pagecache.rs](../../mm/src/pagecache.rs), [mm/src/shmem.rs](../../mm/src/shmem.rs) |
-| Kernel VA | [mm/src/kva.rs](../../mm/src/kva.rs), [mm/src/paging.rs](../../mm/src/paging.rs) |
-| Fault entry, address-space locking | `page_fault`, `lock_leader_address_space` in [sched/src/lib.rs](../../sched/src/lib.rs) |
+| Limits and shortage | [mm/src/memcg.rs](../../mm/src/memcg.rs), [mm/src/shrink.rs](../../mm/src/shrink.rs), [sched/src/oom.rs](../../sched/src/oom.rs), [mm/src/kfail.rs](../../mm/src/kfail.rs), [mm/src/failinj.rs](../../mm/src/failinj.rs) |
+| Kernel address space | [mm/src/kva.rs](../../mm/src/kva.rs), [mm/src/paging.rs](../../mm/src/paging.rs) |
+| Fault entry, address-space locking, walks over all spaces | `handle_page_fault`, `lock_leader_address_space` in [sched/src/lib.rs](../../sched/src/lib.rs); [sched/src/aswalk.rs](../../sched/src/aswalk.rs) |
 | User copies | [sched/src/uaccess.rs](../../sched/src/uaccess.rs) |
-| `mmap` family, `enomem_site` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
+| `mmap` family, `mlock`, `enomem_site` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs), [kernel/src/mlock.rs](../../kernel/src/mlock.rs) |
 
-Regression tests ([userland/](../../userland)): **`memtest`** (CoW isolation, `mremap`, buddy churn, `MAP_SHARED`, `fill_ram_no_leak` at guest-RAM scale, lazy file mappings incl. `sigbus_past_eof`/`survives_unlink`/`no_leak`, the page-cache cases, per-process RSS), **`pcachetest`** (page-cache coherency; [testing.md](../development/testing.md)), **`forktest`** (`cow_isolation`, `cow_kernel_write`, `cow_threads_fork`, `cow_socket_fork`, `cow_fork_cost`), **`shmtest`** (shared anonymous memory across fork, with pages first touched after the fork: both directions while both processes run, multiple forks and a grandchild, `munmap` on either side, `MADV_DONTNEED`, `mprotect` splits, threads plus fork, `/dev/zero` shared and private, memfd, private CoW, `mremap`, `Shmem:` release on last reference and on `execve`, `RssShmem`), **`uptrtest`** (26 syscalls × {anon, file, cow, stack} plus `EFAULT` cases; 112/112 on both arches), **`scmtest`** (shared memfd pixels, seals, double-mmap alias, read↔mmap coherence, teardown loop), **`killmt`** (memory returned after multithreaded deaths), and `exectest`. Run `memtest` with the greeter killed: a starting greeter drains free RAM and fails the leak bars on TCG. See [development/testing.md](../development/testing.md).
+Test programs are in [userland/](../../userland); how to run them is in [development/testing.md](../development/testing.md).
+
+| Program | Covers |
+|---|---|
+| `memtest` | Copy-on-write, `mremap`, buddy churn, shared mappings, `fill_ram_no_leak`, file mappings (`sigbus_past_eof`, `survives_unlink`, `no_leak`), `wx_*`, `range_calls`, `execsync`, exact release at `wait4`. Run it with the greeter stopped: a starting greeter takes free RAM and fails the leak checks |
+| `pcachetest` | Page-cache coherency, write-back against fork and truncate |
+| `forktest` | Fork and `madvise` flags |
+| `shmtest`, `scmtest`, `memfdtest`, `sysvtest` | Shared anonymous memory, memfds and seals, System V segments |
+| `uptrtest`, `syscalltest` | User pointers of system calls, `mlock_*` |
+| `oomtest` | Shortage, failure injection, cgroup and machine limits |
+| `mmapfixrace`, `killmt`, `devmemtest`, `droptest` | As named in the sections above |
+| `mmapbench`, `memfdbench` | Measurements; see [mmapfault](../development/perf/mmapfault.md) |
 
 ## See also
 
-- [invariants.md](invariants.md) — user memory under locks, checked arithmetic, stack policing
-- [processes.md](processes.md) — fork, `execve`, and the ELF loader
-- [scheduler.md](scheduler.md) — `busy` vs `RUN_QUEUE`, per-CPU current address space
-- [servers/vfs.md](../servers/vfs.md) — tmpfs, memfd and the VMO store
-- [arch-x86_64.md](arch-x86_64.md), [arch-aarch64.md](arch-aarch64.md) — page tables, cache types, shootdowns
-
-## HHDM contract
-
-- Limine base revision >= 4 (we request 6) maps every memmap entry except RESERVED and BAD_MEMORY into the HHDM; the
-  gap seen on HP boots 13-18 is not reproducible and is covered by the permanent check+fill `early_hhdm_fill`
-  (x86_64, `mm.hhdmfill`). See `artifacts/notes/lane-hhdmfb-2026-10-25.md`.
-- aarch64 has a walker too: `boot/src/hhdm_a64.rs` + `early_hhdm_a64`, fill default-on (`earlyfb.test=unmap4g1`).
-- x86_64 direct boot (a kexec'd kernel): Limine retypes firmware-Reserved ranges holding ACPI tables as type 8 and maps
-  them. kexec hands that on, but the MB2 map degrades 8 to Reserved, which `direct_hhdm::extend` leaves unmapped. After
-  the RSDP is known, `direct_hhdm::map_acpi` walks RSDP -> XSDT/RSDT -> tables (+ FADT DSDT/FACS) with
-  `boot::acpi_pages::walk` and maps just those pages (4 KiB, never over present entries). `direct.acpimap=0` disables it.
-  Guard: `kexecacpitest.py` (`--suite kexecacpi`; `kexec.test=acpiresvd` on the loaded cmdline retypes the tables and
-  puts them above usable RAM; `KEXECACPI_NOFIX=1` must fail).
-
-## Page-fault fast paths (lane pgfault, 2026-12-07)
-
-- **Per-CPU order-0 page lists** (`mm::buddy`, Linux pcp): each CPU keeps up to 64 free frames (refill and drain 32 at a time), guarded by a per-slot try-lock flag, so an order-0 alloc or free takes the global free-list lock once per 32 pages. Interrupts or a migrated thread that find the slot busy use the global path. `free_pages()` counts the cached frames; a failed allocation drains every CPU's list before it gives up. Enabled when the scheduler goes online; `mm.pcp=0` disables it. A third bitmap (one bit per frame, carved with the free-head and pageref bitmaps) marks frames parked on a pcp list, so a double free of a pcp-held frame is refused and reported like a buddy one (`BAD FREE refused ... (double free)`); `mm/buddy-tests` proves it.
-- **pageref single-owner path**: a one-bit-per-frame bitmap (carved next to the free-head bitmap) marks frames `pageref` tracks. A frame never shared by fork frees without touching the global `PAGE_REFS` lock; `overlaps_reserved` (checked on every free) reads a lock-free mirror of the reserved table.
-- **Bulk anonymous fault-around**: a first touch whose previous page is already resident (a sequential walk) takes one naturally aligned block of up to 64 pages (`ANON_AROUND`), zeroes it with one memset and maps it in the same fault; if no block is free it falls back to one page. Sparse touches never trigger it. `minflt`, `rusage` and the user-fault `/proc/sysstat` row still count pages, not exceptions.
-- `find_free_range` bumps a candidate address past overlapping spans without allocating or sorting (falls back to the sort after 4 passes).
-
-Measured with `scripts/perfab/perfab.sh --cases "fault mmap syscall"` (x86_64 KVM): page_fault 1353 -> 231 ns/page against Linux's 217 (THP).
+- [invariants.md](invariants.md): user memory under locks, checked arithmetic
+- [processes.md](processes.md): fork, `execve`, the ELF loader
+- [scheduler.md](scheduler.md): `busy` and the run-queue lock
+- [servers/vfs.md](../servers/vfs.md): tmpfs, memfd and the object store
+- [arch-x86_64.md](arch-x86_64.md), [arch-aarch64.md](arch-aarch64.md): page tables, cache types, flushes

@@ -1,24 +1,26 @@
 # Development
 
-How LeandrOS is developed, tested and debugged: the practices, the tools, and the lessons that produced them.
+How LeandrOS is developed, tested, measured and debugged. Start with [workflow](workflow.md) and [conventions](conventions.md); the other pages are reference for one tool or practice each.
 
 ## Pages
 
-- [Workflow](workflow.md) — machine roles chosen by accelerator, lanes as sibling worktrees, tests and merges through FleetCI, the scriptable QEMU driver and its environment variables, and keeping build outputs honest.
-- [Testing](testing.md) — the regression suites, how to run them, fresh images, and showing a guard failing before trusting it.
-- [Remote machines and trial kernels](remote.md) — `remote.py` over SSH to the laptop and PC, trial/good/factory boot entries, the `netwatch=` watchdog, starting the desktop remotely, and measuring on the laptop.
-- [perfab](perfab.md) — the local Linux-vs-LeandrOS A/B performance harness: rows, the file-system group, `drop_caches` levels, cold rows that report sectors read, guests pinned inside one L3 domain, `PERFAB_VCPUS` pinning and `STATS=1` snapshots.
-- [Performance notes](perf/) — per-lane measurement records behind the December 2026 speed-ups: [fork/exec](perf/forkexec.md), [path walk and serve](perf/servepath.md), [f2fs on fscore](perf/f2fsknob.md), [file-system baseline](perf/fs-baseline-2026-12-08.md), [cross-L3 effects](perf/xl3.md), [per-CPU path frame](perf/pathframe.md), [argument copies](perf/vfsargs.md), [quick fs numbers](perf/fsquick.md), [t4mode](perf/t4mode.md), [quiet baseline](perf/fs-baseline-2026-12-10.md), [f2fs writes](perf/f2fswr.md), [mapped-file faults](perf/mmapfault.md), [stat memo](perf/vfast.md), [typed open](perf/vfastopen.md). Their numbers are records of the day they were taken, not current results.
-- [farmvm](farmvm.md) — a large LeandrOS KVM guest that runs tests itself.
-- [Profiling](profiling.md) — `pcsample` and `pcprof`.
-- [Debugging](debugging.md) — `[WDOG]`/`[TIMER]` stall reports, the Ctrl-T task dump, the HVF monitor hazard, serial capture pitfalls, input injection over QMP, and the workflow for changing entry assembly.
-- [Methodology](methodology.md) — proving the instrument, measuring at the destination, controls, the accelerator is not the architecture, what QEMU cannot show, and the premises measurement refuted.
-- [Conventions](conventions.md) — release builds only, Limine revision 6, both architectures after every change, Rust-only, commit hygiene.
-- [Self-hosting](selfhost.md) — building the kernel inside a LeandrOS guest: the staged toolchain, the host↔guest HTTP hand-off, the host/guest comparison, and the kernel bugs it found.
+| Page | Content |
+|---|---|
+| [Workflow](workflow.md) | Machine roles, lanes and worktrees, FleetCI test runs and the merge queue, the project board, the scriptable QEMU driver, build outputs |
+| [Conventions](conventions.md) | The standing rules: release builds, both architectures, Rust only, Linux semantics, commit hygiene |
+| [Testing](testing.md) | `runtests.py`, which run has which suite, the KVM gate, the lock checker, failure injection, the suites by area, and the rules that keep a pass meaningful |
+| [Debugging](debugging.md) | Stall reports, the lock checker, storage stall lines, the Ctrl-T dump, serial and monitor hazards, input injection, the `/proc` counters |
+| [Methodology](methodology.md) | How a claim is established: prove the instrument, measure at the destination, vary one thing, name the accelerator, what QEMU cannot show |
+| [Remote machines and trial kernels](remote.md) | `remote.py`, trial, good and factory boot entries, the `netwatch=` watchdog, `device-update.sh`, the Raspberry Pi 5 flow, starting the desktop remotely |
+| [perfab](perfab.md) | The harness that runs one benchmark in a Linux guest and a LeandrOS guest of the same shape |
+| [Performance notes](perf/README.md) | How to measure, the switches for a comparison, and the latest numbers: [file systems](perf/fs-baseline.md), [fast stat and open](perf/vfast.md), [process start](perf/forkexec.md), [mapped-file faults](perf/mmapfault.md), [cross-L3 effects](perf/xl3.md) |
+| [Profiling](profiling.md) | `pcsample` and `pcprof`, the canvas benchmark, and the control build that separates slower code from moved code |
+| [farmvm](farmvm.md) | A large LeandrOS KVM guest with a data disk, for tests that need many CPUs and for running the test harness inside LeandrOS |
+| [Self-hosting](selfhost.md) | Building the kernel inside a LeandrOS guest |
+| [Known limits and decisions](known-limits.md) | What is by design, blocked upstream, out of scope or deferred, so that it is not filed as work |
 
 ## See also
 
-- [Getting started](../getting-started/README.md) — building and booting.
+- [Getting started](../getting-started/README.md): building and booting.
 - [Design principles](../overview/design-principles.md)
-- [Project board](https://github.com/users/forain/projects/1) — open work; see [workflow.md](workflow.md#work-items-and-the-board) for the statuses and severities.
-- [known-limits.md](known-limits.md) — by-design limits, upstream-blocked items, decisions.
+- [Project board](https://github.com/users/forain/projects/1): open work ([statuses and severities](workflow.md#work-items-and-the-board)).

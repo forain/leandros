@@ -334,8 +334,6 @@ impl Lapic {
         Some(v)
     }
 
-    /// Spurious-interrupt vector (SVR 7:0).
-    pub fn spurious_vector(&self) -> u8 { self.regs[ri(SVR)] as u8 }
 
     /// EOI: retire the highest in-service vector; a level-triggered one must be forwarded to the IOAPIC.
     pub fn eoi(&mut self) -> Option<u8> {

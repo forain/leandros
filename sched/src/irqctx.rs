@@ -106,11 +106,6 @@ pub fn irq_depth() -> u32 { IRQ_NEST[cpu()].load(Ordering::Relaxed) }
 /// Interrupts this CPU has taken through `irq_enter` since boot.
 pub fn irq_count(cpu: usize) -> u32 { IRQ_COUNT[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 
-/// `extern "C"` view of [`in_interrupt`] for crates below `sched` (the `mm`
-/// allocator routes interrupt-context allocations to its atomic pool).
-#[no_mangle]
-pub extern "C" fn sched_in_interrupt() -> bool { in_interrupt() }
-
 /// Raise this CPU's atomic depth (a spinlock was taken). Pair with
 /// [`atomic_dec`]. Callers must have IRQs masked between the two, so the task
 /// cannot migrate CPUs while the depth is raised.
@@ -159,10 +154,6 @@ pub fn sleep_forbidden_reason() -> Option<&'static str> {
 /// plus "there is a task"; RM's `os_semaphore_may_sleep`).
 #[inline]
 pub fn can_sleep() -> bool { sleep_forbidden_reason().is_none() }
-
-/// True in any context that must not sleep (the negation of [`can_sleep`]).
-#[inline]
-pub fn in_atomic() -> bool { !can_sleep() }
 
 // ── log-once machinery ───────────────────────────────────────────────────────
 

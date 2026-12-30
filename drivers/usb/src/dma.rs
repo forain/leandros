@@ -67,7 +67,6 @@ impl DmaBuf {
         let pages = len.max(1).div_ceil(buddy::PAGE_SIZE).next_power_of_two();
         let order = pages.trailing_zeros() as usize;
         let size = buddy::PAGE_SIZE << order;
-        let dma32 = dma32 || crate::platform::force_dma32();
 
         let phys = if dma32 {
             buddy::alloc_below(order, FOUR_GIB)?

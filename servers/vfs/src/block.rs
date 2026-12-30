@@ -724,16 +724,6 @@ fn find_by_id(b: &[BDev; MAX_BDEV], link: &[u8]) -> Option<u16> {
     b.iter().position(|e| e.in_use && !e.special && by_id_link(e).map_or(false, |l| l == link)).map(|i| i as u16)
 }
 
-/// `/dev/<name>` of the block device numbered `major:minor`, appended to `out`.
-pub fn path_for_rdev(major: u32, minor: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
-    if (major, minor) == (10, 237) { out.extend_from_slice(b"/dev/loop-control"); return true; }
-    let b = synced();
-    match b.iter().find(|e| e.in_use && e.major == major && e.minor == minor) {
-        Some(e) => { out.extend_from_slice(b"/dev/"); out.extend_from_slice(e.name()); true }
-        None => false,
-    }
-}
-
 /// Registry slot of the device numbered `major:minor` (`/dev/loop-control` is the char 10:237).
 pub fn dev_for_rdev(major: u32, minor: u32) -> Option<u16> {
     if (major, minor) == (10, 237) { return Some(LOOP_CONTROL); }
@@ -776,12 +766,6 @@ pub fn family_slots(roots: &[u16]) -> alloc::vec::Vec<(u16, alloc::string::Strin
         if hit { out.push((i as u16, alloc::string::String::from_utf8_lossy(e.name()).into_owned())); }
     }
     out
-}
-
-/// Every visible block node as `(name, major, minor, private)` (devtmpfs population).
-pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
-    let b = synced();
-    b.iter().filter(|e| e.in_use && !e.special).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
 }
 
 /// Nodes devtmpfs creates: every registered device, including the hidden/special boot-FAT
@@ -1268,9 +1252,6 @@ pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
     if h.try_reserve(1).is_ok() { h.push(HungPins { idx: idx as u32, epoch, pages: v }); }
 }
 
-/// Pages still pinned for timed-out zero-copy requests (diagnostics).
-pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
-
 /// `want` bytes for a transfer, or half of it and so on down to one page when memory is fragmented or short (the caller then
 /// moves less and comes back). None: not even that (ENOMEM). Contents unspecified.
 fn bounce(want: usize) -> Option<alloc::vec::Vec<u8>> {
@@ -1638,27 +1619,6 @@ pub fn is_sysfs_path(path: &[u8]) -> bool {
     path == SYS_BLOCK || path.starts_with(b"/sys/class/block/")
 }
 
-/// Path of sysfs directory `(dev, level)` (the inverse of `sysfs_dir`), for the
-/// path an O_PATH fd of it reports.
-pub fn sysfs_dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
-    let mut p = SYS_BLOCK.to_vec();
-    if level == LVL_BLOCK { return Some(p); }
-    let b = BDEVS.lock();
-    let d = dev as usize;
-    if d >= MAX_BDEV || !b[d].in_use { return None; }
-    p.push(b'/');
-    p.extend_from_slice(b[d].name());
-    drop(b);
-    let sub: &[u8] = match level {
-        LVL_DEV => return Some(p),
-        LVL_QUEUE => b"queue", LVL_DEVICE => b"device", LVL_LOOP => b"loop",
-        _ => return None,
-    };
-    p.push(b'/');
-    p.extend_from_slice(sub);
-    Some(p)
-}
-
 /// Place of disk or partition `name` in the device tree, from /sys: `devices/platform/disks/block/vda/vda1`. The sysfs server
 /// builds the tree from this; the attributes stay with the functions below, which know the device as
 /// `/sys/class/block/<name>`. `drivers::blkdev` sends uevents with the same path.
@@ -1743,14 +1703,8 @@ pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
 
 pub const SYS_DIR_BASE: u64 = 0x5100_0000;
 pub const SYS_ATTR_BASE: u64 = 0x5200_0000;
-const SYS_ATTR_END: u64 = SYS_ATTR_BASE + (MAX_BDEV as u64 * 8 + 8) * 32;
 
 pub fn sysfs_dir_ino(dev: u16, level: u8) -> u64 { SYS_DIR_BASE + (dev as u64) * 8 + level as u64 }
-
-/// Is `ino` in the id range of block sysfs nodes?
-pub fn is_sysfs_ino(ino: u64) -> bool {
-    (SYS_DIR_BASE..SYS_DIR_BASE + (MAX_BDEV as u64 * 8 + 8)).contains(&ino) || (SYS_ATTR_BASE..SYS_ATTR_END).contains(&ino)
-}
 
 /// Registration generation of the live directory `(dev, level)`.
 fn dir_gen(dev: u16, level: u8) -> Option<u32> {
@@ -1781,31 +1735,6 @@ pub fn sysfs_node_id(path: &[u8]) -> Option<(u64, u32)> {
         }
     }
     None
-}
-
-/// Inverse of `sysfs_node_id`: the path and generation of the live node `id`.
-pub fn sysfs_node_by_id(id: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
-    if !is_sysfs_ino(id) { return None; }
-    if id < SYS_ATTR_BASE {
-        let r = id - SYS_DIR_BASE;
-        let (dev, level) = ((r / 8) as u16, (r % 8) as u8);
-        let p = sysfs_dir_path(dev, level)?;
-        if sysfs_dir(&p) != Some((dev, level)) { return None; }
-        return Some((p, dir_gen(dev, level)?));
-    }
-    let r = id - SYS_ATTR_BASE;
-    let idx = (r % 32) as usize;
-    let (dev, level) = ((r / 32 / 8) as u16, ((r / 32) % 8) as u8);
-    let g = dir_gen(dev, level)?;
-    let mut p = sysfs_dir_path(dev, level)?;
-    let mut n = [0u8; DIRENT_MAX];
-    let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
-    if d { return None; }
-    p.push(b'/');
-    p.extend_from_slice(&n[..l]);
-    let mut tmp = [0u8; 256];
-    sysfs_attr(&p, &mut tmp)?;
-    Some((p, g))
 }
 
 // ── sysfs attribute generation ───────────────────────────────────────────────

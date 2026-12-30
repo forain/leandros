@@ -228,7 +228,7 @@ unsafe fn now_ns() -> u64 {
 }
 
 // ---- VM construction -----------------------------------------------------------------------
-struct Ctx { kvm: c_int, vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8, run_len: usize, ring: *mut u8 }
+struct Ctx { vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8, run_len: usize, ring: *mut u8 }
 
 unsafe fn open_kvm() -> c_int { open(b"/dev/kvm\0".as_ptr(), 2 /* O_RDWR */) }
 
@@ -290,7 +290,7 @@ unsafe fn setup_ring(name: &[u8], kvm: c_int, code: &[u32], ring_bytes: u64, bit
         if r as isize == -1 { fail(name, b"mmap(dirty ring at KVM_DIRTY_LOG_PAGE_OFFSET) errno", errno() as u64); return None; }
         ring = r as *mut u8;
     }
-    Some(Ctx { kvm, vm, vcpu, run, ram, run_len: run_len as usize, ring })
+    Some(Ctx { vm, vcpu, run, ram, run_len: run_len as usize, ring })
 }
 
 /// KVM_RUN; returns (rc, errno).
@@ -2081,9 +2081,6 @@ unsafe fn ph_dirtyringits() -> bool {
 // ---- s1ptwaf: stage-2 abort during the guest's stage-1 walk needs write access for the hardware AF update ------
 const TABLE_OFF: usize = 0x8000; // L1 at +0x8000, L2a +0x9000, L2b +0xa000, L3 +0xb000, data page +0xc000, stub +0x100
 const S1_CODE_VA: u64 = 0x4020_0000;
-const REG_MAIR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (10 << 7) | (2 << 3) | 0;
-const REG_TCR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (2 << 7) | (0 << 3) | 2;
-const REG_TTBR0_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (2 << 7) | (0 << 3) | 0;
 
 unsafe fn put_words(dst: *mut u8, w: &[u32]) {
     for (i, x) in w.iter().enumerate() { (dst as *mut u32).add(i).write_volatile(*x); }
@@ -2186,7 +2183,7 @@ unsafe fn ph_asidvcpu() -> bool {
     let Some(c) = setup(n, kvm, &blob::S1PTW_PRE) else { return false; };
     let Some((v1, run1)) = vcpu_create(c.vm, 1, c.run_len, false) else { return fail(n, b"vcpu 1 create errno", errno() as u64); };
     if !set_u64(v1, REG_PC, RAM_GPA) || !set_u64(v1, REG_PSTATE, PSTATE_EL1H) { return fail(n, b"vcpu 1 pc errno", errno() as u64); }
-    let c1 = Ctx { kvm, vm: c.vm, vcpu: v1, run: run1, ram: c.ram, run_len: c.run_len, ring: null_mut() };
+    let c1 = Ctx { vm: c.vm, vcpu: v1, run: run1, ram: c.ram, run_len: c.run_len, ring: null_mut() };
     let attr_ram = (1u64 << 2) | (3 << 8);
     put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54));
     // (L1, L2, L3, data page, value) of each vCPU: the same VA and ASID 0, global entries, different pages
@@ -2276,7 +2273,7 @@ unsafe fn ph_vcpulate() -> bool {
     if !ok || !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGIC setup errno", errno() as u64); }
     let r = ioctl(c.vm, KVM_CREATE_VCPU, 1usize);
     if r >= 0 || errno() != 16 { return fail(n, b"KVM_CREATE_VCPU after the vGIC INIT must be EBUSY, errno", if r >= 0 { 0 } else { errno() as u64 }); }
-    let c5 = Ctx { kvm, vm: c.vm, vcpu: v5, run: run5, ram: c.ram, run_len: c.run_len, ring: null_mut() };
+    let c5 = Ctx { vm: c.vm, vcpu: v5, run: run5, ram: c.ram, run_len: c.run_len, ring: null_mut() };
     if expect_mmio(n, &c5, b"vcpu 5", MMIO_GPA, true, 4).is_none() { return false; }
     close(g); close(c.vm); close(kvm);
     pass(n, b"vCPU 5 of a VM with vCPUs 0 and 5 runs with an in-kernel vGIC; a vCPU after the vGIC INIT is EBUSY")

@@ -66,7 +66,6 @@ static BAD_SYNC: AtomicU32 = AtomicU32::new(0);
 static I2C_OWNS: AtomicBool = AtomicBool::new(false);
 static I2C_DROPPED: AtomicU32 = AtomicU32::new(0);
 pub fn set_touch_owner_i2c(on: bool) { I2C_OWNS.store(on, Ordering::Release); }
-pub fn i2c_owns() -> bool { I2C_OWNS.load(Ordering::Acquire) }
 pub fn dropped_packets() -> u32 { I2C_DROPPED.load(Ordering::Relaxed) }
 
 static BUSY: AtomicBool = AtomicBool::new(false);

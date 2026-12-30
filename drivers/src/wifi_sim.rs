@@ -1474,11 +1474,6 @@ pub fn set_signal_bssid(bssid: [u8; 6], dbm: i8) {
     with_sim(|s| for a in s.aps.iter_mut().filter(|a| a.bssid == bssid) { a.dbm = dbm; });
 }
 
-/// Set an AP's signal level.
-pub fn set_signal(ssid: &[u8], dbm: i8) {
-    with_sim(|s| for a in s.aps.iter_mut().filter(|a| a.ssid == ssid) { a.dbm = dbm; });
-}
-
 // ── self-test (wifisim.selftest=1|2) ────────────────────────────────────────
 
 struct T {

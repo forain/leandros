@@ -536,6 +536,3 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     if bad == 0 { println!("kfail: PASS {m}"); } else { println!("kfail: FAIL {m}"); }
     bad
 }
-
-#[allow(dead_code)]
-fn _unused(_: *const c_void) {}

@@ -415,10 +415,6 @@ impl<D: BlockDevMut> RwFs<D> {
     pub fn is_dead(&self) -> bool {
         self.dead
     }
-    /// Stop writing (the device is gone).
-    pub fn kill_writes(&mut self) {
-        self.dead = true;
-    }
     /// Changes when clusters were given back: a read of file data that began before may have seen another file's.
     pub fn free_gen(&self) -> u64 {
         self.free_gen

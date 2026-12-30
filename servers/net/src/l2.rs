@@ -13,7 +13,6 @@
 //! broadcast/multicast, the bridge itself).
 //!
 //! Locks: `VIFS` (leaf) first, then `L2`. `L2` is never held across anything.
-#![allow(dead_code)]
 
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
@@ -48,8 +47,6 @@ pub(crate) fn forget(sid: Sid) {
     crate::fwd::forget(sid);
     crate::vxlan::forget(sid);
 }
-/// Number of learned entries on `br` (tests / diagnostics).
-pub(crate) fn fdb_len(br: Sid) -> usize { L2.lock().fdb.iter().filter(|e| e.br == br).count() }
 
 fn now_cs() -> u64 { sched::monotonic_ns() / 10_000_000 }
 

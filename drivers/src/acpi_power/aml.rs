@@ -299,7 +299,6 @@ impl Ns {
     pub fn child(&self, n: usize, s: &str) -> Option<usize> { self.kids.get(&(n, seg(s))).copied() }
     pub fn is_device(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Device | Obj::Processor | Obj::Thermal | Obj::PowerRes | Obj::Scope) }
     pub fn is_method(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Method { .. }) }
-    pub fn is_thermal(&self, n: usize) -> bool { matches!(self.nodes[n].obj, Obj::Thermal) }
     /// The `idx`-th ThermalZone object in namespace order.
     pub fn nth_thermal(&self, idx: usize) -> Option<usize> {
         (0..self.nodes.len()).filter(|&i| matches!(self.nodes[i].obj, Obj::Thermal)).nth(idx)
@@ -314,7 +313,6 @@ impl Ns {
     pub fn children(&self, n: usize) -> Vec<usize> {
         self.kids.range((n, [0u8; 4])..=(n, [0xFFu8; 4])).map(|(_, &v)| v).collect()
     }
-    pub fn seg_of(&self, n: usize) -> [u8; 4] { self.nodes[n].seg }
 
     /// Absolute path, e.g. `\_SB_.PCI0.LPCB.EC0_`.
     pub fn path(&self, mut n: usize) -> String {

@@ -155,5 +155,3 @@ fn wire_irq(i: usize, base: usize, src: u32) -> bool {
     true
 }
 
-/// Interrupt counts per controller (for the boot summary / kiostat).
-pub fn irq_counts() -> [u32; N] { core::array::from_fn(|i| IRQS[i].load(Ordering::Relaxed)) }

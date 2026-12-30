@@ -69,9 +69,6 @@ fn bump(s: &AtomicU32) {
 /// True when the dense array is active.
 pub fn array_on() -> bool { DIR_LEN.load(O::Relaxed) != 0 }
 
-/// `extra` (references - 1) of `phys` when it lives in the array.
-pub fn array_extra(phys: usize) -> Option<u32> { slot(phys).map(|s| s.load(O::Acquire)) }
-
 /// Pins recorded for array frames, for the audit.
 pub fn array_pins(phys: usize) -> u32 { PINS.lock().get(&phys).copied().unwrap_or(0) }
 

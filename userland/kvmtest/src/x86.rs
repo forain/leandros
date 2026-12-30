@@ -7,7 +7,6 @@ const KVM_GET_SUPPORTED_CPUID: usize = 0xc008ae05;
 const KVM_GET_MSR_INDEX_LIST: usize = 0xc004ae02;
 const KVM_GET_MSR_FEATURE_INDEX_LIST: usize = 0xc004ae0a;
 const KVM_X86_GET_MCE_CAP_SUPPORTED: usize = 0x8008ae9d;
-const KVM_GET_EMULATED_CPUID: usize = 0xc008ae09;
 const KVM_GET_REGS: usize = 0x8090ae81;
 const KVM_SET_REGS: usize = 0x4090ae82;
 const KVM_GET_SREGS: usize = 0x8138ae83;
@@ -19,7 +18,6 @@ const KVM_SET_FPU: usize = 0x41a0ae8d;
 const KVM_GET_MSRS: usize = 0xc008ae88;
 const KVM_SET_MSRS: usize = 0x4008ae89;
 const KVM_SET_CPUID2: usize = 0x4008ae90;
-const KVM_GET_CPUID2: usize = 0xc008ae91;
 const KVM_GET_DEBUGREGS: usize = 0x8080aea1;
 const KVM_SET_DEBUGREGS: usize = 0x4080aea2;
 const KVM_GET_VCPU_EVENTS: usize = 0x8040ae9f;
@@ -71,13 +69,11 @@ const X_HLT: u32 = 5;
 const X_IO: u32 = 2;
 const X_IRQ_WIN: u32 = 7;
 const X_SHUTDOWN: u32 = 8;
-const X_FAIL_ENTRY: u32 = 9;
 const X_INTERNAL: u32 = 17;
 const R_IO_DIR: usize = 32;
 const R_IO_SIZE: usize = 33;
 const R_IO_PORT: usize = 34;
 const R_IO_COUNT: usize = 36;
-const R_IO_OFF: usize = 40;
 const PIO_PAGE: usize = 4096;
 const RAM: usize = 0x80000; // guest RAM [0, 0x80000)
 const CODE: u64 = 0x1000;
@@ -778,7 +774,7 @@ extern "C" {
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
 macro_rules! code { ($s:ident, $e:ident) => { blob(&$s as *const u8, &$e as *const u8) } }
 
-struct X { kvm: c_int, vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8 }
+struct X { vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8 }
 
 unsafe fn r8(x: &X, o: usize) -> u8 { rd8(x.run, o) }
 unsafe fn exit_reason(x: &X) -> u32 { rd32(x.run, 8) }
@@ -824,7 +820,7 @@ unsafe fn setup_x(n: &[u8], kvm: c_int, code: &[u8]) -> Option<X> {
     core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
     if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); return None; }
     let (vcpu, run) = new_vcpu(n, vm, kvm, 0)?;
-    let x = X { kvm, vm, vcpu, run, ram };
+    let x = X { vm, vcpu, run, ram };
     if !real_regs(&x, CODE) { fail(n, b"set real-mode regs errno", errno() as u64); return None; }
     Some(x)
 }
@@ -858,14 +854,6 @@ unsafe fn mem16(x: &X, a: usize) -> u16 { (x.ram.add(a) as *const u16).read_vola
 unsafe fn mem32(x: &X, a: usize) -> u32 { (x.ram.add(a) as *const u32).read_volatile() }
 unsafe fn mem64(x: &X, a: usize) -> u64 { (x.ram.add(a) as *const u64).read_volatile() }
 unsafe fn get_regs(x: &X) -> Regs { let mut r = Regs::default(); ioctl(x.vcpu, KVM_GET_REGS, &mut r as *mut Regs); r }
-
-unsafe fn with_kvm(n: &[u8], f: unsafe fn(&[u8], c_int) -> bool) -> bool {
-    let kvm = open_kvm();
-    if kvm < 0 { return fail(n, b"open /dev/kvm errno", errno() as u64); }
-    let r = f(n, kvm);
-    close(kvm);
-    r
-}
 
 unsafe fn ph_open() -> bool {
     let n = b"open";
@@ -1293,7 +1281,7 @@ unsafe fn ph_smp() -> bool {
     let mut v: [Option<Smp>; N] = [const { None }; N];
     for i in 0..N {
         let Some((vcpu, run)) = new_vcpu(n, vm, kvm, i) else { return false };
-        let x = X { kvm, vm, vcpu, run, ram };
+        let x = X { vm, vcpu, run, ram };
         if !real_regs(&x, CODE) { return fail(n, b"regs errno", errno() as u64); }
         let mut r = get_regs(&x); r.rax = 0x100 + i as u64; r.rbx = 0x2000 + 2 * i as u64;
         ioctl(vcpu, KVM_SET_REGS, &r as *const Regs);
@@ -1357,7 +1345,7 @@ unsafe fn ph_dirtylog() -> bool {
     core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
     if set_slot(vm, 0, 1 /* LOG_DIRTY_PAGES */, 0, RAM as u64, ram) != 0 { return fail(n, b"slot errno", errno() as u64); }
     let (vcpu, run) = match new_vcpu(n, vm, kvm, 0) { Some(v) => v, None => return false };
-    let x = X { kvm, vm, vcpu, run, ram };
+    let x = X { vm, vcpu, run, ram };
     if !real_regs(&x, CODE) { return fail(n, b"regs", 0); }
     #[repr(C)] struct DirtyLog { slot: u32, pad: u32, bitmap: *mut u64 }
     let mut bm = [0u64; (RAM / 4096 + 63) / 64];
@@ -1405,7 +1393,7 @@ unsafe fn ph_drswitch() -> bool {
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
     let Some(a) = setup_x(n, kvm, code!(g_dr_s, g_dr_e)) else { return false };
     let Some((vcpu, run)) = new_vcpu(n, a.vm, kvm, 1) else { return false };
-    let b = X { kvm, vm: a.vm, vcpu, run, ram: a.ram };
+    let b = X { vm: a.vm, vcpu, run, ram: a.ram };
     if !real_regs(&b, CODE) { return fail(n, b"regs errno", errno() as u64); }
     for (x, v, at) in [(&a, 0x1111_1111u64, 0x2000u64), (&b, 0x2222_2222, 0x2010)] {
         let mut r = get_regs(x); r.rbx = v; r.rdi = at;
@@ -1493,7 +1481,7 @@ unsafe fn ph_manyvms() -> bool {
         if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
         if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
         let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
-        let x = X { kvm, vm, vcpu, run, ram };
+        let x = X { vm, vcpu, run, ram };
         if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
         *e = Some(x);
     }
@@ -2027,7 +2015,7 @@ unsafe fn lapic_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize, full: bool) -> 
     let mut xs: [Option<X>; 2] = [None, None];
     for i in 0..nv {
         let (vcpu, run) = new_vcpu(n, vm, kvm, i)?;
-        let x = X { kvm, vm, vcpu, run, ram };
+        let x = X { vm, vcpu, run, ram };
         if i == 0 {
             if !real_regs(&x, CODE) { fail(n, b"set real-mode regs errno", errno() as u64); return None; }
         } else {
@@ -2252,7 +2240,7 @@ unsafe fn ph_pic() -> bool {
     core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
     if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
     let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
-    let x = X { kvm, vm, vcpu, run, ram };
+    let x = X { vm, vcpu, run, ram };
     if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
     let irq = 0x20u32;
     if ioctl(vcpu, KVM_INTERRUPT, &irq as *const u32) == 0 || errno() != ENXIO_ { return fail(n, b"KVM_INTERRUPT with a PIC in the kernel (want ENXIO)", errno() as u64); }

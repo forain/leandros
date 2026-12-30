@@ -65,10 +65,6 @@ pub struct DrmCapabilities {
 }
 
 impl DrmCapabilities {
-    pub fn new(bits: u32) -> Self {
-        Self { bits }
-    }
-
     pub fn default() -> Self {
         Self { bits: 0 }
     }
@@ -79,14 +75,6 @@ impl DrmCapabilities {
 
     pub fn has(&self, cap: DrmCapability) -> bool {
         self.bits & (cap as u32) != 0
-    }
-
-    pub fn add(&mut self, cap: DrmCapability) {
-        self.bits |= cap as u32;
-    }
-
-    pub fn remove(&mut self, cap: DrmCapability) {
-        self.bits &= !(cap as u32);
     }
 }
 
@@ -134,16 +122,6 @@ impl DrmMaster {
         Self {
             token,
             acquired_at: 0, // Would be set to current timestamp
-        }
-    }
-
-    /// Check if this master can authorize operations
-    pub fn can_authorize(&self, operation: DrmOperation) -> bool {
-        match operation {
-            DrmOperation::ModeSet => self.token.has_capability(DrmCapability::ModeSet),
-            DrmOperation::CreateFramebuffer => self.token.has_capability(DrmCapability::Framebuffer),
-            DrmOperation::AtomicCommit => self.token.has_capability(DrmCapability::Atomic),
-            DrmOperation::Authenticate => self.token.has_capability(DrmCapability::Auth),
         }
     }
 }
@@ -268,11 +246,6 @@ impl AuthManager {
     /// Get session by ID
     pub fn get_session(&self, session_id: u32) -> Option<&DrmAuthToken> {
         self.active_sessions.iter().find(|s| s.session_id == session_id)
-    }
-
-    /// Get mutable session by ID
-    pub fn get_session_mut(&mut self, session_id: u32) -> Option<&mut DrmAuthToken> {
-        self.active_sessions.iter_mut().find(|s| s.session_id == session_id)
     }
 }
 

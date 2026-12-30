@@ -224,10 +224,6 @@ const TABLES_DIR: &[u8] = b"/sys/firmware/acpi/tables";
 // at 0xFFFF `ls /sys/class/block` listed the ACPI tables (DSDT, FACP).
 pub const SC_TABLES: u16 = SC_BASE | 0xF << 8 | 0xFD;
 
-/// True when `dev` of a `VnodeKind::SysBlock` is a sysclass overlay directory
-/// rather than a block-registry slot (block.rs reserves 0xFFFE/0xFFFF).
-pub fn is_overlay_dev(dev: u16) -> bool { dev >= SC_BASE && dev < 0xFFFE }
-
 pub fn set_acpi_tables(f: TableFn) {
     TABLES.store(f as usize, Ordering::Release);
     crate::sysfs_ev::emit(crate::sysfs_ev::ACPI);
@@ -337,16 +333,6 @@ fn blkdir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> 
     Some((w.p, false))
 }
 
-/// Is entry `idx` of overlay directory `(dev, level)` a symlink (DT_LNK)?
-pub fn dirent_link(dev: u16, level: u8, idx: usize) -> bool {
-    if dev == CHAR_DEV || dev == BLK_DEV { return true; }
-    match (dev >> 8) & 0xF {
-        c if c == super::sysinput::SI_CLS => super::sysinput::dirent_link(level, idx),
-        c if c == super::sysdrm::SD_CLS => super::sysdrm::dirent_link(level, idx),
-        _ => false,
-    }
-}
-
 /// Target of the generated symlink at `path` (readlink body); `None` when it is not one.
 pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if let Some((maj, min)) = blk_entry(path) {
@@ -438,20 +424,6 @@ fn normalize(p: &[u8]) -> alloc::vec::Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Path of an overlay directory from its `(dev, level)` id: what an O_PATH fd
-// of a synthesized directory answers to /proc/self/fd/N readlink, openat and
-// bind-mount source resolution. Generic on purpose: it walks the overlay from
-// its roots through `dir`/`dirent`, so every directory any overlay module can
-// resolve names its own path with no per-module inverse to keep in sync.
-
-const ROOTS: [&[u8]; 14] = [
-    b"/sys/class/power_supply", b"/sys/class/backlight", b"/sys/class/leds", b"/sys/class/rtc", b"/sys/power",
-    b"/sys/devices/cpu", b"/sys/firmware/acpi/tables",
-    b"/sys/class/drm", b"/sys/class/input", b"/sys/dev/char", b"/sys/dev/char/226:0", b"/sys/dev/block",
-    b"/sys/class/video4linux", b"/sys/class/media",
-];
-
-// ---------------------------------------------------------------------------
 // Registered node ids (kernfs-like): every overlay node has an id that decodes
 // with no table. A directory is `DIR_ID_BASE + dev<<8 | level`; a file or
 // symlink is `NODE_ID_BASE + (dev<<8 | level)<<8 | index` (its position in the
@@ -459,16 +431,9 @@ const ROOTS: [&[u8]; 14] = [
 // (ESTALE for open_by_handle_at).
 
 pub const DIR_ID_BASE: u64 = 0x5000_0000;
-const DIR_ID_END: u64 = DIR_ID_BASE + 0x100_0000;
 pub const NODE_ID_BASE: u64 = 0x40_0000_0000;
-const NODE_ID_END: u64 = NODE_ID_BASE + 0x1_0000_0000;
 
 pub fn dir_id(dev: u16, level: u8) -> u64 { DIR_ID_BASE + ((dev as u64) << 8 | level as u64) }
-
-/// Is `id` in the id range of overlay nodes?
-pub fn is_node_ino(id: u64) -> bool {
-    (DIR_ID_BASE..DIR_ID_END).contains(&id) || (NODE_ID_BASE..NODE_ID_END).contains(&id)
-}
 
 /// Registered id of the overlay node `path` names (directory, file or symlink).
 pub fn node_id(path: &[u8]) -> Option<u64> {
@@ -481,70 +446,6 @@ pub fn node_id(path: &[u8]) -> Option<u64> {
     for idx in 0..256usize {
         let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
         if &name[..n] == leaf { return Some(NODE_ID_BASE + (((d as u64) << 8 | l as u64) << 8) + idx as u64); }
-    }
-    None
-}
-
-/// Is `path` a node the overlay itself answers stat for (a directory, a
-/// generated symlink or an overlay attribute), as opposed to a staged on-disk
-/// entry that merely shows up in an overlay directory's listing?
-pub fn is_synth_node(path: &[u8]) -> bool {
-    if is_tables_path(path) { return true; }
-    if !is_path(path) { return false; }
-    if dir(path).is_some() { return true; }
-    let mut lb = [0u8; 96];
-    if link(path, &mut lb).is_some() { return true; }
-    let mut buf = [0u8; 1024];
-    attr(path, &mut buf).is_some()
-}
-
-/// Inverse of `node_id`: the path of the live node `id`.
-pub fn node_by_id(id: u64) -> Option<alloc::vec::Vec<u8>> {
-    if !is_node_ino(id) { return None; }
-    if id < NODE_ID_BASE {
-        let r = id - DIR_ID_BASE;
-        let (dev, level) = ((r >> 8) as u16, (r & 0xFF) as u8);
-        let p = dir_path(dev, level)?;
-        return if dir_or_tables(&p) == Some((dev, level)) { Some(p) } else { None };
-    }
-    let r = id - NODE_ID_BASE;
-    let idx = (r & 0xFF) as usize;
-    let (dev, level) = ((r >> 16) as u16, ((r >> 8) & 0xFF) as u8);
-    let mut p = dir_path(dev, level)?;
-    let mut name = [0u8; NAME_LEN];
-    let (n, _) = dirent(dev, level, idx, &mut name)?;
-    p.push(b'/');
-    p.extend_from_slice(&name[..n]);
-    if node_id(&p) == Some(id) && is_synth_node(&p) { Some(p) } else { None }
-}
-
-/// First (breadth-first) path whose overlay directory id is `(dev, level)`.
-pub fn dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
-    use alloc::vec::Vec;
-    let mut q: Vec<Vec<u8>> = ROOTS.iter().map(|r| r.to_vec()).collect();
-    // The DRM card directory sits under the card's real /sys/devices path.
-    if let Some(t) = super::sys_readlink(b"/sys/class/drm/card0") {
-        let mut p = b"/sys/class/drm/".to_vec();
-        p.extend_from_slice(&t);
-        q.push(normalize(&p));
-    }
-    let mut i = 0;
-    while i < q.len() && i < 600 {
-        let p = q[i].clone();
-        i += 1;
-        let Some((d, l)) = (if is_path(&p) || is_tables_path(&p) { dir_or_tables(&p) } else { None }) else { continue };
-        if d == dev && l == level { return Some(p); }
-        let mut name = [0u8; NAME_LEN];
-        for idx in 0..256 {
-            let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
-            // Symlinks (class/drm/card0, dev/char/226:0) are not directories of
-            // their own: the canonical path goes through the real tree.
-            if dirent_link(d, l, idx) { continue; }
-            let mut c = p.clone();
-            c.push(b'/');
-            c.extend_from_slice(&name[..n]);
-            q.push(c);
-        }
     }
     None
 }

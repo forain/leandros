@@ -267,12 +267,6 @@ pub fn fallback_ascii(u: u32) -> Option<char> {
     })
 }
 
-/// Code points that occupy no cell (zero-width spaces and joiners, the
-/// emoji variation selector).
-pub fn zero_width(u: u32) -> bool {
-    matches!(u, 0x200B..=0x200D | 0x2060 | 0xFE00..=0xFE0F)
-}
-
 /// East-Asian Wide / emoji presentation code points: they occupy two cells.
 pub fn wide(u: u32) -> bool { crate::wcwidth::is_wide(u) }
 

@@ -10,14 +10,10 @@
 pub mod port;
 pub mod message;
 pub mod uevent;
-#[cfg(feature = "kernel")]
-pub mod channel;
 
 #[cfg(feature = "kernel")]
 pub use port::{Port, SendError};
 pub use message::{Message, MESSAGE_INLINE_BYTES};
-#[cfg(feature = "kernel")]
-pub use channel::Channel;
 
 /// Initialise the IPC subsystem. Called once from `kernel_main`.
 #[cfg(feature = "kernel")]

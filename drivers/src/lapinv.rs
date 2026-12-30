@@ -383,22 +383,3 @@ fn accel_set(addr: u8, wai: u8, base: u16) {
     ACCEL.store((base as u32) << 16 | (wai as u32) << 8 | addr as u32, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// One accelerometer reading (x, y, z raw high bytes), if a chip was found.
-/// Used by /proc/accel.
-#[allow(dead_code)]
-pub fn accel_read() -> Option<String> {
-    let v = ACCEL.load(core::sync::atomic::Ordering::Relaxed);
-    if v == 0 { return None; }
-    let bus = Smbus { base: (v >> 16) as u16 };
-    let addr = v as u8;
-    unsafe {
-        if inb(bus.base + HST_STS) & (STS_INUSE | STS_BUSY) != 0 { return Some(String::from("busy\n")); }
-        let rd = |r: u8| bus.xfer(addr, r).map(|b| b as i8);
-        let r = match (rd(0x29), rd(0x2B), rd(0x2D)) {
-            (Ok(x), Ok(y), Ok(z)) => format!("{} {} {}\n", x, y, z),
-            _ => String::from("error\n"),
-        };
-        outb(bus.base + HST_STS, STS_INUSE);
-        Some(r)
-    }
-}

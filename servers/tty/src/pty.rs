@@ -573,22 +573,6 @@ pub fn ctty_for_sid(sid: u32) -> Option<PairId> {
     ptys.find(|p| p.in_use && p.master_refs > 0 && p.sid == sid)
 }
 
-/// True when session `sid`'s controlling terminal was a pty that has since
-/// hung up (its last master closed) while the session still holds the slave.
-/// Linux detaches the controlling terminal on hangup, so the session has
-/// none: `open("/dev/tty")` is ENXIO for it. The VFS must not fall back to
-/// the console proxy it hands sessions that never had a terminal: a Bun
-/// program (the Claude Code CLI) left behind by a killed tmux reopened
-/// /dev/tty and went on reading the serial console, stealing every other
-/// keystroke from the login shell.
-pub fn sid_ctty_hung_up(sid: u32) -> bool {
-    if sid == 0 {
-        return false;
-    }
-    let ptys = PTYS.lock();
-    ptys.iter().any(|p| p.in_use && p.vt == 0 && p.hungup && p.sid == sid)
-}
-
 /// Session `sid`'s controlling pty for `/proc/<pid>/stat` (tty_nr, tpgid):
 /// `(pair, vt, foreground pgrp)`. A VT pair counts (the kernel is its
 /// master); a hung-up one does not (Linux detaches the terminal on hangup).
@@ -606,16 +590,6 @@ pub fn ctty_of_sid(sid: u32) -> Option<(PairId, u8, u32)> {
 /// The session virtual terminal `vt` controls; 0 = none.
 pub(crate) fn sid_of_vt(vt: u8) -> u32 {
     PTYS.lock().iter().find(|p| p.in_use && p.vt == vt && !p.hungup).map_or(0, |p| p.sid)
-}
-
-/// Every allocated pty number, for `getdents64("/dev/pts")`.
-pub fn each_allocated(mut f: impl FnMut(usize)) {
-    let ptys = PTYS.lock();
-    for (i, p) in ptys.iter().enumerate() {
-        if p.in_use && p.master_refs > 0 && p.vt == 0 {
-            f(i);
-        }
-    }
 }
 
 /// A new fd now refers to this end (dup, fork, SCM_RIGHTS, or the original

@@ -136,9 +136,6 @@ pub fn link(path: &[u8]) -> Option<alloc::string::String> {
     Some(if media { format!("../../class/media/media{}", m) } else { format!("../../class/video4linux/video{}", m) })
 }
 
-/// Number of char-dir entries this overlay contributes.
-pub fn char_count() -> usize { ops().map_or(0, |o| nodes(o).count()) }
-
 /// The `idx`-th `81:<minor>` / `239:<minor>` symlink of `/sys/dev/char`.
 pub fn char_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> {
     use core::fmt::Write;

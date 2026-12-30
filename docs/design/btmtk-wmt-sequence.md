@@ -1,9 +1,9 @@
 # MediaTek MT7921K Bluetooth (USB 0e8d:0608): observed set-up sequence
 
-> **Record.** Observation record; the driver `drivers/src/bt/btmtk.rs` was built from it. Current description: [Bluetooth](../servers/bluetooth.md).
+> **Record.** What the controller was seen to do; the driver `drivers/src/bt/btmtk.rs` was built from it. The driver and its options are described in [Bluetooth](../servers/bluetooth.md#e-laptop-transport-btusb-and-the-intel-8265).
 
-Summary of what the desktop's own controller shows when its Bluetooth driver is
-unbound and bound again (btmon HCI capture, xHCI URB lengths, and read-only
+This page summarises what the controller of a desktop PC shows when its
+Bluetooth driver is unbound and bound again (btmon HCI capture, xHCI URB lengths, and read-only
 vendor register reads / one replayed patch-status query from user space).
 No firmware bytes, device addresses or serials are recorded here. The driver is
 `drivers/src/bt/btmtk.rs`, written from this behaviour only.

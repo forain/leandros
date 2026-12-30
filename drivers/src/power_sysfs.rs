@@ -52,28 +52,15 @@ pub fn bl_set(duty: u32) -> bool {
     l.iter().any(|m| m.set.map_or(false, |f| f(m.ctx, duty)))
 }
 
-/// Keyboard backlight (`/sys/class/leds/<vendor>::kbd_backlight`): a hardware
-/// driver registers `get`/`set` (brightness on the LED's 0..=max scale) with
-/// `kbd_register`; `acpi_power.fake=1` serves a fake `hp::kbd_backlight`
-/// (max 2: off, low, high) whose level a test moves by writing
-/// `brightness_hw_changed`, as the Fn key would.
-#[derive(Clone, Copy)]
-pub struct KbdLed {
-    pub name: &'static str,
-    pub max: u32,
-    pub get: fn() -> Option<u32>,
-    pub set: fn(u32) -> bool,
-}
-static KBD: spin::Mutex<Option<KbdLed>> = spin::Mutex::new(None);
+/// Keyboard backlight (`/sys/class/leds/hp::kbd_backlight`): no hardware
+/// driver yet, only the fake of `acpi_power.fake=1` (max 2: off, low, high),
+/// whose level a test moves by writing `brightness_hw_changed`, as the Fn key
+/// would.
 static FAKE_KBD: AtomicU32 = AtomicU32::new(0);
 /// Last level the hardware (not userspace) set; `brightness_hw_changed`.
 static KBD_HW: AtomicU32 = AtomicU32::new(0);
-pub fn kbd_register(k: KbdLed) { *KBD.lock() = Some(k); }
-/// A hardware-initiated change (the Fn key), for `brightness_hw_changed`.
-pub fn kbd_hw_changed(level: u32) { KBD_HW.store(level, Ordering::Relaxed); }
 
 fn kbd_led() -> Option<(String, u32, u32)> {
-    if let Some(k) = *KBD.lock() { return (k.get)().map(|v| (k.name.to_string(), v, k.max)); }
     if fake() { return Some(("hp::kbd_backlight".to_string(), FAKE_KBD.load(Ordering::Relaxed), 2)); }
     None
 }
@@ -294,7 +281,7 @@ pub fn battery_inputs() -> (Vec<BatteryInfo>, bool) {
 
 pub fn writable(class: &str, dev: &str, attr: &str) -> bool {
     fake_pwr_attr(class, dev, attr) && attrs_of(class, dev).is_some() || (class == "backlight" && attr == "brightness"
-        || class == "leds" && (attr == "brightness" || attr == "brightness_hw_changed" && fake() && KBD.lock().is_none()))
+        || class == "leds" && (attr == "brightness" || attr == "brightness_hw_changed" && fake()))
         && attrs_of(class, dev).is_some()
 }
 
@@ -327,11 +314,8 @@ pub fn write(class: &str, dev: &str, attr: &str, data: &[u8]) -> i32 {
         let Some((_, _, max)) = kbd_led() else { return -19 };
         if v > max { return -22; }
         if attr == "brightness_hw_changed" { FAKE_KBD.store(v, Ordering::Relaxed); KBD_HW.store(v, Ordering::Relaxed); return 0; }
-        let k = *KBD.lock();
-        return match k {
-            Some(k) => if (k.set)(v) { 0 } else { -5 },
-            None => { FAKE_KBD.store(v, Ordering::Relaxed); 0 }
-        };
+        FAKE_KBD.store(v, Ordering::Relaxed);
+        return 0;
     }
     let ok = match dev {
         "intel_backlight" => {

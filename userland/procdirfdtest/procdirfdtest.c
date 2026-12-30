@@ -39,7 +39,6 @@ static int o2(int dfd, const char *path, unsigned long long fl, unsigned long lo
 }
 #define R_NOXDEV 1ULL
 #define R_NOMAGIC 2ULL
-#define R_NOSYM 4ULL
 #define R_BENEATH 8ULL
 #define R_INROOT 16ULL
 static void o2cases(const char *tag, int pfd, const char *what, const char *rel, unsigned long long fl)

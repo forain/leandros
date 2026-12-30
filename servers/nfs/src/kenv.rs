@@ -220,7 +220,6 @@ mod imp {
         pub fn drop_locks(who: u32) { LOCKS.lock().unwrap().retain(|l| l.2 != who); }
         /// Who the calling thread is from now on.
         pub fn set_cred(c: xattr::Cred) { super::CRED.with(|s| *s.borrow_mut() = c); }
-        pub fn set_exec(on: bool) { super::EXEC.with(|s| s.set(on)); }
     }
 }
 

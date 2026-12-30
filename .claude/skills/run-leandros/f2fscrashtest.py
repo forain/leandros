@@ -193,7 +193,7 @@ def journal_home(img):
 
 def linux_after_crash(img, out, it, recover, home=journal_home):
     """`recover(img)`, and what a failure means; (ok, detail, known).
-    KNOWN (docs/servers/filesystems.md, "Checkpoints that Linux can read after a power cut"): a checkpoint in LeandrOS's own form
+    KNOWN (docs/servers/f2fs.md, "Checkpoints that Linux can read after a power cut"): a checkpoint in LeandrOS's own form
     commits a journal and writes its blocks home afterwards. Linux does not read that journal, so after a cut in between it finds a
     mix of old and new. Only a volume with such blocks can fail for that reason, and then the same volume with these blocks at home
     must pass. Any other failure is a failure of this test."""

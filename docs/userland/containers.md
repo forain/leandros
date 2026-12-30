@@ -1,69 +1,113 @@
 # Containers: podman, crun and pasta
 
-The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`, `aardvark-dns`, `passt`/`pasta`, `fuse-overlayfs`, `slirp4netns`, `container-libs`, and `shadow-subids` for `newuidmap`/`newgidmap`) as unmodified binaries from the vanilla Alpine package set, tracked on Alpine edge (the lock files [`ports/alpine/x86_64.lock`](../../ports/alpine/x86_64.lock) and `aarch64.lock` pin the versions, podman 6.2 at the time of writing; see [ports.md](ports.md#in-guest-builds-apk-without-containers)). Everything that makes them work is in the kernel and servers; no port is patched. `podman run --rm alpine:3.21 echo hi` runs both as root (bridge network) and rootless as the login user (`pasta` network, or `--network=none`), on aarch64 and x86-64.
+The image ships Alpine's container stack as unmodified packages: `podman`, `crun`,
+`conmon`, `netavark`, `aardvark-dns`, `passt`/`pasta`, `fuse-overlayfs`, `slirp4netns`,
+`container-libs`, and `shadow-subids` for `newuidmap`/`newgidmap` (podman 6.2; the lock
+files in [`ports/alpine`](../../ports/alpine/) pin the versions). Everything that makes
+them work is in the kernel and the servers. `podman run --rm alpine:3.21 echo hi` runs as
+root (bridge network) and rootless as the login user (`pasta` network, or
+`--network=none`), on both architectures.
 
 ## What a `podman run` asks of the kernel
 
 | Step | Kernel feature | Where it is described |
 |---|---|---|
-| Rootless start | `newuidmap`/`newgidmap` write a real non-identity map (`0 <uid> 1; 1 100000 65536` from `/etc/subuid`, `/etc/subgid`) | [namespaces.md](../kernel/namespaces.md#id-maps) |
-| Layer apply / container root | `unshare(CLONE_NEWNS)` in a user namespace, rbind and tmpfs mounts, mounts onto `/proc/self/fd/N` | [namespaces.md](../kernel/namespaces.md#mount-namespaces) |
-| Container root switch | `pivot_root(".", ".")`, `umount2(".", MNT_DETACH)`, `open_tree`/`move_mount`/`mount_setattr`; `readonlyPaths` as per-mount `ro` | same |
-| `/proc`, `/sys`, `/dev` | procfs/sysfs/devpts/mqueue/cgroup2 mounts per namespace; private devpts instance; `/dev/full`; `memfd` + `fexecve` for `crun`'s own copy | same, [vfs.md](../servers/vfs.md) |
-| Isolation | PID, UTS, IPC, cgroup namespaces; `setns` into a running container (`exec`); subreaper and ambient capabilities | [namespaces.md](../kernel/namespaces.md) |
-| Resource control | cgroup v2 in `user-<uid>.slice`, `pids.max`, `cpu.max` (`--cpus`), `cpu.weight` (`--cpu-shares`), `cpu.stat`, `cgroup.kill`, device-controller eBPF | [namespaces.md](../kernel/namespaces.md#cgroup-v2) |
+| Rootless start | `newuidmap`/`newgidmap` write a real id map (`0 <uid> 1; 1 100000 65536` from `/etc/subuid`, `/etc/subgid`) | [namespaces.md](../kernel/namespaces.md#id-maps) |
+| Layers, container root | `unshare(CLONE_NEWNS)` in a user namespace, rbind and tmpfs mounts, mounts onto `/proc/self/fd/N` | [namespaces.md](../kernel/namespaces.md#mount-namespaces) |
+| Root switch | `pivot_root(".", ".")`, `umount2(".", MNT_DETACH)`, `open_tree`/`move_mount`/`mount_setattr`; read-only paths as per-mount `ro` | same |
+| `/proc`, `/sys`, `/dev` | procfs, sysfs, devpts, mqueue and cgroup2 mounts per namespace; a private devpts; `memfd` + `fexecve` for `crun`'s own copy; bind mounts onto generated `/proc` files (masked paths) | same, [vfs.md](../servers/vfs.md) |
+| Isolation | PID, UTS, IPC and cgroup namespaces; `setns` into a running container (`exec`); subreaper, ambient capabilities | [namespaces.md](../kernel/namespaces.md) |
+| Resource control | cgroup v2 in `user-<uid>.slice`: `pids.max`, `cpu.max` (`--cpus`), `cpu.weight`, `cpu.stat`, `cgroup.kill`, the device controller (eBPF) | [namespaces.md](../kernel/namespaces.md#cgroup-v2) |
 | Network | `/dev/net/tun`, veth, bridge, netlink writes, NAT, `pasta` | [networking.md](../servers/networking.md#network-namespaces) |
-| Monitoring | `conmon` pidfd/`ppoll`, `inotify`, `SCM_CREDENTIALS`, `SOCK_SEQPACKET` attach sockets | [vfs.md](../servers/vfs.md#inotify) |
+| Monitoring | `conmon`: pidfd, `ppoll`, `inotify`, `SCM_CREDENTIALS`, `SOCK_SEQPACKET` sockets | [vfs.md](../servers/vfs.md#inotify) |
 
 ## Configuration shipped
 
-- [`ports/podman/storage.conf`](../../ports/podman/storage.conf) selects `driver = "vfs"`, so each layer is copied; it sets no `graphroot` or `runroot`, so root and rootless users get podman's own defaults. The native overlay driver can be chosen with `--storage-driver overlay` (see [below](#limitations-and-open-work)).
-- [`ports/podman/containers.conf`](../../ports/podman/containers.conf) sets `firewall_driver = "nftables"` (netavark programs the net server's nf_tables store through the vanilla `nft` binary over NETLINK_NETFILTER; the net server's datapath enforces the resulting ruleset) and `pasta_options = ["--no-map-gw"]` (IPv4 and IPv6 are both forwarded, and `--no-map-gw` lets a container reach the LAN gateway instead of having it mapped to the host's loopback).
-- The file replaces the packaged `/usr/share/containers/containers.conf`, so it repeats the packaged `default_sysctls = ["net.ipv4.ping_group_range=0 0"]`. Without `NET_RAW` (the podman 5+ default) a container's busybox `ping` needs a ping socket, i.e. a `ping_group_range` that includes gid 0; dropping the line broke rootless `ping -6`.
-- `newuidmap` and `newgidmap` are installed setuid; Alpine ships them with file capabilities, which the image's filesystem does not carry.
-- `/etc/subuid` and `/etc/subgid` contain `leandro:100000:65536` and `root:200000:65536`; `/var/tmp` is mode 1777.
+- [`ports/podman/storage.conf`](../../ports/podman/storage.conf): `driver = "vfs"` (each
+  layer is copied). No `graphroot` or `runroot`, so root and rootless users get podman's
+  defaults.
+- [`ports/podman/containers.conf`](../../ports/podman/containers.conf) replaces the
+  packaged file:
+  - `firewall_driver = "nftables"`: netavark programs the net server's rule store with
+    the vanilla `nft`;
+  - `pasta_options = ["--no-map-gw"]`: a container reaches the LAN gateway instead of the
+    host's loopback;
+  - `default_sysctls = ["net.ipv4.ping_group_range=0 0"]` (the packaged default,
+    repeated): without `NET_RAW` a container's `ping` needs a ping socket.
+- `newuidmap` and `newgidmap` are set-user-ID (Alpine ships them with file capabilities,
+  which `execve` does not honour here).
+- `/etc/subuid` and `/etc/subgid`: `leandro:100000:65536`, `root:200000:65536`.
 
 ## Networking modes
 
-- **Root, default bridge.** `netavark` creates a bridge (`podman0`) and a veth pair per container through netlink; the net server's L2 switch and NAT give the container its own address and outward reachability, and a published port (`-p`, TCP and UDP, ranges, `127.0.0.1:` bound) is DNATed by the netavark nftables rules, reachable from the host (loopback and NIC address), other containers and external peers (inbound NIC path). A container on a different bridge network can also reach a published port at the host NIC address: the net server DNATs it without masquerade (the client's source address is kept, `podman_publish_crossnet` in podbridge). The first SYN of such a cross-network connection is dropped while ARP learns the target, so it connects after the ~1 s TCP retransmit. The bridge is created per run, so listeners bound on `0.0.0.0` before it exists are adopted by its stack.
-- **Rootless, `pasta`.** `pasta` runs in the new network namespace with a tap device; because it connects to the container's own address from inside the namespace, tap/tun/veth stacks answer ARP and loop frames for their own address locally, as Linux's local routing table does. DNS goes through pasta's forwarder; `-p host:container` forwards work. Rootful `--network=pasta -p` does NOT work: podman itself rejects pasta as root ("only supported for rootless mode or when inside a nested userns"; guarded by `podman_pasta_root_rejected` in podbridge). Rootful containers publish ports on the bridge network instead. pasta runs dual-stack (IPv4 and IPv6): the container gets the host's global IPv6 address and RA default route, and `ping -6` to the default gateway works (the unprivileged ping socket is allowed by the container's `ping_group_range`, read through the netns owner's user namespace). A host ping to its own global IPv6 address is delivered locally.
-- **`--internal`.** netavark writes `conf/<bridge>/forwarding=0`; the net server honours it, and a later `ip_forward=1` no longer overwrites it (Linux fans out only when the value changes). Netavark installs no firewall rules for internal networks, so isolation is exactly this forwarding switch; a container on it cannot reach outward even with a hand-added default route (`podbridgetest` `podman_internal_unreachable`).
-- **nftables limits.** `nft` rules are stored and listed faithfully and evaluated by the net server's rule VM (see [networking.md](../servers/networking.md#nftables)). Every forwarded packet passes the prerouting, forward and postrouting chains; once a nat postrouting chain exists a bridge subnet without a masquerade rule is not forwarded out (netavark's `--internal` relies on this). With no postrouting chain at all, a route to a NIC subnet keeps the source address, and with no nftables at all the older implicit SNAT remains. A forwarded flow that no masquerade rule rewrites is routed unchanged but gets an identity conntrack entry (v4 and v6), so its replies and ICMP errors relate to it as on Linux; netavark 2 separates its networks by default (`iifname`/`oifname` rules in its isolation chains) and lets published ports through by the flow mark their translation sets. Routed (un-NATed) bridge-to-bridge forwarding works where the rules allow it, with the first packet parked while ARP or NDP resolves instead of lost. `podman rm -f` removes its rules (checked over 5 create/remove cycles: the ruleset returns to its baseline).
-- **IPv6.** A rootful bridge network gets a v6 subnet and NAT66 outbound: TCP, UDP and ICMPv6 echo through the net server's v6 conntrack, neighbour cache and the `nft ip6` masquerade rule. Published ports (`-p`) are DNAT66'd too, reachable on `[::1]`, the NIC address and from another container. Rootless pasta learns its v6 address and route from the router advertisement the net server relays, and `ping -6` through it works. Bridges route v6 between each other, with the source address kept unless a rule asks for masquerading, and a v6 container reaches the NIC when the nat chain does not masquerade it or does not exist, and a container `traceroute6` works: Time Exceeded for a forwarded flow is generated by the bridge and delivered to the container's raw ICMPv6 socket (see [networking.md](../servers/networking.md#ipv6)).
-- **Name resolution on a custom network.** `aardvark-dns` (netavark's resolver) listens on the bridge address (`10.89.0.1:53`, UDP and TCP): a UDP socket bound to a bridge address of the initial network namespace lives on the bridge's stack, and `access()` on the generated `/etc/resolv.conf` succeeds, which its inotify watch needs.
-- **`--network=none`** creates a namespace with only a loopback and leaks nothing.
+- **Root, bridge (default).** netavark creates a bridge (`podman0`) and a veth pair per
+  container. The net server switches and NATs. A published port (`-p`; TCP and UDP,
+  ranges, bound to `127.0.0.1:` too) is reachable from the host, other containers and
+  outside. A container on another bridge network reaches it at the host's NIC address;
+  the first SYN of such a connection is dropped while ARP learns the target, so it
+  connects after about 1 s.
+- **Rootless, `pasta`.** pasta runs in the new network namespace with a tap device, for
+  IPv4 and IPv6: the container gets the host's global IPv6 address and default route, and
+  `ping -6` works. DNS goes through pasta; `-p host:container` works. As root, podman
+  itself rejects pasta; publish ports on the bridge instead.
+- **`--internal`.** netavark writes `forwarding=0` for the bridge and installs no rules;
+  the net server honours the switch, so such a container cannot reach outward.
+- **IPv6 on a bridge.** A v6 subnet with NAT66 outbound (TCP, UDP, ICMPv6 echo);
+  published ports are translated too. Bridges route v6 between each other, and
+  `traceroute6` from a container works ([networking.md](../servers/networking.md#ipv6)).
+- **Names on a custom network.** `aardvark-dns` listens on the bridge address
+  (`10.89.0.1:53`, UDP and TCP).
+- **`--network=none`**: a namespace with a loopback only.
+- **nftables.** Rules are stored, listed and evaluated by the net server
+  ([networking.md](../servers/networking.md#nftables)). Every forwarded packet passes the
+  prerouting, forward and postrouting chains. Once a nat postrouting chain exists, a
+  bridge subnet without a masquerade rule is not forwarded out. A forwarded flow that no
+  rule rewrites gets a conntrack entry, so replies and ICMP errors relate to it.
+  `podman rm -f` removes its rules.
 
-## Behaviours worth knowing
+## Good to know
 
-- **`crun`'s `/dev/null` setup.** `crun` opens a tmpfs device node with `O_PATH`, then `fchmodat`/`fchownat` it through `/proc/self/fd/N` or `AT_EMPTY_PATH`, and `fstat`s it for `rdev`. The VFS keeps the node on an `O_PATH` open, lets those calls reach the tmpfs inode and reports `rdev`; before that fix `podman run` failed at container start. The `memfd` suite replays crun's exact sequence, and a missing OCI archive now reports SKIPPED instead of passing.
-- **Bind mounts onto generated `/proc` files** work (`stat` and the fd path both resolve), which `crun` needs for masked paths; `podman run` failed on it before lane procbind, and a `podsmoke` test is in `regress`.
-- **Identity.** Container root is the login user's kuid; files created in the container show up owned by the mapped host ids. The kernel command-line `idmap=off` falls back to identity-only maps (any map with `upper != lower` is refused), which is an escape hatch for debugging, not a supported container configuration.
-- **Namespace limits.** Each kind has a limit, `/proc/sys/user/max_*_namespaces` ([namespaces.md](../kernel/namespaces.md)); a leak therefore appears as `unshare: No space left on device`. Leaks of this class were traced to leftover `pasta` processes (fixed by pid-namespace init signal semantics) and to socket-held namespaces (`nsreap` prunes dead netlink sockets).
-- **Cleanup races.** `podman run --rm` once exited 127 with a SQLite "disk I/O error": the VFS keyed `fcntl`/`flock` locks by open-file slot, so two processes both obtained an exclusive lock on the same database (fixed, see [vfs.md](../servers/vfs.md#advisory-locks)). Anything multi-process on SQLite benefits.
-- **Debug knobs.** `sched.errtrace=<name>` logs failing syscalls of processes matching the name; `net.nltrace` traces netlink requests; `sched.wakelog` and `sched.keyselftest` are the wake-key diagnostics.
+- **Identity.** Container root is the login user; files made in the container belong to
+  the mapped host ids. `idmap=off` on the kernel command line allows identity maps only;
+  it is for debugging, not for containers.
+- **Namespace limits.** Each kind has a limit in `/proc/sys/user/max_*_namespaces`
+  ([namespaces.md](../kernel/namespaces.md)); a leak shows as `unshare: No space left on
+  device`.
+- **Local images.** `LEANDROS_IMAGE_ARCHIVE=<tar>` at build time puts an OCI archive into
+  the image, so the guest needs no registry.
+- **Debugging.** `sched.errtrace=<name>` logs the failing system calls of processes with
+  that name; `net.nltrace` traces netlink requests.
 
 ## Tests
 
 | Suite | What it covers |
 |---|---|
-| `nstest`, `idmaptest`, `mnttest`, `forktest`, `seccomptest`, `cgtest`, `bpftest`, `inotifytest`, `fusetest` | per-feature kernel behaviour; in the default regress |
-| `netlinktest`, `tuntest`, `brtest` | netlink writes, tun/tap, veth, bridge, NAT (`brtest` includes reply bursts, forged-MAC, port-reservation and non-masqueraded identity-conntrack cases) |
-| `leakns`, `leakdns` | 16 leaked uid-1001 user-namespace holders must not break DNS or later runs (the namespace-limit leak class above) |
-| `podbridge` | root `podman run` on the bridge: echo, host and bridge `wget`, DNS, 20x churn, no leaks (opt-in; needs a `LEANDROS_IMAGE_ARCHIVE` image) |
-| `podpasta` | rootless `podman` on pasta: echo, host `wget`, `-p` forward, IPv6 address/route and `ping -6`, DNS, churn, no leaked namespaces (opt-in, same image) |
-| `podovl` | root and rootless `podman --storage-driver overlay` with storage of its own: native mount, writes, `commit`, no mounts left (opt-in, same image) |
-| `podovlsuite` | `podsmoke`, `podpause`, `podbridge` and `podpasta` with `driver = "overlay"` in `storage.conf`, no container root left mounted (opt-in, same image) |
+| `nstest`, `idmaptest`, `mnttest`, `forktest`, `seccomptest`, `cgtest`, `bpftest`, `inotifytest`, `fusetest` | the kernel features one by one; in the default `regress` |
+| `memfd` | `memfdtest`, which replays crun's `/dev/null` setup on tmpfs |
+| `netlinktest`, `tuntest`, `brtest` | netlink writes, tun/tap, veth, bridge, NAT |
+| `leakdns` | leaked user namespaces must not break DNS or later runs |
+| `podsmoke` | `podman run` (in `regress`) |
+| `podbridge` | root on the bridge: echo, `wget` to host and bridge, DNS, published ports, 20 runs in a row, no leaks |
+| `podpasta` | rootless on pasta: echo, `wget`, `-p`, IPv6 and `ping -6`, DNS, no leaked namespaces |
+| `podovl` | `podman --storage-driver overlay`, root and rootless, with storage of its own |
+| `podovlsuite` | `podsmoke`, `podpause`, `podbridge` and `podpasta` with `driver = "overlay"` |
 
-`LEANDROS_IMAGE_ARCHIVE=<tar>` embeds a local OCI archive in the image so no registry is needed in-guest.
+The `pod*` suites except `podsmoke` are opt-in and need an image built with
+`LEANDROS_IMAGE_ARCHIVE`.
 
 ## Limitations and open work
 
-- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). `podman --storage-driver overlay` works for root and rootless users (suite `podovl`, passed on both architectures). `storage.conf` keeps `vfs` as the default until the other podman suites have passed on overlay too (suite `podovlsuite`). It sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
-- VLAN filtering and STP on the bridge are stored only; ICMP errors for NATed flows are not translated.
+- **Storage stays on the `vfs` driver.** The kernel has a native overlayfs
+  ([../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and
+  `podman --storage-driver overlay` works for root and rootless users (suite `podovl`).
+  `storage.conf` keeps `vfs` until every podman suite has passed on overlay
+  (`podovlsuite`).
+- VLAN filtering and STP on the bridge are stored only. ICMP errors for NATed flows are
+  not translated.
 - `keyctl` is `ENOSYS`.
 
 ## See also
 
-- [../kernel/namespaces.md](../kernel/namespaces.md) — the kernel model
-- [../servers/networking.md](../servers/networking.md#network-namespaces) — container networking
-- [ports.md](ports.md) — how the Alpine packages enter the image
+- [../kernel/namespaces.md](../kernel/namespaces.md): the kernel model
+- [../servers/networking.md](../servers/networking.md#network-namespaces): container networking
+- [ports.md](ports.md): how the Alpine packages enter the image
