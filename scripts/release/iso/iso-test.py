@@ -74,6 +74,8 @@ def sha256(path):
                 return h.hexdigest()
             h.update(b)
 
+LOADER_TRIES = 3
+
 
 class VM:
     """One QEMU with its serial console on a pipe."""
@@ -82,8 +84,6 @@ class VM:
         self.name = name
         self.log_path = os.path.join(work, f"{name}.log")
         self.log = open(self.log_path, "wb")
-        self.buf = b""
-        self.seen = 0
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         cmd = [os.environ.get("QEMU", "qemu-system-x86_64"), "-machine", "q35", "-smp", smp, "-m", mem,
                *(["-accel", "kvm", "-cpu", "host"] if kvm else ["-accel", "tcg", "-cpu", "max"]),
@@ -96,10 +96,17 @@ class VM:
                     "-drive", f"if=pflash,unit=1,format=raw,file={vars_fd}"]
         cmd += drives
         self.scale = 1 if kvm else 8
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.accel = "kvm" if kvm else "tcg"
+        self.cmd = cmd
+        self.start()
+
+    def start(self):
+        self.buf = b""
+        self.seen = 0
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         os.set_blocking(self.p.stdout.fileno(), False)
         self.pend = b""
-        print(f"== {name}: QEMU pid {self.p.pid} ({'kvm' if kvm else 'tcg'}), log {self.log_path}", flush=True)
+        print(f"== {self.name}: QEMU pid {self.p.pid} ({self.accel}), log {self.log_path}", flush=True)
 
     def pump(self, wait):
         r, _, _ = select.select([self.p.stdout], [], [], wait)
@@ -142,8 +149,30 @@ class VM:
                 raise Fail(f"{self.name}: no {what or pattern!r} within {timeout * self.scale} s; the console ends with:\n{tail}")
             self.pump(0.5)
 
+    def past_loader(self):
+        """Wait until Limine has handed over to the kernel. Under KVM the firmware's disk reads sometimes never
+        complete (USB and NVMe, any image layout, not under TCG): the loader then reports that it cannot open the
+        kernel, or stands still. No code of the system has run by then, so the VM is started again: LOADER_TRIES
+        times at most, and every restart is printed."""
+        for n in range(1, LOADER_TRIES + 1):
+            end = time.time() + 45 * self.scale
+            while time.time() < end and self.p.poll() is None:
+                if re.search(rb"PANIC: limine|ELF entry point|login: ?$", self.buf):
+                    break
+                self.pump(0.5)
+            if b"PANIC: limine" not in self.buf and (b"ELF entry point" in self.buf or b"Loading executable" not in self.buf):
+                return                        # in the kernel, or a loader that prints nothing: the login decides
+            why = "reported a read error" if b"PANIC: limine" in self.buf else "stood still"
+            if n == LOADER_TRIES:
+                raise Fail(f"{self.name}: the boot loader {why} in {n} starts out of {n} (see {self.log_path})")
+            print(f"NOTE: {self.name}: the boot loader {why} before the kernel started; start {n + 1} of {LOADER_TRIES}", flush=True)
+            self.p.kill()                     # our own child, by its handle
+            self.p.wait()
+            self.start()
+
     def login(self, user, password, timeout=420):
         """Reach a shell on the serial console."""
+        self.past_loader()
         self.expect(r"login: ?$", timeout, "the serial login prompt")
         if b"Kernel panic" in self.buf or b"KERNEL PANIC" in self.buf:
             raise Fail(f"{self.name}: kernel panic during the boot")

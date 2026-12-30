@@ -16,6 +16,8 @@
 #                   the image are made
 #   --no-xz         do not write the .iso.xz
 #   --no-bios       UEFI only: no El Torito BIOS entry, no BIOS boot code
+#   --allow-findings  keep an image that scripts/release/iso/check-content.py objects to (private data, build paths,
+#                   files without a listed licence). For tests: such an image is not for release.
 #   --keep-work     keep target/release-pc-iso (the release root volume, the ESP image, the ISO tree)
 #
 # How a user puts it back together and uses it:
@@ -53,7 +55,7 @@ die() { echo "pc-iso: ERROR: $*" >&2; exit 1; }
 say() { echo "pc-iso: $*"; }
 usage() { sed -n '2,/^# What the file is/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 
-VERSION="" OUT="" CONFIG=x86_64_pc BUILD=1 XZ=1 BIOS=1 KEEP=0
+VERSION="" OUT="" CONFIG=x86_64_pc BUILD=1 XZ=1 BIOS=1 KEEP=0 ALLOW=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
@@ -62,6 +64,7 @@ while [[ $# -gt 0 ]]; do
         --no-build) BUILD=0; shift ;;
         --no-xz) XZ=0; shift ;;
         --no-bios) BIOS=0; shift ;;
+        --allow-findings) ALLOW=1; shift ;;
         --keep-work) KEEP=1; shift ;;
         -h|--help) usage 0 ;;
         *) die "unknown option: $1 (--help)" ;;
@@ -150,7 +153,7 @@ json.dump({
 PY
 LEANDROS_M5_SHIP="$("$ROOT/scripts/m5-ship-dir.sh" --create "$ROOT")"
 export LEANDROS_M5_SHIP
-LEANDROS_IMAGE_REMOVE="$ISO_DIR/trim.txt" LEANDROS_ACCOUNTS_LOCKED=1 LEANDROS_OVERLAY="$WORK/overlay.json" \
+LEANDROS_IMAGE_REMOVE="$ISO_DIR/trim.txt" LEANDROS_ACCOUNTS_LOCKED=1 LEANDROS_IMAGE_LIST=1 LEANDROS_OVERLAY="$WORK/overlay.json" \
     LEANDROS_BUILD_REV="$REV" LEANDROS_COSMIC_FROM_SOURCE="${LEANDROS_COSMIC_FROM_SOURCE:-0}" \
     python3 scripts/mkfs-f2fs-populated.py "$ROOT_IMG" "$ARCH" > "$WORK/root.log" 2>&1 \
     || { tail -20 "$WORK/root.log" >&2; die "the root volume was not built ($WORK/root.log)"; }
@@ -209,7 +212,7 @@ say "  cmdline: $CMDLINE"
 step "ESP and ISO 9660"
 cp "$LIMINE_DIR/LICENSE" "$WORK/iso/licenses/limine.txt"
 cp LICENSE "$WORK/iso/licenses/leandros.txt"
-[[ -f "$SCRIPT_DIR/THIRD-PARTY.md" ]] && cp "$SCRIPT_DIR/THIRD-PARTY.md" "$WORK/iso/licenses/THIRD-PARTY.md"
+cp "$ISO_DIR/THIRD-PARTY-pc.md" "$WORK/iso/licenses/THIRD-PARTY.md"
 cat > "$WORK/iso/README.txt" <<EOF
 LeandrOS $VERSION for x86_64 PCs: installation and live medium.
 
@@ -271,6 +274,17 @@ fi
 python3 "$ISO_DIR/mkhybrid.py" check "$ISO" > "$WORK/check.log" || { cat "$WORK/check.log" >&2; die "the image's tables do not read back"; }
 grep -q "uuid=$GUID_root " "$WORK/check.log" || die "the root partition does not carry the GUID of the boot configuration"
 sed 's/^/pc-iso:   /' "$WORK/check.log"
+
+# ── Content ──────────────────────────────────────────────────────────────────
+step "content (scripts/release/iso/check-content.py)"
+if ! python3 "$ISO_DIR/check-content.py" "$ISO" --files "$ROOT_IMG.files" --third-party "$ISO_DIR/THIRD-PARTY-pc.md" \
+        --forbid "$HOME" --forbid "$ROOT" > "$WORK/content.log"; then
+    sed 's/^/pc-iso:   /' "$WORK/content.log"
+    (( ALLOW )) || { rm -f "$ISO"; die "the image may not be released as it is"; }
+    say "WARNING: --allow-findings: this image is NOT for release"
+else
+    sed 's/^/pc-iso:   /' "$WORK/content.log"
+fi
 
 # ── Hashes, compression ──────────────────────────────────────────────────────
 step "sha256"

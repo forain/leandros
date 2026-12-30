@@ -25,6 +25,11 @@
 /bin/hello
 /bin/hello-dyn*
 /bin/m[0-9]*-*
+?/bin/wlclient
+?/bin/wlinput
+?/bin/wl-globals
+?/bin/fakegreet
+/bin/greeter-fake
 /car-horn.wav
 # The second kernel for kexec tests and trial boots over the network.
 /boot/kexec*
@@ -40,5 +45,5 @@
 ?/captcomm.zip
 
 # NVIDIA's GSP firmware: taken out of NVIDIA's installer; whether an image may carry it is an open question
-# (scripts/release/THIRD-PARTY.md). The release kernel has no NVIDIA driver.
+# (scripts/release/iso/THIRD-PARTY-pc.md). The release kernel has no NVIDIA driver.
 ?/lib/firmware/nvidia/*
