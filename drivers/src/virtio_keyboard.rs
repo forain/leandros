@@ -31,6 +31,7 @@ const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+const VIRTIO_STATUS_FAILED: u8 = 128;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 
@@ -305,12 +306,13 @@ impl VirtioKeyboardDevice {
             asleep: None,
         };
 
-        kbd.init_device();
+        if !kbd.init_device() { return None; }
         unsafe { arm_irq(&kbd); }
         Some(kbd)
     }
 
-    fn init_device(&mut self) {
+    /// False: the device refused the features.
+    fn init_device(&mut self) -> bool {
         unsafe {
             let cfg = self.common_cfg;
             let status = core::ptr::addr_of_mut!((*cfg).device_status);
@@ -321,18 +323,21 @@ impl VirtioKeyboardDevice {
             // 3. Set DRIVER
             status.mmio_write(status.mmio_read() | VIRTIO_STATUS_DRIVER);
             // 4. Negotiate features
-            core::ptr::addr_of_mut!((*cfg).device_feature_select).mmio_write(0);
-            let _f0 = core::ptr::addr_of!((*cfg).device_feature).mmio_read();
-            core::ptr::addr_of_mut!((*cfg).driver_feature_select).mmio_write(0);
-            core::ptr::addr_of_mut!((*cfg).driver_feature).mmio_write(0);
-            // 5. Set FEATURES_OK
+            virtio_state::accept_version_1(cfg as usize);
+            // 5. Set FEATURES_OK; the device clears it again if it does not take the features.
             status.mmio_write(status.mmio_read() | VIRTIO_STATUS_FEATURES_OK);
+            if status.mmio_read() & VIRTIO_STATUS_FEATURES_OK == 0 {
+                status.mmio_write(VIRTIO_STATUS_FAILED);
+                crate::kenv::pci::serial_debug("[KBD] VirtIO Input device refused FEATURES_OK\n");
+                return false;
+            }
             // 6. Setup queue 0 (eventq)
             self.queue = self.setup_queue(0);
             // 7. Set DRIVER_OK
             status.mmio_write(status.mmio_read() | VIRTIO_STATUS_DRIVER_OK);
         }
         crate::kenv::pci::serial_debug("[KBD] VirtIO Input device initialized\n");
+        true
     }
 
     unsafe fn setup_queue(&mut self, id: u16) -> Option<VirtioQueue> {

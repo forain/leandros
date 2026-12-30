@@ -10,6 +10,8 @@
 
 use crate::mmio::{read, write};
 
+const DEVICE_FEATURE_SELECT: usize = 0x00;
+const DEVICE_FEATURE: usize = 0x04;
 const DRIVER_FEATURE_SELECT: usize = 0x08;
 const DRIVER_FEATURE: usize = 0x0C;
 const CONFIG_MSIX_VECTOR: usize = 0x10;
@@ -123,6 +125,22 @@ pub unsafe fn start(cfg: usize) {
     write((cfg + DEVICE_STATUS) as *mut u8, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
 }
 
+/// Feature negotiation of a driver that uses none of the device's own features: accept VIRTIO_F_VERSION_1 (bit 32)
+/// when the device offers it, and nothing else. A driver of a modern device has to accept that bit (virtio 1.2, 6.1);
+/// without it QEMU takes the device for a legacy one and cannot load its saved state. FEATURES_OK and its read-back
+/// stay with the caller.
+///
+/// # Safety
+/// As `lost`; the device status holds ACKNOWLEDGE and DRIVER.
+pub unsafe fn accept_version_1(cfg: usize) {
+    write((cfg + DRIVER_FEATURE_SELECT) as *mut u32, 0);
+    write((cfg + DRIVER_FEATURE) as *mut u32, 0);
+    write((cfg + DEVICE_FEATURE_SELECT) as *mut u32, 1);
+    let high = read((cfg + DEVICE_FEATURE) as *const u32);
+    write((cfg + DRIVER_FEATURE_SELECT) as *mut u32, 1);
+    write((cfg + DRIVER_FEATURE) as *mut u32, high & 1);
+}
+
 /// Begin both rings of a queue again at index 0, as the reset device does. The first `posted` slots of the available
 /// ring get the descriptors 0, 1, ... and are offered. The flags stay.
 ///
@@ -170,6 +188,19 @@ mod tests {
             // A device that offers a smaller queue than before is not set up.
             write((cfg + QUEUE_SIZE) as *mut u16, 32);
             assert!(!s.restore(cfg));
+        }
+    }
+
+    #[test]
+    fn only_version_1_is_accepted() {
+        // Plain memory shows the last write of each register: the high word of the features.
+        for (offered, accepted) in [(0xFFFF_FFFFu32, 1u32), (0x0000_0002, 0)] {
+            let mut dev = [0u32; 16];
+            dev[DEVICE_FEATURE / 4] = offered;
+            unsafe { accept_version_1(dev.as_mut_ptr() as usize); }
+            assert_eq!(dev[DEVICE_FEATURE_SELECT / 4], 1);
+            assert_eq!(dev[DRIVER_FEATURE_SELECT / 4], 1);
+            assert_eq!(dev[DRIVER_FEATURE / 4], accepted);
         }
     }
 
