@@ -299,9 +299,6 @@ pub fn wants_or_load(cfg: &[u8], vid: u16, pid: u16, dev: (usize, u8)) -> (Optio
     (wants(cfg, vid, pid), false)
 }
 
-/// Functions kept for late drivers (for tests and diagnostics).
-pub fn unclaimed_count() -> usize { UNCLAIMED.lock().len() }
-
 /// The device on (`hc`, `slot`) left: drop it from the unclaimed list and tell every driver.
 pub fn detach(hc: &crate::xhci::Hc, slot: u8) {
     {

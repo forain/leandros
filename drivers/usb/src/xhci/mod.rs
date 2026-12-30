@@ -1770,20 +1770,6 @@ pub fn root_ports(hc: &Hc) -> u8 {
     if x.dead { 0 } else { x.max_ports }
 }
 
-/// Free every device slot on root `port` after its device went away: Disable
-/// Slot, then the slot's contexts and rings are dropped (`disable_slot`).
-/// The caller makes sure no class driver still issues transfers on them.
-pub fn release_root_port(hc: &Hc, port: u8) -> usize {
-    let ids: Vec<(u8, u32)> = {
-        let x = hc.lock();
-        x.slots.iter().enumerate()
-            .filter_map(|(i, s)| s.as_deref().filter(|s| s.port == port).map(|s| (i as u8, s.serial)))
-            .collect()
-    };
-    for &(id, serial) in &ids { disable_slot(hc, id, serial); }
-    ids.len()
-}
-
 /// Enumerate a device that appeared on root `port` after boot (debounce
 /// first, USB 2.0 §7.1.7.3).
 pub fn enumerate_hotplug(hc: &Arc<Hc>, port: u8) -> Result<Enumerated, &'static str> {

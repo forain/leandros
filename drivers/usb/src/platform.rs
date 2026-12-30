@@ -48,7 +48,6 @@ pub fn set_verbose(on: bool) { VERBOSE.store(on, Ordering::Relaxed); }
 pub fn verbose() -> bool { VERBOSE.load(Ordering::Relaxed) }
 pub fn set_selftest(on: bool) { SELFTEST.store(on, Ordering::Relaxed); }
 pub fn selftest() -> bool { SELFTEST.load(Ordering::Relaxed) }
-pub fn set_force_dma32(on: bool) { FORCE_DMA32.store(on, Ordering::Relaxed); }
 pub fn force_dma32() -> bool { FORCE_DMA32.load(Ordering::Relaxed) }
 
 /// Device (bus) address = CPU physical address + this offset. 0 (identity) on
