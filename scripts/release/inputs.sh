@@ -8,6 +8,9 @@
 #   ../crossterm         crossterm 0.29.0 from crates.io (sha256 below), plus ports/brush/crossterm/*.patch
 #   ../coreutils ../bottom-leandros ../disks-rs
 #                        the public repositories at the commits in SIBLINGS below
+#   <artifacts>/m5-session-ship/share/fonts
+#                        Open Sans and Noto Sans Mono (SIL Open Font License), the fonts COSMIC and its terminal ask for,
+#                        from their repositories at the commits in FONTS below, each file with its sha256
 #   .limine-cache/       the Limine release build-all.sh names, from its git tag at the commit in LIMINE below
 #   <artifacts>/llvm-musl/            the static musl sysroot (scripts/toolchain/mk-sysroot.sh, ports/alpine/toolchain.lock)
 #   <artifacts>/m3-gl-stack/sysroot-<arch>
@@ -24,6 +27,8 @@
 # The locks follow Alpine edge, which drops a package when its next build is out. When a pinned package is gone, this
 # script moves every lock to what Alpine serves now (scripts/alpine-pins.py ensure, as build-all.sh would) and says so:
 # the build is then not the committed one. LEANDROS_APK_LOCKED=1 keeps the locks and fails later if a package is gone.
+#
+# LEANDROS_INPUTS_KEEP_CACHE=1 keeps the other architecture's packages that moving the locks downloaded.
 #
 # At the end it prints one line for every input with its hash; the same lines are in target/release-inputs-<arch>.txt.
 set -euo pipefail
@@ -46,6 +51,18 @@ CROSSTERM_SHA256=d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87
 LIMINE="
 11.4.1|5be26a73d7b7b4d4477d18be94e1d16e615adf56
 "
+# file below share/fonts | sha256 | where from
+OPENSANS=https://raw.githubusercontent.com/googlefonts/opensans/6cbc400d4855abee59d85c4ed871d510399bce7b
+NOTO=https://raw.githubusercontent.com/notofonts/notofonts.github.io/e0ddd89f2ace818daaa29029b6f19374b8ce4d77
+FONTS="
+open-sans/OpenSans-Regular.ttf|c53aceea2dcf5b4098099c0c4d0a061d17e178a049317b42a422b1a9f7f8eb59|$OPENSANS/fonts/ttf/OpenSans-Regular.ttf
+open-sans/OpenSans-Bold.ttf|27da758f4dcac9a65abe914c13b463b42982b9909bc65713424099f4810bd1e6|$OPENSANS/fonts/ttf/OpenSans-Bold.ttf
+open-sans/OpenSans-Semibold.ttf|4a413711684a9dd564ef0f1c10cb62b5d9f7eb6df2cff962f5341a6ecd5f64ae|$OPENSANS/fonts/ttf/OpenSans-SemiBold.ttf
+open-sans/LICENSE|01cd5ffb3a528c219a86e49a814c6c53bd8a69b9a3c305dd237074ba1c811af7|$OPENSANS/OFL.txt
+noto/NotoSansMono-Regular.ttf|db4d43374dcaf3d613296f6305c98b6c6a6a479fafa0c59fc4b5f3d3fafbf7d0|$NOTO/fonts/NotoSansMono/hinted/ttf/NotoSansMono-Regular.ttf
+noto/NotoSansMono-Bold.ttf|036922e0b16d008fec7ced395a26c8bc6b110cc15cdb8b7757c433ff1864959b|$NOTO/fonts/NotoSansMono/hinted/ttf/NotoSansMono-Bold.ttf
+noto/LICENSE|f2095b08bed08b23a6fe26112fcd679a2bee3f002eef077eb05d215ed1051bd8|$NOTO/fonts/LICENSE
+"
 ART="$HOME/code/leandros-artifacts"
 MARK=.release-inputs          # in a folder this script made: the key of what it was made from
 
@@ -65,12 +82,21 @@ for t in git curl python3 cargo tar patch; do command -v "$t" >/dev/null 2>&1 ||
 # --- the package locks --------------------------------------------------------------------------------------------
 lock_sum() { (cd "$ROOT" && cat ports/alpine/*.lock ports/alpine/*.devlock ports/alpine/*.genlock ports/alpine/*.portlock ports/alpine/*.privlock 2>/dev/null | sha256 | cut -c1-64); }
 before="$(lock_sum)"
+OTHER="$([[ "$ARCH" == x86_64 ]] && echo aarch64 || echo x86_64)"
+APK_CACHE="${LEANDROS_APK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/leandros/apk}"
+[[ -d "$APK_CACHE/$OTHER" ]] && other_was_there=1 || other_was_there=0
 python3 "$ROOT/scripts/alpine-pins.py" ensure || die "the package locks cannot be made to fit what the repositories serve"
 if [[ "$(lock_sum)" != "$before" ]]; then
     say "the locks in ports/alpine moved to what Alpine serves now: this build is not the committed one (git diff ports/alpine)"
     LOCKS_MOVED=yes
 else
     LOCKS_MOVED=no
+fi
+# Moving the locks fetches the packages of both architectures (one index state for both). A build for one of them does
+# not read the other's: when this run brought them, they go again (2 GB less on a build machine).
+if [[ "$other_was_there" == 0 && -d "$APK_CACHE/$OTHER" && "${LEANDROS_INPUTS_KEEP_CACHE:-0}" != 1 ]]; then
+    rm -rf "${APK_CACHE:?}/$OTHER"
+    say "package cache of $OTHER removed again (LEANDROS_INPUTS_KEEP_CACHE=1 keeps it)"
 fi
 for f in "$ROOT"/ports/alpine/*.lock "$ROOT"/ports/alpine/*.devlock "$ROOT"/ports/alpine/*.genlock "$ROOT"/ports/alpine/*.portlock "$ROOT"/ports/alpine/*.privlock; do
     [[ -f "$f" ]] || continue
@@ -145,6 +171,38 @@ else
 fi
 note "crate crossterm-$CROSSTERM_VERSION $CROSSTERM_SHA256 https://static.crates.io/crates/crossterm/crossterm-$CROSSTERM_VERSION.crate"
 note "patches ports/brush/crossterm $ct_patches in-tree"
+
+# --- fonts --------------------------------------------------------------------------------------------------------
+# The packer takes /usr/share/fonts from <ship tree>/share/fonts; every tree copies the shared ship tree when it makes
+# its own (scripts/m5-ship-dir.sh). Fonts that are there and not from this script are somebody's: kept.
+fonts_key="$(printf '%s' "$FONTS" | sha256 | cut -c1-64)"
+fonts="$ART/m5-session-ship/share/fonts"
+fmark="$ART/m5-session-ship/share/$MARK-fonts"      # beside the folder: every file in it goes into the image
+if [[ -d "$fonts" && ! -f "$fmark" ]]; then
+    say "fonts: $fonts is not from this script; kept as it is"
+    note "local m5-session-ship/share/fonts - not-made-by-inputs.sh"
+else
+    if [[ "$(cat "$fmark" 2>/dev/null)" != "$fonts_key" || ! -d "$fonts" ]]; then
+        mkdir -p "$(dirname "$fonts")"; tmp="$fonts.new.$$"; rm -rf "$tmp"; mkdir -p "$tmp"
+        while IFS='|' read -r rel sum url; do
+            [[ -n "$rel" ]] || continue
+            mkdir -p "$tmp/$(dirname "$rel")"
+            net_curl -fsSL -o "$tmp/$rel" "$url" || { rm -rf "$tmp"; die "cannot fetch $url"; }
+            [[ "$(sha256 "$tmp/$rel" | cut -c1-64)" == "$sum" ]] || { rm -rf "$tmp"; die "$url has another sha256 than $sum"; }
+        done <<< "$FONTS"
+        rm -rf "$fonts"; mv "$tmp" "$fonts"; echo "$fonts_key" > "$fmark"
+        say "fonts: Open Sans, Noto Sans Mono (fetched)"
+    else
+        say "fonts: Open Sans, Noto Sans Mono (kept)"
+    fi
+    while IFS='|' read -r rel sum url; do [[ -z "$rel" ]] || note "file fonts/$rel $sum $url"; done <<< "$FONTS"
+fi
+# A ship tree of this checkout that was made before the fonts were there gets them now.
+own="$(LEANDROS_M5_SHIP= "$ROOT/scripts/m5-ship-dir.sh" "$ROOT")"
+if [[ -d "$own" && "$own" != "$ART/m5-session-ship" && ! -d "$own/share/fonts" ]]; then
+    mkdir -p "$own/share" && cp -R "$fonts" "$own/share/fonts.new.$$" && mv "$own/share/fonts.new.$$" "$own/share/fonts"
+    say "fonts: copied into $own"
+fi
 
 # --- Limine -------------------------------------------------------------------------------------------------------
 # build-all.sh would download the tag's archive without a hash; a folder that is there is taken as it is.
