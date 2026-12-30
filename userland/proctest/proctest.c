@@ -4866,7 +4866,7 @@ static void fd_links(void) {
         if (strcmp(l, w)) { fail(n, "%s: '%s' want '%s'", p, l, w); goto out; }
         if (readlink(p, l, 3) != 3 || strncmp(l, w, 3)) { fail(n, "%s: short buffer", p); goto out; }
         if (access(p, F_OK)) { fail(n, "access %s (%s): %s", p, w, strerror(errno)); goto out; }
-        if (!proc_off("procfs.fd=0") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
+        if (!link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
     }
     /* No other names than the numbers of what is open. */
     static const char *const no[] = { "/proc/self/fd/0%d", "/proc/self/fd/+%d", "/proc/self/fd/%dx", "/proc/self/fd/ %d", "/proc/self/fd/-%d", "/proc/thread-self/fd/00%d" };
@@ -4966,10 +4966,8 @@ static void fd_list_changes(void) {
     kill(c, SIGKILL);
     waitpid(c, NULL, 0);
     if (e < 0 || k <= 0) { fail(n, "list %s: %s", p, strerror(errno)); if (e >= 0) close(e); goto out; }
-    if (!proc_off("procfs.fd=0")) {
-        k = syscall(SYS_getdents64, e, buf, sizeof buf);
-        if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
-    }
+    k = syscall(SYS_getdents64, e, buf, sizeof buf);
+    if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
     close(e);
     pass(n);
 out:
