@@ -3465,6 +3465,8 @@ def main():
 
     if strict:
         strict.check()
+    # LEANDROS_IMAGE_LIST=1: the file list alone, without the strict check of the inputs.
+    if strict or os.environ.get("LEANDROS_IMAGE_LIST", "0") not in ("", "0"):
         imgmanifest.write_list(lx_pop, dir_nodes, dir_owner, out_file + ".files")
 
     # scripts/pi_sync.py: describe the tree (paths, modes, owners, sha256) and
