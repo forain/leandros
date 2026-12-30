@@ -341,7 +341,6 @@ dependencies = [
  "tty-server",
  "usb",
  "vfs-server",
- "wifi",
  "xattr",
  "xfs-server",
 ]
@@ -1306,16 +1305,6 @@ dependencies = [
  "spin",
  "tty-server",
  "xattr",
-]
-
-[[package]]
-name = "wifi"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.11.1",
- "ipc",
- "leandros-lib",
- "spin",
 ]
 
 [[package]]
