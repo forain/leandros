@@ -14,10 +14,6 @@ impl<'a> BitReader<'a> {
     pub const fn new(data: &'a [u8]) -> Self {
         BitReader { data, pos: 0 }
     }
-    /// Current bit position.
-    pub fn bit_pos(&self) -> usize {
-        self.pos
-    }
     /// Remaining bits.
     pub fn bits_left(&self) -> usize {
         self.data.len().saturating_mul(8).saturating_sub(self.pos)
@@ -103,22 +99,6 @@ impl<'a> BitReader<'a> {
         } else {
             Ok(v)
         }
-    }
-    /// `more_rbsp_data()`: true if payload bits remain before the rbsp_trailing_bits.
-    pub fn more_rbsp_data(&self) -> bool {
-        let mut last = self.data.len();
-        while last > 0 {
-            match self.data.get(last - 1) {
-                Some(0) => last -= 1,
-                _ => break,
-            }
-        }
-        if last == 0 {
-            return false;
-        }
-        let b = self.data.get(last - 1).copied().unwrap_or(0);
-        let stop = (last - 1) * 8 + 7 - b.trailing_zeros() as usize;
-        self.pos < stop
     }
     /// Consume `byte_alignment()` / `rbsp_trailing_bits()`: a one bit then zeros to
     /// the byte boundary.
