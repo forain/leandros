@@ -175,8 +175,10 @@ decision (an adaptive window that grows only on sequential faults, design D4 opt
 A shared mapping of a memfd on memfs (`memfd.memfs=1`) is mapped as runs whatever this option says, since 2026-12-28.
 
 Since 2026-12-25 it also covers the pages a fault has just read, and the writable neighbours of a store to a tmpfs file or a
-memfd (`written` bits of `install_cached_run`). `mm.faadapt` still acts on cached pages only: a page that is not in the cache is
-read with a window of `mm.fawin`, and readahead decides how much more goes into the cache.
+memfd (`written` bits of `install_cached_run`). A page that is not in the cache is read with a window of `mm.fawin`, and
+readahead decides how much more goes into the cache. Since 2026-12-30 such a read keeps the history of `mm.faadapt` (a reader in
+order starts its window anew no longer at every page that had to be read), and `mm.faadapt` leaves executable mappings at the
+window of `mm.fawin`: `exec_small` lost 7 % at a fixed 64 pages. `MADV_SEQUENTIAL` still widens those.
 
 The cached neighbours of a file fault (forward and backward part of the window) are installed by
 `install_cached_run`: one `try_prepare`, one page-table walk per leaf table (`paging::map_run`), one copy into the

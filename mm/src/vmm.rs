@@ -2932,6 +2932,12 @@ impl AddressSpace {
             region.lazy_count += 1;
         }
 
+        // A page that had to be read is part of the reader's order too: the window neither starts anew behind it nor grows here.
+        if !p.write && FAADAPT.load(Ordering::Relaxed) {
+            let base = FAWIN.load(Ordering::Relaxed).clamp(1, FA_MAX) as u8;
+            region.fa.win = if region.fa.next as usize == page_idx { region.fa.win.max(base) } else { base };
+            region.fa.next = (page_idx + pages.min(region_pages - page_idx)) as u32;
+        }
         Fault::Handled
     }
 
@@ -6014,12 +6020,13 @@ impl VmaRegion {
         true
     }
 
-    /// Pages a read fault on page `idx` maps from the cache, and whether that is a grown window.
+    /// Pages a read fault on page `idx` maps from the cache, and whether that is a grown window. Code is entered here and there
+    /// even when two faults follow each other: an executable mapping grows only by `MADV_SEQUENTIAL`.
     fn read_window(&self, idx: usize) -> (usize, bool) {
         let base = FAWIN.load(Ordering::Relaxed).max(self.fa.wide as usize);
         if self.fa.adv == FA_RANDOM { (1, false) }
         else if self.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
-        else if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
+        else if !FAADAPT.load(Ordering::Relaxed) || self.flags.contains(PageFlags::EXECUTE) { (base, false) }
         else if self.fa.win != 0 && self.fa.next as usize == idx {
             let w = (self.fa.win as usize * 2).min(FA_MAX).max(base);
             (w, w > base)

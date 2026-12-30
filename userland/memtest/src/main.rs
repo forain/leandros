@@ -53,7 +53,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
         if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
             let (edges, shared, store) = (test_fault_run_edges(), test_fault_run_shared(), test_fault_run_store());
-            return if edges && shared && store { 0 } else { 1 };
+            let adapt = test_fault_adapt();
+            return if edges && shared && store && adapt { 0 } else { 1 };
         }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
         if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
@@ -2610,6 +2611,55 @@ unsafe fn min_faults() -> usize {
     let Some(close) = buf[..n].iter().rposition(|&b| b == b')') else { return usize::MAX };
     // Behind the name: state is field 3, minflt field 10.
     buf[close + 1..n].split(|&b| b == b' ').filter(|f| !f.is_empty()).nth(7).and_then(parse_num).unwrap_or(usize::MAX)
+}
+
+/// `mm.faadapt=1`: the window of a mapping that is read in order doubles from 16 to 64 pages, so 256 cached pages take six faults;
+/// touches with gaps bring in 16 pages each, and an executable mapping stays at 16. Without the option only the data is checked.
+unsafe fn test_fault_adapt() -> bool {
+    let name = b"fault_adapt\0";
+    const PAGES: usize = 256;
+    const SEED: usize = 34;
+    const GAP: usize = 48;
+    const PROT_EXEC: i32 = 4;
+    let path = b"/root/.memtest-faadapt\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let on = cmdline_on(b"mm.faadapt=") && !cmdline_on(b"mm.fawin=") && !cmdline_on(b"mm.faalign=");
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    // Every page is in the cache from here on.
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let mut faults = [0usize; 2];
+    for (n, prot) in [PROT_READ, PROT_READ | PROT_EXEC].into_iter().enumerate() {
+        let p = mmap(core::ptr::null_mut(), len, prot, MAP_PRIVATE, fd, 0);
+        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
+        min_faults();
+        let f0 = min_faults();
+        for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); }
+        faults[n] = min_faults().wrapping_sub(f0);
+        chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data\0");
+        munmap(p, len);
+    }
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { chk(false, b"  mmap failed\0"); }
+    let r0 = proc_kb(0, b"status", b"RssFile:").unwrap_or(0);
+    for pg in (0..PAGES).step_by(GAP) { core::ptr::read_volatile(p.add(pg * PAGE)); }
+    let grew = proc_kb(0, b"status", b"RssFile:").unwrap_or(0).saturating_sub(r0);
+    munmap(p, len);
+    say_kb(b"  faults_in_order=", faults[0]); say_kb(b" executable=", faults[1]); say_kb(b" sparse_kib=", grew);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if on {
+        chk(faults[0] <= 8, b"  the window did not grow for a reader in order\0");
+        chk(faults[1] >= PAGES / 16, b"  the window of an executable mapping grew\0");
+        chk(grew <= PAGES.div_ceil(GAP) * 64 + 32, b"  the window grew for sparse touches\0");
+    }
+    munmap(w, len);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
 }
 
 /// The first store to a cached page of a private file mapping that is not mapped yet: only this mapping sees it, the rest of the
