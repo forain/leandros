@@ -77,7 +77,7 @@ impl Drop for Reserved {
     fn drop(&mut self) { put(self.0); }
 }
 
-/// For the tests of the open: this thread finds the table full.
+// For the tests of the open: this thread finds the table full.
 #[cfg(test)]
 std::thread_local! { pub static FULL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
 
