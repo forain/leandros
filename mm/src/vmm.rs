@@ -1211,6 +1211,8 @@ pub struct AddressSpace {
     index: VmaIndex,
     /// The 2 MiB block whose empty page tables stay (`usize::MAX`: none yet), see [`Self::keeps_tables`].
     kept_block: usize,
+    /// The last other block without a VMA that a small unmap left; the second time in a row it becomes `kept_block`.
+    last_block: usize,
     /// Exactly the empty slots of `regions`; it has room for all of them, so emptying a slot takes no memory.
     free_slots: Vec<u32>,
     /// Resident pages of all VMAs (the sum of their `resident_pages`), for the peak `VmHWM`.
@@ -1535,6 +1537,7 @@ impl AddressSpace {
             regions,
             index: VmaIndex::new(),
             kept_block: usize::MAX,
+            last_block: usize::MAX,
             free_slots: Vec::new(),
             rss: 0,
             locked: 0,
@@ -3502,18 +3505,19 @@ impl AddressSpace {
 
     /// May the page tables of the just unmapped `[virt, end)` stay although they may be empty now? A program that maps, touches and
     /// unmaps a small range again and again gets the same address each time; to clear, search and free a table and a directory
-    /// for it cost a tenth of the round. So one 2 MiB block of the address space keeps its tables, at most three pages, until a
-    /// larger unmap covers it or the process ends. Another block takes its place only while a VMA lies in it, so of the blocks
-    /// without a VMA no second one keeps tables by this. The entries of the pages are gone and flushed as always.
+    /// for it cost a tenth of the round. So a 2 MiB block with a VMA left in it keeps its table: the unmap of the last one takes
+    /// it. Of the blocks without a VMA one keeps its tables, at most three pages, until a larger unmap covers it or the process
+    /// ends. Another one takes its place when it is left twice in a row, and the tables of the old one go: a program that walks
+    /// through its addresses keeps nothing behind it. The entries of the pages are gone and flushed as always.
     fn keeps_tables(&mut self, virt: usize, end: usize) -> bool {
         const BLOCK: usize = 1 << 21;
         let block = virt & !(BLOCK - 1);
         if end - block > BLOCK || end - virt == BLOCK { return false; }
-        if self.kept_block == block { return true; }
-        // The block has other mappings: its table is most likely in use, and `prune` finds out.
-        if self.occupied(block, block + BLOCK) { return false; }
-        if self.kept_block != usize::MAX && !self.occupied(self.kept_block, self.kept_block + BLOCK) { return false; }
-        self.kept_block = block;
+        if self.kept_block == block || self.occupied(block, block + BLOCK) { return true; }
+        if self.last_block != block { self.last_block = block; return false; }
+        let old = core::mem::replace(&mut self.kept_block, block);
+        // Only empty tables go, after a flush of their own.
+        if old != usize::MAX { self.prune_step(old, old + BLOCK); }
         true
     }
 
