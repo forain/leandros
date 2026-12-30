@@ -490,3 +490,9 @@ A socket with a peer accepts messages from that address only (a connected raw so
   IPv6 frames from a neighbour keep its entries alive too.
 - Tests: `test_hush_only_the_one_asked_for`, `test_give_up`, `test_tcp_connect_fails_with_its_neighbor`,
   `test_stale_ipv6_neighbor_used_while_refreshing`.
+
+## Routes without a router (2026-12-30)
+
+- `Route::ON_LINK` as the `via_router` of an IPv4 route: its destinations are neighbours themselves, also outside the subnets of
+  the interface. `Interface::route()` returns the destination, and the ARP answer of such a neighbour is taken.
+- Tests: `test_on_link`, `test_arp_reply_on_link_route`.

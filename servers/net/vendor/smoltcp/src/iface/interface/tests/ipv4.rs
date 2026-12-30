@@ -413,6 +413,42 @@ fn test_handle_valid_arp_request(#[case] medium: Medium) {
     );
 }
 
+/// LEANDROS: the answer of a neighbour outside the subnets of the interface counts if a route without a router leads to it.
+#[rstest]
+#[case(Medium::Ethernet)]
+#[cfg(all(feature = "medium-ethernet", feature = "proto-ipv6"))]
+fn test_arp_reply_on_link_route(#[case] medium: Medium) {
+    use crate::iface::Route;
+    let (mut iface, mut sockets, _device) = setup(medium);
+    let local = Ipv4Address([192, 168, 1, 1]);
+    let hw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]);
+    let route = |to, via_router| Route { cidr: IpCidr::new(IpAddress::Ipv4(to), 32), via_router, preferred_until: None, expires_at: None };
+    let (on_link, routed, unknown) = (Ipv4Address([198, 51, 100, 7]), Ipv4Address([198, 51, 100, 8]), Ipv4Address([198, 51, 100, 9]));
+    iface.routes_mut().update(|t| {
+        t.push(route(on_link, Route::ON_LINK)).unwrap();
+        t.push(route(routed, IpAddress::v4(192, 168, 1, 2))).unwrap();
+    });
+    for (peer, taken) in [(on_link, true), (routed, false), (unknown, false)] {
+        iface.inner.neighbor_cache.note_request(peer.into(), iface.inner.now);
+        let repr = ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: hw,
+            source_protocol_addr: peer,
+            target_hardware_addr: EthernetAddress([2; 6]),
+            target_protocol_addr: local,
+        };
+        let mut bytes = vec![0u8; 42];
+        let mut frame = EthernetFrame::new_unchecked(&mut bytes);
+        frame.set_dst_addr(EthernetAddress([2; 6]));
+        frame.set_src_addr(hw);
+        frame.set_ethertype(EthernetProtocol::Arp);
+        repr.emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
+        let answer = iface.inner.process_ethernet(&mut sockets, PacketMeta::default(), frame.into_inner(), &mut iface.fragments);
+        assert_eq!(answer, None);
+        assert_eq!(iface.inner.neighbor_cache.lookup(&peer.into(), iface.inner.now).found(), taken, "{peer}");
+    }
+}
+
 #[rstest]
 #[case(Medium::Ethernet)]
 #[cfg(feature = "medium-ethernet")]

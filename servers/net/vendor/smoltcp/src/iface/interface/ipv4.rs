@@ -226,7 +226,9 @@ impl InterfaceInner {
                     return None;
                 }
 
-                if !self.in_same_network(&IpAddress::Ipv4(source_protocol_addr)) {
+                // LEANDROS: a neighbour is also what a route without a router leads to (`Route::ON_LINK`).
+                let source = IpAddress::Ipv4(source_protocol_addr);
+                if self.route(&source, self.now) != Some(source) {
                     net_debug!("arp: source IP address not in same network as us");
                     return None;
                 }
