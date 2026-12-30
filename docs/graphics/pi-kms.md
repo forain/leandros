@@ -140,5 +140,6 @@ The default works like this: when the renderer is v3d, [`/bin/gpu-env`](../../po
 | `v3dmmutest` (on the Pi) | Separation of clients; `TFU_MIPS` is the job `glGenerateMipmap` submits |
 | `v3dcputest` (on the Pi) | CPU jobs: performance queries, indirect dispatch |
 | `v3dbocnt` (on the Pi) | Many buffers, `ENOMEM` at the end of the window |
+| `scripts/pi-display-report.sh` (on the Pi) | Collects the display and GPU log lines, `/proc/leandros_hvs` and the Mesa options file (`--rate`: GPU job rate; `--soak`: long watch); `scripts/pi-display-report-test.sh` tests it anywhere |
 
 The QEMU suites skip the cases that need a Pi.
