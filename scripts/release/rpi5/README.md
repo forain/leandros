@@ -172,7 +172,7 @@ The board's EEPROM is not changed by any step. Take `sd-text` first: it is small
    - `cat /proc/cmdline` (has `root=PARTUUID=` and eight hex digits, `-02`) and `cat /proc/leandros_sd` (`state=granted`, `own`)
    - `df -h /` (size and free space of the root) and `lsblk`
    - `ls -l /etc/ssh/ssh_host_ed25519_key /etc/machine-id` (both made at this first start)
-   - `ip addr` (an address on `eth0` with the cable in), `netctl scan` (networks seen), `aplay -l`
+   - `netctl` (an address on `eth0` with the cable in), `netctl scan` (networks seen), `aplay -l`
    - `apk update && apk add --simulate htop`
 7. Persistence: `echo trial > /root/trial; sync; reboot`. After the restart `cat /root/trial` prints `trial`,
    and the host key and machine id are the ones of step 6.

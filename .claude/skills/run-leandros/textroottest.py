@@ -174,7 +174,7 @@ def account(con, user, first, second):
 
 
 def programs(con):
-    script = ('n=0; for f in $(find / -xdev -type f -perm -100 ! -name "*.so*" 2>/dev/null); do '
+    script = ('n=0; for f in $(/bin/busybox.static find / -xdev -type f -perm -100 ! -name "*.so*" 2>/dev/null); do '
               'case "$(head -c 4 "$f" 2>/dev/null | tail -c 3)" in ELF) ;; *) continue;; esac; '
               'o=$(/lib/ld-musl-aarch64.so.1 --list "$f" 2>&1); case "$o" in *"Not a valid dynamic"*) continue;; esac; n=$((n+1)); '
               'case "$o" in *"Error "*) echo "MISS $f: $(echo "$o" | grep "Error " | head -1)";; esac; done; echo "CHECKED $n"')
@@ -187,8 +187,8 @@ def programs(con):
     n = re.search(r"CHECKED (\d+)", out)
     n = int(n[1]) if n else 0
     check("no_missing_library", n > 50 and not miss, f"{n} dynamic programs" + "".join("\n      " + m for m in miss[:40]))
-    for cmd in ("apk --version", "podman --version", "tailscale version", "aplay --version", "sudo --version", "ssh -V", "ip addr show",
-                "ps", "vi --help", "curl --version"):
+    for cmd in ("apk --version", "podman --version", "tailscale version", "aplay --version", "sudo --version", "netctl ifaces",
+                "ps", "nano --version", "less --version", "git --version", "ping -c 1 127.0.0.1"):
         rc, out = con.run(cmd, 60)
         check("runs_" + cmd.split()[0], rc == 0, "" if rc == 0 else f"rc={rc} {out[-300:]}")
 
@@ -225,8 +225,8 @@ def main():
         rc, out = con.run("for i in $(seq 60); do grep -q ':0016 ' /proc/net/tcp /proc/net/tcp6 && break; sleep 1; done; "
                           "grep -c ':0016 ' /proc/net/tcp /proc/net/tcp6; ls /etc/ssh", 90)
         check("sshd_listens", bool(re.search(r"tcp6?:[1-9]", out)), out[-400:])
-        rc, out = con.run("ip addr show eth0", 60)
-        check("eth0_has_an_address", "inet " in out, "" if "inet " in out else out[-300:])
+        rc, out = con.run("for i in $(seq 60); do netctl | grep -q 'ipv4 bound' && break; sleep 1; done; netctl", 120)
+        check("eth0_has_an_address", bool(re.search(r"\beth0\b[^\n]*\n\s+ipv4 bound \d+(\.\d+){3}/", out.replace("\r", ""))), out[-400:])
         rc, out = con.run("apk add --simulate --no-network", 120)
         check("apk_accepts_its_database", rc == 0 and "OK" in out, out[-600:] if rc else out.strip()[-80:])
         rc, out = con.run("apk audit --packages --system 2>/dev/null | grep '^X'", 300)
