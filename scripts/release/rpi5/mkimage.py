@@ -19,8 +19,8 @@ The output is the same for the same inputs: the FAT volume id and the MBR disk s
 --version and --variant, file times from --epoch (default $SOURCE_DATE_EPOCH, else 0). Nothing in the image
 identifies the machine that built it.
 
-@PARTUUID@ in --cmdline becomes the name of p2, <disk signature>-02. An SD image finds its root by the f2fs
-label; the USB image has to use the partition's name, because a LeandrOS card in the slot has the same label.
+@PARTUUID@ in --cmdline becomes the name of p2, <disk signature>-02. Every image names its
+root that way: a card and a stick of LeandrOS have the same f2fs label and may be in the board together.
 The variant is part of the signature, so the card and the stick of one release have different ones.
 
 Needs mkfs.vfat (dosfstools 4.2 or newer, for --invariant) and mcopy/mmd (mtools 4.0.36 or newer).

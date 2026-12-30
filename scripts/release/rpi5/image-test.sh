@@ -80,7 +80,7 @@ mk() { # <out> <root image> <cmdline> [boot dir]     the variant is $V
         --root "$2" --boot-dir "${4:-$T/boot}" --cmdline "$3" --epoch 1767000000 --boot-mib 64
 }
 chk() { python3 "$HERE/check-image.py" "$@" --variant "$V" --no-fsck; }
-GOOD="root=LABEL=leandros-root"
+GOOD="root=PARTUUID=@PARTUUID@"
 
 expect_pass mkimage_builds mk "$T/a.img" "$T/root.img" "$GOOD"
 expect_pass mkimage_builds_again mk "$T/b.img" "$T/root.img" "$GOOD"
@@ -103,7 +103,9 @@ cp -r "$T/boot" "$T/boot-dtb"; printf '\xd0\x0d\xfe\xedother' > "$T/boot-dtb/bcm
 mk "$T/dtb.img" "$T/root.img" "$GOOD" "$T/boot-dtb" >/dev/null 2>&1
 expect_fail check_refuses_devicetree_off_its_pin "FAIL boot_pin_bcm2712-rpi-5-b.dtb" chk "$T/dtb.img" --lock "$T/lock"
 mk "$T/dev.img" "$T/root.img" "root=/dev/mmcblk0p2" >/dev/null 2>&1
-expect_fail check_refuses_root_not_by_label "FAIL boot_cmdline_root_by_label" chk "$T/dev.img"
+expect_fail check_refuses_root_by_device_name "FAIL boot_cmdline_root_is_this_image" chk "$T/dev.img"
+mk "$T/label.img" "$T/root.img" "root=LABEL=leandros-root" >/dev/null 2>&1
+expect_fail check_refuses_root_by_label "FAIL boot_cmdline_root_is_this_image" chk "$T/label.img"
 mk "$T/vm.img" "$T/root.img" "$GOOD leandros.vmimage=1" >/dev/null 2>&1
 expect_fail check_refuses_vm_mark "FAIL boot_cmdline_not_a_vm_image" chk "$T/vm.img"
 mk "$T/pem.img" "$T/root-pem.img" "$GOOD" >/dev/null 2>&1
@@ -133,16 +135,16 @@ expect_fail check_refuses_wrong_partition_type "FAIL table_p2_linux_behind_p1" c
 
 # the three variants
 sig() { python3 -c 'import struct, sys; print("%08x" % struct.unpack("<I", open(sys.argv[1], "rb").read(444)[440:])[0])' "$1"; }
-UGOOD="root=PARTUUID=@PARTUUID@ leandros.live=1"
+UGOOD="$GOOD leandros.live=1"
 mk "$T/desk.img" "$T/root.img" "$GOOD" >/dev/null 2>&1
 V=usb
 expect_pass mkimage_builds_usb mk "$T/usb.img" "$T/root.img" "$UGOOD"
 expect_pass check_accepts_usb_image chk "$T/usb.img" --manifest "$T/manifest-usb"
 [[ "$(sig "$T/usb.img")" != "$(sig "$T/desk.img")" ]] && ok stick_and_card_have_different_signatures || no stick_and_card_have_different_signatures
-mk "$T/v.img" "$T/root.img" "$GOOD leandros.live=1" >/dev/null 2>&1
-expect_fail check_refuses_stick_with_root_by_label "FAIL boot_cmdline_root_is_this_stick" chk "$T/v.img"
+mk "$T/v.img" "$T/root.img" "root=LABEL=leandros-root leandros.live=1" >/dev/null 2>&1
+expect_fail check_refuses_stick_with_root_by_label "FAIL boot_cmdline_root_is_this_image" chk "$T/v.img"
 mk "$T/v.img" "$T/root.img" "root=PARTUUID=$(sig "$T/desk.img")-02 leandros.live=1" >/dev/null 2>&1
-expect_fail check_refuses_stick_with_the_cards_root "FAIL boot_cmdline_root_is_this_stick" chk "$T/v.img"
+expect_fail check_refuses_stick_with_the_cards_root "FAIL boot_cmdline_root_is_this_image" chk "$T/v.img"
 mk "$T/v.img" "$T/root.img" "root=PARTUUID=@PARTUUID@" >/dev/null 2>&1
 expect_fail check_refuses_stick_that_is_not_live "FAIL boot_cmdline_live_session" chk "$T/v.img"
 expect_fail check_refuses_stick_without_installer "FAIL variant_installer" chk "$T/usb.img" --no-scan --manifest "$T/manifest"

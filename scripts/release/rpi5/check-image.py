@@ -217,15 +217,14 @@ def check_boot(img, off, a):
     check("boot_config_names_no_other_file", not bad, "; ".join(bad))
     cmd = (data.get("cmdline.txt") or b"").decode(errors="replace").strip()
     roots = [t for t in cmd.split() if t.startswith("root=")]
+    # Card and stick have the same f2fs label and may be in the board together: each names its own partition.
+    with open(img, "rb") as f:
+        f.seek(440)
+        want = "root=PARTUUID=%08x-02" % struct.unpack("<I", f.read(4))[0]
+    check("boot_cmdline_root_is_this_image", "\n" not in cmd and roots == [want], "%r, want %s" % (cmd[:120], want))
     if a.variant == "usb":
-        # A LeandrOS card in the slot has the same f2fs label: the stick names its own partition.
-        with open(img, "rb") as f:
-            f.seek(440)
-            want = "root=PARTUUID=%08x-02" % struct.unpack("<I", f.read(4))[0]
-        check("boot_cmdline_root_is_this_stick", "\n" not in cmd and roots == [want], "%r, want %s" % (cmd[:120], want))
         check("boot_cmdline_live_session", "leandros.live=1" in cmd.split(), repr(cmd[:120]))
     else:
-        check("boot_cmdline_root_by_label", "\n" not in cmd and roots == ["root=LABEL=" + ROOT_LABEL], repr(cmd[:120]))
         check("boot_cmdline_no_live_session", "leandros.live" not in cmd, repr(cmd[:120]))
     check("boot_cmdline_not_a_vm_image", not any(t.startswith("leandros.vmimage=") for t in cmd.split()))
     secret = [t for t in cmd.split() if re.match(r"(wifi|psk|ssid|password|pass|key|token|leandros\.remote)[^=]*=", t, re.I)]

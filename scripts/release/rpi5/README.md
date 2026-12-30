@@ -6,7 +6,7 @@
 |---|---|---|
 | `sd-desktop` | `leandros-V-rpi5-sdcard-desktop.img.xz` | an installed system on the SD card: the desktop on HDMI |
 | `sd-text` | `leandros-V-rpi5-sdcard-text.img.xz` | an installed system on the SD card without any graphical program: a console login |
-| `usb` | `leandros-V-rpi5-usb-installer.img.xz` | a live desktop from a USB stick with "Install LeandrOS" on it. **Not buildable yet**, see below |
+| `usb` | `leandros-V-rpi5-usb-installer.img.xz` | a live desktop from a USB stick, with "Install LeandrOS" on it; the stick is never written |
 
 An image is written with Raspberry Pi Imager ("Use custom") or `dd`. All three have a login on the debug serial port.
 
@@ -26,7 +26,7 @@ An image is written with Raspberry Pi Imager ("Use custom") or `dd`. All three h
 ## Layout
 
 ```
-MBR (disk signature derived from the version)
+MBR (disk signature derived from the version and the variant)
 p1  FAT32, 512 MiB, label RPI5BOOT   config.txt cmdline.txt kernel.img initrd.cpio bcm2712-rpi-5-b.dtb
                                      overlays/{overlay_map.dtb,bcm2712d0.dtbo} licences/ THIRD-PARTY.md README.txt
 p2  f2fs, label leandros-root        the root, as long as its file system
@@ -52,25 +52,21 @@ packages. Who wants the desktop writes the desktop image.
 The suite `textroot` (`textroottest.py`) boots this root in QEMU on aarch64: login, first password, the loader over every
 dynamic program, services, apk.
 
-## The USB image: what it waits for
+## The USB image
 
-`--variant usb` stops with a message while the tree has a kernel with one block layer. The kernel picks its block layer when
-it is compiled: with the SD driver built in (`configs/rpi5_defconfig`) it knows the SD card and nothing else
-(`drivers/src/blkdev_sdhci.rs`, `register` answers `Unsupported`); without it (`configs/rpi5_usbroot_defconfig`) it has the
-registry for USB disks and no SD card. The firmware cannot choose between two kernels by the medium it started from:
-`config.txt` has no filter for that. An SD image written to a stick does not come up for the same reason: the kernel waits
-for a card. Needed first:
+It has the kernel and the boot files of the card images; the rest differs:
 
-1. a Pi 5 kernel that has the SD card and USB disks together, either one as the root;
-2. `leandros-install` with a Raspberry Pi boot layout: today it looks for an ESP on a GPT disk and rewrites `root=` in
-   `*.conf`, while the Pi has an MBR, a FAT boot partition and `cmdline.txt`.
+- `cmdline-usb.txt` has `leandros.live=1`: the stick is mounted read-only below a file system in memory, and
+  `scripts/release/iso/live-setup` (the same as in the PC image) makes the session and puts "Install LeandrOS" on the desktop.
+- Its accounts are locked. The session logs in by itself; the installer asks for the account of the installed system.
+- `leandros-install` erases the disk that is chosen (the SD card or another USB disk), makes the Raspberry Pi layout with a
+  home volume in the rest, and copies the stick's system to it without the live parts.
+
+Every image names its root `PARTUUID=<disk signature>-02` and not by the f2fs label: a LeandrOS card in the slot has the
+same label, and with two of them a label names neither. Two media written from the same image have the same signature: use
+one at a time. The board starts a card in the slot before a USB disk (EEPROM default `BOOT_ORDER=0xf41`).
 
 NVMe is not a target: the board's port for an NVMe HAT (`pcie1`) has no driver.
-
-Prepared: the live command line (`leandros.live=1`), the same `scripts/release/iso/live-setup` as the PC image with the
-desktop icon, locked accounts, and the checks. The root is named `root=PARTUUID=<disk signature>-02`, not by label, so that a
-LeandrOS card in the slot (same label) is not taken for it. The signature comes from the version **and** the variant. Two
-sticks of the same release have the same one: use one at a time.
 
 ## Size of the image
 
@@ -81,18 +77,16 @@ numbers for each build and fails above the limit.
 ## Size of the root: fixed, it does not grow
 
 The root file system is as long as the image builder made it (twice its content, so about half is free), whatever the size
-of the card; the rest of the card stays unused. `/home` is a folder of the root (the `LABEL=leandros-home` line of fstab is
-`nofail`). Why nothing grows on the first start yet:
+of the card; the rest of the card stays unused. `/home` is a folder of the root. Why the first start does not change that:
 
-- With the SD kernel only the root partition can be written, and the kernel does not read a changed partition table. Neither
-  a longer nor a third partition can be made from the running system. This is the same kernel work the USB image waits for.
 - A mounted f2fs cannot grow here, and growing one offline moves its metadata: a power cut in the middle loses the root.
+- A home volume in the rest of the card (fstab has `LABEL=leandros-home /home`, `nofail`) could be made safely: the file system
+  first, flushed and read back, its entry in the partition table last, one sector. But the kernel makes no device for a further
+  partition of the card it started from: there are the root (`vdb`), the boot partition (`vdc`) and the whole card
+  (`mmcblk0`, read-only outside a write window), see `takes_parts` in `drivers/src/blkdev.rs`. Such a volume could not be
+  mounted. The kernel part comes first, and it touches the driver's write protection.
 
-The way that fits: a home volume in the rest of the card. The installer's code writes one (`leandros-install`, `mkhome.rs`).
-The file system is written first, into space no partition covers, then flushed and read back, and only then its entry is
-written to the partition table, one sector. Power lost before that sector leaves the card as it was, and the next start tries
-again. fstab mounts it already. Until then `LEANDROS_F2FS_SIZE_MIB` at build time makes a larger root (the image then needs a
-card of that size).
+Until then: `LEANDROS_F2FS_SIZE_MIB` at build time makes a larger root (the image then needs a card of that size).
 
 ## Identity
 
@@ -105,9 +99,9 @@ card of that size).
   open nothing. In the text image a login with the published password asks for a new one before the shell starts
   (`/bin/login`, only where `/etc/leandros/ask-new-password` exists). The desktop's greeter does not ask: `passwd` in a
   terminal changes the password, `sudo passwd root` that of root. The USB image has no password at all: accounts locked.
-- Partition identifiers: the root is found by its f2fs label and the board has one card slot, so the disk
-  signature and the FAT volume id (both derived from the version, the same on every card of a release) are not
-  relied on. The f2fs UUID is the same on every card too and nothing reads it.
+- Partition identifiers: the disk signature and the FAT volume id are derived from the version and the variant, so they are
+  the same on every medium written from one image. The root is found by the signature. The f2fs UUID is the same on every
+  medium too and nothing reads it.
 
 ### Build paths
 
@@ -168,7 +162,7 @@ The board's EEPROM is not changed by any step. Take `sd-text` first: it is small
    password, then the shell. Type `leandro` as the new one first: it asks again. Log out and in: the new one opens the
    account and nothing asks. The same for `root` / `root`.
 6. As root, note the output of:
-   - `cat /proc/cmdline` (has `root=LABEL=leandros-root`) and `cat /proc/leandros_sd` (`state=granted`, `own`)
+   - `cat /proc/cmdline` (has `root=PARTUUID=` and eight hex digits, `-02`) and `cat /proc/leandros_sd` (`state=granted`, `own`)
    - `df -h /` (size and free space of the root) and `lsblk`
    - `ls -l /etc/ssh/ssh_host_ed25519_key /etc/machine-id` (both made at this first start)
    - `ip addr` (an address on `eth0` with the cable in), `netctl scan` (networks seen), `aplay -l`
@@ -180,6 +174,15 @@ The board's EEPROM is not changed by any step. Take `sd-text` first: it is small
 9. The desktop image: steps 1 to 4 with `leandros-V-rpi5-sdcard-desktop.img.xz`. The monitor shows the greeter, then the
    desktop after logging in as `leandro` / `leandro`. There is no "Install LeandrOS" icon on the desktop. `passwd` in a
    terminal asks for the present password and sets a new one.
+10. The USB image: write `leandros-V-rpi5-usb-installer.img.xz` to a stick (8 GB or more) as in step 2. First with **no card**
+    in the slot: the desktop comes up without a login, with the icon "Install LeandrOS" on it. In a terminal `cat
+    /proc/cmdline` has `leandros.live=1`; a file made there is gone after a restart.
+11. The stick with the card of step 2 in the slot. The board starts the card (default boot order): its root must be the
+    card's (`cat /root/trial` prints `trial`), not the stick's. To start the stick with a card in the slot, put the card in
+    after the desktop of the stick is up, or change the boot order.
+12. Install: the stick running, a spare card or a second USB disk whose content may be lost. Start "Install LeandrOS", choose
+    that disk, give an account and a password. When it is done shut down, **remove the stick**, start: the greeter takes the
+    new account, `df -h / /home` shows whether `/home` is its own volume.
 
 Report: board revision and memory (first firmware lines), the bootloader date, each step with pass or the
 lines that differ. A step that fails in 4 before the kernel's first line is a matter of the three differences

@@ -119,20 +119,14 @@ MANIFEST="$ROOTIMG.files"
 for f in "$KERNEL" "$INITRD" "$ROOTIMG" "$MANIFEST"; do
     [[ -s "$f" ]] || die "$f is missing (build with LEANDROS_IMAGE_STRICT=1, or leave out --skip-build)"
 done
-# The kernel must be the SD profile with every driver built in (configs/rpi5_defconfig).
+# One kernel for all three: the SD card and USB disks, every driver built in (configs/rpi5_defconfig).
 KCFG="$ROOT/target/kconfig-aarch64/.config"
 [[ -s "$KCFG" ]] || die "$KCFG is missing: cannot tell which kernel configuration was built"
 grep -q '^CONFIG_BOARD_RPI5=y$' "$KCFG" || die "the built kernel is not the Raspberry Pi 5 one (run build-all.sh --arch aarch64 --rpi5)"
-grep -q '^CONFIG_SDHCI=y$' "$KCFG" || die "the built kernel has no built-in SD driver (the USB-root profile?)"
+grep -q '^CONFIG_SDHCI=y$' "$KCFG" || die "the built kernel has no built-in SD driver"
+grep -q '^CONFIG_USB_STORAGE=y$' "$KCFG" || die "the built kernel has no built-in USB storage driver"
 if grep -q '=m$' "$KCFG"; then die "the built kernel has modules: $(grep '=m$' "$KCFG" | tr '\n' ' ')"; fi
 [[ ! -s "$ROOT/target/kconfig-aarch64/kmod-list" ]] || die "the build has a module list: on this board every driver is built in"
-if [[ "$VARIANT" == usb ]]; then
-    # drivers/src/blkdev_sdhci.rs is the block layer that knows the SD card and nothing else.
-    if [[ -e "$ROOT/drivers/src/blkdev_sdhci.rs" ]]; then
-        die "the usb variant needs a kernel with the SD card and USB disks together; this tree's SD kernel has no USB disks"
-    fi
-    grep -q '^CONFIG_USB_STORAGE=y$' "$KCFG" || die "the built kernel has no USB storage driver"
-fi
 
 # The root of sd-desktop is the build's own. The others are written from the same build by the same packer.
 ROOT_FROM="f2fs-data0-aarch64.img"
