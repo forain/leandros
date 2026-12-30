@@ -119,7 +119,7 @@ With `--usb-stick`, the stick is the only disk: `scripts/write-usb.sh` builds `l
 | Backend | When | Guest address |
 |---|---|---|
 | `socket_vmnet` (vmnet.framework) | macOS, when its daemon is running | `192.168.105.2`, routable from the host |
-| user-mode (SLIRP) | Linux, or a Mac without `socket_vmnet` | `10.0.2.15` behind NAT; gateway and DNS `10.0.2.2` |
+| user-mode (SLIRP) | Linux, or a Mac without `socket_vmnet` | `10.0.2.15` behind NAT; gateway `10.0.2.2`, DNS `10.0.2.3` |
 
 Either way the guest configures itself over DHCP with `servers/net`'s smoltcp client, so nothing in the guest needs to know which backend it got; only inbound connections differ (SLIRP forwards only the SSH port below). If `socket_vmnet` is installed but its daemon is not running, the script says so and falls back to SLIRP instead of failing. `LEANDROS_NET=user` forces SLIRP on a Mac (for a run that needs the `10.0.2.x` layout).
 
@@ -159,7 +159,7 @@ Before launching, the runner prints `STALE IMAGE` if the boot image is older tha
 | `LEANDROS_NIC=e1000e`, `LEANDROS_NIC2=1\|wifisim` | Another model for the first NIC / a second virtio NIC on `10.0.3.0/24`, or the simulated Wi-Fi |
 | `LEANDROS_AUDIO_WAV=<file>` | Record the guest's sound into a WAV file |
 | `LEANDROS_RESET_HOME=1` | As `--reset-home` |
-| `LEANDROS_SLIRP_RESOLV=<file>\|host` | Linux hosts only. When the host resolver is a VPN forwarder whose UDP relay drops replies under load, `run-qemu.sh` starts QEMU in a private user and mount namespace whose `/etc/resolv.conf` lists the real upstream resolvers (SLIRP forwards DNS to whatever the host file names). The guest still resolves through its own code and a real DNS server. `<file>` picks the list; `host` turns the namespace off |
+| `LEANDROS_SLIRP_RESOLV=<file>\|host` | Linux hosts only. When the first name server of the host is a Tailscale address (its UDP relay drops replies under load), `run-qemu.sh` starts QEMU in a private user and mount namespace whose `/etc/resolv.conf` lists the real upstream resolvers (SLIRP forwards DNS to whatever the host file names). The guest still resolves through its own code and a real DNS server. `<file>` picks the list; `host` turns the namespace off |
 | `LEANDROS_SSH_PORT` | Host port forwarded to the guest's sshd on SLIRP |
 | `LEANDROS_RUN_ID` | Scopes the derived MAC (and the driver's paths) per instance |
 | `LEANDROS_USB_IMAGE` | Boot this USB-stick image as-is |
