@@ -1,6 +1,7 @@
-//! tracecases — ptrace(2) (`exectest ptrace <off|gdb|0|1|2|3>`; the argument is the scope the kernel was started with,
+//! tracecases — ptrace(2) (`exectest ptrace <off|gdb|mem|0|1|2|3>`; the argument is the scope the kernel was started with,
 //! `yama.ptrace_scope=<n>`). First that every way in is refused to whoever must not have it, then what strace relies on, then
-//! gdbcases.rs (`gdb`: these alone).
+//! gdbcases.rs (`gdb`: these alone). `mem`: PEEK and POKE of pages the program itself may not use. `gdb` and `mem` need no root, also
+//! on Linux.
 //! Reference: Linux `__ptrace_may_access`, `ptrace_attach`, `ptrace_traceme`, `security/yama`.
 //!
 //! Each case runs in a child of its own, starts as root and answers with the step that went wrong (0 = none).
@@ -618,6 +619,9 @@ pub unsafe fn case(name: &[u8], f: impl FnOnce() -> c_int) -> c_int {
 
 pub unsafe fn run_all(arg: *const u8) -> c_int {
     if cstr_is(arg, b"gdb\0") { return gdbcases::run_all(); }
+    if cstr_is(arg, b"mem\0") {
+        return case(b"ptrace_peek\0", || unsafe { peeks() }) + case(b"ptrace_poke_private\0", || unsafe { pokes() });
+    }
     if geteuid() != 0 { puts(b"ptrace: FAIL (needs root)\0".as_ptr()); return 1; }
     if cstr_is(arg, b"off\0") {
         return memcases::off() + case(b"ptrace_off\0", || unsafe {
