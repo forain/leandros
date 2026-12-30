@@ -79,6 +79,8 @@ as Linux's `compute_link_config`, clock recovery and equalisation training with 
 reprogrammed, retrain on a short HPD pulse and the `link-status` property) but **have not been verified on the real laptop**; COSMIC's extended and mirrored layouts, lid and
 hot-plug behaviour on hardware, and the DDB split across two real pipes are the open items. DDI-D is unsupported.
 
+`scripts/laptop-display-trial.py` helps with trials on the machine: `snapshot` and `compare` show what a step (a replug, a pointer on the second screen) changed in `/proc/i915`, `boots` boots an armed `i915.ccs=1` trial several times, and `crc` judges the pipe CRCs of `i915test ytc`.
+
 Behaviour worth knowing:
 
 - **Hot-plug.** The `i915-hpd` thread feeds every DDI B/C pulse to the extra-pipe sequencers (a long pulse re-probes and re-plans, a short one checks the DP link) and sends a `change card0 drm`
