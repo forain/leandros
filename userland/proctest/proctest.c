@@ -4402,16 +4402,12 @@ bad:
 #undef FI
 }
 
-/* An open cmdline is of the image the process runs at the read, also after an exec. LeandrOS: with procfs.cmdline=0 the open keeps the text. */
+/* An open cmdline is of the image the process runs at the read, also after an exec. */
 static void cmdline_after_exec(void) {
     const char *n = "cmdline_after_exec";
     char b[4096], p[64];
-    int d = open("/proc/cmdline", O_RDONLY), go[2], up[2];
-    ssize_t k = d >= 0 ? read(d, b, sizeof b - 1) : 0;
-    if (d >= 0) close(d);
-    b[k > 0 ? k : 0] = 0;
-    struct utsname u;
-    if (uname(&u) == 0 && strstr(u.release, "leandros") && strstr(b, "procfs.cmdline=0")) { skip(n, "not with procfs.cmdline=0"); return; }
+    int d, go[2], up[2];
+    ssize_t k;
     if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) { fail(n, "pipe2: %s", strerror(errno)); return; }
     pid_t c = fork();
     if (c == 0) {

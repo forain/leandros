@@ -5,7 +5,6 @@
 //! and nothing panics: no memory is ENOMEM for the reader.
 use alloc::vec::Vec;
 use fscore::synth::{try_box, SeqCur};
-use fscore::text::Text;
 use mm::vmm::{CensusCursor, VmaAhead, VmaStat};
 
 use crate::{try_zeroed, HOST_PATH_MAX, PATH_MAX};
@@ -207,18 +206,5 @@ pub(crate) fn args_next(pid: u32, environ: bool, c: &mut SeqCur, out: &mut Vec<u
             Ok(false)
         }
         _ => Ok(false),
-    }
-}
-
-/// All pieces of a producer as one [`Text`] (`cmdline`, whose snapshot is kept in a tmpfs slot).
-pub(crate) fn whole(next: impl Fn(&mut SeqCur, &mut Vec<u8>) -> Result<bool, i32>) -> Text {
-    let (mut t, mut c, mut b) = (Text::new(), SeqCur::default(), Vec::new());
-    loop {
-        b.clear();
-        if b.try_reserve_exact(PIECE).is_err() { t.set_oom(); return t; }
-        match next(&mut c, &mut b) {
-            Ok(more) => { t.extend_from_slice(&b); if !more || t.oom() { return t; } }
-            Err(_) => { t.set_oom(); return t; }
-        }
     }
 }

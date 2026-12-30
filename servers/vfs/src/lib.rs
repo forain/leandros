@@ -4502,20 +4502,15 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). Ask [`proc_pid_synth`]: `cmdline`
-/// is one of them unless `procfs.cmdline=0`.
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap",
+/// The `/proc/<pid>/` files the synth mount owns (names).
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"cmdline", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap"];
-/// `cmdline` is on the synth tree too; `procfs.cmdline=0` takes it off.
-static PROC_CMDLINE_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(true);
-pub(crate) fn set_proc_cmdline(on: bool) { PROC_CMDLINE_SYNTH.store(on, atomic::Ordering::Relaxed); }
 /// The name of a file of a process directory that the synth mount owns.
 pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
-    if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
 fn proc_moved_file(f: &[u8]) -> bool {
@@ -14506,16 +14501,11 @@ fn proc_ns_file(path: &[u8], caller: u32) -> Option<Option<(u32, usize)>> {
 /// Generate dynamic content for a /proc/self/<name> path.
 /// Allocates a TmpFile slot, writes the content, and returns the vnode.
 fn gen_proc_self(pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
-    // Files of any length that every process has: no snapshot means no memory.
-    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") && proc_pid_synth(b"cmdline").is_none() { -12 } else { -2 })
+    gen_proc_self_file(pid, path).ok_or(-2)
 }
 fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
     // The synth tree answers these.
     if path.rsplit(|&b| b == b'/').next().is_some_and(proc_moved_file) { return None; }
-    if path.ends_with(b"/cmdline") {
-        // Anyone may read it.
-        return proc_snapshot_text(b"/tmp/.proc_cmdline", &procmem::whole(|c, out| procmem::args_next(pid, false, c, out)));
-    }
     let mut buf = [0u8; TMP_BUF_SIZE];
     let len = gen_proc_self_content(pid, path, &mut buf)?;
 
