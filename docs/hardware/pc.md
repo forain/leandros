@@ -504,6 +504,37 @@ boots a 32-CPU KVM guest with the host's CPU model. The integrated GPU has no dr
 Mesa's AMD drivers exists for tests ([drivers.md](drivers.md#amd-gpu-userspace)). KVM guests run on SVM
 ([kernel/kvm.md](../kernel/kvm.md)).
 
+LeandrOS has not yet started on the real board. There the console is the firmware framebuffer (no
+desktop), the MT7921 Wi-Fi and Bluetooth stay dormant, and USB audio, USB serial, AHCI and AMD CPPC have
+no driver. The RTL8125B and the FCH watchdog are untried on hardware.
+
+### First start from a USB stick
+
+This writes nothing to an internal disk, to firmware settings or to boot entries. It needs a person at the
+machine, a spare stick of 8 GB or more and a wired USB keyboard.
+
+1. Build with `./scripts/build-all.sh --arch x86_64`. Remove other removable media, card reader cards
+   included (`write-usb.sh` accepts any USB disk), and find the stick with `lsblk -o NAME,SIZE,TRAN,RM,MODEL`.
+2. Write it, and check that the command line shows `nvme=off`:
+
+   ```sh
+   LEANDROS_USB_EXTRA_CMDLINE="nvme=off klog.flush=2 wdog.klog=1" ./scripts/write-usb.sh x86_64 /dev/sdX --gpt --no-keys
+   sudo mtype -i /dev/sdX1 ::/limine.conf
+   ```
+
+3. Drain any other work of the machine, shut it down, and pick the stick in the firmware's one-time boot
+   menu. Secure Boot must be off.
+4. After the `NO GPU RENDERER` banner press Ctrl+Alt+F2, log in as `root`, and check `nproc`,
+   `dmesg | grep -E 'NVME|SMP|XHCI|r8169|HDA|k10temp|KLOG'` and `cat /proc/net/nic`.
+5. `poweroff` or `reboot` (or the power button) and remove the stick; the installed system starts. Read
+   the log with `scripts/read-desk-log.sh /dev/sdX -o boot.log`. Without a serial port that log and the
+   screen are the only records.
+
+**Watchdog trial**, as a second start: add `wdt.fch=60 wdt.fch.hang=120`. CPU 0 stops on purpose after two
+minutes and the chipset must reset the machine about a minute later; in the installed system
+`/sys/class/watchdog/watchdog0/bootstatus` shows whether the reset is recorded as the watchdog's (32). The
+reset is as hard as a power cut. Never make such a stick the default boot entry: it would reset for ever.
+
 ## Limitations
 
 - The stick is the bottleneck of a stick-booted PC: slow writes remain, and the ordering above hides
