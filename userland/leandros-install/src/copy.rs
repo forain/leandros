@@ -84,8 +84,25 @@ pub struct RoGuard {
     active: bool,
 }
 
+/// Is `/` something other than the f2fs volume itself? The live session of the release image has an overlay there:
+/// the volume below it is mounted read-only and nothing ever writes to it, so there is nothing to stop.
+pub fn root_is_stacked() -> bool {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut fs = None;
+    for l in mounts.lines() {
+        let mut w = l.split_whitespace();
+        if let (Some(_), Some("/"), Some(t)) = (w.next(), w.next(), w.next()) {
+            fs = Some(t.to_string()); // the last mount on / is the one in force
+        }
+    }
+    fs.as_deref() == Some("overlay")
+}
+
 impl RoGuard {
     pub fn new() -> io::Result<RoGuard> {
+        if root_is_stacked() {
+            return Ok(RoGuard { active: false });
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             libc::sync();

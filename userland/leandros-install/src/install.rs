@@ -132,6 +132,15 @@ fn round_up(v: u64, to: u64) -> u64 {
     (v + to - 1) / to * to
 }
 
+/// The live session of a release image: its root volume has no account with a password (root and the user are
+/// locked; only the session itself lets its user in). An install from it must say who may log in afterwards.
+pub fn need_account(o: &Opts) -> Result<(), String> {
+    if !copy::root_is_stacked() || o.setup.as_ref().map_or(false, |s| s.sets_password()) {
+        return Ok(());
+    }
+    Err("this image has no account with a password: give --user NAME with --password-stdin or --password-hash-file".into())
+}
+
 pub fn install(o: &Opts) -> Result<(), String> {
     if o.reinstall && !o.dualboot {
         return Err("--reinstall needs --mode dualboot".into());
@@ -214,6 +223,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     if !o.yes {
         return Err("refusing to write without --yes".into());
     }
+    need_account(o)?;
 
     if nvme {
         enable_nvme_write(&target)?;

@@ -23,7 +23,8 @@ fn fix_cmdline(val: &str, root_partuuid: &str, extra: Option<&str>) -> String {
     let mut seen_root = false;
     for t in val.split_whitespace() {
         // leandros.vmimage: only the image built for a virtual machine carries this mark.
-        if t.starts_with("usbms.") || t.starts_with("leandros.vmimage=") {
+        // leandros.live: only the release ISO boots with its root read-only and the changes in memory.
+        if t.starts_with("usbms.") || t.starts_with("leandros.vmimage=") || t.starts_with("leandros.live=") {
             continue;
         }
         // A caller-supplied write policy replaces any inherited one.
@@ -411,7 +412,7 @@ mod tests {
 
     #[test]
     fn rewrite() {
-        let t = "timeout: 0\n\n/LeandrOS\n\tprotocol: limine\n\tpath: boot():/kernel.elf\n\tcmdline: root=PARTUUID=aaaa-02 usbms.delay_us=5 quiet leandros.vmimage=1 leandros.kid=1\n\n/Two\n\tpath: x\n";
+        let t = "timeout: 0\n\n/LeandrOS\n\tprotocol: limine\n\tpath: boot():/kernel.elf\n\tcmdline: root=PARTUUID=aaaa-02 usbms.delay_us=5 quiet leandros.vmimage=1 leandros.live=1 leandros.kid=1\n\n/Two\n\tpath: x\n";
         let r = rewrite_conf(t, "BBBB", true);
         assert!(r.contains("cmdline: root=PARTUUID=BBBB quiet leandros.kid=1 nvme.rw=1"), "{r}");
         assert!(!r.contains("usbms"));
