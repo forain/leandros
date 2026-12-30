@@ -96,6 +96,8 @@ mod taskdirs;
 mod hoststubs;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod polltests;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod openracetests;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
@@ -6140,8 +6142,28 @@ pub fn fd_mount_flags(pid: u32, fd: usize) -> u8 {
 
 /// mmap(PROT_EXEC) / mprotect(PROT_EXEC) of `file` is refused
 /// (EPERM) when the mount it is on is noexec.
-pub fn file_on_noexec_mount(file: &FileRef) -> bool {
-    file.e.as_ref().map_or(false, |e| desc_mount_flags(&e.kind, e.ofd) & mnt::MNT_NOEXEC != 0)
+pub fn file_on_noexec_mount(file: &FileRef) -> bool { file_noexec_and_mnt(file).0 }
+
+/// [`file_on_noexec_mount`], and the mount the file was opened through ([`FileRef::mnt`]): one look at the description for both.
+/// The noexec bit of [`desc_mount_flags`], by the same rule. Every mmap of a file asks, so the file system is asked only where it
+/// counts, and whether a pool file on no mount is a memfd is not (neither is noexec).
+pub fn file_noexec_and_mnt(file: &FileRef) -> (bool, Option<(u16, u32)>) {
+    let Some(e) = file.e.as_ref() else { return (false, None) };
+    let rec = ofd::mnt_rec(e.ofd);
+    let own = || match e.kind {
+        VnodeKind::TmpFile { idx, .. } => {
+            let on = TMP_FILES.lock()[idx].on;
+            tmp_mnt_flags(on)
+        }
+        ref k => own_mount_flags(k),
+    };
+    let f = match rec {
+        Some(m) if stands_on_mount(&e.kind, m).is_some() => own(),
+        Some(m) if m.0 == u16::MAX && alias::is_gen(m.1) => mnt_rec_flags(m),
+        Some(m) => mnt_rec_flags(m) | own(),
+        None => own(),
+    };
+    (f & mnt::MNT_NOEXEC != 0, rec.map(|m| (m.0, m.1)))
 }
 
 /// The same for a memfd of the file system (`fscore::fast::anon_map`), whose own mount has no flags but nosuid.
@@ -9089,10 +9111,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         return Err(mount_root_errno(msg.tag, path));
     }
     // (In a namespace's tree it was checked above.)
-    let via = mnt::callctx_look(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
+    let cx = mnt::callctx_look(pid, ptr).filter(|cx| cx.hidden_flags.is_some());
+    let via = cx.as_ref().and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via, path, follow); }
 
-    let (mid, mfl) = mnt::callctx_look(pid, ptr).and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
+    let (mid, mfl) = cx.and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
     // (O_CREAT | O_EXCL makes the name itself.)
     let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let (mut resolved, on) = pool_links(mid, path, follow && !excl)?;
@@ -15090,6 +15113,31 @@ fn ask_pool(rm: &mut OpenMnt, tmp: &mut Option<impl Sized>, serial: u64, path: &
     Some(err_reply(OPEN_POOL_ASKED))
 }
 
+/// The reference of a running open to its object of the tmpfs pool, from the lookup until the descriptor has it: without it
+/// an unlink or rmdir in between frees the slot, and the open ends on whatever gets it next.
+struct PoolPin(Option<VnodeKind>);
+impl PoolPin {
+    /// `_tmp`: the lock under which the object was found.
+    #[inline]
+    fn take(&mut self, _tmp: &TmpPool, kind: VnodeKind) -> VnodeKind {
+        tmp_fdref_inc(&kind);
+        self.0 = Some(kind);
+        kind
+    }
+    /// A descriptor gets the reference, if there is one.
+    #[inline]
+    fn hand_over(&mut self) -> bool { self.0.take().is_some() }
+}
+impl Drop for PoolPin {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(kind) = self.0 {
+            tmp_fdref_dec(&kind);
+            if let VnodeKind::TmpFile { idx, .. } = kind { tmp_release_ephemeral(idx); }
+        }
+    }
+}
+
 fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut OpenMnt) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
@@ -15195,6 +15243,9 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // drops its pages after the open, with no VFS lock held.
     let mut trunc_zap: Option<u64> = None;
     let mut fifo_ino: Option<(u64, xattr::FileMeta)> = None;
+    // An object of the tmpfs pool: is it a directory?
+    let mut pooled: Option<bool> = None;
+    let mut pin = PoolPin(None);
     let mut fifo_pending: Option<FifoWait> = None;
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
@@ -15321,7 +15372,9 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             let mount_dir = if foreign { file_mount_dir(path) } else { None };
 
             let mut tmp = TMP_FILES.lock();
-            if !(if tmp_find(&tmp, path).is_some() { tmp_walked(&tmp, path, true) } else { !create || tmp_walked_to_parent(&tmp, path) }) {
+            // One lookup: the pool stays locked for as long as this is used.
+            let found = tmp_find(&tmp, path);
+            if !(if found.is_some() { tmp_walked(&tmp, path, true) } else { !create || tmp_walked_to_parent(&tmp, path) }) {
                 return err_reply(VFS_ELINKRACE);
             }
             // A mkdir'd tmpfs directory opens as a directory vnode — the
@@ -15329,7 +15382,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             // getdents64 cursor. Before this, the file lookup below skipped
             // is_dir entries entirely, so opendir("/tmp/sub") was ENOENT and
             // O_CREAT on it would have shadowed the directory with a file.
-            if let Some(idx) = tmp_find(&tmp, path).filter(|&i| tmp[i].is_dir) {
+            if let Some(idx) = found.filter(|&i| tmp[i].is_dir) {
                 if excl { return err_reply(-17); } // EEXIST — beats EISDIR, as on Linux
                 if exec_open_active() { return err_reply(-13); } // exec of a directory
                 if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
@@ -15345,14 +15398,18 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 if rm.ask {
                     let (serial, mut held) = (tmp[idx].serial, Some(tmp));
                     if let Some(m) = ask_pool(rm, &mut held, serial, path, true) { return m; }
+                    let Some(g) = held else { return err_reply(-5) };
+                    tmp = g;
                 }
-                VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 }
+                pooled = Some(true);
+                pin.take(&tmp, VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
             } else {
+            pooled = Some(false);
             // Look for an existing entry. A hard-link alias carries no bytes,
             // so the fd must be bound to the slot that owns them — do that
             // once, here, and every downstream read/write/lseek/ftruncate/
             // fstat keeps working on a bare pool index unchanged.
-            let existing = tmp_find(&tmp, path).map(|i| tmp_owner(&tmp, i));
+            let existing = found.map(|i| tmp_owner(&tmp, i));
             match existing {
                 Some(idx) => {
                     // O_CREAT|O_EXCL on an existing file: EEXIST, checked
@@ -15422,7 +15479,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                     let pos = if writable && trunc { 0 }
                               else if flags & O_APPEND != 0 { tmp[idx].len }
                               else { 0 };
-                    VnodeKind::TmpFile { idx, pos, writable, ofd: 0 }
+                    pin.take(&tmp, VnodeKind::TmpFile { idx, pos, writable, ofd: 0 })
                     }
                 }
                 None if create => {
@@ -15450,7 +15507,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                             tmp[idx].gid      = cred.egid;
                             let (m, um) = xattr::unpack_create_mode(mode as u64);
                             tmp_init_created(&mut tmp, idx, path, m, um, false, &cred);
-                            VnodeKind::TmpFile { idx, pos: 0, writable, ofd: 0 }
+                            pin.take(&tmp, VnodeKind::TmpFile { idx, pos: 0, writable, ofd: 0 })
                         }
                         None => {
                             let full = tmp.count() >= MAX_TMP_FILES - tmppool::LIMITS.reserve; // else the user has its share
@@ -15979,11 +16036,13 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             TMP_FILES.lock()[idx].ino = proc_ino(path);
         }
     }
+    #[cfg(all(test, target_arch = "x86_64"))]
+    openracetests::between();
     // A regular tmpfs file gets its own open file description, so every
     // dup/fork copy of this fd shares one offset (see `tmpofd`).
     let mut kind = kind;
     if let VnodeKind::TmpFile { idx, pos, ofd, .. } = &mut kind {
-        if !TMP_FILES.lock()[*idx].is_dir {
+        if !pooled.unwrap_or_else(|| TMP_FILES.lock()[*idx].is_dir) {
             let Some(n) = tmpofd::alloc(*pos) else {
                 tmp_release_ephemeral(*idx);
                 return err_reply(-23); // ENFILE
@@ -15997,7 +16056,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // Only a raw-console fd 0-2 yields a console proxy. The proxy used to
     // follow the slot forever, so `exec 3>/dev/stdout; exec >FILE` sent fd 3
     // into FILE as well.
-    let std_alias = match should_lookup_ramfs(path) {
+    // (A path of the pool is none of them.)
+    let std_alias = match if pooled.is_some() { None } else { should_lookup_ramfs(path) } {
         Some(b"/dev/stdin")  => Some(0usize),
         Some(b"/dev/stdout") => Some(1usize),
         Some(b"/dev/stderr") => Some(2usize),
@@ -16009,7 +16069,10 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // What nobody was asked for yet: a new file of the pool (it stays when the open is refused, as on Linux) and the files that the
     // VFS makes up.
     // (A FIFO is no question, see `fan_perm`.)
-    let denied = if rm.ask && !rm.asked && !matches!(kind, VnodeKind::Pipe { .. }) { rm.ask(path, || inotify_kind(path) == Some(true)) } else { 0 };
+    let denied = if rm.ask && !rm.asked && !matches!(kind, VnodeKind::Pipe { .. }) {
+        let _run = sched::ksync::MustFinish::new(); // a kill during the wait must not lose what the open holds
+        rm.ask(path, || inotify_kind(path) == Some(true))
+    } else { 0 };
     if let Some(w) = fifo_pending {
         let r = if denied != 0 { denied } else { fifo_hold(w.0, rm.record(kind, flags), rm) };
         if r != 0 { fifo_wait_abort(w); return err_reply(r); }
@@ -16068,7 +16131,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                             None => desc,
                         };
                         // (After an error nobody has seen the description; `desc` goes below.)
-                        install_opened(tbl, fd, kind, flags, made).inspect_err(|_| if std_alias.is_some() { let _ = ofd::put_deferred(made); })
+                        install_opened(tbl, fd, kind, flags, made, pin.hand_over()).inspect_err(|_| if std_alias.is_some() { let _ = ofd::put_deferred(made); })
                     }
                 }
             }
@@ -22225,9 +22288,11 @@ fn devnode_kind(pid: u32, is_blk: bool, rdev: u32, flags: u32) -> Result<VnodeKi
 
 /// Put a new open into the free entry `fd` of the locked table. ENXIO for a block device whose node went away since the
 /// lookup: the entry counts it first and the check comes second, so it cannot go away after that, either.
-/// `ofd`: its open file description; after an error it is still the caller's.
-fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32, ofd: u32) -> Result<usize, i32> {
-    tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd });
+/// `ofd`: its open file description; after an error it is still the caller's. `counted`: the entry gets a reference to the
+/// object that the caller has.
+fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32, ofd: u32, counted: bool) -> Result<usize, i32> {
+    let e = FdEntry { kind, flags, in_use: true, ofd };
+    if counted { tbl.fds.set_counted(fd, e); } else { tbl.fds.set(fd, e); }
     if let VnodeKind::BlockDev { dev, seq, .. } = kind {
         if !block::same_node(dev, seq) {
             tbl.fds.clear(fd);
@@ -22247,7 +22312,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt, desc: u32
             None => Err(-23),
             Some(tbl) => match tbl.alloc_fd() {
                 None => Err(tbl.no_fd),
-                Some(fd) => install_opened(tbl, fd, kind, flags, desc),
+                Some(fd) => install_opened(tbl, fd, kind, flags, desc, false),
             },
         }
     };

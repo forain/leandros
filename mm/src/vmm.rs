@@ -256,7 +256,7 @@ impl Span {
 struct Gone {
     list: Vec<usize>,
     full: Vec<Vec<usize>>,
-    small: [usize; 32],
+    small: [core::mem::MaybeUninit<usize>; 32], // the first `nsmall` are written
     nsmall: usize,
     /// No memory for a list: not asked for again, each try may wait for some.
     dry: bool,
@@ -267,14 +267,14 @@ impl Gone {
     /// Frames in one list.
     const LIST: usize = PAGE_SIZE / core::mem::size_of::<usize>();
 
-    fn new() -> Gone { Gone { list: Vec::new(), full: Vec::new(), small: [0; 32], nsmall: 0, dry: false, n: 0 } }
+    fn new() -> Gone { Gone { list: Vec::new(), full: Vec::new(), small: [const { core::mem::MaybeUninit::uninit() }; 32], nsmall: 0, dry: false, n: 0 } }
 
     /// `phys` left the page table; `s` is the range the caller unmaps.
     #[inline]
     fn push(&mut self, phys: usize, s: Span) {
         self.n += 1;
         if self.list.len() < self.list.capacity() || self.grow() { self.list.push(phys); return; }
-        self.small[self.nsmall] = phys;
+        self.small[self.nsmall].write(phys);
         self.nsmall += 1;
         if self.nsmall == self.small.len() { self.settle(s); }
     }
@@ -299,7 +299,10 @@ impl Gone {
     fn settle(&mut self, s: Span) {
         if s.flush_now() {
             let mut shared = false;
-            for &phys in &self.small[..self.nsmall] { shared |= !crate::pageref::unref_or_free(phys, 0); }
+            for phys in &self.small[..self.nsmall] {
+                // SAFETY: `push` wrote each entry below `nsmall`.
+                shared |= !crate::pageref::unref_or_free(unsafe { phys.assume_init() }, 0);
+            }
             if shared { crate::pageref::released(); }
         } else { lost(self.nsmall); }
         self.nsmall = 0;
@@ -3583,8 +3586,10 @@ impl AddressSpace {
         let mut tables = crate::paging::TableList::default();
         if prune { unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); } }
         crate::lockprof::seg(2, q2);
+        // Nothing was in the page table: nothing to flush and nothing that waits for a flush.
+        if !did_unmap && tables.is_empty() { return true; }
         let q3 = crate::lockprof::t();
-        let ticket = if did_unmap || !tables.is_empty() { tlb_flush_range_start(pt, virt, len / PAGE_SIZE) } else { crate::paging::FlushTicket::EMPTY };
+        let ticket = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
         crate::lockprof::seg(3, q3);
         let q4 = crate::lockprof::t();
         let (frames, more) = released.into_lists(span);

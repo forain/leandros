@@ -1,0 +1,83 @@
+//! The object an open of the tmpfs pool has found is the one its descriptor gets, whatever happens to the name in between.
+
+extern crate std;
+use crate::*;
+use std::boxed::Box;
+use std::cell::RefCell;
+
+std::thread_local! { static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) }; }
+
+/// Called by the open between the lookup and the descriptor, without a lock: what another thread does there.
+pub fn between() {
+    let f = BETWEEN.with(|b| b.borrow_mut().take());
+    if let Some(f) = f { f(); }
+}
+
+const PID: u32 = 1;
+
+fn open(path: &'static [u8], flags: u32) -> i64 { reply_val(&handle_open_m(PID, path.as_ptr() as usize, flags, 0o600, &mut OpenMnt::none())) }
+fn mkdir(path: &'static [u8]) { assert_eq!(reply_val(&handle_mkdir(PID, path.as_ptr() as usize, 0o700)), 0); }
+fn rmdir(path: &'static [u8]) { assert_eq!(reply_val(&handle_rmdir(PID, path.as_ptr() as usize)), 0); }
+fn unlink(path: &'static [u8]) { assert_eq!(reply_val(&handle_unlink(PID, path.as_ptr() as usize)), 0); }
+fn meanwhile(f: impl FnOnce() + 'static) { BETWEEN.with(|b| *b.borrow_mut() = Some(Box::new(f))); }
+fn slot(path: &[u8]) -> Option<usize> { tmp_find(&TMP_FILES.lock(), path) }
+fn slot_of(fd: i64) -> usize {
+    let mut tbls = TblSlot::new();
+    match find_tbl(PID, &mut tbls).and_then(|t| t.fds.get(fd as usize).copied()).expect("an open descriptor").kind {
+        VnodeKind::TmpFile { idx, .. } => idx,
+        _ => panic!("not of the pool"),
+    }
+}
+fn used() -> usize { TMP_FILES.lock().count() }
+
+#[test]
+fn slot_stays() {
+    hoststubs::on_cpu0();
+    let before = used();
+
+    // A directory: removed, and another one made.
+    mkdir(b"/tmp/a\0");
+    let was = slot(b"/tmp/a").unwrap();
+    meanwhile(|| { rmdir(b"/tmp/a\0"); mkdir(b"/tmp/b\0"); });
+    let fd = open(b"/tmp/a\0", O_DIRECTORY);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(slot_of(fd), was);
+    assert_ne!(slot(b"/tmp/b"), Some(was), "the open of /tmp/a ended on /tmp/b");
+    assert_eq!(TMP_FDREFS[was].load(atomic::Ordering::SeqCst), 1);
+    handle_close(PID, fd as usize, false);
+    assert_eq!(TMP_FDREFS[was].load(atomic::Ordering::SeqCst), 0);
+    rmdir(b"/tmp/b\0");
+    assert_eq!(used(), before);
+
+    // A file that this open makes, then one that exists.
+    for _ in 0..2 {
+        meanwhile(|| { unlink(b"/tmp/f\0"); mkdir(b"/tmp/b\0"); });
+        let fd = open(b"/tmp/f\0", O_CREAT | O_RDWR);
+        assert!(fd >= 0, "{fd}");
+        let is = slot_of(fd);
+        assert_ne!(slot(b"/tmp/b"), Some(is), "the open of /tmp/f ended on /tmp/b");
+        assert_eq!((TMP_FDREFS[is].load(atomic::Ordering::SeqCst), TMP_WRREFS[is].load(atomic::Ordering::SeqCst)), (1, 1));
+        handle_close(PID, fd as usize, false);
+        assert_eq!((TMP_FDREFS[is].load(atomic::Ordering::SeqCst), TMP_WRREFS[is].load(atomic::Ordering::SeqCst)), (0, 0));
+        rmdir(b"/tmp/b\0");
+        assert_eq!(used(), before);
+        let fd = open(b"/tmp/f\0", O_CREAT | O_RDWR);
+        handle_close(PID, fd as usize, false);
+    }
+    unlink(b"/tmp/f\0");
+
+    // An open that gets no descriptor gives back what it held, and nothing of the object that came after.
+    mkdir(b"/tmp/a\0");
+    mkdir(b"/tmp/c\0");
+    let mut fds = std::vec::Vec::new();
+    while let fd @ 0.. = open(b"/tmp/a\0", O_DIRECTORY) { fds.push(fd); }
+    let was = slot(b"/tmp/c").unwrap();
+    meanwhile(|| { rmdir(b"/tmp/c\0"); mkdir(b"/tmp/b\0"); });
+    assert_eq!(open(b"/tmp/c\0", O_DIRECTORY), -24);
+    assert!(slot(b"/tmp/b").is_some());
+    assert_eq!(TMP_FDREFS[was].load(atomic::Ordering::SeqCst), 0);
+    for fd in fds { handle_close(PID, fd as usize, false); }
+    rmdir(b"/tmp/a\0");
+    rmdir(b"/tmp/b\0");
+    assert_eq!(used(), before);
+}

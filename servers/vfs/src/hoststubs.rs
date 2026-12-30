@@ -22,6 +22,20 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[unsafe(no_mangle)] extern "C" fn fb_vt_scanout_owned() -> bool { false }
 #[unsafe(no_mangle)] extern "C" fn kernel_vt_fb_write(_p: *const u8, _n: usize) {}
 
+/// What the whole `handle_open` can reach (reports of `/proc`, the console, page tables): linked, not called by a test that
+/// opens files of the pool. Each one answers 0.
+macro_rules! none { ($($f:ident),*) => { $(#[unsafe(no_mangle)] extern "C" fn $f() -> usize { 0 })* } }
+none!(
+    arch_count_user_tables, arch_cpufreq_report, arch_cpu_id, arch_cpuidle_report, arch_free_user_page_tables,
+    arch_fs_report, arch_get_current_root, arch_get_kernel_root, arch_kmod_buildid, arch_kmod_report, arch_leaf_pte,
+    arch_map_page, arch_steal_ns, arch_thermal_report, arch_timer_arm_deadline, arch_timer_cpu_stats,
+    arch_timer_rearm_stall, arch_timer_stats, arch_tlb_flush_local_page, arch_tlb_flush_poll, arch_tlb_flush_range_start,
+    arch_tlb_flush_wait, arch_tlb_shootdown_kernel_start, arch_tsc_khz, arch_unmap_page, arch_unmap_range,
+    drivers_irq_report, fb_dev_written, fb_flush, fb_vt_scroll_rows, kernel_console_winsize, kernel_drm_fence_hold_get,
+    kernel_drm_fence_hold_set, kernel_drm_fence_stats, kernel_hvs_stats, kernel_hvs_stats_reset, kernel_pollfds_gpu,
+    kernel_uart_rx_stats, kernel_uart_tx_drops, kernel_v3d_stats, serial_write_byte_direct
+);
+
 /// Give the calling thread the per-CPU block of CPU 0, which the scheduler finds by GS: for a test that wakes somebody. One
 /// thread at a time.
 #[cfg(target_arch = "x86_64")]
