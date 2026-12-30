@@ -9,7 +9,7 @@
 
 extern crate alloc;
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Kernel-environment seam over the kapi shim.
 mod kenv {
@@ -188,7 +188,6 @@ static OPS: kmod_kapi::netdev::KNetifOps = kmod_kapi::netdev::KNetifOps {
 };
 
 static DONE: AtomicBool = AtomicBool::new(false);
-static _KEEP: AtomicUsize = AtomicUsize::new(0);
 
 fn init() -> i32 {
     if DONE.swap(true, Ordering::SeqCst) { return -16; }

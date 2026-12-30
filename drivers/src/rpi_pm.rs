@@ -53,7 +53,6 @@ fn with_nolock<R>(f: impl FnOnce(&mut PmRegs) -> R) -> Option<R> {
 
 /// Arm the watchdog: a full reset unless kicked within `secs` (1..=15).
 pub fn wdt_start(secs: u32) -> bool { with(|r| pm::arm(r, pm::secs_to_ticks(secs))).is_some() }
-pub fn wdt_kick(secs: u32) { let _ = with(|r| pm::arm(r, pm::secs_to_ticks(secs))); }
 pub fn wdt_stop() { let _ = with(|r| pm::disarm(r)); }
 /// Feed from IRQ context: skips (false) when the PM lock is held — the next
 /// feed comes 0.5 s later, well inside the hardware timeout.

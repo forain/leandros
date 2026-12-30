@@ -12,8 +12,6 @@ pub const fn cfgcr1(id: u32) -> u32 { 0x6C040 + 8 * (id - 1) }
 pub const fn cfgcr2(id: u32) -> u32 { cfgcr1(id) + 4 }
 /// DPLL_STATUS lock bit.
 pub const fn lock_bit(id: u32) -> u32 { 1 << (8 * id) }
-/// DPLL_CTRL1 field of `id`: shift and mask.
-pub const fn ctrl1_shift(id: u32) -> u32 { 6 * id }
 pub const fn ctrl1_mask(id: u32) -> u32 { 0x3F << (6 * id) }
 /// HDMI: OVERRIDE (bit 0) | HDMI_MODE (bit 5); the rate bits stay 0.
 pub const fn ctrl1_hdmi(id: u32) -> u32 { 1 << (6 * id) | 1 << (6 * id + 5) }

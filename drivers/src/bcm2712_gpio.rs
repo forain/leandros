@@ -496,11 +496,6 @@ mod hw {
         let _l = RMW.lock();
         g.set_output(line, value)
     }
-    pub fn gpio_set_input(chip: Chip, line: u32) -> Result<(), GpioError> {
-        let mut g = gpio(chip)?;
-        let _l = RMW.lock();
-        g.set_input(line)
-    }
     pub fn gpio_get(chip: Chip, line: u32) -> Result<bool, GpioError> { gpio(chip)?.get(line) }
     pub fn gpio_is_output(chip: Chip, line: u32) -> Result<bool, GpioError> { gpio(chip)?.is_output(line) }
 
@@ -630,17 +625,6 @@ mod hw {
         g.ack(line)?;
         g.set_irq_enabled(line, true)
     }
-
-    pub fn gpio_free_irq(line: u32) {
-        if let Ok(mut g) = gpio(Chip::Gio) {
-            let _g = IRQ_LOCK.lock();
-            let _l = RMW.lock();
-            let _ = g.set_irq_enabled(line, false);
-            if let Some(s) = GIO_CHILD.get(line as usize) { s.h.store(0, Ordering::Release); }
-        }
-    }
-
-    pub fn l2_masked_spurious(id: L2Id) -> u32 { L2_MASKED[id as usize].load(Ordering::Relaxed) }
 
     extern "C" { fn serial_print_str_raw(s: *const u8, len: usize); }
     fn log(s: &str) { unsafe { serial_print_str_raw(s.as_ptr(), s.len()) } }

@@ -196,8 +196,6 @@ pub fn bus_for_adr(adr: u32) -> Option<usize> {
     BUSES.lock().iter().position(|b| b.dev == dev && b.func == func)
 }
 
-pub fn bus_count() -> usize { BUSES.lock().len() }
-
 fn hex(b: &[u8]) -> String {
     let mut s = String::new();
     for x in b { s += &format!("{:02x} ", x); }
