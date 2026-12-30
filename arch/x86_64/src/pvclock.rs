@@ -47,8 +47,6 @@ static FAILED: AtomicU32 = AtomicU32::new(0);
 static DEGRADED: AtomicBool = AtomicBool::new(false);
 /// `tsc_to_system_mul` and `tsc_shift` of the BSP at start-up (`mul << 8 | shift`).
 static BOOT_RATE: AtomicU64 = AtomicU64::new(0);
-/// Largest residual seen on any AP, in TSC cycles (diagnostic).
-static WORST: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
 
@@ -128,8 +126,6 @@ pub fn aligned() -> bool {
 }
 /// pvclock is the reference at all (BSP registered and stable).
 pub fn active() -> bool { PHYS.load(Ordering::Acquire) != 0 }
-/// Largest AP residual in TSC cycles (diagnostic).
-pub fn worst_residual() -> u32 { WORST.load(Ordering::Relaxed) }
 
 /// `tsc(cpu0) - tsc(cpu)` at one instant, in cycles, or `None`.
 fn delta_to_bsp(cpu: usize) -> Option<(i64, Snap)> {
@@ -164,7 +160,6 @@ pub unsafe fn sync_ap(idx: usize, has_adjust: bool, khz: u64) -> bool {
         }
     }
     let ok = resid.abs() <= FAIL_CYCLES;
-    WORST.fetch_max(resid.unsigned_abs().min(u32::MAX as u64) as u32, Ordering::Relaxed);
     if !ok { FAILED.fetch_add(1, Ordering::AcqRel); }
     let ns = if khz != 0 { (resid.unsigned_abs() as u128 * 1_000_000 / khz as u128) as u64 } else { 0 };
     super::cpus::log("[TSCSYNC] cpu ");
