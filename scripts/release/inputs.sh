@@ -175,56 +175,17 @@ T="$(cd "$ROOT" && . scripts/toolchain/env.sh && echo "$TC_ROOT/$ARCH")"
 LEANDROS_SHIMS_REQUIRED=1 "$ROOT/ports/input-stack/build-shims.sh" "$ARCH" >/dev/null
 SH="$ROOT/target/input-stack-sysroot/$ARCH"
 
-# The base folder of the dynamic sysroot: the files scripts/toolchain/dyn/base-files.list names, nothing else.
-#   musl (loader, libc.so, crt*.o, lib*.a, headers)   the static sysroot: the musl and musl-dev of the lock
-#   usr/lib/libgcc_s.a                                 its libunwind.a under the name Rust's musl targets link
-#   libseat, libudev                                   ports/input-stack (the image carries the same build)
+# The base folder of the dynamic sysroot: the files scripts/toolchain/dyn/base-files.list names, nothing else
+# (scripts/release/sysroot-base.py says which file comes from where). A folder made by hand is not touched.
 base="$ART/m3-gl-stack/sysroot-$ARCH"
 if [[ -d "$base" && ! -f "$base/$MARK" ]]; then
     say "dynamic sysroot base: $base is not from this script; kept as it is"
     note "local m3-gl-stack/sysroot-$ARCH - not-made-by-inputs.sh"
 else
-    base_key="$( { cat "$T/stamp" "$ROOT/scripts/toolchain/dyn/base-files.list"; cd "$SH" && find . -type f | LC_ALL=C sort | xargs cat; } | sha256 | cut -c1-64)"
+    base_key="$( { cat "$T/stamp" "$ROOT/scripts/toolchain/dyn/base-files.list" "$HERE/sysroot-base.py"; cd "$SH" && find . -type f | LC_ALL=C sort | xargs cat; } | sha256 | cut -c1-64)"
     if [[ "$(cat "$base/$MARK" 2>/dev/null)" != "$base_key" ]]; then
-        tmp="$base.new.$$"; rm -rf "$tmp"; mkdir -p "$tmp/lib" "$tmp/usr/lib/pkgconfig" "$tmp/usr/include"
-        python3 -I - "$T/sysroot" "$SH" "$tmp" "$ROOT/scripts/toolchain/dyn/base-files.list" <<'PY' || { rm -rf "$tmp"; die "cannot put the dynamic sysroot base together"; }
-import glob, os, shutil, sys
-musl, shims, dest, lst = sys.argv[1:5]
-missing = []
-for line in open(lst):
-    pat = line.split("#")[0].strip()
-    if not pat:
-        continue
-    hits = []
-    for top in (shims, musl):
-        if pat == "usr/lib/libgcc_s.a":
-            hits = [(os.path.join(musl, "usr/lib/libunwind.a"), pat)]
-            break
-        if pat.endswith("/"):
-            hits = [(os.path.join(r, f), os.path.relpath(os.path.join(r, f), top))
-                    for r, ds, fs in os.walk(os.path.join(top, pat)) for f in fs + [d for d in ds if os.path.islink(os.path.join(r, d))]]
-        else:
-            hits = [(h, os.path.relpath(h, top)) for h in glob.glob(os.path.join(glob.escape(top), pat))]
-        if hits:
-            break
-    if not hits or not all(os.path.lexists(s) for s, _ in hits):
-        missing.append(pat)
-        continue
-    for src, rel in hits:
-        dst = os.path.join(dest, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.islink(src):
-            os.symlink(os.readlink(src), dst)     # relative links inside the sysroot (libc.so, libseat.so)
-        else:
-            shutil.copy2(src, dst)
-if missing:
-    sys.exit("no file for: " + " ".join(missing))
-for r, ds, fs in os.walk(dest):
-    for f in fs + ds:
-        p = os.path.join(r, f)
-        if os.path.islink(p) and not os.path.exists(p):
-            sys.exit("link without target: " + p)
-PY
+        tmp="$base.new.$$"; rm -rf "$tmp"; mkdir -p "$(dirname "$base")"
+        python3 -I "$HERE/sysroot-base.py" "$T/sysroot" "$SH" "$tmp" || { rm -rf "$tmp"; die "cannot put the dynamic sysroot base together"; }
         echo "$base_key" > "$tmp/$MARK"
         rm -rf "$base"; mkdir -p "$(dirname "$base")"; mv "$tmp" "$base"
         say "dynamic sysroot base: made $base"
