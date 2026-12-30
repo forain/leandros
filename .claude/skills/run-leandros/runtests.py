@@ -34,7 +34,7 @@ Options:
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3; UNMAP on usb-storage)
-                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
+                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver, built in and as module, on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
@@ -124,7 +124,7 @@ Options:
                              sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
-                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, S3; --kcfg ahci or ahcimod)
+                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, changed disc, S3; --kcfg ahci or ahcimod)
                              ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
@@ -1436,7 +1436,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     # SATA disks behind AHCI (kernel with CONFIG_AHCI: --kcfg ahci built in, --kcfg ahcimod as module; a skip without).
-    "ahci": ["host:ahcitest.py data root poll err timeout slow flush", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
+    "ahci": ["host:ahcitest.py data root poll err timeout slow flush disc", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
     "ahciinst": ["host:ahciinsttest.py"],  # scripts/installer-test.sh onto a SATA disk
     "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
@@ -1486,7 +1486,7 @@ SUITES = {
     # shown: its load needs virtualization in the guest, which the kvm suites of the same run require.
     "bigmod": ["/bin/sh -c 'cat /proc/modules; r=0; for m in virtio_gpu wifi_stack amdgpu; do grep -q \"^$m .* Live \" /proc/modules || { echo MISSING $m; r=1; }; done; exit $r'"],
     # The build with the SD card driver (Pi) on QEMU's raspi4b, emulated: a private kernel, own boot. Not in the default list.
-    "sdcard": ["host:sdcardtest.py"],
+    "sdcard": ["host:sdcardtest.py", "host:sdcardtest.py mod"],
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
     "fsabi": ["host:fsabitest.py"],
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
@@ -1925,7 +1925,7 @@ HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["pcmodtest.py"] = 3600  # five boots to the login, one of them with hanging drivers, and one without a root
 HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
-HOST_TIMEOUTS["ahcitest.py"] = 1800  # seven boots and a kexec
+HOST_TIMEOUTS["ahcitest.py"] = 2100  # eight boots and a kexec
 HOST_TIMEOUTS["ahciinsttest.py"] = 5400  # an installation and three boots
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
@@ -2043,7 +2043,7 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
-                   "host:sdcardtest.py": "the machine raspi4b",
+                   "host:sdcardtest.py": "the machine raspi4b", "host:sdcardtest.py mod": "the machine raspi4b",
                    **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback). Without --gpu virgl|venus they run in a
 # guest with virgl where the host has a renderer, and are required there; where it has none (gpu_renderer_missing) they are
@@ -3291,7 +3291,7 @@ BY_HAND = {
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
-    "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
+    "kexecblk": "needs a build with VIRTIO_BLK=m (--kcfg virtioblkmod, or scripts/kmod/kexecblktest.sh)",
     "ahciinst": "a whole installation onto a SATA disk (needs --kcfg ahci or ahcimod); run it after a change to the AHCI driver or the installer",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
     "dbwindows": "a whole installation next to a made-up Windows; run it after a change to the installer",

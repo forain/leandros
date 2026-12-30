@@ -9,8 +9,9 @@ table and the root file system in partition 2, as on a real one. The variant has
   discard  FITRIM under writes (`fpostest -t`), and the mount option `discard` on the root (`fpostest -T`). QEMU writes over what the card
            is told to erase, so a wrong block shows in the files these read back
   whole    no panic, no failed discard; the partition table and what is outside the partition are as they were
+With `mod` the driver is the module `sdhci` (CONFIG_SDHCI=m), loaded from the initrd before the root is mounted.
 Always emulated (TCG), so it takes long. Not in the default list.
-Usage: sdcardtest.py [aarch64]
+Usage: sdcardtest.py [aarch64] [mod]
 """
 import glob
 import os
@@ -23,6 +24,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = f"{REPO}-sdvar-aarch64-{os.getpid()}"
 SELF_BOOTS = True
+MOD = "mod" in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if a != "mod"]
 START, MIB = 8192, 1 << 20   # first sector of the root partition
 CARD = 16 << 30              # QEMU takes only powers of two, and above 2 GiB the card is addressed by sector
 fails = []
@@ -50,6 +53,9 @@ def build():
         os.unlink(stale)
     if os.path.exists(os.path.join(VAR, ".config")):
         os.unlink(os.path.join(VAR, ".config"))
+    if MOD:
+        with open(os.path.join(VAR, ".config"), "w") as f:
+            f.write("CONFIG_MODULES=y\nCONFIG_SDHCI=m\nCONFIG_BOARD_RASPI4B=y\n")
     env = dict(os.environ, KMOD_ONLY="1", LEANDROS_SDHCI_KNOBS="sdhci.discard=1 sdhci.fail=ready sdhci.fail=status", LEANDROS_RUN_ID=f"{rid}-var")
     for k in ("KMOD_TEST", "KMOD_EXTRA", "KMOD_BOARD", "LEANDROS_KCONFIG"):
         env.pop(k, None)
@@ -100,7 +106,7 @@ def outside_kept(card):
 
 
 def main():
-    if (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")) != "aarch64":
+    if (ARGS[0] if ARGS else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")) != "aarch64":
         print("FAIL: only aarch64 has this machine")
         return 1
     q = subprocess.run(["qemu-system-aarch64", "-machine", "help"], capture_output=True, text=True, errors="replace")
@@ -138,6 +144,8 @@ def main():
         dmesg = o
         check("the root file system is in partition 2 of the card", "partition 2, labelled leandros-root" in o)
         check("the card may be told about free blocks", "[sdhci] discard: on" in o)
+        if MOD:
+            check("the driver is the module", re.search(r"^sdhci \d+ ", run("cat /proc/modules", 60)[1], re.M) is not None)
         o = run("cat /proc/leandros_sd", 60)[1]
         check("a read without DMA survives a lost Buffer Ready bit", "a Buffer Ready bit is thrown away" in dmesg and " pio_lost_ready=1" in o)
         ok = run("dd if=/dev/urandom of=/home/sdS bs=1M count=8 && a=$(sha256sum </home/sdS) && sync && echo 3 >/proc/sys/vm/drop_caches && b=$(sha256sum </home/sdS) && [ \"$a\" = \"$b\" ]", 300)[0]
