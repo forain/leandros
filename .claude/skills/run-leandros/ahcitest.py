@@ -30,6 +30,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MB = 1024 * 1024
 D0_MB, D1_MB, CD_MB = 64, 48, 6
+RANGE = 40  # MiB nvmebench works in; its verify pass writes up to 1 MiB per thread behind that
 
 MODES = {
     "data":    dict(cmdline="", throttle=""),
@@ -173,7 +174,7 @@ def kexec_part(check, run_id, is_mod):
     if is_mod:
         check(re.search(r"\[kmod\] (modules\.load )?ahci loaded", lg) is not None, "root: next kernel loaded the module from the initrd")
     rc, out = guest("cat /root/ahcimark; grep ' / ' /proc/mounts; echo GEN1ROOT")
-    check(rc == 0 and mark in out and re.search(r"/dev/sd[a-z]\d+ / ", out), "root: next kernel has root on SATA with the file written before", out.strip()[-200:])
+    check(rc == 0 and mark in out and re.search(r"/dev/sd[a-z]\d* / ", out), "root: next kernel has root on SATA with the file written before", out.strip()[-200:])
 
 
 def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
@@ -187,7 +188,8 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
     env["LEANDROS_DISK_IMAGE"] = boot_img
     d0, d1, cd = imgs
     if name == "root":
-        env["LEANDROS_ROOT_BUS"] = "ahci"
+        # The UEFI firmware for aarch64 has no SATA driver: the boot disk stays virtio there.
+        if arch == "x86_64": env["LEANDROS_ROOT_BUS"] = "ahci"
         env["LEANDROS_ROOTFS_BUS"] = "ahci"
     else:
         # Fresh contents for every boot: the boot before wrote to them.
@@ -217,7 +219,7 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
         print(f"info: {name}: driver {'is the module ahci' if is_mod else 'is built in'}")
         if name == "root":
             out = drv("run", "grep ' / ' /proc/mounts; echo MOUNTS_END", "30", timeout=90)[1]
-            mm = re.search(r"/dev/(sd[a-z])\d+ / ", out)
+            mm = re.search(r"/dev/(sd[a-z])\d* / ", out)
             check(mm, "root: root file system is on a SATA disk", out)
             out = drv("run", "dd if=/dev/urandom of=/root/ahciblob bs=1M count=8 conv=fsync 2>&1 | tail -n 1; sha256sum /root/ahciblob; sync; sha256sum /root/ahciblob; rm /root/ahciblob", "120", timeout=200)[1]
             hs = re.findall(r"\b[0-9a-f]{64}\b", out)
@@ -239,7 +241,7 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
                 time.sleep(4)
                 res["r"] = qmp("block_set_io_throttle", dict(device="sd0", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0))
             th = threading.Thread(target=lift); th.start()
-            rc, out = drv("run", f"nvmebench {a} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
+            rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
             th.join()
             check("error" not in res.get("r", {"error": 1}), "timeout: throttle lifted over QMP", res)
             check("VERIFY_RC=0" in out and "ok" in out, "timeout: verify correct after the resets", out)
@@ -254,7 +256,10 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
                 check(guest_sha(b) == sha(data[1]), f"data: {b} reads as the host wrote it (SHA-256 of {D1_MB} MiB)")
                 check(len(sr) == 1, "data: the CD drive is a block device sr0", out)
                 if sr:
-                    check(guest_sha(sr[0]) == sha(data[2]), f"data: {sr[0]} reads as the disc image (SHA-256 of {CD_MB} MiB, PACKET READ(10))")
+                    nodes = drv("run", f"ls -l /dev/vd* {sr[0]}; cat /sys/class/block/sr0/dev; echo LS_END", "30", timeout=90)[1]
+                    check(re.search(r"\b11:0\b", nodes), "data: sr0 has the device number 11:0, no other disk's", nodes)
+                    got = guest_sha(sr[0])
+                    check(got == sha(data[2]), f"data: {sr[0]} reads as the disc image (SHA-256 of {CD_MB} MiB, PACKET READ(10))", got)
                     ro = drv("run", f"dd if=/dev/zero of={sr[0]} bs=2048 count=1 2>&1; echo DD_RC=$?", "30", timeout=90)[1]
                     check("DD_RC=0" not in ro, "data: the disc cannot be written", ro)
                 out = drv("run", f"dd if={a} of={b} bs=1M count=16 seek=8 conv=fsync 2>&1 | tail -n 1; echo DD_RC=$?", "120", timeout=200)[1]
@@ -262,10 +267,10 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
                 expect_b = sha(new_b)
                 check("DD_RC=0" in out, f"data: 16 MiB copied from {a} to {b} at 8 MiB, fsync", out)
                 check(guest_sha(b) == expect_b, f"data: {b} reads back with the copy in place")
-            rc, out = drv("run", f"nvmebench {a} -v -t 8; echo VERIFY_RC=$?", "240", timeout=400)
+            rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 8; echo VERIFY_RC=$?", "240", timeout=400)
             check("VERIFY_RC=0" in out and "verify" in out and "ok" in out, f"{name}: verify (tagged stripes from 8 threads, 1 MiB transfers) correct", out)
-            rc, out = drv("run", f"nvmebench {a} -t 4 -s 1 -m write -f", "90", timeout=200)
-            check("fsync ok" in out, f"{name}: fsync (FLUSH CACHE EXT) after parallel writes", out)
+            rc, out = drv("run", f"nvmebench {a} -r {RANGE} -t 4 -s 1 -m write -f; echo WRITE_RC=$?", "90", timeout=200)
+            check("WRITE_RC=0" in out and "fsync ok" in out, f"{name}: fsync (FLUSH CACHE EXT) after parallel writes", out)
             if name == "data":
                 out = drv("run", f"vfstest discard {a} yes; echo DISCARD_RC=$?", "90", timeout=200)[1]
                 check("DISCARD_RC=0" in out, "data: discard (TRIM) of 2 MiB, neighbours kept, rewrite", out)

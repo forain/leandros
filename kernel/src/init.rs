@@ -349,6 +349,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             lbs: d.sector_size,
             removable: d.removable,
             scsi: d.class == "sd",
+            cdrom: d.class == "sr",
             nvme: d.class == "nvme",
             mmc: d.class == "mmcblk",
             private: d.class == "mmcblk",

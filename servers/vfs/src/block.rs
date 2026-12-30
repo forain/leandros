@@ -199,6 +199,8 @@ pub struct DiskInfo {
     pub removable: bool,
     /// SCSI-class (`sd*`, Linux major 8) rather than virtio (`vd*`, 254).
     pub scsi: bool,
+    /// CD/DVD drive (`sr0`, Linux major 11): one minor, no partitions.
+    pub cdrom: bool,
     /// NVMe namespace (`nvme0n1`, Linux major 259, "blkext").
     pub nvme: bool,
     /// SD/MMC card (`mmcblk0`, Linux major 179). Its partition table is
@@ -606,12 +608,18 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
 }
 
+/// Linux SCSI_CDROM_MAJOR.
+const SR_MAJOR: u32 = 11;
+
+/// CD drives take no partitions (Linux GENHD_FL_NO_PART).
+fn no_parts(dev: u16) -> bool { BDEVS.lock().get(dev as usize).map_or(false, |e| e.in_use && e.major == SR_MAJOR) }
+
 /// Add the node of backend entry `id`. False when the registry is full.
 fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
     // 254 is what QEMU/Linux hands virtio-blk, 8 is SCSI/USB disks; 16
     // minors per disk leaves room for its partition nodes.
-    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.mmc { 179 } else { 254 };
-    let base_minor = d.ordinal as u32 * 16;
+    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.cdrom { SR_MAJOR } else if d.mmc { 179 } else { 254 };
+    let base_minor = d.ordinal as u32 * if d.cdrom { 1 } else { 16 };
     let (backing, minor) = match d.parent {
         None => (Backing::Disk(id as u32), base_minor),
         Some(p) => {
@@ -1819,6 +1827,7 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
             b"model" => Some(put(out, 0, match e.backing {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
+                _ if e.major == SR_MAJOR => b"CD/DVD Drive\n".as_slice(),
                 _ if e.major == 259 => b"NVMe SSD\n".as_slice(),
                 _ => b"VirtIO Block Device\n".as_slice(),
             })),
@@ -2576,7 +2585,7 @@ fn rrpart(dev: u16) -> isize {
         let b = BDEVS.lock();
         (b[dev as usize].lbs.max(512), matches!(b[dev as usize].backing, Backing::Part { .. }))
     };
-    if part { return -22; }
+    if part || no_parts(dev) { return -22; }
     // Linux blk_drop_partitions: a rescan fails with EBUSY while any
     // partition of the disk is open.
     if any_partition_open(dev) { return -16; }
@@ -2642,7 +2651,7 @@ fn blkpg(dev: u16, arg: usize) -> isize {
     let start = match read_user::<i64>(data) { Some(v) => v, None => return -14 };
     let length = match read_user::<i64>(data + 8) { Some(v) => v, None => return -14 };
     let pno = match read_user::<i32>(data + 16) { Some(v) => v, None => return -14 };
-    if pno <= 0 { return -22; }
+    if pno <= 0 || no_parts(dev) { return -22; }
 
     match op {
         BLKPG_ADD => {

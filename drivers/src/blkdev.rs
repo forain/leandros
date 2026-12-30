@@ -197,12 +197,13 @@ pub fn registry_generation() -> usize { REG_GEN.load(Ordering::Acquire) }
 fn uevent(action: &str, e: &Entry) {
     if e.stacked { return; } // the VFS announces its nodes itself
     let name = core::str::from_utf8(e.name()).unwrap_or("?");
-    // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk.
-    let major = match e.class { "nvme" => 259, "sd" => 8, "mmcblk" => 179, _ => 254 };
+    // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk, one per CD drive.
+    let major = match e.class { "nvme" => 259, "sd" => 8, "sr" => 11, "mmcblk" => 179, _ => 254 };
+    let minor = if e.class == "sr" { e.ordinal as u32 } else { e.ordinal as u32 * 16 + e.pno };
     let mut props = alloc::vec![
         ("SUBSYSTEM", alloc::string::String::from("block")),
         ("MAJOR", alloc::format!("{}", major)),
-        ("MINOR", alloc::format!("{}", e.ordinal as u32 * 16 + e.pno)),
+        ("MINOR", alloc::format!("{}", minor)),
         ("DEVNAME", alloc::string::String::from(name)),
         ("DEVTYPE", alloc::string::String::from(if e.parent.is_some() { "partition" } else { "disk" })),
     ];
@@ -471,7 +472,8 @@ fn add_disk(dev: DevRef<'static>) -> Result<usize, BlkErr> {
 /// Read the partition table of whole disk `idx` and append its partitions.
 fn scan_partitions(idx: usize) {
     // The VFS reads the table of an SD card (`mmcblk`) itself; nothing reads a boot-firmware device.
-    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && !e.dev.special() => e, _ => return };
+    // A CD drive has no partitions, as on Linux: a hybrid ISO image carries a table.
+    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" && !e.dev.special() => e, _ => return };
     let dev = &e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     let disk_id = match res.table {
@@ -554,7 +556,7 @@ pub fn part_indices(disk: usize) -> alloc::vec::Vec<usize> {
 /// rescan fills them in). Errors: EBUSY same number or overlap, EINVAL range.
 pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<usize, BlkErr> {
     let _g = REGISTER.lock();
-    let e = match get(disk) { Some(e) if e.parent.is_none() && e.class != "mmcblk" => e, _ => return Err(BlkErr::NoDevice) };
+    let e = match get(disk) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" => e, _ => return Err(BlkErr::NoDevice) };
     let ss = e.ss as u64;
     if start_bytes % ss != 0 || bytes % ss != 0 || bytes == 0 { return Err(BlkErr::Unsupported); }
     let (start, n) = (start_bytes / ss, bytes / ss);
@@ -588,7 +590,7 @@ pub fn part_del(disk: usize, pno: u32) -> bool {
 /// PARTUUID as always, so a rescan never makes an unlisted partition writable.
 pub fn rescan(idx: usize) -> Result<(), BlkErr> {
     let _g = REGISTER.lock();
-    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" => e, _ => return Err(BlkErr::NoDevice) };
+    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" => e, _ => return Err(BlkErr::NoDevice) };
     let dev = &e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     if let Table::Gpt { disk_guid, .. } = res.table {
