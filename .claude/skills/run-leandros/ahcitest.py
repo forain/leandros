@@ -237,8 +237,15 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
         expect_b = sha(data[1])
         if name == "timeout":
             res = {}
+            def late():
+                try: return len(driver.full_log_pieces(open(f"/tmp/leandros-{run_id}-serial-full.log", errors="replace").read(), "TIMED OUT")) - 1
+                except OSError: return 0
+            before = late()
+
             def lift():
-                time.sleep(4)
+                # Not before a command timed out, however long the shell needs to start the program.
+                end = time.monotonic() + 60
+                while time.monotonic() < end and late() <= before: time.sleep(0.3)
                 res["r"] = qmp("block_set_io_throttle", dict(device="sd0", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0))
             th = threading.Thread(target=lift); th.start()
             rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
