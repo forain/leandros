@@ -83,6 +83,8 @@ struct Mock {
     plain_writes: u32,
     /// INQUIRY says that the medium is removable.
     rmb: bool,
+    /// INQUIRY peripheral device type.
+    dtype: u8,
     ejected: bool,
     /// Byte 4 of every START STOP UNIT.
     stops: Vec<u8>,
@@ -117,7 +119,7 @@ struct Mock {
 impl Mock {
     fn new(ss: usize, sectors: u64) -> Self {
         Mock {
-            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, ejected: false, stops: Vec::new(), max_lun: 0, lun0_empty: false,
+            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, dtype: 0, ejected: false, stops: Vec::new(), max_lun: 0, lun0_empty: false,
             cap10_saturates: false, ver: 0, lbpme: false, b0: None, lbpu: false, unmap_reject: false, unmaps: vec![], f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
             tag: 0, lun: 0, resets: 0, clears_in: 0, clears_out: 0, halted_in: false,
             halted_out: false, cmds: vec![], max_rw_bytes: 0, skip_data: None,
@@ -209,7 +211,7 @@ impl Mock {
             }
             0x12 => {
                 let mut d = vec![0u8; 36];
-                d[0] = 0;
+                d[0] = self.dtype;
                 d[1] = (self.rmb as u8) << 7;
                 d[2] = self.ver;
                 d[8..16].copy_from_slice(b"MOCK    ");
@@ -499,6 +501,22 @@ fn removable_is_the_inquiry_bit() {
 fn reject_sector_size_2048() {
     let mut d = disk(Mock::new(2048, 100));
     assert_eq!(d.init(), Err(MscErr::UnsupportedSectorSize(2048)));
+}
+
+#[test]
+fn cd_drive_is_a_read_only_disk_of_2048_byte_sectors() {
+    let mut m = Mock::new(2048, 100);
+    m.dtype = 5;
+    let mut d = ready(m);
+    assert_eq!((d.sector_size(), d.capacity_sectors(), d.read_only()), (2048, 100, true));
+    let mut buf = vec![0u8; 2048 * 3];
+    d.read_sectors(7, &mut buf).unwrap();
+    expect(2048, 7, &buf);
+    assert_eq!(d.write_sectors(7, &buf), Err(MscErr::WriteProtected));
+    // A drive that claims another sector size is not taken.
+    let mut m = Mock::new(512, 100);
+    m.dtype = 5;
+    assert_eq!(disk(m).init(), Err(MscErr::UnsupportedSectorSize(512)));
 }
 
 #[test]
