@@ -5,7 +5,6 @@ members = [
     "mm",
     "sched",
     "ipc",
-    "capability",
     "elf",
     "servers/vfs",
     "servers/net",
