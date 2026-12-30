@@ -63,6 +63,7 @@ Options:
                              kerneltag host:kerneltagtest.py (the build tag is written after the link: every kernel file, uname -v, banner; one boot)
                              fastbuild host:fastbuildtest.py (host only: a second build compiles nothing and takes seconds; every kind of kernel input compiles the kernel again, nothing else does)
                              fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
+                             twofolder host:twofoldertest.py (host only: leandros-install built from two folders is the same file)
                              stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
                              regress2  second run beside regress: host:suitetest.py <suite> for the suites with a cmdline, RAM or devices of their own, timing suites
                              (runtests.py --where says for every suite which run has it: regress, alonenight, one with other kernel settings, or nobody's and why)
@@ -725,6 +726,7 @@ ALONENEW = [
                 "host:rootpicktest.py",
                 "host:rpi5checktest.py",
                 "host:fastbuildtest.py",
+                "host:twofoldertest.py",
                 "host:sleepstresstest.py",
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
@@ -1484,6 +1486,7 @@ SUITES = {
     # lane fastbuild: an unchanged tree compiles nothing, each kind of kernel input does (private copy of the tree, no boot, ~8 min).
     "fastbuild": ["host:fastbuildtest.py"],
     "fastbuildfull": ["host:fastbuildtest.py --full"],
+    "twofolder": ["host:twofoldertest.py"],
     # a file a build step reads but does not declare would let a stale output through (strace of a build, ~20 min: nightly).
     "stepaudit": ["host:stepaudittest.py"],
     "failevid": ["host:failevidtest.py"],
@@ -1897,6 +1900,7 @@ HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
+HOST_TIMEOUTS["twofoldertest.py"] = 1200  # two builds of one program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
