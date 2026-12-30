@@ -103,8 +103,18 @@ def main():
                 out[f[0]] = (f[4], int(f[2]) if f[2].isdigit() else 0)
         return out
 
-    def start(what):
+    src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
+
+    def start(what, cmdline):
+        """Boot a copy of the boot image with `cmdline` (NVMe is read-only without nvme.rw=1, and the root is on it)."""
         d("stop", timeout=60)
+        if os.path.exists(boot):
+            os.unlink(boot)
+        if subprocess.run([*imgclone.CPC, src, boot]).returncode != 0:
+            import shutil
+            shutil.copyfile(src, boot)
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot, cmdline], check=True, stdout=subprocess.DEVNULL)
+        env["LEANDROS_DISK_IMAGE"] = boot
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print(f"FAIL pcmod: {what}: boot or login\n" + d("log", timeout=60)[1][-3000:])
             return False
@@ -114,7 +124,7 @@ def main():
         return True
 
     try:
-        if not start("first boot"):
+        if not start("first boot", "nvme.rw=1"):
             return 1
         # The kernel's own lines in their order, from the kernel's buffer (the console log has the programs' lines between them).
         log = sh("dmesg | grep -a 'kmod\\]'", 90)
@@ -186,16 +196,7 @@ def main():
         check("no panic in the console log", not bad, str(bad[:3]))
 
         # ---- second boot: the blacklist of the command line counts for these requests ------------------------
-        src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
-        d("stop", timeout=60)
-        if os.path.exists(boot):
-            os.unlink(boot)
-        if subprocess.run([*imgclone.CPC, src, boot]).returncode != 0:
-            import shutil
-            shutil.copyfile(src, boot)
-        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot, "modules.blacklist=e1000e,hda"], check=True, stdout=subprocess.DEVNULL)
-        env["LEANDROS_DISK_IMAGE"] = boot
-        if start("blacklist"):
+        if start("blacklist", "nvme.rw=1 modules.blacklist=e1000e,hda"):
             mods = modules()
             check("blacklisted modules are not loaded", "e1000e" not in mods and "hda" not in mods, str(sorted(mods)))
             check("the others are", all(mods.get(m, ("", 0))[0] == "Live" for m in PRESENT if m not in ("e1000e", "hda")), str(sorted(mods)))
