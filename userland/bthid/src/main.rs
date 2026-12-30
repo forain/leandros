@@ -32,7 +32,6 @@ extern crate leandros_libc;
 
 #[macro_use]
 #[path = "../../netctl/src/common.rs"]
-#[allow(unused_macros)]
 mod common;
 pub mod report;
 

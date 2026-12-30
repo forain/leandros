@@ -18,7 +18,6 @@ pub mod accounts;
 #[path = "../../src/cgsession.rs"]
 mod cgsession;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 #[path = "../../../../lib/shadowhash/shadowhash.rs"]
 mod shadowhash;
 

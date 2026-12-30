@@ -31,7 +31,7 @@
 #![no_std]
 #![no_main]
 #![feature(c_variadic)]
-#![allow(non_camel_case_types, dead_code)]
+#![allow(non_camel_case_types)]
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
