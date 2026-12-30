@@ -1223,6 +1223,8 @@ SUITES = {
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.
                 "host:podsmoketest.py",
+                # A virtio mouse beside keyboard and tablet: its own relative node (own boot).
+                "host:virtiomousetest.py",
                 # f2fs nid allocator never re-hands a live nid. Own boot: it
                 # stops this VM, so it must come after every suite that uses it.
                 "host:f2fsnidtest.py",
@@ -1620,6 +1622,7 @@ SUITES = {
     "espreset": [*PARTS["host:espresettest.py"]],
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
+    "vmouse": ["host:virtiomousetest.py"],  # virtio-mouse-pci: its own relative node, motion/buttons/wheel (own boot)
     "f2fscp": ["host:f2fscptest.py"],
     "f2fsdiozc": ["host:f2fscrashtest.py --diozc", "host:f2fscrashtest.py --diozc --linux --iters 4", "host:f2fsdiotest.py --dev nvme --zcwrite"],  # f2fs.diozc=1: direct writes from the program's pages
     "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
