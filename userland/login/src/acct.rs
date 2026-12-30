@@ -58,6 +58,11 @@ pub fn shadow_field<'a>(line: &'a [u8], user: &str) -> Option<&'a str> {
     record::<3>(line, user).map(|r| r[1])
 }
 
+/// Is this the password an image is published with (root/root, leandro/leandro)? sshd refuses the same ones.
+pub fn is_published_password(user: &str, password: &[u8]) -> bool {
+    !user.is_empty() && user.as_bytes() == password
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +113,14 @@ mod tests {
         assert_eq!(shadow_field(b"bob:!:20000", "bob"), Some("!"));
         assert_eq!(shadow_field(b"bobby:x:1", "bob"), None);
         assert_eq!(shadow_field(b":x:1", ""), None);
+    }
+
+    #[test]
+    fn the_published_password_is_the_user_name() {
+        assert!(is_published_password("leandro", b"leandro"));
+        assert!(!is_published_password("leandro", b"Leandro"));
+        assert!(!is_published_password("leandro", b"root"));
+        assert!(!is_published_password("", b""));
     }
 
     #[test]
