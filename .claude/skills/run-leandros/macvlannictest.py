@@ -69,9 +69,9 @@ def main(argv):
             time.sleep(2)
         return f"no address on an e1000e NIC: {nic[-250:]}"
 
-    def ping():
-        """Answers to three pings of the gateway, and the output's end."""
-        out = sh("ping -c 3 -W 5 10.0.2.2 2>&1", 40)[1]
+    def ping(dev=""):
+        """Answers to three pings of the gateway, sent over `dev` only when it is given, and the output's end."""
+        out = sh(f"/bin/busybox.static ping {'-I ' + dev if dev else ''} -c 3 -W 5 10.0.2.2 2>&1", 40)[1]
         m = re.search(r"(\d+) (?:packets )?received", out)
         return int(m.group(1)) if m else 0, out[-200:]
 
@@ -95,12 +95,11 @@ def main(argv):
         rc, out = sh(add)
         macs = re.findall(r"^((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s*$", sh("cat /sys/class/net/eth0/address /sys/class/net/mv0/address")[1], re.M)
         verdict("made", rc == 0 and len(macs) == 2 and macs[0] != macs[1], f"rc={rc} addresses {macs} {out}")
-        # The gateway through the link only: a route to the one address, more exact than eth0's.
-        rc, out = sh(f"{ip} link set mv0 up && {ip} addr add 10.0.2.77/32 dev mv0 && {ip} route add 10.0.2.2/32 dev mv0 2>&1")
-        n, pout = ping()
+        # The ping is bound to the link: eth0 has the same network, and without that it is the one that sends.
+        rc, out = sh(f"{ip} link set mv0 up && {ip} addr add 10.0.2.77/24 dev mv0 2>&1")
+        n, pout = ping("mv0")
         got = sh("cat /sys/class/net/mv0/statistics/rx_packets")[1].strip()
-        verdict("answers", rc == 0 and n == 3 and got.isdigit() and int(got) >= 3, f"route rc={rc} {out} {n}/3 answers, mv0 received {got} {pout if n != 3 else ''}")
-        sh(f"{ip} route del 10.0.2.2/32 dev mv0")
+        verdict("answers", rc == 0 and n == 3 and got.isdigit() and int(got) >= 3, f"address rc={rc} {out} {n}/3 answers, mv0 received {got} {pout if n != 3 else ''}")
         n, pout = ping()
         verdict("below", n == 3, f"{n}/3 answers through eth0 {pout if n != 3 else ''}")
         rc, out = sh(f"{ip} link del mv0 2>&1")
