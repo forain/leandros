@@ -58,7 +58,7 @@ scripts/perfab/perfab.sh down
 
 ## Quiet host
 
-`run` and `all` (and `up` and `knobcheck.sh`) ask FleetCI for the machine through
+`run` and `all` (and `up`) ask FleetCI for the machine through
 [`scripts/perfab/fleet-hold.sh`](../../scripts/perfab/fleet-hold.sh): it drains the machine, so nothing new is placed on it, waits for the
 running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work. If the script itself is
 killed, a background process stops the benchmark and does that. The drain's reason carries an id of the hold, so a drain made by a person stays. After a restart in the middle of a run the machine stays drained until the next run, which recognises the old hold (its id names machine and user) and takes it back; `fleet undrain` by hand does it at once. The machine's name comes from the worker's configuration; `PERFAB_MACHINE=<name>` overrides it. On a machine that is no FleetCI worker
