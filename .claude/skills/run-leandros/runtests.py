@@ -3496,6 +3496,8 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.ccs=1"  # i915fence has the same test without CCS
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
+        if kernel_cfg(arch, "AMDGPU") == "m":
+            cmdline += " modules.load=amdgpu"  # the fake card has no PCI device that would load it
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
     # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).
