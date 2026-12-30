@@ -357,6 +357,8 @@ Tests from the host (`.claude/skills/run-leandros/`):
 
 `userland/netcheck` measures a real network (`net.test=1` runs it at boot): the NIC, link speed, the lease, DNS, a gateway ping, HTTP and download throughput. `netcheck --get URL [--par N] [--secs S] [--mb M]`, `--if NAME`, `--via HOST PORT [HOLD_S]` (which interface a new flow leaves by) and `--udp-echo PORT [SECS]` are for use by hand. It prints `NETCHECK <step>: PASS|FAIL` lines.
 
+[`scripts/netpath-check.py`](../../scripts/netpath-check.py) measures why a page loads slowly, on LeandrOS and on Linux alike: lookups per name server, connections and pages per address family, lost frames, and with `--watch` the gaps between router advertisements. [`scripts/macvlan-hw-check.sh`](../../scripts/macvlan-hw-check.sh) checks a MACVLAN link on a real card.
+
 ## See also
 
 - [netctl.md](netctl.md): the control protocol for interfaces and Wi-Fi.

@@ -150,7 +150,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 |---|---|
 | `nettest`, `udptest`, `tcpresv`, `tcpstream`, `tun`, `ip6` | IPv4 and IPv6 basics, UDP semantics, TCP streams, `tun` |
 | `net-e2e`, `netctltest`, `nmtest`, `wifisim`, `netroam` | The network daemon, the NetworkManager shim, simulated Wi-Fi, roaming |
-| `nettxtest.py`, `netidle`, `linkmon`, `netmetric`, `udppeer`, `inload`, `v6inject`, `leakdns` | The net daemon under load and idle, link changes, injected router advertisements |
+| `nettxtest.py`, `netidle`, `linkmon`, `macvlannic`, `netmetric`, `udppeer`, `inload`, `v6inject`, `leakdns` | The net daemon under load and idle, link changes, a MACVLAN link on e1000e, injected router advertisements |
 | `ssh`, `sshfull`, `sshwhole` | The guest sshd from the host's client, in parts and whole |
 | `podsmoke`, `podbridge`, `podpasta`, `podpause`, `podovl` | podman: root and rootless, bridge, pasta, overlay storage |
 | `bluetooth`, `mt7921sim`, `wifimod` | Bluetooth, the MT7921 simulator, the Wi-Fi stack as a module |
