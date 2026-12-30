@@ -24,8 +24,6 @@ CARRY_TREES = ["/etc/leandros", "/etc/apk/keys", "/etc/security", "/root", "/hom
                "/var/lib/bluetooth", "/var/lib/containers", "/var/lib/nftables", "/var/lib/xfsprogs",
                "/boot/pi/good", "/boot/pi/prev", "/boot/pi/card-stage"]
 SKIP = ("/root/soak", "/root/.cache", "/home/leandro/.cache", "/home/cosmic-greeter/.cache")
-# build-provided files the Pi copy must not replace
-KEEP_BUILD = {"/etc/leandros/network"}  # directory only; profiles.* ARE carried
 
 files, dirs = [], {}
 n = 0

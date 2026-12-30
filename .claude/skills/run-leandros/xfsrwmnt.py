@@ -305,9 +305,6 @@ def main():
         r = run(["xfs_logprint", "-t", imgs["a"]])
         check("A: the log is clean after umount", "<CLEAN>" in r.stdout, r.stdout + r.stderr)
 
-        def inode_of(img, path):
-            r = run(["xfs_db", "-r", "-c", f"path {path}", "-c", "p core.mode core.uid core.gid core.mtime.sec", img])
-            return r.stdout
         env = {"TZ": "UTC"}
         t1 = run(["xfs_db", "-r", "-c", "path /f1", "-c", "p core.mode core.uid core.gid", imgs["a"]], env=env).stdout
         t2 = run(["xfs_db", "-r", "-c", "path /f2", "-c", "p core.mtime.sec", imgs["a"]], env=env).stdout
