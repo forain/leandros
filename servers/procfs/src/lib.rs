@@ -12,7 +12,7 @@ use ipc::{port, Message};
 use spin::Mutex;
 
 use alloc::borrow::Cow;
-use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth, num_text};
+use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth, WinRead, num_text};
 use fscore::text::Text;
 use fscore::errno::{EINVAL, EIO};
 
@@ -383,6 +383,15 @@ impl fscore::synth::DirProvider for PidProv {
                 _ => Ok(0),
             });
             return Some(Spec::pages(show).gated(gate).with_mode(0o444).owned(ou, og).mute(EINVAL));
+        }
+        if file == b"pagemap" {
+            // Gated like the maps; the token also says whether the opener may see frame numbers.
+            let read: WinRead = Arc::new(|off, len, o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_pagemap_read(tok, off, len, o).map_err(errno));
+            let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_pagemap_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
+                _ => Ok(0),
+            });
+            return Some(Spec::window(read).gated(gate).with_mode(0o400).owned(ou, og).mute(EINVAL));
         }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
             // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the

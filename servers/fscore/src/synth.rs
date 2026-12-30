@@ -62,6 +62,9 @@ pub struct SeqCur { pub pos: u64, pub aux: Option<alloc::boxed::Box<dyn core::an
 /// `Ok(true)`: there may be more, `Ok(false)`: this was the end. Called with no lock held. On an error the reader drops the piece
 /// and puts the position back to where it was before the call, so the next read makes the same records again.
 pub type SeqNext = Arc<dyn Fn(&mut SeqCur, &mut Vec<u8>, &Cx, u64) -> R<bool> + Send + Sync>;
+/// Appends the bytes of a [`Kind::Window`] file from the offset (first argument) on, at most a [`SEQ_PIECE`] and at most the length asked for;
+/// nothing appended = the end. The length is what is left of the whole read, so the first call sees the size the reader gave. Called with no lock held.
+pub type WinRead = Arc<dyn Fn(u64, usize, &mut Vec<u8>, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`ShowTok`] into page-sized pieces; a text with `oom()` set fails the read with ENOMEM.
 pub type ShowPages = Arc<dyn Fn(&mut Text, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`Store`] with the open-time gate token of the handle.
@@ -96,6 +99,8 @@ pub enum Kind {
     AttrBy { show: ShowCx, open: OpenBy, store: StoreBy },
     /// Read-only file made piece by piece while it is read (see [`SeqNext`]).
     Seq { next: SeqNext },
+    /// Read-only binary file computed for the window that is read: no snapshot and no state between reads (`pagemap`).
+    Window { read: WinRead },
     /// Read-only file whose snapshot is kept in page-sized pieces.
     Pages { show: ShowPages },
     Link(LinkTarget),
@@ -131,6 +136,7 @@ impl Spec {
         Spec { kind: Kind::AttrBy { show, open, store }, mode: 0o644, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: true, gate_all: false, per_caller: false, mute: 0 }
     }
     pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn window(read: WinRead) -> Spec { Spec { kind: Kind::Window { read }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
     pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
@@ -705,7 +711,7 @@ impl Synth {
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
             Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
-            Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
+            Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Window { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             // The text is made at readlink, perhaps another one for each reader: Linux reports size 0 (/proc/self).
@@ -1082,7 +1088,7 @@ impl Synth {
             Kind::AttrCx { show: f, .. } | Kind::AttrBy { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((Snap::Flat(v), ver)) }
             Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((Snap::Flat(v), ver)) }
             Kind::Pages { show: f } => { let mut t = Text::new(); f(&mut t, cx, tok)?; if t.oom() { return Err(ENOMEM); } Ok((Snap::Pages(t), ver)) }
-            Kind::Seq { .. } => Err(EIO), // never read through a snapshot
+            Kind::Seq { .. } | Kind::Window { .. } => Err(EIO), // never read through a snapshot
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((Snap::Bin(b), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -1097,6 +1103,24 @@ impl Synth {
             let n = part.len().min(len - done);
             if n == 0 { break; }
             let left = (self.copy_out)(dst.wrapping_add(done), part.as_ptr(), n);
+            done += n - left.min(n);
+            if left != 0 { if done == 0 { return Err(EFAULT); } break; }
+        }
+        Ok(done)
+    }
+
+    /// Read `len` bytes at `off` of a [`Kind::Window`] file, a piece at a time. Errors only when nothing was read.
+    fn read_win(&self, read: &WinRead, cx: &Cx, tok: u64, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len.min(SEQ_PIECE)).is_err() { return Err(ENOMEM); }
+        let mut done = 0usize;
+        while done < len {
+            buf.clear();
+            let Some(at) = off.checked_add(done as u64) else { break };
+            match read(at, len - done, &mut buf, cx, tok) { Ok(()) => {} Err(e) if done == 0 => return Err(e), Err(_) => break }
+            let n = buf.len().min(len - done);
+            if n == 0 { break; }
+            let left = (self.copy_out)(dst.wrapping_add(done), buf.as_ptr(), n);
             done += n - left.min(n);
             if left != 0 { if done == 0 { return Err(EFAULT); } break; }
         }
@@ -1487,7 +1511,7 @@ impl FileOps for Synth {
     fn poll_edge(&self, ino: Ino, fh: Fh, ev: u32) -> Option<(u32, u32, u64)> {
         let mut st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
-        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
+        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Window { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
         if self.page_ver.get().is_some() && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
         if st.handles.get(&fh.0).is_none() { return None; }
         let (ev, seq) = self.poll_locked(&mut st, ino, fh, ev).ok()?;
@@ -1541,8 +1565,14 @@ impl FileOps for Synth {
                     if let Some(h) = st.handles.get_mut(&fh.0) { if off == 0 { h.seen = s.ver; } h.seq = Some(s); }
                     return r;
                 }
-                current?;
-                let (kind, ver) = kind.unwrap_or(Err(ESTALE))?;
+                let gone = current.err();
+                let (kind, ver) = match (kind.unwrap_or(Err(ESTALE)), gone) {
+                    // As for the pieces above: the process went away in the middle of a pass.
+                    (Ok((Kind::Window { .. }, _)), Some(_)) if off != 0 => return Ok(0),
+                    (_, Some(e)) => return Err(e),
+                    (k, None) => k?,
+                };
+                if let Kind::Window { read } = &kind { return self.read_win(read, cx, tok, off, dst, len); }
                 let (snap, ver) = self.snapshot(kind, ver, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
@@ -1562,6 +1592,7 @@ impl FileOps for Synth {
         let cx = self.caller_cx();
         let (kind, ver) = self.kind_of(ino.0)?;
         if let Kind::Seq { next } = kind { return self.read_seq(&mut SeqSt::new(next, ver), &cx, 0, off, dst, len); }
+        if let Kind::Window { read } = &kind { return self.read_win(read, &cx, 0, off, dst, len); }
         let (snap, _) = self.snapshot(kind, ver, &cx, 0)?;
         self.read_window(&snap, off, dst, len)
     }

@@ -2393,6 +2393,14 @@ pub fn proc_page_tables(pid: Pid) -> usize {
     n
 }
 
+/// The words of `/proc/<pid>/pagemap` for the pages from `va` on (see [`mm::vmm::AddressSpace::pagemap`]); false: no address space.
+/// Lets interrupts in after each call, so callers pass a few hundred words at most.
+pub fn proc_pagemap(pid: Pid, va: usize, pfn: bool, out: &mut [u64]) -> bool {
+    let ok = with_process_as_n(pid, false, |a| a.pagemap(va, pfn, out)).is_some();
+    irq_window();
+    ok
+}
+
 /// `/proc/<pid>/maps`, `smaps`, `smaps_rollup`: one `emit` per VMA from `cur` on, in address order.
 ///
 /// Chunked: the target's AS lock is dropped (and an IRQ window opened) every

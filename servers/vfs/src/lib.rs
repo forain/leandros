@@ -4506,12 +4506,12 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
 
 /// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). Ask [`proc_pid_synth`]: `cmdline`
 /// is one of them unless `procfs.cmdline=0`.
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
-pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
+pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap"];
 /// `cmdline` is on the synth tree too; `procfs.cmdline=0` takes it off.
 static PROC_CMDLINE_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(true);
 pub(crate) fn set_proc_cmdline(on: bool) { PROC_CMDLINE_SYNTH.store(on, atomic::Ordering::Relaxed); }
@@ -5031,6 +5031,38 @@ pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out
     // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
     if sched::exec_seq(tg) != tok as u32 { out.clear(); return Ok(false); }
     r
+}
+
+/// In the token of a `pagemap` handle: the opener has CAP_SYS_ADMIN and sees frame numbers. (Bits 32 to 54 are the process number.)
+const PAGEMAP_PFN: u64 = 1 << 63;
+
+/// Open-time gate of `/proc/<vname>[/task/<tname>]/pagemap`: that of the maps, and what the opener may see (later readers of the
+/// descriptor see the same, as on Linux).
+pub fn proc_pagemap_open(vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Result<u64, i32> {
+    let tok = proc_gated_open(vname, tname, caller)?;
+    Ok(if sched::caps::host_capable_of(caller, sched::caps::CAP_SYS_ADMIN) { tok | PAGEMAP_PFN } else { tok })
+}
+
+/// Up to 4 KiB of `pagemap` at `off`, one 64-bit word for each page of the address space (`len` is the size of the read, which has to be
+/// made of whole words). Empty at the end, and when the target is gone or exec'd since the open.
+pub fn proc_pagemap_read(tok: u64, off: u64, len: usize, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
+    if off % 8 != 0 || len % 8 != 0 { return Err(-22); }
+    let (pfn, tok) = (tok & PAGEMAP_PFN != 0, tok & !PAGEMAP_PFN);
+    let Some(tg) = proc_tok_target(tok) else { return Ok(()) };
+    let end = (mm::vmm::USER_VA_END / 4096) as u64;
+    let (mut at, mut left) = (off / 8, (len / 8).min(512));
+    let mut w = [0u64; 128];
+    while left != 0 && at < end {
+        let n = left.min(w.len()).min((end - at) as usize);
+        if !sched::proc_pagemap(tg, at as usize * 4096, pfn, &mut w[..n]) { break; }
+        out.try_reserve(n * 8).map_err(|_| -12)?;
+        for x in &w[..n] { out.extend_from_slice(&x.to_ne_bytes()); }
+        at += n as u64;
+        left -= n;
+    }
+    // An exec since the check above: these may be pages of the new image, which the gate never looked at.
+    if sched::exec_seq(tg) != tok as u32 { out.clear(); }
+    Ok(())
 }
 
 /// Next piece of `cmdline` of `/proc/<vname>[/task/<tname>]`. Anyone may read it; every piece is of the image the process runs now, as
@@ -14423,7 +14455,7 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false), (b"net", 4, 0o555, true),
     (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
-    (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
+    (b"smaps_rollup", 8, 0o444, true), (b"pagemap", 8, 0o400, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
     (b"setgroups", 8, 0o644, true), (b"oom_score_adj", 8, 0o644, true),
     (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true),
@@ -14565,7 +14597,7 @@ const PROC_SYSTEM_FILES: &[&[u8]] = &[b"/proc/meminfo", b"/proc/uptime", b"/proc
                                       b"/proc/sys/fs/ovl_selftest", b"/proc/sys/kernel/random/boot_id", b"/proc/sys/kernel/random/uuid", b"/proc/kmod_initrd", b"/proc/kmod_buildid"];
 const PROC_PID_FILES: &[&[u8]] = &[b"stat", b"status", b"statm", b"cmdline", b"comm", b"maps", b"smaps",
                                    b"smaps_rollup", b"environ", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid", b"cgroup",
-                                   b"mountinfo", b"mounts", b"wchan", b"syscall"];
+                                   b"mountinfo", b"mounts", b"wchan", b"syscall", b"pagemap"];
 
 /// `/proc/<pid|self>/root` or `/proc/<pid|self>/root/<rest>` → `rest`
 /// (empty for the root itself) when the process is alive. See handle_open_m.

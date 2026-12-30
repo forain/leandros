@@ -6227,6 +6227,36 @@ impl AddressSpace {
         unsafe { crate::paging::count_user_page_tables(self.page_table_root, from, 128) }
     }
 
+    /// The words of `/proc/<pid>/pagemap` (Linux Documentation/admin-guide/mm/pagemap.rst) for the pages from `va` on. Bit 63: present,
+    /// 61: page of a file or of shared memory, 56: mapped by nobody else, 55: soft-dirty, 0 to 54: frame number, only with `pfn`.
+    /// Nothing here follows soft-dirty, so every present page says "may be dirty": a tool that saves only dirty pages then saves too much,
+    /// never too little. No page is ever in swap (62). Device memory reads 0, it is not counted as memory of the process either.
+    pub fn pagemap(&self, va: usize, pfn: bool, out: &mut [u64]) {
+        out.fill(0);
+        if self.contents_released { return; }
+        let end = va.saturating_add(out.len() * PAGE_SIZE);
+        for e in self.index.iter_from(va) {
+            if e.start >= end { break; }
+            let Some(r) = self.regions.get(e.slot as usize).and_then(|r| r.as_ref()) else { continue };
+            let kind = r.rss_kind();
+            if kind == RssKind::None { continue; }
+            let shared = kind == RssKind::Shmem;
+            let data_pages = if is_file_backed(r.file_cap) { r.file_pages() } else { usize::MAX };
+            for at in (r.start.max(va)..r.end.min(end)).step_by(PAGE_SIZE) {
+                let idx = (at - r.start) / PAGE_SIZE;
+                let phys = if r.lazy { r.lazy_pages.get(idx).copied().unwrap_or(0) }
+                           else if r.phys != 0 { r.phys + idx * PAGE_SIZE } else { 0 };
+                if phys == 0 { continue; }
+                let mut w = 1u64 << 63 | 1 << 55;
+                if shared || (kind == RssKind::File && idx < data_pages && !r.is_written(idx)) { w |= 1 << 61; }
+                // The object behind a shared mapping holds a reference of its own (see `vma_census_from`).
+                if !r.lazy || (crate::pageref::get(phys) as usize).saturating_sub(shared as usize) <= 1 { w |= 1 << 56; }
+                if pfn { w |= (phys / PAGE_SIZE) as u64 & ((1 << 55) - 1); }
+                out[(at - va) / PAGE_SIZE] = w;
+            }
+        }
+    }
+
     /// Changes whenever a VMA comes, goes, or changes its extent or protection; not when pages do.
     pub fn shape(&self) -> u64 { self.shape }
 

@@ -3791,10 +3791,110 @@ static void maps_other_uid(void) {
         if (fd >= 0 || errno != EACCES) _exit(12);
         fd = open("/proc/1/smaps", O_RDONLY);
         if (fd >= 0 || errno != EACCES) _exit(13);
+        fd = open("/proc/1/pagemap", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(14);
         _exit(0);
     }
     int st = 0; waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+/* /proc/<pid>/pagemap: one 64-bit word for each page (Linux admin-guide/mm/pagemap.rst). */
+#define PM_PRESENT (1ull << 63)
+#define PM_FILE (1ull << 61)
+#define PM_EXCL (1ull << 56)
+#define PM_SOFT (1ull << 55) /* Linux sets it for untouched pages of a new mapping too */
+#define PM_PFN ((1ull << 55) - 1)
+static uint64_t pm_word(int fd, const void *p) {
+    uint64_t w = ~0ull;
+    off_t at = (off_t)((uintptr_t)p / (uintptr_t)getpagesize() * 8);
+    return pread(fd, &w, 8, at) == 8 ? w : ~0ull;
+}
+static void pagemap(void) {
+    const char *n = "pagemap";
+    size_t pg = (size_t)getpagesize();
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) { fail(n, "open: %s", strerror(errno)); return; }
+    struct stat sb;
+    if (fstat(fd, &sb) || (sb.st_mode & 07777) != 0400 || sb.st_size != 0) { fail(n, "mode %o size %lld", (unsigned)sb.st_mode, (long long)sb.st_size); close(fd); return; }
+    volatile char *a = mmap(NULL, 8 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int self = open("/proc/self/exe", O_RDONLY);
+    volatile char *f = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, self, 0);
+    volatile char *s = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (self < 0 || a == MAP_FAILED || f == MAP_FAILED || s == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); close(fd); return; }
+    madvise((void *)a, 8 * pg, MADV_NOHUGEPAGE);
+    a[2 * pg] = 1; a[3 * pg] = 1; s[0] = 1; (void)f[0];
+    uint64_t w[8];
+    off_t at = (off_t)((uintptr_t)a / pg * 8);
+    int root = geteuid() == 0;
+    /* A window over touched and untouched pages. */
+    if (pread(fd, w, sizeof w, at) != (ssize_t)sizeof w) { fail(n, "pread: %s", strerror(errno)); return; }
+    for (int i = 0; i < 8; i++) {
+        int on = i == 2 || i == 3;
+        if (!!(w[i] & PM_PRESENT) != on || (!on && (w[i] & ~PM_SOFT))) { fail(n, "page %d word %#llx", i, (unsigned long long)w[i]); return; }
+        if (on && ((w[i] & PM_FILE) || !(w[i] & PM_EXCL))) { fail(n, "own page %d word %#llx", i, (unsigned long long)w[i]); return; }
+        if (on && root && !(w[i] & PM_PFN)) { fail(n, "no frame number for root"); return; }
+    }
+    if (root && (w[2] & PM_PFN) == (w[3] & PM_PFN)) { fail(n, "two pages in one frame"); return; }
+    /* lseek + read says the same as pread. */
+    uint64_t one = 0;
+    if (lseek(fd, at + 16, SEEK_SET) != at + 16 || read(fd, &one, 8) != 8 || one != w[2]) { fail(n, "read after lseek %#llx", (unsigned long long)one); return; }
+    uint64_t wf = pm_word(fd, (void *)f), ws = pm_word(fd, (void *)s);
+    if (wf == ~0ull || (wf & (PM_PRESENT | PM_FILE)) != (PM_PRESENT | PM_FILE)) { fail(n, "file page %#llx", (unsigned long long)wf); return; }
+    if (ws == ~0ull || (ws & (PM_PRESENT | PM_FILE | PM_EXCL)) != (PM_PRESENT | PM_FILE | PM_EXCL)) { fail(n, "shared page %#llx", (unsigned long long)ws); return; }
+    /* Whole words only. */
+    errno = 0; if (pread(fd, w, 12, at) != -1 || errno != EINVAL) { fail(n, "12 bytes: %s", strerror(errno)); return; }
+    errno = 0; if (pread(fd, w, 8, at + 4) != -1 || errno != EINVAL) { fail(n, "offset + 4: %s", strerror(errno)); return; }
+    /* The end is the end of the address space. */
+    if (pread(fd, w, 8, (off_t)1 << 50) != 0) { fail(n, "read past the end"); return; }
+    /* A child shares the page until one of the two writes it, and has no frame numbers without the capability. */
+    int up[2], dn[2];
+    if (pipe(up) || pipe(dn)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 0;
+        int cf = open("/proc/self/pagemap", O_RDONLY);
+        uint64_t x = pm_word(cf, (void *)(a + 2 * pg));
+        if (x == ~0ull || !(x & PM_PRESENT) || (x & PM_EXCL)) _exit(1);
+        a[2 * pg] = 2;
+        x = pm_word(cf, (void *)(a + 2 * pg));
+        if (x == ~0ull || !(x & PM_EXCL)) _exit(2);
+        close(cf);
+        if (write(up[1], &b, 1) != 1 || read(dn[0], &b, 1) != 1) _exit(3);
+        if (root) {
+            if (setgid(1000) || setuid(1000)) _exit(4);
+            prctl(PR_SET_DUMPABLE, 1);
+            cf = open("/proc/self/pagemap", O_RDONLY);
+            if (cf < 0) _exit(5);
+            x = pm_word(cf, (void *)(a + 2 * pg));
+            if (x == ~0ull || !(x & PM_PRESENT) || (x & PM_PFN)) _exit(6);
+        }
+        _exit(0);
+    }
+    char b = 0, p[64];
+    int bad = 0;
+    close(up[1]);
+    if (read(up[0], &b, 1) == 1) {
+        /* The file of another process, and through its task directory. */
+        for (int k = 0; k < 2 && !bad; k++) {
+            if (k) snprintf(p, sizeof p, "/proc/%d/task/%d/pagemap", c, c); else snprintf(p, sizeof p, "/proc/%d/pagemap", c);
+            int o = open(p, O_RDONLY);
+            uint64_t x = o < 0 ? ~0ull : pm_word(o, (void *)(a + 2 * pg));
+            if (x == ~0ull || !(x & PM_PRESENT) || (root && (x & PM_PFN) == (w[2] & PM_PFN))) { fail(n, "%s: word %#llx", p, (unsigned long long)x); bad = 1; }
+            if (o >= 0) close(o);
+        }
+    }
+    if (write(dn[1], &b, 1) != 1 && !bad) { fail(n, "child gone"); bad = 1; }
+    int st = 0; waitpid(c, &st, 0);
+    close(up[0]); close(dn[0]); close(dn[1]);
+    if (bad) return;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    /* What is unmapped reads 0. */
+    munmap((void *)(a + 2 * pg), pg);
+    if (pm_word(fd, (void *)(a + 2 * pg)) != 0) { fail(n, "unmapped page is there"); return; }
+    munmap((void *)a, 8 * pg); munmap((void *)f, pg); munmap((void *)s, pg);
+    close(self); close(fd);
     pass(n);
 }
 
@@ -4053,7 +4153,7 @@ static void pid_reuse_dirfd(void) {
 static void pid_dir_names(void) {
     const char *n = "pid_dir_names";
     static const char *want[] = { "fd", "fdinfo", "ns", "environ", "status", "cmdline", "comm", "stat", "statm", "maps",
-                                  "smaps", "mountinfo", "cgroup", "exe", "cwd", "root", "task", NULL };
+                                  "smaps", "pagemap", "mountinfo", "cgroup", "exe", "cwd", "root", "task", NULL };
     char path[64]; snprintf(path, sizeof path, "/proc/%d", (int)getpid());
     DIR *d = opendir(path);
     if (!d) { fail(n, "opendir %s: %s", path, strerror(errno)); return; }
@@ -5261,6 +5361,7 @@ int main(int argc, char **argv) {
     sysctl_files();
     sys_listings();
     maps_other_uid();
+    pagemap();
     stat_split();
     maps_vdso();
     syscall_wchan_gate();
