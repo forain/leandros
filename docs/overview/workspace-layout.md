@@ -11,7 +11,7 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`kernel`](../../kernel) | Entry point (`kernel_main`), the syscall dispatcher and Linux personality, init-time server registration, kernel log | [kernel](../kernel/README.md), [syscalls](../kernel/syscalls.md) |
 | [`mm`](../../mm) | Buddy allocator, slab allocator, VMM and VMAs, page tables, copy-on-write, page cache | [memory](../kernel/memory.md) |
 | [`sched`](../../sched) | Preemptive SMP scheduler, context switch, clone/fork, futexes, signals, credentials, watchdog and lock tracking, user-copy accessors | [scheduler](../kernel/scheduler.md), [processes](../kernel/processes.md) |
-| [`ipc`](../../ipc) | Port table, message types, direct port handlers, `Channel` abstraction | [IPC](../kernel/ipc.md) |
+| [`ipc`](../../ipc) | Port table, message types, direct port handlers | [IPC](../kernel/ipc.md) |
 | [`elf`](../../elf) | ELF64 parser and loader: `ET_EXEC`, `ET_DYN` at a load bias, `PT_INTERP` | [processes](../kernel/processes.md) |
 | [`boot`](../../boot) | Multiboot2, Limine and Device Tree (FDT) parsers producing `BootInfo` | [boot](../kernel/boot.md) |
 | [`arch/x86_64`](../../arch/x86_64) | GDT/TSS, IDT, APIC/x2APIC, IOAPIC, PIC, SYSCALL entry, SMP, timer, RTC | [x86-64](../kernel/arch-x86_64.md) |

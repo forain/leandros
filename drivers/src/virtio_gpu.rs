@@ -690,9 +690,6 @@ static FENCE_AHEAD_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EnqErr { Busy, Other }
 
-/// `submit_3d` failure: `Busy` = retired-ahead fence ceiling (answer EAGAIN),
-/// `Other` = anything else (EIO). Decided under the device lock.
-
 /// Whether fence `id` has retired, without `VIRTIO_GPU`: `id <= floor` or
 /// published retired-ahead. The floor only rises, so a hit on it is final and
 /// the slot scan is skipped when no fence is ahead. A slot is cleared (and the
