@@ -4194,6 +4194,7 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
             else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
             else if (kind == 6) { pid_t c = fork(); if (c == 0) _exit(0); if (c > 0) waitpid(c, NULL, 0); }
             else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
+            else if (kind == 8) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); while (syscall(SYS_getdents64, hold, buf, sizeof buf) > 0) {} } }
             else { if (readlink(path, buf, sizeof buf) < 0) {} }
         }
         r[run] = (now_ns() - t0) / iters;
@@ -4218,6 +4219,11 @@ static void bench(int iters) {
     bench_one("getdents /proc/<pid>", 1, p, iters);
     bench_one("  open+close /proc/<pid>", 4, p, iters);
     bench_one("  lseek+getdents held /proc/<pid>", 5, p, iters);
+    bench_one("held list /proc/self/fd", 8, "/proc/self/fd", iters);
+    bench_one("held list /proc/self/fdinfo", 8, "/proc/self/fdinfo", iters);
+    bench_one("held list /proc/self/ns", 8, "/proc/self/ns", iters);
+    snprintf(p, sizeof p, "/proc/%d/task", (int)getpid());
+    bench_one("held list /proc/<pid>/task", 8, p, iters);
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self/fd/0", 2, "/proc/self/fd/0", iters);
     bench_one("lstat /proc/self/fd/0", 7, "/proc/self/fd/0", iters);
