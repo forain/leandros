@@ -535,6 +535,23 @@ async fn unlock_is_refused_in_a_sandbox() {
 /// `lockbus-test unlock UID` and `unlock-after-end UID`: call Unlock as the bus's user UID and print the answer. The second
 /// connects, forks and ends; its child calls when that has happened.
 fn unlock(after_end: bool, uid: u32) {
+    let stream = connected(after_end);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
+    let answer = rt.block_on(async {
+        let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+        let c = zbus::connection::Builder::unix_stream(stream).user_id(uid).build().await?;
+        c.call_method(Some("org.freedesktop.login1"), SESSION_PATH, Some(LOGIN1_SESSION), "Unlock", &()).await
+    });
+    match answer {
+        Ok(_) => println!("unlocked"),
+        Err(zbus::Error::MethodError(name, text, _)) => println!("refused: {name}: {}", text.unwrap_or_default()),
+        Err(e) => println!("no answer: {e}"),
+    }
+}
+
+/// A connection to the session's bus, not yet greeted. With `after_end` the process that made it has ended when this
+/// returns, in its child. Only for a process with one thread.
+pub(crate) fn connected(after_end: bool) -> std::os::unix::net::UnixStream {
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let socket = address.strip_prefix("unix:path=").unwrap().split(',').next().unwrap();
     let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
@@ -552,17 +569,7 @@ fn unlock(after_end: bool, uid: u32) {
         }
     }
     stream.set_nonblocking(true).unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
-    let answer = rt.block_on(async {
-        let stream = tokio::net::UnixStream::from_std(stream).unwrap();
-        let c = zbus::connection::Builder::unix_stream(stream).user_id(uid).build().await?;
-        c.call_method(Some("org.freedesktop.login1"), SESSION_PATH, Some(LOGIN1_SESSION), "Unlock", &()).await
-    });
-    match answer {
-        Ok(_) => println!("unlocked"),
-        Err(zbus::Error::MethodError(name, text, _)) => println!("refused: {name}: {}", text.unwrap_or_default()),
-        Err(e) => println!("no answer: {e}"),
-    }
+    stream
 }
 
 /// The services of this program that run on the session's bus, and their names.

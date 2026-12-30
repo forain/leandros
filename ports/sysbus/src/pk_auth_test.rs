@@ -6,11 +6,13 @@
 //! Needs no network. One PASS/FAIL line per check, `PKAUTH_TEST pass=N fail=M` last.
 //!
 //! Stages (the second argument): none = root's part, `user` = under dbus-run-session as the
-//! administrator, `direct` = one question without a bus, `register` = register as an agent.
+//! administrator, `direct` = one question without a bus, `register` = register as an agent,
+//! `register-after-end` = the same on the connection of a process that has ended.
 
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -228,6 +230,39 @@ async fn register(c: &zbus::Connection) -> zbus::Result<()> {
     .map(|_| ())
 }
 
+/// What only looks like the session's dialog. Nobody is registered yet, so that is no reason to refuse.
+fn only_the_dialog_itself(t: &mut Count, address: &str) -> std::io::Result<()> {
+    let pidfd = |pid: u32| {
+        // SAFETY: a plain system call; a descriptor it gives is new and ours.
+        match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32 {
+            fd if fd >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let us = std::process::id();
+    let r = crate::polkit::is_agent(us, pidfd(us)?.as_fd());
+    t.check("this process counts as the dialog", r.is_ok(), r);
+    let mut other = Command::new("sleep").arg("600").spawn()?;
+    let fd = pidfd(other.id());
+    let r = fd.as_ref().map(|fd| crate::polkit::is_agent(other.id(), fd.as_fd()));
+    t.check("another program does not", matches!(r, Ok(Err(why)) if why.starts_with("only cosmic-osd")), r);
+    other.kill()?;
+    other.wait()?;
+    // The dialog's number, but the caller it was asked for has ended.
+    let r = crate::polkit::is_agent(us, fd?.as_fd());
+    t.check("its number for a caller that has ended does not", r == Err("the calling process has ended"), r);
+
+    let ways: [(&str, &[&str], &str); 2] = [
+        ("the dialog's path in a sandbox: refused", &["bwrap", "--bind", "/", "/", "--", OSD, "pk-auth-test", "register"], "not from a sandbox"),
+        ("the connection of a dialog that has ended: refused", &[OSD, "pk-auth-test", "register-after-end"], "the calling process has ended"),
+    ];
+    for (name, argv, why) in ways {
+        let (rc, out) = output(Command::new(argv[0]).args(&argv[1..]).env("DBUS_SESSION_BUS_ADDRESS", address));
+        t.check(name, out.contains("AccessDenied") && out.contains(why), (rc, out));
+    }
+    Ok(())
+}
+
 fn refused_registration(r: &zbus::Result<()>) -> bool {
     matches!(r, Err(zbus::Error::MethodError(n, _, _)) if n.as_str().ends_with(".AccessDenied"))
 }
@@ -274,6 +309,7 @@ async fn user_stage(t: &mut Count) -> zbus::Result<()> {
     agent.object_server().at(AGENT_PATH, Agent(script.clone())).await?;
     let (rc, out) = output(Command::new(SELF).args(["pk-auth-test", "register"]).env("DBUS_SESSION_BUS_ADDRESS", &address));
     t.check("another program as the dialog: refused", rc == 3, (rc, out));
+    only_the_dialog_itself(t, &address)?;
     let r = register(&agent).await;
     t.check("cosmic-osd as the dialog: accepted", r.is_ok(), &r);
     let r = register(&other).await;
@@ -610,8 +646,12 @@ pub fn main() -> bool {
             r.is_ok()
         }
         Some("direct") => direct(&args[1..]).map_err(|e| println!("direct: {e}")).is_ok(),
-        Some("register") => {
-            let r = rt().block_on(async { register(&zbus::connection::Builder::session()?.build().await?).await });
+        Some(verb @ ("register" | "register-after-end")) => {
+            let stream = crate::lockbus_test::connected(verb == "register-after-end");
+            let r = rt().block_on(async {
+                let stream = tokio::net::UnixStream::from_std(stream)?;
+                register(&zbus::connection::Builder::unix_stream(stream).build().await?).await
+            });
             println!("{r:?}");
             // The caller wants to see a refusal (3), not any other error.
             std::process::exit(if refused_registration(&r) { 3 } else { 1 })

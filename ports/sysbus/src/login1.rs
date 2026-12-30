@@ -156,7 +156,7 @@ async fn caller_creds(conn: &zbus::Connection, hdr: &Header<'_>) -> (u32, u32) {
 }
 
 /// Whether process `pid` is in the user and mount namespaces of this one, the session's.
-fn in_our_namespaces(pid: u32) -> std::io::Result<bool> {
+pub(crate) fn in_our_namespaces(pid: u32) -> std::io::Result<bool> {
     for ns in ["user", "mnt"] {
         if std::fs::read_link(format!("/proc/{pid}/ns/{ns}"))? != std::fs::read_link(format!("/proc/self/ns/{ns}"))? {
             return Ok(false);
@@ -192,15 +192,17 @@ async fn refuse_sandboxed(conn: &zbus::Connection, hdr: &Header<'_>) -> zbus::fd
     }
 }
 
+/// To be asked after a look at /proc: a process that still runs had its number all the time, so it was the one looked at.
+pub(crate) fn still_runs(pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
+    let mut p = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    if unsafe { libc::poll(&mut p, 1, 0) } != 0 { Err("the calling process has ended") } else { Ok(()) }
+}
+
 /// Whether the process that `pid` and `pidfd` stand for may unlock; if not, the answer it gets.
 pub(crate) fn may_unlock(pid: u32, pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
     let ours = in_our_namespaces(pid);
-    // Asked after the look at /proc: a process that still runs had its number all the time, so it was the one looked at.
-    let mut p = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    if unsafe { libc::poll(&mut p, 1, 0) } != 0 {
-        return Err("the calling process has ended");
-    }
+    still_runs(pidfd)?;
     match ours {
         Ok(true) => Ok(()),
         Ok(false) => Err("not from a sandbox"),
