@@ -2583,7 +2583,8 @@ fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosG
     let seq = SETFL_SEQ.load(atomic::Ordering::SeqCst); // before the table is unlocked
     if !multi && !(dir || ofd::pos_shared(e.ofd)) { return Ok(g); }
     let e = *e;
-    if multi { g.file = FileRef::new(e, true); }
+    // With one user it is no reference, only the entry: a directory read goes on with it, without looking the number up again.
+    if multi || dir { g.file = FileRef::new(e, multi); }
     let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
     tbls.release();
     if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq), true)?; }
