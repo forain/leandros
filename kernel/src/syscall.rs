@@ -12286,7 +12286,7 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
         normalize_stack(&raw[..rn], abs, cwd, &mut out)
     })??;
     let ns = &out[..on];
-    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return vfs::op::open_proc_dir(ns, flags as u32); }
     // Only an open that got past everything below is remembered, so a hit needs none of it.
     let fast = fscore::vfast::mode() != 0;
     let g0 = if fast { fscore::vfast::gen() } else { 0 };

@@ -3042,7 +3042,8 @@ impl Serve {
         drop(old);
     }
     /// Open the directory `full` again as before: no walk, the gate of the directory asked anew. `None`: nothing is remembered.
-    fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+    /// What is remembered came to this mount by the same name, so while the routing is unchanged the caller need not ask for the mount.
+    pub fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         let rel = self.rl(full);
         let e = self.dir_slot(pid, rel).lock().as_ref().filter(|e| e.pid == pid && e.follow == (flags & O_NOFOLLOW == 0) && e.rel == rel)?.clone();
         if self.dir_memo_key(host, full, flags)? != e.key { return None; }

@@ -26205,6 +26205,38 @@ pub mod op {
             if v <= -FIFO_BASE { fifo_ack(port, (-v - FIFO_BASE) as u64); }
             return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
         }
+        OpenRes::Done(install(port, v, path, mnt, flags, pid, linked, renames))
+    }
+
+    /// The port of the tree at /proc while no other mount lies there or below, resolved once per routing-table generation.
+    fn proc_route_port() -> Option<u32> {
+        static MEMO: atomic::AtomicU64 = atomic::AtomicU64::new(0); // (generation + 1) << 32 | port; port 0 = none
+        let g = reg().generation() as u64 + 1;
+        let m = MEMO.load(atomic::Ordering::Relaxed);
+        if m >> 32 == g & 0xffff_ffff { return if m as u32 != 0 { Some(m as u32) } else { None }; }
+        let p = reg().sole_claim_at(b"/proc");
+        MEMO.store(g << 32 | p.unwrap_or(0) as u64, atomic::Ordering::Relaxed);
+        p
+    }
+
+    /// Open the directory `ns` below /proc (normalised, in namespace 0) that this caller opened before: `Serve::open_dir_memo`, with
+    /// the tests of `open_at` before it. None: nothing happened, take the general way. Only for O_DIRECTORY, so files pay nothing.
+    pub fn open_proc_dir(ns: &[u8], flags: u32) -> Option<isize> {
+        if flags & O_DIRECTORY == 0 || devtmpfs::on() && devtmpfs::pending() { return None; }
+        let port = proc_route_port()?;
+        let (None, mnt) = crate::alias::translate_plain(ns)? else { return None };
+        let renames = inotify::renames();
+        if renames.is_some() && (inotify::perm_watched() || inotify::may_watch(ns)) { return None; }
+        if mnt::orphan_dirty() { return None; }
+        let pid = sched::tgid_of(sched::current_pid());
+        let v = fscore::serve::with_direct_open(port, |sv| sv.open_dir_memo(&FSCORE_HOST, ns, flags as u64, pid))??;
+        if v < 0 { return if v >= -4095 { Some(v as isize) } else { None }; }
+        // (A link on the way, `self`, is no matter: `inotify_real_name` is asked as for any other.)
+        Some(install(port, v, ns, mnt, flags, pid, true, renames))
+    }
+
+    /// The descriptor of file `v` that `port` just opened as `path`, or the errno with the file closed again.
+    fn install(port: u32, v: i64, path: &[u8], mnt: Option<u32>, flags: u32, pid: u32, linked: bool, renames: Option<u32>) -> isize {
         let kind = VnodeKind::MountedFile { port, file_id: v as u32 };
         let w = writer_port(&kind, flags);
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0, w), None => ofd::alloc_file(w) };
@@ -26236,7 +26268,7 @@ pub mod op {
                         if let Some(w) = inotify_writable(&kind, flags) { inotify_opened(pid, fd, (ofd_id, w), path, link, isdir, renames); }
                     }
                 }
-                OpenRes::Done(fd as isize)
+                fd as isize
             }
             Err(e) => {
                 // Nothing names the open-file slot: release it, as `handle_open_m`'s failure arm does.
@@ -26246,7 +26278,7 @@ pub mod op {
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
                 let _ = call_port(port, proxy);
-                OpenRes::Done(e)
+                e
             }
         }
     }
