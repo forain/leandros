@@ -179,6 +179,7 @@ def kexec_part(check, run_id, is_mod):
 
 def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
     m = MODES[name]
+    failed = check.failed
     boot_img = os.path.join(REPO, f"ahci-{run_id}-{name}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
@@ -251,7 +252,7 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
             rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
             th.join()
             check("error" not in res.get("r", {"error": 1}), "timeout: throttle lifted over QMP", res)
-            check("VERIFY_RC=0" in out and "ok" in out, "timeout: verify correct after the resets", out)
+            check("VERIFY_RC=0" in out and "ok" in out, "timeout: verify correct after the resets", out if len(out) < 400 else out[:1500] + " ... " + out[-200:])
         elif name == "flush":
             dd = f"dd if=/dev/zero of={a} bs=4096 count=1 conv=fsync"
             out = drv("run", f"{dd} 2>&1; echo DD1_RC=$?; {dd} 2>&1; echo DD2_RC=$?", "60", timeout=120)[1]
@@ -285,6 +286,9 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
         log = wait_log(run_id, "port(s) stopped in", 90)
         drv("stop", timeout=60)
         log_checks(check, name, log, arch)
+        if check.failed != failed:
+            # The files under /tmp are those of the last boot only.
+            for l in [l for l in log.splitlines() if re.search(r"AHCI|ahci\.|io_timeout|command line|cmdline", l)][:80]: print(f"log: {name}: {l.strip()[:300]}")
         if name == "data":
             check(file_sha(d1) == expect_b, "data: the image on the host holds the copy after power-off")
     finally:
@@ -309,8 +313,10 @@ def main():
 
     def check(cond, what, detail=""):
         nonlocal ok
-        print(("ok   " if cond else "FAIL ") + what + ("" if cond else "  " + str(detail).strip()[-400:]), flush=True)
+        print(("ok   " if cond else "FAIL ") + what + ("" if cond else "  " + str(detail).strip()[-1800:]), flush=True)
         ok = ok and bool(cond)
+        check.failed += not cond
+    check.failed = 0
 
     try:
         # Without a .config to read, a boot with the data disks tells whether the kernel has the driver.
