@@ -3330,7 +3330,7 @@ impl OpenNumber {
         let fd = tbl.alloc_fd().ok_or(tbl.no_fd)?;
         if tbl.fds.waits.try_reserve(1).is_err() { return Err(-12); }
         tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid(), open: true });
-        tbl.fds.reserve(fd);
+        tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd` made the room
         Ok(OpenNumber(Some((key, fd))))
     }
 
