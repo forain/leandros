@@ -346,6 +346,9 @@ _CA_TESTS = (
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
     ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | grep -E '^(ERROR|WARNING)'; echo "$o" | tail -n 3)"; n=1; fi; done; [ $n = 0 ] || echo "marked broken: $(awk '/^P:/ {p = substr($0, 3)} /^f:.*[fs]/ {print p}' /lib/apk/db/installed)"; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
+    # the default wallpaper of each of the three settings names an installed picture (the first data directory that has the
+    # component's v1 counts, as for cosmic-config)
+    ("wallpaper", r"""for c in CosmicBackground CosmicBackground.Dark CosmicBackground.Light; do f=; for d in /usr/local/share /usr/share; do [ -d $d/cosmic/com.system76.$c/v1 ] && { f=$d/cosmic/com.system76.$c/v1/all; break; }; done; p=$(grep -o 'Path("[^"]*")' "$f"); p=${p#*\"}; p=${p%\"*}; [ -f "$p" ] || { echo "$c: $f names '$p', which is not there"; exit 1; }; done"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex

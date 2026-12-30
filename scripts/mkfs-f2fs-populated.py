@@ -2881,6 +2881,13 @@ def main():
         m4_share_files.append(("/usr/share/dbus-1/services", "org.freedesktop.portal.Desktop.service",
                                os.path.join(_glue, "org.freedesktop.portal.Desktop.service")))
         m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
+        # The default wallpaper: the packaged defaults name pictures that no package has (ports/desktop-defaults/wallpaper).
+        _wall = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "desktop-defaults", "wallpaper")
+        for _sfx, _fn in (("", "all"), (".Dark", "all.dark"), (".Light", "all.light")):
+            _dd = f"/usr/local/share/cosmic/com.system76.CosmicBackground{_sfx}/v1"
+            _parts = _dd.strip("/").split("/")
+            m4_share_dirs.update("/" + "/".join(_parts[:i]) for i in range(2, len(_parts) + 1))
+            m4_share_files.append((_dd, "all", os.path.join(_wall, _fn)))
         m5_exec_files.append(("/usr/libexec", "xdg-desktop-portal-launch", os.path.join(_glue, "xdg-desktop-portal-launch")))
     _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
     # udisks ejects a medium with the program `eject`. busybox-static has it, but brings no links; the package eject
