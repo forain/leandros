@@ -67,5 +67,24 @@ class IdlePower(unittest.TestCase):
         self.assertRegex(t, r"(?m)^  change % +\+0\.0 +-50\.0$")
         self.assertRegex(t, r"(?m)^pipe_rtt median/p90 us +25\.1/30\.0 +-$")
 
+    def test_series_plan(self):
+        steps, back = ip.plan("hlt,teo,hlt", "a@b")
+        self.assertEqual([s[0] for s in steps], ["hlt-1", "teo-1", "hlt-2"])
+        self.assertEqual(steps[1][2], ["deploy-kernel", "--arch", "x86_64", "--append", "idle=mwait cpuidle.governor=teo",
+                                       "--via-linux", "a@b", "--reboot"])
+        self.assertEqual(back, [["discard"], ["reboot", "--via-linux", "a@b"]])
+        self.assertEqual(ip.plan("hlt", None)[1], [["discard"], ["reboot"]])
+        for bad in ("", "hlt,poll"):
+            with self.assertRaises(ValueError):
+                ip.plan(bad, None)
+
+    def test_the_mode_is_checked_on_the_machine(self):
+        text = SNAP.format(driver="intel_idle", tsc=1, pc2=0, n=1, c6=0, uj=1)
+        self.assertIsNone(ip.wrong_mode("teo", text))
+        self.assertIn("needs intel_idle, ladder", ip.wrong_mode("mwait", text))
+        self.assertIn("needs halt", ip.wrong_mode("hlt", text))
+        self.assertIsNotNone(ip.wrong_mode("hlt", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
