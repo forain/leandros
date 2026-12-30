@@ -1417,9 +1417,10 @@ def _build_cmd(arch, mode="uefi", venus=False, virgl=False):
 
 
 def _root_bus_args(virtio_args):
-    """LEANDROS_ROOT_BUS=virtio|nvme|usb (default virtio): attach the ROOT disk (drive0) as an
-    NVMe namespace or a usb-storage device on qemu-xhci instead of virtio-blk; the data disks
-    stay virtio. Exercises the boot-path drivers (NVME, USB_STORAGE) in QEMU."""
+    """LEANDROS_ROOT_BUS=virtio|nvme|usb|ahci (default virtio): attach the ROOT disk (drive0) as an
+    NVMe namespace, a usb-storage device on qemu-xhci or a SATA disk on an ich9-ahci of its own
+    (id ahciroot) instead of virtio-blk; the data disks stay virtio. Exercises the boot-path
+    drivers (NVME, USB_STORAGE, AHCI) in QEMU."""
     # LEANDROS_ROOTFS_BPS_WRITE=<bytes/s>: throttle the root FILESYSTEM disk's writes
     # (QEMU throttling.bps-write on data0), a slow-flash stand-in (lane f2fsatomic).
     bps = os.environ.get("LEANDROS_ROOTFS_BPS_WRITE", "")
@@ -1427,32 +1428,40 @@ def _root_bus_args(virtio_args):
         virtio_args = [a + f",throttling.bps-write={bps}" if a.startswith("if=none,id=data0,") else a
                        for a in virtio_args]
     bus = os.environ.get("LEANDROS_ROOT_BUS", "virtio") or "virtio"
-    # LEANDROS_ROOTFS_BUS=nvme|usb moves the root FILESYSTEM disk (data0, LABEL=leandros-root) instead
+    # LEANDROS_ROOTFS_BUS=nvme|usb|ahci moves the root FILESYSTEM disk (data0, LABEL=leandros-root) instead
     # of the boot disk: the kernel must then mount root through the nvme / usb_storage driver
     # (the root-on-module gate, scripts/kmod/rootmodtest.sh).
     fsbus = os.environ.get("LEANDROS_ROOTFS_BUS", "virtio") or "virtio"
     if bus == "virtio" and fsbus == "virtio":
         return virtio_args
-    if bus not in ("virtio", "nvme", "usb") or fsbus not in ("virtio", "nvme", "usb"):
-        sys.exit(f"ERROR: LEANDROS_ROOT_BUS / LEANDROS_ROOTFS_BUS must be virtio, nvme or usb (got {bus}/{fsbus})")
+    if bus not in ("virtio", "nvme", "usb", "ahci") or fsbus not in ("virtio", "nvme", "usb", "ahci"):
+        sys.exit(f"ERROR: LEANDROS_ROOT_BUS / LEANDROS_ROOTFS_BUS must be virtio, nvme, usb or ahci (got {bus}/{fsbus})")
     out, hit = [], False
     for i, a in enumerate(virtio_args):
         if bus != "virtio" and a.startswith("virtio-blk-pci,drive=drive0"):
             hit = True
             if bus == "nvme":
                 out.append("nvme,drive=drive0,serial=leandros-root,bootindex=0")
+            elif bus == "ahci":
+                out.append("ide-hd,drive=drive0,bus=ahciroot.0,serial=leandros-root,bootindex=0")
             else:
                 out.append("usb-storage,bus=xhci.0,drive=drive0,id=usbroot,bootindex=0")
         elif fsbus != "virtio" and a.startswith("virtio-blk-pci,drive=data0"):
             hit = True
             if fsbus == "nvme":
                 out.append("nvme,drive=data0,serial=leandros-rootfs")
+            elif fsbus == "ahci":
+                out.append("ide-hd,drive=data0,bus=ahciroot.1,serial=leandros-rootfs")
             else:
                 out.append("usb-storage,bus=xhci.0,drive=data0,id=usbrootfs")
         else:
             out.append(a)
     if not hit:
         return virtio_args
+    if "ahci" in (bus, fsbus):
+        # the controller must exist before its disks
+        j = min(k for k, a in enumerate(out) if a.startswith("ide-hd,drive=")) - 1
+        out[j:j] = ["-device", "ich9-ahci,id=ahciroot"]
     if "usb" in (bus, fsbus):
         # the controller must exist before the usb-storage device
         j = min(k for k, a in enumerate(out) if a.startswith("usb-storage,bus=xhci.0")) - 1

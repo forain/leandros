@@ -2,7 +2,11 @@
 # End-to-end test of the LeandrOS installer backend (userland/leandros-install)
 # in QEMU:
 #
-#   scripts/installer-test.sh [aarch64|x86_64] [virtio|nvme] [--via-gui]     (default: aarch64 virtio)
+#   scripts/installer-test.sh [aarch64|x86_64] [virtio|nvme|ahci] [--via-gui]     (default: aarch64 virtio)
+#
+# ahci: the target is a SATA disk (needs a kernel with CONFIG_AHCI, build-all.sh --kconfig ahci or ahcimod). It is an
+# `sd` disk like the stick, so its name is read from the installer's list, and after the install the root disk is told
+# from the stick by not being removable.
 #
 #  1. boot a GPT USB stick image with a blank install-target disk attached;
 #  2. over ssh (scripts/remote.py, LEANDROS_REMOTE=qemu): `leandros-install list`
@@ -29,8 +33,8 @@ cd "$ROOT"
 ARCH="${1:-aarch64}"
 BUS="${2:-virtio}"
 [ "${3:-}" = "--via-gui" ] && VIA_GUI=1
-case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme]"; exit 2 ;; esac
-case "$BUS" in virtio|nvme) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme]"; exit 2 ;; esac
+case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme|ahci]"; exit 2 ;; esac
+case "$BUS" in virtio|nvme|ahci) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme|ahci]"; exit 2 ;; esac
 TARGET_DEV=/dev/vda; [ "$BUS" = nvme ] && TARGET_DEV=/dev/nvme0n1
 PSEP=""; [ "$BUS" = nvme ] && PSEP=p
 WORK="$ROOT/target/installer-test-$ARCH-$BUS"
@@ -93,6 +97,13 @@ if [ -n "${GUI_BIN:-}" ]; then
     $REMOTE run 'chmod +x /tmp/leandros-installer && cp /tmp/leandros-installer /bin/leandros-installer && sync' >/dev/null
 fi
 $REMOTE run 'leandros-install list --json' > "$WORK/list.json"
+if [ "$BUS" = ahci ]; then
+    # The one disk that may be installed to: the stick is the boot disk.
+    TARGET_DEV="/dev/$(python3 -c "import json,sys; e=[json.loads(l)['name'] for l in open('$WORK/list.json') if l.startswith('{') and json.loads(l)['eligible'] and json.loads(l)['name'].startswith('sd')]; print(e[0] if len(e)==1 else '')")"
+    [ "$TARGET_DEV" != /dev/ ] || { cat "$WORK/list.json"; fail "no single eligible sd disk in the list"; }
+    $REMOTE run "cat /sys/block/${TARGET_DEV#/dev/}/removable" | tr -d '\r' | grep -qx 0 || fail "$TARGET_DEV is removable: not the SATA disk"
+    ok "SATA target is $TARGET_DEV"
+fi
 python3 - "$WORK/list.json" "${TARGET_DEV#/dev/}" <<'PY' || fail "list --json"
 import json, sys
 disks = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
@@ -190,14 +201,26 @@ if [ "$BUS" = nvme ]; then grep -q 'nvme.rw=1' "$WORK/limine.conf" || fail "nvme
 mdir -i "$TGT@@$P1" ::/EFI/BOOT | grep -qi 'BOOT.*EFI' || fail "EFI/BOOT/BOOT*.EFI missing"
 ok "ESP: limine.conf rewritten, EFI/BOOT present"
 
+# root_on_sata: with an sd target the root disk must be the fixed (SATA) one, never the stick.
+root_on_sata() {
+    [ "$BUS" = ahci ] || return 0
+    local d
+    d="$($REMOTE run "sed -n 's|^/dev/\\(sd[a-z]\\)2 / .*|\\1|p' /proc/mounts" | tr -d '\r' | head -1)"
+    [ -n "$d" ] || fail "no sd root in /proc/mounts"
+    $REMOTE run "cat /sys/block/$d/removable" | tr -d '\r' | grep -qx 0 || fail "root disk $d is removable: it is the stick"
+    ok "root disk $d is the SATA disk (not removable)"
+}
+
 # 4. Boot the target alone.
 echo "== boot the target alone"
+[ "$BUS" = ahci ] && TARGET_DEV='/dev/sd[a-z]'
 boot_vm alone --boot-disk="$TGT,$BUS"
 CMD="$($REMOTE run 'cat /proc/cmdline' | tr -d '\r')"
 case "$CMD" in *"root=PARTUUID=$ROOT_PUUID"*) ok "booted with root=PARTUUID=$ROOT_PUUID" ;; *) fail "cmdline: $(echo "$CMD" | sed -E 's/([A-Za-z0-9_.]*(psk|password)[A-Za-z0-9_.]*=)[^ ]*/\1<redacted>/g')" ;; esac
 MNT="$($REMOTE run 'cat /proc/mounts' | tr -d '\r')"
 echo "$MNT" | grep -Eq "^${TARGET_DEV}${PSEP}2 / " || { echo "$MNT" | head -5; fail "root is not ${TARGET_DEV}${PSEP}2"; }
 echo "$MNT" | grep -Eq "^${TARGET_DEV}[p]?4 /home " || { echo "$MNT" | head -8; fail "/home is not on the target"; }
+root_on_sata
 ok "root and /home mounted from the target"
 # Headless --no-gpu: init declines to start COSMIC (no software rendering) and
 # leaves the serial login; ssh answering (above) and that message are the
@@ -226,6 +249,7 @@ case "$CMD" in *"root=PARTUUID=$ROOT_PUUID"*) ;; *) fail "cmdline with stick: $(
 MNT="$($REMOTE run 'cat /proc/mounts' | tr -d '\r')"
 echo "$MNT" | grep -Eq "^${TARGET_DEV}${PSEP}2 / " || { echo "$MNT" | head -5; fail "with the stick attached, root is not ${TARGET_DEV}${PSEP}2"; }
 echo "$MNT" | grep -Eq "^${TARGET_DEV}[p]?4 /home " || { echo "$MNT" | head -8; fail "with the stick attached, /home is not on the target"; }
+root_on_sata
 ok "stick attached: root and /home still come from the target"
 stop_vm
 

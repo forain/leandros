@@ -8,7 +8,7 @@
 # virtio_blk first: positional root rule.
 virtio_blk
 nvme
-ahci optional
+ahci
 usb_storage
 sdhci
 virtio_gpu console

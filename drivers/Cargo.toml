@@ -40,6 +40,7 @@ drv-lapinv = []
 drv-i2c-hid = []
 drv-i2c-i801 = []
 drv-nvme = []
+drv-ahci = []
 drv-sdhci = []
 # CONFIG_SENSORS_CORETEMP=y gates drivers/src/hwmon/coretemp.rs (=m: modules/coretemp includes the same file).
 drv-coretemp = []

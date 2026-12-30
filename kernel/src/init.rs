@@ -541,6 +541,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // NVMe SSDs (read-only unless nvme.rw=1): registered before klog::init so
     // the bring-up diagnostics reach the stick's log partition.
     if drivers::nvme::init(crate::boot_cmdline().unwrap_or("")) != 0 { vfs_server::set_proc_nvme(drivers::nvme::proc_text); }
+    // SATA disks on AHCI (CONFIG_AHCI): registered here for the same reason.
+    drivers::ahci::init(crate::boot_cmdline().unwrap_or(""));
     // Amazon (EBS) controller holding the booted root: writable without nvme.rw=1. Disks of the module: `kapi_blk_register`.
     {
         let _ = drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk());

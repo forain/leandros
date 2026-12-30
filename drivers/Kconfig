@@ -144,6 +144,11 @@ config NVME
 	depends on PCI
 	default y
 
+config AHCI
+	tristate "AHCI SATA"
+	depends on PCI
+	default n
+
 config SDHCI
 	tristate "SDHCI SD/eMMC (Pi 5, raspi4b)"
 	depends on BOARD_RPI5 || BOARD_RASPI4B

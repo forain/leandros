@@ -74,6 +74,7 @@ mod-kvm = ["drv-kvm-host"]
 # Never enabled in the kernel: the loadable kvm module (modules/kvm) sets it to swap the body's kenv seam.
 kmod-body = []
 drv-nvme = ["drivers/drv-nvme"]
+drv-ahci = ["drivers/drv-ahci"]
 drv-sdhci = ["drivers/drv-sdhci"]
 drv-sensors-coretemp = ["drivers/drv-coretemp"]
 mod-sensors-coretemp = []

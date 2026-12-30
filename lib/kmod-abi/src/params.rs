@@ -87,6 +87,8 @@ impl Kind {
 fn table(module: &str) -> &'static [(&'static str, Kind)] {
     use Kind::*;
     const TABLE: &[(&str, &[(&str, Kind)])] = &[
+        ("ahci", &[("disable", Bool), ("io_timeout", Int), ("irq", Bool), ("ncq", Bool), ("ready_ms", Int), ("ro", Bool), ("testerr", Int),
+            ("trim", Bool)]),
         ("amdgpu", &[("fake", Int), ("uapi_log", Int)]),
         ("brcmf", &[("btc", Str), ("country", Str), ("disable", Bool), ("dp", Str), ("mac", Str), ("pm", Str),
             ("roam", Word(&["auto", "off", "linux"]))]),

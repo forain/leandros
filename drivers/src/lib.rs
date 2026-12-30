@@ -283,6 +283,13 @@ pub mod nvme;
 #[cfg(not(feature = "drv-nvme"))]
 #[path = "stubs/nvme.rs"]
 pub mod nvme;
+/// AHCI SATA disks registered as `sd<letter>` block devices (ATAPI media as `sr<N>`).
+#[cfg(feature = "drv-ahci")]
+pub mod ahci;
+/// CONFIG_AHCI=n or =m: the entry points the kernel calls, inert (a module registers its own pm hooks).
+#[cfg(not(feature = "drv-ahci"))]
+#[path = "stubs/ahci.rs"]
+pub mod ahci;
 #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
 pub mod sdhci;
 /// VideoCore mailbox — the only source of a framebuffer on a Raspberry Pi 5,

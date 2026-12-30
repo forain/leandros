@@ -68,6 +68,7 @@ static BUILTIN: &[Dev] = &[
     Dev { name: "iwlwifi", phase: ph::WIFI, kexec: Some(iwl_kexec), ..NONE },
     Dev { name: "block", phase: ph::BLOCK, suspend: Some(crate::pm::blk_suspend), resume: Some(crate::pm::blk_resume),
           block_shutdown: Some(drivers::nvme::shutdown_all), kexec: Some(drivers::nvme::kexec_disable), ..NONE },
+    Dev { name: "ahci", phase: ph::BLOCK, block_shutdown: Some(drivers::ahci::shutdown_all), kexec: Some(drivers::ahci::kexec_disable), ..NONE },
     Dev { name: "xhci", phase: ph::USB, suspend: Some(crate::pm::xhci_suspend), resume: Some(crate::pm::xhci_resume), ..NONE },
     Dev { name: "pci", phase: ph::PCI, suspend: Some(crate::pm::pci_suspend), resume: Some(crate::pm::pci_resume), ..NONE },
     // After PCI: the watchdog stops last and starts first, so it covers the other hooks (its registers are plain MMIO).

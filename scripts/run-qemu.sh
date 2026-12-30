@@ -234,7 +234,7 @@ while [[ "$#" -gt 0 ]]; do
         --usb-stick) USB_STICK="mbr"; shift ;;
         --usb-stick=mbr|--usb-stick=gpt) USB_STICK="${1#--usb-stick=}"; shift ;;
         --usb-stick=*) echo "❌ --usb-stick takes mbr or gpt (got '${1#--usb-stick=}')"; exit 1 ;;
-        # --install-target=<img>[,nvme|virtio]: a blank (sparse 24 GiB when
+        # --install-target=<img>[,nvme|virtio|ahci]: a blank (sparse 24 GiB when
         # missing) install target, never boot-indexed. --boot-disk=<img>[,bus]:
         # boot UEFI from that disk (bootindex=0) with a fresh vars file; the
         # virtio data disks are dropped, and with --usb-stick the stick is
@@ -875,14 +875,15 @@ if [ -n "$USB_STICK" ]; then
 fi
 
 # ── Installer disks (--install-target, --boot-disk) ─────────────────────────
-# "img[,nvme|virtio]" (default virtio). The target is a blank sparse image the
+# "img[,nvme|virtio|ahci]" (default virtio; ahci = a SATA disk on an ich9-ahci of its own). The target is a blank sparse image the
 # installer (scripts/installer-test.sh) writes; the boot disk is that image
 # booted alone through UEFI.
 disk_spec_args() { # <img> <id> <bus> <bootindex-suffix>; prints one arg per line
     case "$3" in
         nvme) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "nvme,drive=$2,serial=leandros$2$4" ;;
         virtio) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "virtio-blk-pci,drive=$2$4" ;;
-        *) echo "❌ disk bus must be nvme or virtio (got '$3')" >&2; exit 1 ;;
+        ahci) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "ich9-ahci,id=ahci$2" -device "ide-hd,drive=$2,bus=ahci$2.0,serial=leandros$2$4" ;;
+        *) echo "❌ disk bus must be nvme, virtio or ahci (got '$3')" >&2; exit 1 ;;
     esac
 }
 INSTALL_ARGS=()
