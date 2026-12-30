@@ -24,7 +24,6 @@ macro_rules! wr {
     };
 }
 
-pub const ICH_HCR_EN: u64 = 1;
 
 /// ICH_LR<n>_EL2 read, n in 0..16.
 fn lr_rd(n: usize) -> u64 {

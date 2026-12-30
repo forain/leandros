@@ -740,9 +740,7 @@ pub struct Msi { pub addr: u64, pub data: u32, pub lpi: u32 }
 
 /// Allocate an LPI for the PCI function with requester ID `rid`, map it in
 /// the ITS and enable it. The caller programs `addr`/`data` into the device.
-pub fn alloc_msi(rid: u32) -> Option<Msi> { alloc_msi_cpu(rid, 0) }
-
-/// [`alloc_msi`] whose LPI is delivered to CPU index `cpu` (collection = cpu); None if that CPU cannot take LPIs.
+/// The LPI is delivered to CPU index `cpu` (collection = cpu); None if that CPU cannot take LPIs.
 pub fn alloc_msi_cpu(rid: u32, cpu: usize) -> Option<Msi> {
     if !available() { return None; }
     let devid = devid_for_rid(rid);
@@ -791,7 +789,7 @@ pub fn alloc_msi_cpu(rid: u32, cpu: usize) -> Option<Msi> {
     Some(Msi { addr: TRANSLATER_PA.load(Ordering::Acquire), data: ev, lpi })
 }
 
-/// Release an LPI from [`alloc_msi`]: unmap it and disable it.
+/// Release an LPI from [`alloc_msi_cpu`]: unmap it and disable it.
 pub fn free_msi(lpi: u32) {
     if !available() || lpi < LPI_BASE || (lpi - LPI_BASE) as usize >= LPI_COUNT { return; }
     let idx = (lpi - LPI_BASE) as usize;

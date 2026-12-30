@@ -48,11 +48,6 @@ fn serial_print_str(s: &str) {
     unsafe { serial_print(s.as_ptr(), s.len()); }
 }
 
-#[allow(dead_code)]
-extern "C" {
-    /// Save all registers and call the appropriate Rust handler.
-    fn exc_vector_table();
-}
 
 /// What an EL1 synchronous exception does besides the usual; one byte, so
 /// that a normal boot pays for one load.
@@ -800,9 +795,6 @@ static SERROR_SEEN: AtomicU64 = AtomicU64::new(0);
 /// would turn the log into an undefined-instruction fault. `serror.errrec=1`.
 pub static SERROR_ERRREC: AtomicBool = AtomicBool::new(false);
 
-pub fn serror_count() -> u64 {
-    SERROR_COUNT.load(SeOrd::Relaxed)
-}
 
 fn has_ras() -> bool {
     let pfr0: u64;
