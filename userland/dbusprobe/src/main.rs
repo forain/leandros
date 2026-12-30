@@ -241,10 +241,6 @@ struct RecvMsg {
     error_name: Option<(usize, usize)>,
     sender: Option<(usize, usize)>,
     body_start: usize,
-    // Not read by any caller today (body parsing walks its own array-length
-    // prefix instead), but kept for parity with `body_start` / future callers.
-    #[allow(dead_code)]
-    body_len: usize,
 }
 
 unsafe fn read_exact(fd: i32, buf: &mut [u8]) -> bool {
@@ -308,7 +304,7 @@ unsafe fn recv_message(fd: i32, buf: &mut [u8]) -> Option<RecvMsg> {
             _ => break, // unexpected/array-typed header field — stop, best effort
         }
     }
-    Some(RecvMsg { mtype, msg_serial, reply_serial, error_name, sender, body_start, body_len })
+    Some(RecvMsg { mtype, msg_serial, reply_serial, error_name, sender, body_start })
 }
 
 /// Read messages until one whose REPLY_SERIAL matches `expected` shows up
