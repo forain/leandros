@@ -456,6 +456,8 @@ pub struct Synth {
     magic: core::sync::atomic::AtomicU32,
     /// Version of what a [`Kind::Pages`] file with this open-time token shows (see [`Synth::set_page_events`]).
     page_ver: spin::Once<fn(u64) -> u64>,
+    /// How often attributes were set (`FileOps::dir_key`).
+    sets: core::sync::atomic::AtomicU64,
     /// Lock-free revalidation memo: the table of published stamps and the key function (see [`Synth::set_memo_key`]).
     memo: MemoTab,
     memo_key: spin::Once<fn() -> Option<u64>>,
@@ -478,7 +480,7 @@ impl Synth {
         let mut nodes = map();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(), sets: core::sync::atomic::AtomicU64::new(0),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -1240,6 +1242,7 @@ impl InodeOps for Synth {
         if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
         if sa.mask & sa::UID != 0 { n.uid = Some(sa.uid); }
         if sa.mask & sa::GID != 0 { n.gid = Some(sa.gid); }
+        self.sets.fetch_add(1, core::sync::atomic::Ordering::Release);
         self.attr_of(&st, ino.0)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
@@ -1386,6 +1389,28 @@ impl FileOps for Synth {
     fn open_dir_fast(&self, ino: Ino) -> Option<(Fh, OpenFlags)> {
         // Answered from the stamp or not at all: `open` does the rest, and would do it again.
         if self.stamped(ino.0, match self.memo_key.get() { Some(f) => f()?, None => return None })? { Some((Fh(0), OpenFlags::default())) } else { None }
+    }
+    fn dir_key(&self) -> Option<(u64, u64)> {
+        let sets = self.sets.load(core::sync::atomic::Ordering::Acquire);
+        Some((self.memo_key.get()?()?, sets))
+    }
+    fn dir_lasting(&self, ino: Ino) -> bool {
+        let st = self.st.lock();
+        let Ok(a) = self.attr_of(&st, ino.0) else { return false };
+        if !a.is_dir() || a.attributes & ATTR_GATE_ALL == 0 && a.mode & 0o444 != 0o444 { return false; }
+        let mut at = ino.0;
+        for _ in 0..16 {
+            if at == ROOT { return true; }
+            let Some(n) = st.nodes.get(&at).filter(|n| !n.dead) else { return false };
+            at = n.parent;
+            if !st.nodes.get(&at).is_some_and(|p| p.spec.gate.is_none()) || !self.attr_of(&st, at).is_ok_and(|a| a.mode & 0o111 == 0o111) { return false; }
+        }
+        false
+    }
+    fn open_dir_known(&self, ino: Ino, k: u64, flags: u32, cx: &Cx) -> Option<R<()>> {
+        if self.stamped(ino.0, k)? { return Some(Ok(())); }
+        let g = self.st.lock().nodes.get(&ino.0)?.spec.gate.clone()?;
+        Some(g(Access::Open(flags), cx).map(|_| ()))
     }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         // A provider directory found current by the revalidation (no gate) needs nothing else: one lock fewer per directory open.

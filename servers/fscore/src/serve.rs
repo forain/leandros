@@ -335,6 +335,11 @@ pub struct Node { pub ino: u64, pub v: IView }
 /// The tries of one call by path that met ESTALE ([`Serve::retry`]); `at`: the epoch before this try, for a remote file system.
 struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
+/// A directory of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
+/// system's `dir_key` is `key`, which covers the caller, the walk and the directory.
+struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, path: Vec<u8>, cx: Cx }
+const DIR_MEMOS: usize = 16;
+
 /// One remembered walk (see `Serve::walk_memo_ns`): the key is the path, the caller (pid and every credential field the permission
 /// checks read) and the walk flags; the value is the result with its canonical path.
 struct WMemo {
@@ -692,6 +697,8 @@ pub struct Serve {
     /// Reads of this mount need the reader's pid only: `VFS_READ` gets a `Cx` without credentials.
     pub lean_read: core::sync::atomic::AtomicBool,
     walk_memo: Mutex<Vec<WMemo>>,
+    /// Remembered directory opens, by a hash of the caller and the path.
+    dir_memo: [Mutex<Option<Arc<DirMemo>>>; DIR_MEMOS],
     /// See [`Serve::hold_names`].
     names: Apart<[NameLock; NAME_LOCKS]>,
     far_names: FarNames,
@@ -993,7 +1000,7 @@ impl Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), dir_memo: [const { Mutex::new(None) }; DIR_MEMOS], far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
             files: Files::new(paths, pins), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
@@ -1180,6 +1187,7 @@ impl Serve {
         for b in self.dc.iter() { let mut g = b.lock_keyed(&DC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
         for b in self.ic.iter() { let mut g = b.lock_keyed(&IC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
         { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
+        for s in self.dir_memo.iter() { let old = s.lock().take(); n += old.is_some() as usize; }
         n
     }
     /// [`shrink_names`](Self::shrink_names) for a drop_caches(2) of the user. Of files in memory the names stay, as on Linux, where
@@ -3008,11 +3016,53 @@ impl Serve {
         if n.v.acl.is_some() || want & !perm_all(a.mode) != 0 { return None; }
         Some((-(DEVNODE_BASE + (a.rdev & 0xFFFF_FFFF) as i64), DevNode { ino: n.ino, gen: a.gen }))
     }
+    /// The key an open of a directory with `flags` is remembered under, taken before its walk. `None`: such an open is not remembered,
+    /// or something looks at every walk of this caller.
+    fn dir_memo_key(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(u64, u64)> {
+        // O_NONBLOCK, O_LARGEFILE (both numbers), O_CLOEXEC change nothing here.
+        const PLAIN: u64 = O_DIRECTORY | O_NOFOLLOW | 0o4000 | 0o100000 | 0o400000 | 0o2000000;
+        if flags & !PLAIN != 0 || !self.canon.load(Relaxed) || !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0
+            || self.noperm || self.owner_gate.load(SeqCst) != 0 || host.watched() || host.jailed() || host.strict_links() || host.links_checked()
+            || host.links_used(full) != 0 || host.exec_open() { return None; }
+        self.fs.dir_key()
+    }
+    fn dir_slot(&self, pid: u32, rel: &[u8]) -> &Mutex<Option<Arc<DirMemo>>> { &self.dir_memo[fnv(pid as u64, rel) % DIR_MEMOS] }
+    /// Remember that `pid` opened directory `ino` as `rel`, whose real name is `canon`.
+    fn dir_memo_put(&self, key: (u64, u64), cx: &Cx, rel: &[u8], follow: bool, ino: u64, full: &[u8], canon: &[u8]) {
+        // A link may only be the first name (`self`): then every directory of the walk is the root or above `ino`.
+        let below = |p: &[u8]| -> Option<usize> { let p = p.strip_prefix(b"/").unwrap_or(p); Some(p.len() - p.iter().position(|&c| c == b'/')?) };
+        let (Some(a), Some(b)) = (below(rel), below(canon)) else { return };
+        let last = &rel[rel.len() - a..];
+        if last != &canon[canon.len() - b..] && (last[1..].contains(&b'/') || !canon.ends_with(last)) { return; }
+        if last.windows(2).any(|w| w == b"//" || w == b"/.") || last.len() < 2 || last.ends_with(b"/") || !self.fs.dir_lasting(Ino(ino)) { return; }
+        let copy = |s: &[u8]| -> Option<Vec<u8>> { let mut v = Vec::new(); v.try_reserve_exact(s.len()).ok()?; v.extend_from_slice(s); Some(v) };
+        let Some(rel_) = copy(rel) else { return };
+        let Ok(e) = crate::room::arc(DirMemo { key, pid: cx.pid, follow, rel: rel_, ino, path: self.real_path(full, canon), cx: *cx }) else { return };
+        let old = self.dir_slot(cx.pid, rel).lock().replace(e);
+        drop(old);
+    }
+    /// Open the directory `full` again as before: no walk, the gate of the directory asked anew. `None`: nothing is remembered.
+    fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+        let rel = self.rl(full);
+        let e = self.dir_slot(pid, rel).lock().as_ref().filter(|e| e.pid == pid && e.follow == (flags & O_NOFOLLOW == 0) && e.rel == rel)?.clone();
+        if self.dir_memo_key(host, full, flags)? != e.key { return None; }
+        match self.fs.open_dir_known(Ino(e.ino), e.key.0, flags as u32, &e.cx)? {
+            Err(ESTALE) => return None,
+            Err(x) => return Some(self.open_answer(erv(x))),
+            Ok(()) => {}
+        }
+        let mut path = Vec::new();
+        path.try_reserve_exact(e.path.len()).ok()?;
+        path.extend_from_slice(&e.path);
+        let f = OFile { ino: e.ino, dir: true, pos: 0, path, fh: Fh(0), flags, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None };
+        Some(self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => erv(x) }))
+    }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
     /// nothing observable done.
     fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 { return None; }
+        if let Some(v) = self.open_dir_memo(host, full, flags, pid) { return Some(v); }
         let rl = self.rl(full);
         let follow = flags & O_NOFOLLOW == 0;
         // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.
@@ -3102,6 +3152,7 @@ impl Serve {
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let mut canon_path: Vec<u8> = Vec::new();
         let want_canon = a(3) != 0 || self.canon.load(core::sync::atomic::Ordering::Relaxed);
+        let known = if a(3) & OPEN_ASK == 0 { self.dir_memo_key(host, full, flags) } else { None };
         let walked = self.walk_open(host, full, follow, flags, c, cx, want_canon.then_some(&mut canon_path));
         let node = match walked {
             Ok(n) => n,
@@ -3148,7 +3199,10 @@ impl Serve {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
         lc.ask.set(a(3) & OPEN_ASK != 0 && flags & O_PATH == 0);
-        self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
+        let dir = node.v.attr.is_dir().then_some(node.ino);
+        let m = self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget);
+        if let (Some(key), Some(ino)) = (known, dir) { if arg(&m, 0) as i64 >= 0 { self.dir_memo_put(key, cx, self.rl(full), follow, ino, full, &canon_path); } }
+        m
     }
 
     /// The device node an open of `full` finds: its reply code (`DEVNODE_BASE`), the host path it really has, all links
