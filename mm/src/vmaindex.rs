@@ -24,6 +24,9 @@ struct Block {
     e: Vec<Entry>,
     /// Largest distance from the end of an entry's predecessor (address 0 for the first of all) to its start.
     gap: usize,
+    /// No other distance in the block is larger than this (it may be too high). While the largest one stays at or above it
+    /// after a change, nobody has to look at all entries again.
+    rest: usize,
 }
 
 pub struct VmaIndex {
@@ -33,10 +36,13 @@ pub struct VmaIndex {
     span: usize,
     /// Memory for the next block, taken by `prepare` for the insert that needs it. Normally without capacity.
     spare: Vec<Entry>,
+    /// Where the last change was (block, position). Only a place to look first: a map, its faults and its unmap ask for the
+    /// same few entries again and again.
+    hot: (usize, usize),
 }
 
 impl VmaIndex {
-    pub const fn new() -> Self { VmaIndex { b: Vec::new(), len: 0, span: 0, spare: Vec::new() } }
+    pub const fn new() -> Self { VmaIndex { b: Vec::new(), len: 0, span: 0, spare: Vec::new(), hot: (0, 0) } }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn span(&self) -> usize { self.span }
@@ -46,12 +52,27 @@ impl VmaIndex {
     #[inline]
     fn block_of(&self, at: usize) -> usize { self.b.partition_point(|b| b.e[0].start <= at).saturating_sub(1) }
 
+    /// [`block_of`](Self::block_of) `at`, and the position in it of the first entry that ends above `at` (its length if none
+    /// does). There is at least one block.
+    #[inline]
+    fn place(&self, at: usize) -> (usize, usize) {
+        let (bi, i) = self.hot;
+        if let Some(b) = self.b.get(bi) {
+            for k in [i, i + 1] {
+                // The entry before ends at or below `at`, so the block begins below it; this one, or the end of all, is above.
+                if k == 0 || k > b.e.len() || b.e[k - 1].end > at { continue; }
+                if b.e.get(k).map_or(bi + 1 == self.b.len(), |e| e.end > at) { return (bi, k); }
+            }
+        }
+        let bi = self.block_of(at);
+        (bi, self.b[bi].e.partition_point(|e| e.end <= at))
+    }
+
     /// (block, position) of the first entry that ends above `at`.
     #[inline]
     fn seek(&self, at: usize) -> Option<(usize, usize)> {
         if self.b.is_empty() { return None; }
-        let bi = self.block_of(at);
-        let i = self.b[bi].e.partition_point(|e| e.end <= at);
+        let (bi, i) = self.place(at);
         if i < self.b[bi].e.len() { Some((bi, i)) } else if bi + 1 < self.b.len() { Some((bi + 1, 0)) } else { None }
     }
 
@@ -66,8 +87,9 @@ impl VmaIndex {
     /// The entry with the highest address that starts below `at`.
     pub fn below(&self, at: usize) -> Option<Entry> {
         if at == 0 || self.b.is_empty() { return None; }
-        let b = &self.b[self.block_of(at - 1)].e;
-        b.partition_point(|e| e.start < at).checked_sub(1).map(|i| b[i])
+        let (bi, i) = self.place(at - 1);
+        let b = &self.b[bi].e;
+        b.get(i).filter(|e| e.start < at).or_else(|| b.get(i.checked_sub(1)?)).copied()
     }
 
     /// All entries that end above `at`, in address order.
@@ -111,7 +133,7 @@ impl VmaIndex {
             let want = if self.b.is_empty() { FIRST } else { CAP };
             return self.spare.try_reserve_exact(want).is_ok() && self.b.try_reserve(1).is_ok();
         }
-        let bi = self.block_of(start);
+        let (bi, _) = self.place(start);
         let n = self.b[bi].e.len();
         if n < self.b[bi].e.capacity() { return true; }
         if n < CAP { return self.b[bi].e.try_reserve_exact((n * 2).clamp(FIRST, CAP) - n).is_ok(); }
@@ -119,7 +141,7 @@ impl VmaIndex {
         if e.try_reserve_exact(CAP).is_err() || self.b.try_reserve(1).is_err() { return false; }
         e.extend_from_slice(&self.b[bi].e[n / 2..]);
         self.b[bi].e.truncate(n / 2);
-        self.b.insert(bi + 1, Block { e, gap: 0 });
+        self.b.insert(bi + 1, Block { e, gap: 0, rest: 0 });
         self.regap(bi);
         self.regap(bi + 1);
         true
@@ -134,15 +156,22 @@ impl VmaIndex {
         if self.opens_block(start) {
             let mut e = core::mem::take(&mut self.spare);
             e.push(new);
-            self.b.push(Block { e, gap: 0 });
+            self.b.push(Block { e, gap: 0, rest: 0 });
+            self.hot = (self.b.len() - 1, 0);
             self.regap(self.b.len() - 1);
             return;
         }
-        let bi = self.block_of(start);
-        let e = &mut self.b[bi].e;
-        let i = e.partition_point(|x| x.start < start);
-        e.insert(i, new);
-        self.changed(bi);
+        let (bi, i) = self.place(start);
+        self.hot = (bi, i);
+        let before = self.end_before(bi, i);
+        self.b[bi].e.insert(i, new);
+        match self.b[bi].e.get(i + 1).map(|e| e.start) {
+            Some(next) => self.regapped(bi, [next - before, 0], [start - before, next - end]),
+            None => {
+                self.regapped(bi, [0, 0], [start - before, 0]);
+                self.next_first(bi, before, end);
+            }
+        }
     }
 
     /// Position of the entry that begins at `start`.
@@ -151,6 +180,8 @@ impl VmaIndex {
     /// Take out the entry that begins at `start`.
     pub fn remove(&mut self, start: usize) -> Option<Entry> {
         let (bi, i) = self.at(start)?;
+        self.hot = (bi, i);
+        let before = self.end_before(bi, i);
         let old = self.b[bi].e.remove(i);
         self.len -= 1;
         self.span -= old.end - old.start;
@@ -164,9 +195,16 @@ impl VmaIndex {
         if n <= CAP / 4 && bi > 0 && self.b[bi - 1].e.len() + n <= CAP / 2 && self.b[bi - 1].e.capacity() >= self.b[bi - 1].e.len() + n {
             let gone = self.b.remove(bi);
             self.b[bi - 1].e.extend_from_slice(&gone.e);
-            self.changed(bi - 1);
-        } else {
-            self.changed(bi);
+            self.regap(bi - 1);
+            if bi < self.b.len() { self.regap(bi); }
+            return Some(old);
+        }
+        match self.b[bi].e.get(i).map(|e| e.start) {
+            Some(next) => self.regapped(bi, [old.start - before, next - old.end], [next - before, 0]),
+            None => {
+                self.regapped(bi, [old.start - before, 0], [0, 0]);
+                self.next_first(bi, old.end, before);
+            }
         }
         Some(old)
     }
@@ -175,9 +213,14 @@ impl VmaIndex {
     pub fn set_end(&mut self, start: usize, end: usize) {
         let Some((bi, i)) = self.at(start) else { debug_assert!(false); return };
         let e = &mut self.b[bi].e[i];
-        self.span = self.span - (e.end - e.start) + (end - start);
+        let was = e.end;
+        self.span = self.span - (was - start) + (end - start);
         e.end = end;
-        self.changed(bi);
+        self.hot = (bi, i);
+        match self.b[bi].e.get(i + 1).map(|e| e.start) {
+            Some(next) => self.regapped(bi, [next - was, 0], [next - end, 0]),
+            None => self.next_first(bi, was, end),
+        }
     }
 
     /// The entry that begins at `start` is in another slot now.
@@ -186,20 +229,46 @@ impl VmaIndex {
         self.b[bi].e[i].slot = slot;
     }
 
-    /// Block `bi` changed, perhaps in its last end, which the gap of the next one starts from.
-    fn changed(&mut self, bi: usize) {
-        self.regap(bi);
-        if bi + 1 < self.b.len() { self.regap(bi + 1); }
+    /// End of the entry before position `i` of block `bi`, 0 for the first of all.
+    #[inline]
+    fn end_before(&self, bi: usize, i: usize) -> usize {
+        if i > 0 { return self.b[bi].e[i - 1].end; }
+        bi.checked_sub(1).and_then(|p| self.b[p].e.last()).map_or(0, |e| e.end)
+    }
+
+    /// The last end of block `bi` went from `was` to `end`: the first distance of the next block begins there.
+    #[inline]
+    fn next_first(&mut self, bi: usize, was: usize, end: usize) {
+        let Some(first) = self.b.get(bi + 1).map(|b| b.e[0].start) else { return };
+        self.regapped(bi + 1, [first - was, 0], [first - end, 0]);
+    }
+
+    /// In block `bi` the distances `old` gave way to `new` (0: none). All entries are looked at only if the largest one went
+    /// and the block may have a larger one than the new ones.
+    #[inline]
+    fn regapped(&mut self, bi: usize, old: [usize; 2], new: [usize; 2]) {
+        let b = &mut self.b[bi];
+        let (big, small) = (new[0].max(new[1]), new[0].min(new[1]));
+        if old[0] != b.gap && old[1] != b.gap {
+            if big > b.gap { b.rest = b.gap.max(small); b.gap = big; } else { b.rest = b.rest.max(big); }
+        } else if big >= b.rest {
+            b.rest = b.rest.max(small);
+            b.gap = big;
+        } else {
+            self.regap(bi);
+        }
     }
 
     fn regap(&mut self, bi: usize) {
-        let mut end = match bi.checked_sub(1) { Some(p) => self.b[p].e.last().map_or(0, |e| e.end), None => 0 };
-        let mut gap = 0;
+        let mut end = self.end_before(bi, 0);
+        let (mut gap, mut rest) = (0, 0);
         for e in &self.b[bi].e {
-            gap = gap.max(e.start - end);
+            let g = e.start - end;
+            if g > gap { rest = gap; gap = g; } else if g > rest { rest = g; }
             end = e.end;
         }
         self.b[bi].gap = gap;
+        self.b[bi].rest = rest;
     }
 }
 
@@ -224,9 +293,11 @@ mod tests {
         let mut end = 0;
         for b in &x.b {
             assert!(!b.e.is_empty() && b.e.len() <= CAP);
-            let mut gap = 0;
-            for e in &b.e { gap = gap.max(e.start - end); end = e.end; }
-            assert_eq!(gap, b.gap);
+            let mut gaps = Vec::new();
+            for e in &b.e { gaps.push(e.start - end); end = e.end; }
+            gaps.sort_unstable();
+            assert_eq!(gaps.pop(), Some(b.gap));
+            assert!(gaps.pop().unwrap_or(0) <= b.rest);
         }
     }
 

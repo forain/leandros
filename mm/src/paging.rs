@@ -119,9 +119,8 @@ impl TableList {
         while at != 0 { n += 1; at = unsafe { (crate::phys_to_virt(at) as *const usize).read() }; }
         n
     }
-    /// Free the tables; how many there were. Every CPU must have flushed.
-    pub fn free(mut self) -> usize {
-        let mut n = 0;
+    /// Free the tables. Every CPU must have flushed.
+    pub fn free(mut self) {
         while self.head != 0 {
             let phys = self.head;
             // SAFETY: an unlinked table nobody else uses; its first entry is the link.
@@ -129,9 +128,7 @@ impl TableList {
             // SAFETY: as above. The other entries are empty already.
             unsafe { (crate::phys_to_virt(phys) as *mut usize).write(0); }
             crate::buddy::free(phys, 0);
-            n += 1;
         }
-        n
     }
 }
 
@@ -315,13 +312,32 @@ const TICKET_CPUS: usize = if cfg!(target_arch = "x86_64") { 64 } else { 0 };
 pub struct FlushTicket {
     pub mask: u64,
     pub root: usize,
-    pub gens: [u64; TICKET_CPUS],
+    /// Written for the CPUs in `mask` only: clearing 512 bytes for every unmap costs more than the flush of one thread's page.
+    gens: [core::mem::MaybeUninit<u64>; TICKET_CPUS],
 }
 
 impl FlushTicket {
-    pub const EMPTY: FlushTicket = FlushTicket { mask: 0, root: 0, gens: [0; TICKET_CPUS] };
+    pub const EMPTY: FlushTicket = FlushTicket { mask: 0, root: 0, gens: [const { core::mem::MaybeUninit::uninit() }; TICKET_CPUS] };
     #[inline]
     pub fn is_empty(&self) -> bool { self.mask == 0 }
+    /// The flush generation of `cpu` when the flush was asked for. Before `cpu` goes into `mask`.
+    #[inline]
+    pub fn set_generation(&mut self, cpu: usize, generation: u64) { self.gens[cpu].write(generation); }
+    /// # Safety
+    /// `cpu` is or was in `mask` ([`FlushTicket::set_generation`] came first).
+    #[inline]
+    pub unsafe fn generation(&self, cpu: usize) -> u64 { unsafe { self.gens[cpu].assume_init() } }
+    /// Another ticket for the CPUs still waited for.
+    pub fn copy(&self) -> FlushTicket {
+        let mut t = FlushTicket { mask: self.mask, root: self.root, ..FlushTicket::EMPTY };
+        let mut m = self.mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            t.gens[c] = self.gens[c];
+        }
+        t
+    }
 }
 
 /// Flush like [`tlb_flush_range`] but do not wait for remote CPUs. The pages
