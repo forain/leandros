@@ -693,13 +693,6 @@ enum EnqErr { Busy, Other }
 /// `submit_3d` failure: `Busy` = retired-ahead fence ceiling (answer EAGAIN),
 /// `Other` = anything else (EIO). Decided under the device lock.
 
-/// True while fenced work is refused for want of retired-ahead slots (the
-/// ceiling). Callers turn a `submit_3d` failure into EAGAIN on this.
-pub fn fence_table_at_ceiling() -> bool {
-    AHEAD_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize
-        + AHEAD_QSIZE.load(core::sync::atomic::Ordering::Relaxed) as usize > AHEAD_MAX
-}
-
 /// Whether fence `id` has retired, without `VIRTIO_GPU`: `id <= floor` or
 /// published retired-ahead. The floor only rises, so a hit on it is final and
 /// the slot scan is skipped when no fence is ahead. A slot is cleared (and the
@@ -3436,42 +3429,6 @@ impl VirtioGpuDevice {
         self.submit_async(bytes, None, true)
     }
 
-    pub fn scale_blit(&mut self, resource_id: u32, _scanout_id: u32, src: (u32, u32, u32, u32), _dst: (u32, u32, u32, u32)) -> bool {
-        // Switch scanout if needed (use SOURCE dimensions for scaling)
-        if self.current_resource_id != resource_id {
-            if !self.set_scanout(resource_id, src.2, src.3) { return false; }
-            self.current_resource_id = resource_id;
-        }
-
-        // 1. Transfer to host (using source region)
-        let transfer = VirtioGpuTransferToHost2d {
-            hdr: VirtioGpuCtrlHdr {
-                type_: VirtioGpuCmd::TransferToHost2d as u32,
-                flags: 0, fence_id: 0, ctx_id: 0, padding: 0,
-            },
-            r: VirtioGpuRect { x: src.0, y: src.1, width: src.2, height: src.3 },
-            offset: 0,
-            resource_id,
-            padding: 0,
-        };
-        let transfer_data = unsafe { core::slice::from_raw_parts(&transfer as *const _ as *const u8, core::mem::size_of::<VirtioGpuTransferToHost2d>()) };
-        if !self.send_command_async(transfer_data) { return false; }
-        
-        // 2. Flush resource (using SOURCE region - host handles scaling to scanout)
-        let flush = VirtioGpuResourceFlush {
-            hdr: VirtioGpuCtrlHdr {
-                type_: VirtioGpuCmd::ResourceFlush as u32,
-                flags: 0, fence_id: 0, ctx_id: 0, padding: 0,
-            },
-            r: VirtioGpuRect { x: src.0, y: src.1, width: src.2, height: src.3 },
-            resource_id,
-            padding: 0,
-        };
-        let flush_data = unsafe { core::slice::from_raw_parts(&flush as *const _ as *const u8, core::mem::size_of::<VirtioGpuResourceFlush>()) };
-        
-        self.send_command_async(flush_data)
-    }
-
     /// True once a scanout resource has been bound on this device, e.g. by the
     /// early boot console in [`setup_console_framebuffer`].  The DRM/KMS handoff
     /// checks this to reuse the existing RAM-backed surface instead of resetting
@@ -3506,15 +3463,6 @@ impl VirtioGpuDevice {
     /// Was feature bit `bit` (0..=31) actually negotiated with the host?
     pub fn has_feature(&self, bit: u32) -> bool {
         bit < 32 && self.features & (1 << bit) != 0
-    }
-
-    /// Every prerequisite for creating a Venus context is present.  This is the
-    /// single gate the 3D entry points check, so a host that did not offer the
-    /// features produces an explicit refusal rather than commands it will drop.
-    pub fn venus_available(&self) -> bool {
-        self.has_feature(VIRTIO_GPU_F_VIRGL)
-            && self.has_feature(VIRTIO_GPU_F_RESOURCE_BLOB)
-            && self.has_feature(VIRTIO_GPU_F_CONTEXT_INIT)
     }
 
     pub fn shared_mem_region(&self) -> Option<SharedMemRegion> {
@@ -4059,11 +4007,6 @@ pub trait GpuSync {
         let ok = self.send_command_raw(data).is_ok();
         if ok { res_census_create(resource_id, width as u64 * height as u64 * 4); }
         ok
-    }
-
-    fn create_resource_3d(&mut self, resource_id: u32, width: u32, height: u32, format: u32) -> bool {
-        // Back-compat shim for callers with only 2D geometry to offer.
-        self.create_resource_3d_full(resource_id, 2, format, 1, width, height, 1, 1, 0, 0, 0)
     }
 
     /// RESOURCE_CREATE_3D with the caller's **actual** pipe parameters.
