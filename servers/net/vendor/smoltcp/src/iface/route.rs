@@ -40,9 +40,10 @@ const IPV6_DEFAULT: IpCidr =
     IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 0), 0));
 
 impl Route {
-    /// LEANDROS: the `via_router` of a route without a router: its destinations are neighbours themselves.
-    #[cfg(feature = "proto-ipv4")]
-    pub const ON_LINK: IpAddress = IpAddress::Ipv4(Ipv4Address::BROADCAST);
+    /// LEANDROS: the `via_router` of an IPv4 route without a router: its destinations are neighbours themselves. An address of the
+    /// other family, so that no router a peer or a user names is taken for it.
+    #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6"))]
+    pub const ON_LINK: IpAddress = IpAddress::Ipv6(Ipv6Address::UNSPECIFIED);
 
     /// Returns a route to 0.0.0.0/0 via the `gateway`, with no expiry.
     #[cfg(feature = "proto-ipv4")]
@@ -168,11 +169,11 @@ impl Routes {
             })
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
-            .map(|route| match route.via_router {
+            .map(|route| match (route.cidr, route.via_router) {
                 // LEANDROS: a route without a router leads to the destination itself.
-                #[cfg(feature = "proto-ipv4")]
-                Route::ON_LINK => *addr,
-                router => router,
+                #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6"))]
+                (IpCidr::Ipv4(_), Route::ON_LINK) => *addr,
+                (_, router) => router,
             })
             // LEANDROS: a router that is no unicast address is no route.
             .filter(|router| router.is_unicast())
@@ -340,23 +341,34 @@ mod test {
 
     /// LEANDROS: the longest prefix decides, whether it names a router or is on the link.
     #[test]
-    #[cfg(feature = "proto-ipv4")]
+    #[cfg(all(feature = "proto-ipv4", feature = "proto-ipv6"))]
     fn test_on_link() {
         let v4 = |a, b, c, d| IpAddress::v4(a, b, c, d);
-        let mut routes = Routes::new();
-        routes.update(|t| {
-            for (cidr, via_router) in [
-                (IpCidr::new(v4(0, 0, 0, 0), 0), v4(192, 0, 2, 1)),
-                (IpCidr::new(v4(198, 51, 100, 0), 24), Route::ON_LINK),
-                (IpCidr::new(v4(198, 51, 100, 21), 32), v4(192, 0, 2, 13)),
-            ] {
-                t.push(Route { cidr, via_router, preferred_until: None, expires_at: None }).unwrap();
-            }
-        });
-        let to = |a| routes.lookup(&a, Instant::from_millis(0));
+        let table = |of: &[(IpCidr, IpAddress)]| {
+            let mut routes = Routes::new();
+            routes.update(|t| {
+                for &(cidr, via_router) in of {
+                    t.push(Route { cidr, via_router, preferred_until: None, expires_at: None }).unwrap();
+                }
+            });
+            move |a| routes.lookup(&a, Instant::from_millis(0))
+        };
+        let to = table(&[
+            (IpCidr::new(v4(0, 0, 0, 0), 0), v4(192, 0, 2, 1)),
+            (IpCidr::new(v4(198, 51, 100, 0), 24), Route::ON_LINK),
+            (IpCidr::new(v4(198, 51, 100, 21), 32), v4(192, 0, 2, 13)),
+        ]);
         assert_eq!(to(v4(198, 51, 100, 7)), Some(v4(198, 51, 100, 7)));
         assert_eq!(to(v4(198, 51, 100, 21)), Some(v4(192, 0, 2, 13)));
         assert_eq!(to(v4(203, 0, 113, 9)), Some(v4(192, 0, 2, 1)));
         assert_eq!(to(v4(255, 255, 255, 255)), None);
+        // A router that is none, whoever named it, is not taken for the mark.
+        let v6 = |last| IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, last);
+        let to = table(&[
+            (IpCidr::new(v4(198, 51, 100, 0), 24), v4(255, 255, 255, 255)),
+            (IpCidr::new(v6(0), 8), IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)),
+        ]);
+        assert_eq!(to(v4(198, 51, 100, 7)), None);
+        assert_eq!(to(v6(1)), None);
     }
 }
