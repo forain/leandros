@@ -17,7 +17,7 @@ behaviour on Nitro, and the performance baseline against Amazon Linux.
 | aarch64 interrupts | GICv3 with the ITS works on Graviton |
 | First-boot setup (`ec2init`, IMDSv2) | Works ([userland/programs.md](../userland/programs.md)) |
 | Guest clock | No drift against the host |
-| Devices on PCI segments other than the first | Listed (`pci::scan_extra_segments()`), no driver binds them |
+| Devices on PCI segments other than the first | Not scanned |
 
 Only Nitro instance types work (`t3`, `t3a`, `m5`, `c6i`, `t4g`, `m7g`, ...). The Xen types (`t2`, `m4`,
 `c4`) have neither NVMe nor ENA.

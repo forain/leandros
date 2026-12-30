@@ -53,8 +53,6 @@ Two rules of step 5 come from real Cortex-A76 hardware and do not show under QEM
 
 Under Limine the CPU arrives in long mode with paging on at `_start` (`cli`, then `kernel_main(0)`; the boot data comes from the static request structs). The PVH entry `_start_pvh` brings up the serial port, builds a GDT and identity/HHDM page tables for the low 2 GiB, enables long mode (`EFER.LME` only; `NXE` is set later) and joins the same path with the multiboot2 information pointer. [kernel/src/direct_hhdm.rs](../../kernel/src/direct_hhdm.rs) then maps every Available/ACPI run above 2 GiB (1 GiB pages where the CPU has them), so a direct or kexec boot sees all of RAM. The multiboot2 map degrades ACPI tables that Limine had retyped to Reserved, so `direct_hhdm::map_acpi` walks RSDP → XSDT/RSDT → tables and maps just those pages (`direct.acpimap=0` disables it; suite `kexecacpi`).
 
-`kernel/src/x86_64_start.rs` is an unused alternative entry; it is not a module of the kernel crate.
-
 ### `kernel_main`, in order
 
 **The memory manager comes up before arch init on both architectures**, because arch init needs the buddy allocator for the page tables it builds when it maps devices.

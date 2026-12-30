@@ -33,7 +33,7 @@ Paths are under `drivers/src/` unless they say otherwise.
 | virtio sound | `snd.rs` | [audio.md](../audio.md) |
 | virtio GPU | `virtio_gpu.rs` | [graphics/virtio-gpu.md](../graphics/virtio-gpu.md) |
 | DRM and KMS core | `drm_device_interface.rs`, `drm_driver.rs`, `kms.rs`, `drm/`, `gpu_uapi.rs`, `gpu_kms.rs` | [graphics/drm-kms.md](../graphics/drm-kms.md) |
-| Framebuffer console | `framebuffer.rs`, `drm_console.rs`, `vector_font.rs`, `console_*.rs` | [graphics/console.md](../graphics/console.md) |
+| Framebuffer console | `framebuffer.rs`, `vector_font.rs` | [graphics/console.md](../graphics/console.md) |
 | Block registry, partitions, `/dev/root` | `blockdev.rs`, `blkdev.rs`, `partscan.rs`, `iostats.rs` | [below](#block-devices), [pc.md](pc.md#choosing-the-root-devroot) |
 | NVMe | `nvme.rs` | [below](#nvme) |
 | USB (xHCI, storage, keyboards and mice, webcam) | `drivers/usb/`, `usb_hcd.rs`, `usb_storage.rs`, `usb_hid.rs` | [pc.md](pc.md#the-usb-stack), [laptop.md](laptop.md#webcam) |
@@ -69,7 +69,6 @@ Satellite crates:
 |---|---|---|
 | `usb` | `drivers/usb` | xHCI, mass storage and SCSI, keyboards and mice, hubs, the webcam |
 | `nvidia-rm` | `drivers/nvidia` | The operating system layer under NVIDIA's OpenRM; x86_64 only, feature `nvidia` |
-| `wifi` | `drivers/wifi` | A layering after Linux's cfg80211 and mac80211 with a simulated driver; a test crate |
 
 Cargo features of `drivers`: `rpi5` and `raspi4b` make the SD card driver the block layer;
 `usb-debug` turns on xHCI tracing.
@@ -80,8 +79,8 @@ Cargo features of `drivers`: `rpi5` and `raspi4b` make the SD card driver the bl
 ID or by class, so a driver whose hardware is absent costs one lookup.
 
 - **x86_64.** The first 256 bytes of config space go through ports `0xCF8`/`0xCFC`; the rest through
-  the ECAM window from the ACPI MCFG table. `scan()` covers PCI segment 0;
-  `scan_extra_segments()` lists the others, to which no driver binds yet.
+  the ECAM window from the ACPI MCFG table. `scan()` covers PCI segment 0
+  only.
 - **x86_64 in a virtual machine with one root bus** scans only bus 0 and the buses behind bridges,
   because each probe of an empty slot costs two exits to the hypervisor (`[PCI] one root bus: scanned N
   of 256 buses`). `pci.scan=flat` probes every bus.
@@ -402,8 +401,8 @@ Each rule comes from a fault that cost days:
 
 ## Code and tests
 
-- Crate roots: `drivers/src/lib.rs`, `drivers/usb/src/lib.rs`, `drivers/nvidia/src/lib.rs`,
-  `drivers/wifi/src/lib.rs`; modules in `modules/`.
+- Crate roots: `drivers/src/lib.rs`, `drivers/usb/src/lib.rs`, `drivers/nvidia/src/lib.rs`;
+  modules in `modules/`.
 - Host tests are crates next to the drivers, `drivers/<name>-tests` (for example `partscan`, `r8169`,
   `e1000e`, `ena`, `iwlwifi`, `mt7921`, `i915`, `amdgpu`, `acpi-aml`, `hid-desc`, `thermal`, `k10temp`,
   `pch-thermal`, `fch-wdt`, `uapi`, `iostats`, `flush`, and the Pi ones) and `drivers/usb/msc-tests`.

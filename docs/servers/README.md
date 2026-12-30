@@ -19,7 +19,7 @@ What a Linux program would call the kernel's subsystems (files, sockets, termina
 | `evdev` | [`servers/evdev`](../../servers/evdev) | `/dev/input/eventN` | [../input.md](../input.md) |
 | `pipewire` | [`servers/pipewire`](../../servers/pipewire) | `/run/pipewire/pipewire-0` | [../audio.md](../audio.md) |
 
-There is no process server: process groups, sessions and credentials live in the scheduler, and `/proc` is generated when it is read. [`servers/libc-shim`](../../servers/libc-shim) is a user-space helper, and `servers/*-tests` are host test crates.
+There is no process server: process groups, sessions and credentials live in the scheduler, and `/proc` is generated when it is read. The crates `servers/*-tests` are host test crates.
 
 ## How it works
 

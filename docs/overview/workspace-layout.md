@@ -12,7 +12,6 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`mm`](../../mm) | Buddy allocator, slab allocator, VMM and VMAs, page tables, copy-on-write, page cache | [memory](../kernel/memory.md) |
 | [`sched`](../../sched) | Preemptive SMP scheduler, context switch, clone/fork, futexes, signals, credentials, watchdog and lock tracking, user-copy accessors | [scheduler](../kernel/scheduler.md), [processes](../kernel/processes.md) |
 | [`ipc`](../../ipc) | Port table, message types, direct port handlers, `Channel` abstraction | [IPC](../kernel/ipc.md) |
-| [`capability`](../../capability) | Capability handle types passed in message slots | [IPC](../kernel/ipc.md) |
 | [`elf`](../../elf) | ELF64 parser and loader: `ET_EXEC`, `ET_DYN` at a load bias, `PT_INTERP` | [processes](../kernel/processes.md) |
 | [`boot`](../../boot) | Multiboot2, Limine and Device Tree (FDT) parsers producing `BootInfo` | [boot](../kernel/boot.md) |
 | [`arch/x86_64`](../../arch/x86_64) | GDT/TSS, IDT, APIC/x2APIC, IOAPIC, PIC, SYSCALL entry, SMP, timer, RTC | [x86-64](../kernel/arch-x86_64.md) |
@@ -20,7 +19,6 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`kvm`](../../kvm) | The host-tested half of `/dev/kvm`: ABI constants, stage-2 tables, the software vGIC, dirty ring, ESR decode | [KVM](../kernel/kvm.md) |
 | [`drivers`](../../drivers) | KMS and the DRM device layer, GPU drivers (virtio, i915, V3D), virtio (sound, block, net, input, rng), framebuffer console, serial, PCI, NVMe, SDHCI, Ethernet and Wi-Fi, HD Audio, USB mass storage and HID glue, I2C/SMBus, thermal, Raspberry Pi blocks | [drivers](../hardware/drivers.md), [graphics](../graphics/README.md) |
 | [`drivers/usb`](../../drivers/usb) | xHCI host controller | [PC hardware](../hardware/pc.md) |
-| [`drivers/wifi`](../../drivers/wifi) | mac80211 and virtio-wifi | [drivers](../hardware/drivers.md) |
 | [`servers/vfs`](../../servers/vfs) | Virtual file system: fd tables, open file descriptions, mounts and mount namespaces, pipes, eventfd/timerfd/signalfd/inotify, the device-number table and the block-device layer | [VFS](../servers/vfs.md) |
 | [`servers/fscore`](../../servers/fscore) | The shared file-system layer: `Serve`, dentry and attribute caches, page-cache I/O, mount API, stacking, synthetic trees | [fscore](../servers/fscore.md) |
 | [`servers/memfs`](../../servers/memfs), [`servers/procfs`](../../servers/procfs), [`servers/sysfs`](../../servers/sysfs) | tmpfs and `/dev`, the `/proc` families on synthetic trees, `/sys` | [fscore](../servers/fscore.md) |
@@ -35,7 +33,6 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`servers/pipewire`](../../servers/pipewire) | Kernel audio server backing `/dev/pipewire` | [audio](../audio.md) |
 | [`servers/tty`](../../servers/tty) | TTY server: line discipline, job control, PTYs, virtual terminals, POSIX timers | [tty and VT](../servers/tty-and-vt.md) |
 | [`servers/net`](../../servers/net) | Network server: smoltcp TCP/IP, DHCP, ICMP, and a full AF_UNIX implementation | [networking](../servers/networking.md) |
-| [`servers/libc-shim`](../../servers/libc-shim) | In-kernel glue backing the userspace libc | [libc](../userland/libc.md) |
 | [`lib`](../../lib) | `align_up`/`align_down` and other utilities shared across crates | — |
 
 Loadable-module support has its own `lib/` crates: [`lib/kmod-abi`](../../lib/kmod-abi) (the module/kernel ABI types), [`lib/kmod-elf`](../../lib/kmod-elf) (the module ELF loader and relocator), [`lib/kmod-kapi`](../../lib/kmod-kapi) (the kernel API shim modules link against), [`lib/kmod-rt`](../../lib/kmod-rt) (the module runtime), [`lib/kmod-fs`](../../lib/kmod-fs) (the ABI of file-system modules) and [`lib/kmod-gpu`](../../lib/kmod-gpu) (the DRM/KMS shims shared by GPU modules). [`lib/bt-host`](../../lib/bt-host) is the host-side Bluetooth stack shared by `userland/btd` and `userland/bthid`, and [`lib/netctl-abi`](../../lib/netctl-abi) the `/dev/netctl` ABI. Each driver built as a module is a crate under [`modules/`](../../modules) (block, network, Wi-Fi, USB, sound, GPU, sensor and I2C drivers, the file systems `f2fs`, `xfs`, `ext4`, `fat`, `fuse` and `overlay`, `usbfs`, `kvm`, the test modules `hello` and `hellofs`, and the deliberately broken `kmbad-*` crates and `scripts/kmod/fixtures/*` that the module regress and unload tests load). Many drivers also have a sibling `*-tests` host crate (for example `drivers/bt-tests`, `drivers/v3d-tests`, `drivers/brcmf-tests`) that runs their logic on the build host. See [kernel modules](../kernel/modules.md).

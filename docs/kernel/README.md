@@ -43,7 +43,6 @@ Every CPU runs the scheduler loop on its own context and picks from its own run 
 | `arch-x86_64` | [arch/x86_64/src](../../arch/x86_64/src) | GDT, IDT, APIC, SYSCALL entry, TSC, SMP start, TLB shootdown, SVM world switch |
 | `arch-aarch64` | [arch/aarch64/src](../../arch/aarch64/src) | exception vectors, GICv2 and GICv3, generic timer, MMU, PSCI, EL2 world switch |
 | `kvm` | [kvm/src](../../kvm/src) | the logic of KVM without kernel dependencies, tested on the host ([kvm.md](kvm.md)) |
-| `capability` | [capability/src](../../capability/src) | a table of capability tokens per process. **Not linked into the kernel**: nothing depends on it. |
 
 The layout of the whole workspace is in [../overview/workspace-layout.md](../overview/workspace-layout.md).
 
