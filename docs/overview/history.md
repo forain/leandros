@@ -132,16 +132,16 @@ A dated timeline of LeandrOS's milestones, with the commits that mark them. **It
 | 2026-10-02 | Connectors list several modes; `cosmic-randr` ships and changes mode and scale | `d3bed43e` |
 | 2026-10-02 | Clean pages of file mappings are shared through a page cache; Firefox runs in 2 GiB | `d16c3d82` |
 | 2026-10-01–02 | Epoll keyed by open file description; framebuffer and fence lifetimes; line-atomic kernel console output (the "lost serial login bytes" were spliced output, not lost input); COSMIC Settings pages, the desktop portal, system-bus services, orderly power-off. | `aff49e1`, `d7d3297`, `6703408`, `7c50ac3` |
-| 2026-09-27 | User copies tolerate faults: a kernel fault on a user address returns `EFAULT` instead of halting the CPU; the secondary x86-64 CPUs get `CR0.WP` | `0625d2d7` |
-| 2026-09-26 | The main stack is demand-paged (8 MiB of untouched memory less per process) and the slab gives empty pages back | `55326cea`, `d57e4fc3` |
 
 ## Linux fidelity sweeps (September 2026)
 
 | Date | Milestone | Commits |
 |---|---|---|
-| 2026-09-24–27 | **GPU rendering by default** with a loud refusal of software rendering; lazy copy-on-write fork and lazy private file mmap; targeted TLB shootdowns; one-shot deadline timers; private futexes keyed by (tgid, address); the Mac GPU QEMU reaches GLES 3.1; the `weak_window` leak fix for `cosmic-comp`. | `a5b5b62`, `2f4214bd`, `cbe99478` |
-| 2026-09-18 | Wave of ten lanes (time, TSC calibration, brush, permissions, run queue, poll, exec, compositor locks, GPU interrupts). | `fc5a6bc` |
-| 2026-09-18 | An address space frees its whole page-table tree at exit; until then every intermediate table leaked | — |
+| 2026-09-27 | User copies tolerate faults: a kernel fault on a user address returns `EFAULT` instead of halting the CPU; the secondary x86-64 CPUs get `CR0.WP` | `0625d2d7` |
+| 2026-09-26 | The main stack is demand-paged (8 MiB of untouched memory less per process) and the slab gives empty pages back | `55326cea`, `d57e4fc3` |
+| 2026-09-24–27 | **GPU rendering by default** with a loud refusal of software rendering; lazy copy-on-write fork and lazy private file mmap; targeted TLB shootdowns; one-shot deadline timers; private futexes keyed by (tgid, address); the Mac GPU QEMU reaches GLES 3.1; the `weak_window` leak fix for `cosmic-comp`, the first COSMIC patch again after 09-15 (`828d50f`). | `a5b5b62`, `2f4214bd`, `cbe99478` |
+| 2026-09-18 | Wave of ten lanes (time, TSC calibration, brush, permissions, run queue, poll, exec, the memory a dead compositor left behind, GPU interrupts, small fixes). | `fc5a6bc` |
+| 2026-09-18 | An address space frees its whole page-table tree at exit; until then every intermediate table leaked | `bf51e258`, `30ec7cc6` |
 | 2026-09-16 | **Graphical login by default**, supervised beside the serial getty. The blockers were kernel bugs: `FUTEX_WAIT_BITSET` read as a relative timeout, `CLONE_PARENT_SETTID` ignored (musl threads with tid 0 deadlocked `fork`), and an O(n) buddy `free`. Zink renders 20 fps (it had been rendering zero frames, not slow ones). The guest clock, 5–36 % slow on every accelerator, moves to the hardware counter. `kill -9` of a multithreaded process, permission enforcement, job control and `#!` scripts all land the same day. | `efb3a85`, `9e45285`, `6a313a1`, `8897e02`, `13fc269`, `4c0ef70`, `b53e418`, `8d8edc2`, `e67aeaf`, `503b11e` |
 | 2026-09-15 | Zero permanent COSMIC patches: the `cosmic-session` `env_rx` patch retired. | `55acacb`, `c0bdcd5` |
 | 2026-09-15 | **disks-rs runs unmodified**: loop devices, GPT, `BLKPG`, Rust mkfs.fat/mkfs.xfs, three formats succeed on both architectures. | `050df84`…`588504a` |
@@ -188,10 +188,11 @@ A dated timeline of LeandrOS's milestones, with the commits that mark them. **It
 | 2026-06-05 | VirtIO block driver and F2FS tooling: persistent storage. | `a5a125d` |
 | 2026-05-22 | VirtIO GPU 2D/3D driver. | `9a7315a` |
 | 2026-05-15–17 | **Audio**: VirtIO sound driver and the PipeWire server, auxv-based service discovery, the 128 KiB spool that decoupled clients from the hardware ring. | `5008863`, `4b6c50a` |
-| 2026-05-10 | Framebuffer console with a vector font, KMS with EDID autodetection, the DRM subsystem and server, and **DOOM** on DRM. | `fa422ae`, `4444542`, `dde08c9` |
-| 2026-05-02 | AArch64 reaches EL0: MMU, exception handling and the virtual timer instead of the physical one | `ab4958fc` |
-| 2026-05-01 | Rebranded to **LeandrOS**. Limine boot protocol **revision 6** compliance — the floor the project has kept ever since. | `1ae872a`, `071132d` |
-| 2026-04-17 | The POSIX personality appears: 100+ syscalls, the VFS/net/TTY/proc servers, a PID 1 init with an interactive shell, and the first relibc build. | `a6b1784` |
+| 2026-05-10 | Framebuffer console with a bitmap font in the style of Fira Code (the TrueType parser added with it draws nothing), KMS with EDID autodetection, the DRM subsystem and server, and **DOOM** on DRM. | `fa422ae`, `4444542`, `dde08c9` |
+| 2026-05-02 | AArch64 reaches EL0 when booted by Limine: MMU, exception handling and the virtual timer instead of the physical one | `ab4958fc` |
+| 2026-05-01 | Rebranded to **LeandrOS**. The limine crate is updated for boot protocol **revision 6**; the kernel declares revision 2 from 05-17 and revision 6 from 05-22 on. | `1ae872a`, `071132d`, `b73a01a`, `593966a` |
+| 2026-04-21 | AArch64 enters user space for the first time, on the direct boot path | `40c05e7`, `6149431` |
+| 2026-04-17 | The POSIX personality appears: 100+ syscalls, the VFS/net/TTY/proc servers, a PID 1 init with an interactive shell, and the project's own C library with a first `hello` built against it (relibc comes as a submodule on 05-22, `8c88dc6`). | `a6b1784`, `879e27a` |
 | 2026-04-15 | Kernel subsystems completed enough to boot: SMP scheduler with exit-log side table, W^X demand paging, per-CPU SWAPGS syscall stacks, GICv2, PSCI SMP, Limine and DTB parsing, Raspberry Pi 5 boot support. GPL-3.0 licence added. | `4679aa2` |
 | 2026-04-13 | Renamed to Cyanos; USB (xHCI) and Wi-Fi (mac80211) driver skeletons; boot infrastructure for both architectures; context switching and the first syscalls. | `e73ddac` |
 | 2026-04-12 | Initial scaffold of a Rust microkernel workspace ("LOS"): kernel nucleus, `mm` (buddy/slab/paging/VMM), `sched`, `ipc` (ports, messages, channels), driver framework, x86-64 and AArch64 stubs. | `9792d63` |
