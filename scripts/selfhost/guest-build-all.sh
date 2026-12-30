@@ -43,7 +43,7 @@ UNW=$RUST/lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libunwind.a
 export LEANDROS_ARTIFACTS="$W/artifacts" LEANDROS_TOOLCHAIN="$W/artifacts/llvm-musl" LEANDROS_BRUSH_UNCHECKED=1
 export BUILD_JOBS=1 CARGO_BUILD_JOBS="$JOBS"
 mkdir -p "$LEANDROS_ARTIFACTS"
-say "build-all.sh --arch x86_64, CARGO_BUILD_JOBS=$JOBS, level '${LEANDROS_OPT_LEVEL:-default}'"
+say "build-all.sh --arch x86_64, CARGO_BUILD_JOBS=$JOBS"
 cd "$W/leandros"
 RC=0
 bash scripts/build-all.sh --arch x86_64 >> "$LOG" 2>&1 || RC=$?
