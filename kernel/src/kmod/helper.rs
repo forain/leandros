@@ -1,5 +1,6 @@
-//! `kmod.helper=1`: the kernel's own module loading asks the modprobe program, as Linux does, so that `/etc/modprobe.d`
-//! (options, blacklist, alias, install) counts for it. docs/kernel/modules.md, "The modprobe helper".
+//! The kernel's own module loading asks the modprobe program, as Linux does, so that `/etc/modprobe.d`
+//! (options, blacklist, alias, install) counts for it. On in a build with modules; `kmod.helper=0` turns it off and
+//! `kmod.helper=1` on also without modules. docs/kernel/modules.md, "The modprobe helper".
 
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ const WAIT_NS: u64 = 30_000_000_000;
 /// The real root file system is in place.
 static READY: AtomicBool = AtomicBool::new(false);
 
-pub fn wanted() -> bool { opt("kmod.helper") == Some("1") }
+fn wanted() -> bool { abi::wanted(opt("kmod.helper"), super::autoload::has_modules()) }
 
 /// Init's `pivot_root` has succeeded.
 pub fn root_ready() {

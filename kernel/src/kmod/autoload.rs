@@ -175,6 +175,9 @@ fn with_aliases<R>(f: impl FnOnce(&[Alias]) -> R) -> Option<R> {
     Some(f(g.as_ref().unwrap()))
 }
 
+/// This kernel's initrd carries modules.
+pub(super) fn has_modules() -> bool { with_aliases(|al| !al.is_empty()) == Some(true) }
+
 /// True when the module is (now) loaded, false when it was refused or failed.
 fn load_logged(what: &str, name: &str) -> bool {
     match load_by_name(name, Source::Initrd) {
@@ -323,10 +326,11 @@ fn plat_selftest() {
 pub fn fs_hook(fstype: &str) -> bool {
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !kmod_abi::alias::valid_fstype(fstype) { return false; }
+    // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type, which modprobe,
+    // that knows module names, would not see.
+    if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
     if let Answer::Asked(r) = helper::fs(fstype) { return r; }
     let Some(Some(name)) = with_aliases(|al| match_fs(al, fstype).map(String::from)) else { return false };
-    // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type.
-    if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
     match load_by_name(&name, Source::Initrd) {
         Ok(_) => { log(&alloc::format!("[kmod] fs {} -> {}\n", fstype, name)); true }
         Err(KmodErr::Exists) => true,

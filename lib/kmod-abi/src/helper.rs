@@ -4,6 +4,16 @@
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
+/// Whether the kernel asks modprobe: `kmod.helper=1` or `=0` says so; without either it does in a build that has modules,
+/// as Linux does, and not in one that has none.
+pub fn wanted(option: Option<&str>, modules: bool) -> bool {
+    match option {
+        Some("1") => true,
+        Some("0") => false,
+        _ => modules,
+    }
+}
+
 /// `mount`/`fsopen` of an unknown type.
 pub fn fs_alias(fstype: &str) -> String { alloc::format!("fs-{fstype}") }
 /// An open of a character device number that nothing claims.
@@ -158,6 +168,13 @@ fn code_arm(args: [u64; 3]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_by_default_where_there_are_modules() {
+        assert!(wanted(None, true) && !wanted(None, false));
+        assert!(wanted(Some("1"), false) && !wanted(Some("0"), true));
+        assert!(wanted(Some("yes"), true) && !wanted(Some("yes"), false));
+    }
 
     #[test] fn aliases_as_linux_writes_them() {
         assert_eq!(fs_alias("vfat"), "fs-vfat");
