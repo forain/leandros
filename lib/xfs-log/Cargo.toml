@@ -17,6 +17,3 @@ publish = false
 
 [dependencies]
 xfs-core = { path = "../xfs-core" }
-
-[features]
-dbg = []

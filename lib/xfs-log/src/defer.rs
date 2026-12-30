@@ -507,8 +507,6 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         match r {
             Err(LogError::Shutdown(w)) => Err(LogError::Shutdown(w)),
             Err(e) => {
-                #[cfg(feature = "dbg")]
-                std::eprintln!("deferred work failed: {:?}", e);
                 let _ = e;
                 Err(self.xl.shutdown("deferred work failed after its intents were committed"))
             }

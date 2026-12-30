@@ -328,10 +328,6 @@ impl Txn {
     pub fn has_ag(&self, agno: u32) -> bool {
         self.ag_locked.contains(&agno)
     }
-    /// AGs this transaction has locked.
-    pub fn locked_ags(&self) -> Vec<u32> {
-        self.ag_locked.iter().copied().collect()
-    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -697,9 +693,6 @@ impl<D: LogDev> XLog<D> {
     /// Cached buffers + inodes (tests, statistics).
     pub fn cache_len(&self) -> usize {
         self.bufs.len() + self.inodes.len()
-    }
-    pub fn log_blocks(&self) -> u32 {
-        self.log_bb
     }
     pub fn ail_len(&self) -> usize {
         self.ail.len()
