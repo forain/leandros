@@ -199,6 +199,16 @@ static int clocks_mode(void) {
 }
 
 static long rtc_s(void) { char b[64]; return rd("/sys/class/rtc/rtc0/since_epoch", b, sizeof b) > 0 ? atol(b) : -1; }
+// Wait (at most 10 s) until the RTC shows `target` or later; the value it shows. `m`, `w`: CLOCK_MONOTONIC and the wall clock
+// then. `gap`: the edge lies at most this long before them (9 if the first read was already there).
+static long rtc_edge(long target, double *m, double *w, double *gap) {
+    double start = now_of(CLOCK_MONOTONIC), before = -1, t;
+    long v;
+    while (t = now_of(CLOCK_MONOTONIC), (v = rtc_s()) < target && t - start < 10) { before = t; usleep(1000); }
+    *m = now_of(CLOCK_MONOTONIC); *w = now_of(CLOCK_REALTIME);
+    *gap = before < 0 ? 9 : *m - before;
+    return v;
+}
 // The first line of /proc/stat: 10 counters in ticks.
 static int cpu_line(unsigned long long v[10]) {
     char b[512];
@@ -280,14 +290,18 @@ static void s3_sleep(int secs, int round) {
     result("boottime", near_(boot1 - boot0, real, 0.5), why);
 
     // A clock at a wrong rate, or one that the host does not feed any more.
-    double m = now_of(CLOCK_MONOTONIC), w = now_of(CLOCK_REALTIME);
-    long c = rtc_s(), c0 = c;
-    while ((c = rtc_s()) == c0 && now_of(CLOCK_MONOTONIC) - m < 5) usleep(1000); // to the edge of a second
-    m = now_of(CLOCK_MONOTONIC); w = now_of(CLOCK_REALTIME);
-    long e = c;
-    while ((e = rtc_s()) < c + 3 && now_of(CLOCK_MONOTONIC) - m < 10) usleep(1000);
-    m = now_of(CLOCK_MONOTONIC) - m; w = now_of(CLOCK_REALTIME) - w;
-    snprintf(why, sizeof why, "RTC %ld s, monotonic %.3f s, wall clock %.3f s", e - c, m, w);
+    // Both ends are edges of an RTC second. A read that takes long (a slow host, a disk that waits) leaves the time of an
+    // edge unknown: the measurement is made again, and only the last of five counts whatever it saw.
+    double m = 0, w = 0, gap = 0;
+    long c = 0, e = 0;
+    for (int try = 0; try < 5; try++) {
+        double g0, g1, w0, w1;
+        c = rtc_edge(rtc_s() + 1, &m, &w0, &g0);
+        e = rtc_edge(c + 3, &w, &w1, &g1);
+        m = w - m; w = w1 - w0; gap = g0 > g1 ? g0 : g1;
+        if (gap < 0.1) break;
+    }
+    snprintf(why, sizeof why, "RTC %ld s, monotonic %.3f s, wall clock %.3f s, edges seen within %.3f s", e - c, m, w, gap);
     result("clock_rate", e - c == 3 && m > 2.8 && m < 3.3 && w > 2.8 && w < 3.3, why);
 
     double a = now_of(CLOCK_MONOTONIC), across = -1;

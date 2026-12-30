@@ -326,8 +326,8 @@ never delivered.
 Because that sibling is a shared, non-git checkout that every worktree on a machine resolves to
 the same directory, the LeandrOS platform sources and Makefile live in
 [scripts/vendor/doomgeneric](../../scripts/vendor/doomgeneric/) and are copied over the
-sibling's whenever they differ; objects go to a per-worktree, per-arch directory and the binary
-is linked atomically, and the image takes DOOM from the worktree's own `target/doom/`, never
+sibling's whenever they differ; objects (one directory per arch) and binary go to the worktree's own
+`target/doom/`, all of them are rebuilt each time, and the image takes DOOM from there, never
 from the shared path (which belongs to whichever tree linked last — a stale relink there once
 resolved `environ` to NULL).
 

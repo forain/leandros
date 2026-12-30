@@ -52,5 +52,5 @@ the xfs fscore path was on only if the list named `xfs`/`all`, so `fscore.fs=f2f
 legacy request path (stat_hot_t1 2.6 -> 57 us). Now xfs and FUSE are on unless the list contains `none` or `-xfs` /
 `-fuse`; other names never affect them. f2fs stays opt-in (`f2fs` literal).
 
-Regression check: `scripts/perfab/knobcheck.sh` (PERFAB_DIR, PERFAB_REPO) runs the xfs rows with and without
-`fscore.fs=f2fs` and fails if stat_hot_t1 / stat_missing_t1 / open_close_t1 are more than 10% slower with the knob.
+The script that guarded this (`scripts/perfab/knobcheck.sh`, xfs rows with and without the option) is gone: f2fs is
+always served by fscore now, no `f2fs` name is read from the option any more, and xfs never read it as anything.

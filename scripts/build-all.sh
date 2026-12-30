@@ -556,31 +556,21 @@ build_doom() {
         fi
     done
 
-    # Per-worktree, per-arch object directory, and no shared `make clean`:
-    # two worktrees (or two arches) building concurrently against this one
-    # shared sibling never read or clobber each other's .o files. The final
-    # doom-$arch binary is still a shared, fixed path (mkfs-f2fs-populated.py
-    # reads it by that name), but Makefile.leandros now links it atomically
-    # (temp name + mv), so a concurrent reader never sees a torn file.
-    # make does not see another compiler, so its version is part of the name.
-    local cv objdir
-    cv="$( (clang --version; ld.lld --version) 2>/dev/null | cksum | cut -d' ' -f1)"
-    objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch-$cv"
-    (
-        cd "$doom_dir" || exit 1
-        make -f Makefile.leandros ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" \
-            DOOM_BIN="$objdir/doom-$arch"
-    ) || return 1
-    # The image takes DOOM from this worktree (mkfs-f2fs-populated.py prefers
-    # target/doom/), never from the shared ../doomgeneric/doom-$arch, which
-    # whichever tree linked last owns. See Makefile.leandros on DOOM_BIN.
+    # Objects and binary stay in this tree's target/, and `make -B` compiles and
+    # links all of them each time. make goes by file times and knows few of the
+    # headers, so it must not reuse an earlier build's output: from a directory
+    # in the shared sibling it kept a DOOM that another commit had linked after
+    # this tree's libc was built, and a warm build differed from a cold one.
     mkdir -p "$ROOT_DIR/target/doom"
+    local objdir="$ROOT_DIR/target/doom/obj-$arch"
+    local doom_bin="$ROOT_DIR/target/doom/doom-$arch"
+    make -C "$doom_dir" -f Makefile.leandros -B -j"${CARGO_BUILD_JOBS:-4}" \
+        ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" DOOM_BIN="$doom_bin" || return 1
     if [[ "$arch" == "x86_64" ]]; then
         # C callers pass doubles in xmm0; every float-ABI symbol DOOM links
         # must read SSE registers, or DOOM's synth computes garbage and clips.
-        python3 "$ROOT_DIR/scripts/check-c-float-abi.py" "$objdir/doom-$arch" || return 1
+        python3 "$ROOT_DIR/scripts/check-c-float-abi.py" "$doom_bin" || return 1
     fi
-    cp -f "$objdir/doom-$arch" "$ROOT_DIR/target/doom/doom-$arch"
 }
 
 # Function to build floattest: a C program linked against libleandros_libc.a

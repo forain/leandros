@@ -193,15 +193,29 @@ pub unsafe fn run(path: &[u8]) -> u32 {
     report(b"vbl_unknown_bit_einval", vbl(fd, REL | 0x100, 1, 0) == Err(EINVAL), &mut f);
     report(b"vbl_bad_crtc_einval", vbl(fd, SECONDARY, 0, 0) == Err(EINVAL), &mut f);
 
-    // EVENT: returns at once with the target; the event arrives at the vblank.
+    // EVENT: returns at once with the target; the event arrives at the vblank. "At once" is: the counter has not reached the
+    // target when the call is back, so the call did not wait for it, and then no event may be there yet. A slow host can keep
+    // the program off the CPU past the two vblanks: such a try says nothing and is made again.
     while read_ev(fd, 0).is_some() {}
-    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
-    let t = mono_ms();
-    let e = vbl(fd, REL | EVENT, 2, 0xBEEF);
-    let dt = mono_ms() - t;
-    let rs = e.map_or(0, |v| v.seq);
-    report(b"vbl_event_returns_at_once", e.is_ok() && dt < 15 && rs.wrapping_sub(c) >= 2 && rs.wrapping_sub(c) <= 3, &mut f);
-    report(b"vbl_event_not_early", !readable_now(fd, 0), &mut f);
+    let (mut at_once, mut early, mut rs) = (false, false, 0u32);
+    for attempt in 0..8 {
+        let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+        let e = vbl(fd, REL | EVENT, 2, 0xBEEF);
+        let ready = readable_now(fd, 0);
+        let after = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+        rs = e.map_or(0, |v| v.seq);
+        if e.is_err() || rs.wrapping_sub(c) < 2 || rs.wrapping_sub(c) > 3 { break; }
+        // Behind `after`: the target has not been reached (the counter wraps).
+        if (rs.wrapping_sub(after) as i32) > 0 {
+            at_once = true;
+            early = ready;
+            break;
+        }
+        // The last try keeps its event for the read below.
+        if attempt < 7 { let _ = read_ev(fd, 400); }
+    }
+    report(b"vbl_event_returns_at_once", at_once, &mut f);
+    report(b"vbl_event_not_early", at_once && !early, &mut f);
     let ev = read_ev(fd, 400);
     note_ev(&ev);
     report(b"vbl_event_read", matches!(ev, Some((1, 0xBEEF, ts, s)) if ts > 0 && s.wrapping_sub(rs) < 2), &mut f);
