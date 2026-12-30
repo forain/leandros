@@ -1663,6 +1663,10 @@ SUITES = {
     # kmod.helper=1 with usb_storage as a module (fleet run --kcfg usbfsmod or usbfsy): modprobe.d counts for a stick plugged in,
     # the hot-plug scan does not wait for modprobe, and what happens without one.
     "usbhelper": ["host:usbhelpertest.py"],
+    # The PC release configuration (fleet run --kcfg x86_64_pc --arch x86_64, or the check fails): disk modules from the initrd, every other
+    # driver from /lib/modules of the root when its hardware is there (NVMe root, e1000e + virtio-net, HD Audio, USB keyboard, virtio-gpu),
+    # display and input before init goes on, nothing loaded for absent hardware, the command line's blacklist.
+    "pcmod": ["host:pcmodtest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1913,6 +1917,7 @@ HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["pcmodtest.py"] = 1500  # two boots to the login
 HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
@@ -1999,7 +2004,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "s3guesttest.py": "x86_64", "mcfgsegtest.py": "x86_64",
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
@@ -3234,6 +3239,7 @@ KCFG = {
     "kvmgen": "kvmmod",
     "nfs": "nfs",
     "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
+    "pcmod": "x86_64_pc",
     "bigmod": "bigmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
