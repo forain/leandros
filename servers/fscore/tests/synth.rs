@@ -347,7 +347,7 @@ fn a_live_file_is_read_and_written_in_place() {
     let m2 = mem.clone();
     let open: OpenBy = Arc::new(move |_f, cx: &Cx| { o2.fetch_add(1, Ordering::SeqCst); if cx.pid == 7 { Ok(m2.clone() as Arc<dyn std::any::Any + Send + Sync>) } else { Err(EACCES) } });
     fn at(off: u64, n: usize) -> R<Option<std::ops::Range<usize>>> {
-        assert!(off / 4096 == (off + n as u64 - 1) / 4096, "a piece stays within a page");
+        assert!(off / 4096 == (off + (n as u64 - 1)) / 4096, "a piece stays within a page");
         match off / 4096 { 1 | 2 => Ok(Some(off as usize - 4096..off as usize - 4096 + n)), 0 | 3 => Err(EIO), _ => Ok(None) }
     }
     let read: LiveRead = Arc::new(|by, off, b| { let m = by.downcast_ref::<Mem>().unwrap().lock().unwrap(); Ok(match at(off, b.len())? { Some(r) => { b.copy_from_slice(&m[r]); b.len() } None => 0 }) });
