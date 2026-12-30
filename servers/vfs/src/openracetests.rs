@@ -1,4 +1,5 @@
-//! The object an open of the tmpfs pool has found is the one its descriptor gets, whatever happens to the name in between.
+//! The object an open of the tmpfs pool has found is the one its descriptor gets, whatever happens to the name in between. And an
+//! open that gets no descriptor makes and empties nothing.
 
 extern crate std;
 use crate::*;
@@ -117,4 +118,51 @@ fn no_offset_no_file() {
     unlink(b"/tmp/no/new\0");
     unlink(b"/tmp/no/old\0");
     rmdir(b"/tmp/no\0");
+}
+
+/// Numbers that opens have reserved in the table.
+fn taken() -> (usize, usize) {
+    let mut tbls = TblSlot::new();
+    find_tbl(PID, &mut tbls).map_or((0, 0), |t| (t.fds.reserved, t.fds.waits.len()))
+}
+
+#[test]
+fn no_descriptor_no_file() {
+    let _alone = alone();
+    hoststubs::on_cpu0();
+    let before = used();
+    mkdir(b"/tmp/nd\0");
+    let fd = open(b"/tmp/nd/old\0", O_CREAT | O_RDWR);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(taken(), (0, 0));
+    let old = slot_of(fd);
+    TMP_FILES.lock()[old].len = 77;
+    handle_close(PID, fd as usize, false);
+    let was = used();
+
+    let mut fds = std::vec::Vec::new();
+    while let fd @ 0.. = open(b"/tmp/nd\0", O_DIRECTORY) { fds.push(fd); }
+    for flags in [O_CREAT | O_RDWR, O_CREAT | O_EXCL | O_WRONLY, O_CREAT | O_TRUNC | O_WRONLY] {
+        assert_eq!(open(b"/tmp/nd/new\0", flags), -24);
+        assert_eq!(slot(b"/tmp/nd/new"), None, "a file without a descriptor");
+    }
+    assert_eq!(open(b"/tmp/nd/old\0", O_TRUNC | O_WRONLY), -24);
+    assert_eq!(TMP_FILES.lock()[old].len, 77, "emptied without a descriptor");
+    assert_eq!((used(), taken()), (was, (0, 0)));
+
+    // One free number: an open that fails leaves it free, the next one gets it.
+    let free = fds.swap_remove(3);
+    handle_close(PID, free as usize, false);
+    assert_eq!(open(b"/tmp/nd/none/new\0", O_CREAT | O_RDWR), -2);
+    assert_eq!(open(b"/tmp/nd/old\0", O_CREAT | O_EXCL | O_RDWR), -17);
+    assert_eq!(taken(), (0, 0));
+    // While the open is under way nobody else gets the number.
+    meanwhile(|| { assert_eq!(taken(), (1, 1)); with_tbl(PID, |t| assert_eq!(t.alloc_fd(), None)); });
+    assert_eq!(open(b"/tmp/nd/old\0", O_CREAT | O_RDWR), free);
+    assert_eq!(taken(), (0, 0));
+    fds.push(free);
+    for fd in fds { handle_close(PID, fd as usize, false); }
+    unlink(b"/tmp/nd/old\0");
+    rmdir(b"/tmp/nd\0");
+    assert_eq!(used(), before);
 }

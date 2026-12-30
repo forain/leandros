@@ -24,6 +24,7 @@
 #include <sys/sysmacros.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <stdlib.h>
@@ -6190,6 +6191,71 @@ static void big_suite(void) {
     rmdir(BIG); rmdir(BIG_SRC);
 }
 
+/* An open that finds no free descriptor (EMFILE) has done nothing: no new file, and O_TRUNC has emptied none. On every kind of
+ * file system that is there. With one number free the same open works and gets that number, and one that fails leaves it free. */
+static int nofd_child(int arg) {
+    const char *dir = getenv("NOFD_DIR");
+    char neu[160], old[160], none[160];
+    struct stat st; struct rlimit rl;
+    int bad = 0;
+    (void)arg;
+    snprintf(neu, sizeof neu, "%s/nofd.new", dir); snprintf(old, sizeof old, "%s/nofd.old", dir); snprintf(none, sizeof none, "%s/nofd.none/x", dir);
+    unlink(neu); unlink(old);
+    int f = open(old, O_CREAT | O_WRONLY, 0600);
+    if (f < 0 || write(f, "content", 7) != 7) { printf("  %s: %s\n", dir, strerror(errno)); return 2; }
+    close(f);
+    int lowest = dup(0);
+    if (lowest < 0 || getrlimit(RLIMIT_NOFILE, &rl) != 0) return 3;
+    /* `lowest` is the last number there may be, and in use. */
+    for (int i = 0; i < lowest; i++) if (fcntl(i, F_GETFD) < 0) dup2(0, i);
+    rl.rlim_cur = lowest + 1;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) return 4;
+#define NOFD(what, cond) do { errno = 0; if (!(cond)) { printf("  %s: %s (%s)\n", dir, what, strerror(errno)); bad = 1; } } while (0)
+    static const int how[] = { O_CREAT | O_RDWR, O_CREAT | O_EXCL | O_WRONLY, O_CREAT | O_TRUNC | O_WRONLY };
+    for (unsigned i = 0; i < 3; i++) {
+        NOFD("create without a descriptor is EMFILE", open(neu, how[i], 0600) == -1 && errno == EMFILE);
+        NOFD("create without a descriptor made a file", stat(neu, &st) == -1 && errno == ENOENT);
+    }
+    NOFD("O_TRUNC without a descriptor is EMFILE", open(old, O_TRUNC | O_WRONLY) == -1 && errno == EMFILE);
+    NOFD("O_TRUNC without a descriptor emptied the file", stat(old, &st) == 0 && st.st_size == 7);
+    close(lowest);
+    for (int i = 0; i < 3; i++) {
+        NOFD("create in a missing folder", open(none, O_CREAT | O_RDWR, 0600) == -1 && errno == ENOENT);
+        NOFD("O_EXCL on a file that exists", open(old, O_CREAT | O_EXCL | O_RDWR, 0600) == -1 && errno == EEXIST);
+    }
+    NOFD("create with one free number", open(neu, O_CREAT | O_EXCL | O_RDWR, 0600) == lowest);
+    NOFD("the new file is there", fstat(lowest, &st) == 0 && write(lowest, "x", 1) == 1);
+    close(lowest);
+    NOFD("O_TRUNC with one free number", open(old, O_TRUNC | O_WRONLY) == lowest && fstat(lowest, &st) == 0 && st.st_size == 0);
+#undef NOFD
+    unlink(neu); unlink(old);
+    return bad;
+}
+static void nofd_on(const char *name, const char *dir) {
+    char l[80];
+    setenv("NOFD_DIR", dir, 1);
+    fflush(stdout);
+    snprintf(l, sizeof l, "open_without_a_descriptor_%s", name);
+    report(l, nn_in_child(nofd_child, 0) == 1);
+}
+static void nofd_suite(void) {
+    nofd_on("tmp", "/tmp");
+    nofd_on("root", "/root");
+    nofd_on("home", "/home");
+    const char *d = "/root/nofd.d";
+    char opt[200];
+    mkdir(d, 0755);
+    if (mount("tmpfs", d, "tmpfs", 0, NULL) == 0) {
+        nofd_on("tmpfs", d);
+        mkdir("/root/nofd.d/l", 0755); mkdir("/root/nofd.d/u", 0755); mkdir("/root/nofd.d/w", 0755); mkdir("/root/nofd.d/m", 0755);
+        snprintf(opt, sizeof opt, "lowerdir=%s/l,upperdir=%s/u,workdir=%s/w", d, d, d);
+        if (mount("overlay", "/root/nofd.d/m", "overlay", 0, opt) == 0) { nofd_on("overlay", "/root/nofd.d/m"); umount2("/root/nofd.d/m", 0); }
+        else printf("open_without_a_descriptor_overlay: SKIP (%s)\n", strerror(errno));
+        umount2(d, 0);
+    } else report("open_without_a_descriptor_tmpfs", 0);
+    rmdir(d);
+}
+
 /* The lowest free anonymous device number, as a tmpfs gets it now (-1: no mount), and the superblocks there are. */
 static int free_minor(int *sbs) {
     const char *d = "/root/mt-minor.d";
@@ -6228,6 +6294,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "rosb")) { rosb_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "nofd")) { nofd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "bindbench")) { bindbench(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "race")) return race_loop(argc > 2 ? atoi(argv[2]) : 20);
@@ -6273,6 +6340,7 @@ int main(int argc, char **argv) {
     nsrun_suite();
     mntpoll_suite();
     big_suite();
+    nofd_suite();
     minors_given_back(first, sbs0);
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
