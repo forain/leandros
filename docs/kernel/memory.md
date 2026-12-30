@@ -200,7 +200,7 @@ Tests: `forktest` (`cow_isolation`, `cow_kernel_write`, `cow_threads_fork`, `cow
 | Call | Behaviour that differs from what one might expect |
 |---|---|
 | `MADV_DONTNEED` | Private anonymous memory reads as zeros afterwards. Shared anonymous memory keeps its data (the next touch maps the same frame). tmpfs, memfd and page-cache mappings are left alone. Refused for locked memory; `MADV_DONTNEED_LOCKED` exists |
-| `MADV_FREE` | Drops the pages at once, like `MADV_DONTNEED`; private anonymous memory only. Linux frees lazily. `/bin/memfdbench free` measures what that costs |
+| `MADV_FREE` | Drops the pages at once, like `MADV_DONTNEED`; private anonymous memory only. Linux frees lazily. Suite `allocbench` measures what that costs an allocator and a program with jemalloc; `userland/allocbench/gobench.go` does so for Go |
 | `MADV_REMOVE` | Punches a hole into shared anonymous memory, a System V segment, a tmpfs file or a memfd, in every process. A file of a mounted volume answers `EOPNOTSUPP`; use `fallocate` |
 | `MADV_POPULATE_READ`/`WRITE` | Fault the range in by the ordinary path |
 | `MADV_GUARD_INSTALL`/`REMOVE` | Private anonymous memory. A guard is a VMA without rights (`MAP_GUARD`), not a mark in the page table: it costs a VMA, shows in `/proc/<pid>/maps`, and `mremap` of a range that contains one is `EFAULT` |
