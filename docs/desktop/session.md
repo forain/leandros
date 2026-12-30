@@ -153,7 +153,7 @@ went off) lock the session. The parts:
 | login1 (`leandros-sysbus login1`) | sends `Session.Lock`; the panel calls it directly over D-Bus |
 | `/bin/cosmic-greeter` | the greeter's binary run by the session user is the lock screen; cosmic-session starts it and restarts it |
 | `/etc/pam.d/cosmic-greeter` | the finger (if `fprint-login enable` is on), else the password (`unix_chkpwd`) |
-| `net.reactivated.Fprint` on the session bus | `leandros-sysbus fprint`, a relay to fprintd on the real system bus, one connection per client |
+| `net.reactivated.Fprint` on the session bus | `leandros-sysbus fprint`, a relay to fprintd on the real system bus, one connection per client; it passes on signals of the owner of fprintd's name only, and at most 64 open calls per client |
 | `XDG_SESSION_ID=c1` | set by `start-cosmic-leandros`, which also removes a lock file left by an earlier session |
 
 The compositor holds the lock (ext-session-lock): if the lock screen dies, the outputs stay

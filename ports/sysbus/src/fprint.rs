@@ -9,6 +9,9 @@
 //! connection that claimed it, so two clients stay two clients there, and a client that goes away
 //! (the lock screen crashes) releases the reader as it would without the relay.
 //!
+//! Signals: the bus delivers a signal addressed to a connection whoever sent it, match rules or not. So a client's
+//! connection follows who owns the fingerprint service's name (`Upstream`) and passes on that connection's signals only.
+//!
 //! Rights: the relay runs as the session user and adds none. fprintd and PolicyKit see a process of
 //! that user in the local session and decide as they do for the program itself.
 
@@ -25,6 +28,11 @@ pub const NAME: &str = "net.reactivated.Fprint";
 pub const SYSTEM_BUS: &str = "unix:path=/run/dbus/system_bus_socket";
 /// Clients served at once. A login or a settings page is one.
 const MAX_CLIENTS: usize = 16;
+/// Calls of one client without an answer, and as many not yet looked at; more are refused. The system bus itself allows
+/// a connection 128 open calls.
+const MAX_CALLS: usize = 64;
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 fn log(msg: std::fmt::Arguments<'_>) {
     crate::log("fprint", msg)
@@ -66,8 +74,67 @@ fn outgoing(call: &Message) -> zbus::Result<Message> {
     with_body(b, call)
 }
 
+/// The unique name of the connection that owns `NAME` on the system bus, as the messages of the bus tell it. They are read
+/// from the same stream as the signals, so the owner known is the one at the time a signal was sent.
+struct Upstream {
+    /// Serial of the GetNameOwner call, until it is answered.
+    asked: Option<NonZeroU32>,
+    owner: Option<String>,
+}
+
+impl Upstream {
+    /// Ask to be told about changes, then for the present owner.
+    async fn follow(conn: &Connection) -> zbus::Result<Self> {
+        let rule = format!("type='signal',sender='{BUS}',member='NameOwnerChanged',arg0='{NAME}'");
+        conn.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &(rule,)).await?;
+        let ask = Message::method_call(BUS_PATH, "GetNameOwner")?.destination(BUS)?.interface(BUS)?.build(&(NAME,))?;
+        let asked = Some(ask.primary_header().serial_num());
+        conn.send(&ask).await?;
+        Ok(Upstream { asked, owner: None })
+    }
+
+    /// Take in what the bus itself says about the owner. True if `msg` was that.
+    fn note(&mut self, msg: &Message) -> bool {
+        let header = msg.header();
+        // The bus writes the sender into every message; nobody else can have this one.
+        if header.sender().map(|s| s.as_str()) != Some(BUS) {
+            return false;
+        }
+        match msg.message_type() {
+            Type::MethodReturn | Type::Error if self.asked.is_some() && header.reply_serial() == self.asked => {
+                self.asked = None;
+                // An error: nobody owns it.
+                self.owner = msg.body().deserialize::<&str>().ok().filter(|_| msg.message_type() == Type::MethodReturn).map(str::to_owned);
+                true
+            }
+            Type::Signal if header.member().map(|m| m.as_str()) == Some("NameOwnerChanged") => {
+                if let Ok((NAME, _old, new)) = msg.body().deserialize::<(&str, &str, &str)>() {
+                    self.owner = Some(new.to_owned()).filter(|n| !n.is_empty());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `header` is of a signal of the fingerprint service.
+    fn sent(&self, header: &Header<'_>) -> bool {
+        self.owner.is_some() && header.sender().map(|s| s.as_str()) == self.owner.as_deref()
+    }
+}
+
+/// The interfaces whose signals are the clients' business.
+fn relayed(interface: &str) -> bool {
+    interface == "org.freedesktop.DBus.Properties" || interface.strip_prefix(NAME).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// What came back from the system bus, addressed to `client`.
-fn incoming(msg: &Message, client: &str, calls: &mut HashMap<NonZeroU32, Message>) -> zbus::Result<Option<Message>> {
+fn incoming(
+    msg: &Message,
+    client: &str,
+    calls: &mut HashMap<NonZeroU32, Message>,
+    upstream: &Upstream,
+) -> zbus::Result<Option<Message>> {
     let header = msg.header();
     if has_fds(&header) {
         return Ok(None);
@@ -96,8 +163,7 @@ fn incoming(msg: &Message, client: &str, calls: &mut HashMap<NonZeroU32, Message
             else {
                 return Ok(None);
             };
-            // The bus's own signals (NameAcquired) belong to the upstream connection.
-            if interface.as_str() == "org.freedesktop.DBus" {
+            if !upstream.sent(&header) || !relayed(interface.as_str()) {
                 return Ok(None);
             }
             let b = Message::signal(path.clone(), interface.clone(), member.clone())?.destination(client.to_owned())?;
@@ -109,22 +175,16 @@ fn incoming(msg: &Message, client: &str, calls: &mut HashMap<NonZeroU32, Message
 
 /// One client: its calls go up, fprintd's answers and signals come down, in the order each side
 /// sent them. Ends when the client leaves the bus (`calls` is closed) or the system bus does.
-async fn client(session: Connection, upstream: String, name: String, mut calls: mpsc::UnboundedReceiver<Message>) {
+async fn client(session: Connection, upstream: String, name: String, mut calls: mpsc::Receiver<Message>) {
     let up = async {
         let conn = zbus::connection::Builder::address(upstream.as_str())?.build().await?;
         let stream = MessageStream::from(&conn);
-        conn.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "AddMatch",
-            &(format!("type='signal',sender='{NAME}'"),),
-        )
-        .await?;
-        Ok::<_, zbus::Error>((conn, stream))
+        conn.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &(format!("type='signal',sender='{NAME}'"),)).await?;
+        let service = Upstream::follow(&conn).await?;
+        Ok::<_, zbus::Error>((conn, stream, service))
     }
     .await;
-    let (conn, mut stream) = match up {
+    let (conn, mut stream, mut service) = match up {
         Ok(v) => v,
         Err(e) => {
             log(format_args!("no system bus at {upstream}: {e}"));
@@ -142,6 +202,10 @@ async fn client(session: Connection, upstream: String, name: String, mut calls: 
                 let header = call.header();
                 if has_fds(&header) {
                     refuse(&session, &call, "org.freedesktop.DBus.Error.NotSupported", "descriptors are not relayed").await;
+                    continue;
+                }
+                if waiting.len() >= MAX_CALLS {
+                    refuse(&session, &call, "org.freedesktop.DBus.Error.LimitsExceeded", "too many open calls").await;
                     continue;
                 }
                 let no_reply = header.primary().flags().contains(Flags::NoReplyExpected);
@@ -164,7 +228,10 @@ async fn client(session: Connection, upstream: String, name: String, mut calls: 
             }
             msg = stream.next() => {
                 let Some(Ok(msg)) = msg else { break };
-                match incoming(&msg, &name, &mut waiting) {
+                if service.note(&msg) {
+                    continue;
+                }
+                match incoming(&msg, &name, &mut waiting, &service) {
                     Ok(Some(m)) => {
                         if let Err(e) = session.send(&m).await {
                             log(format_args!("to {name}: {e}"));
@@ -196,7 +263,7 @@ pub async fn serve(session: Connection, upstream: &str) -> zbus::Result<()> {
         .await?;
     session.request_name(NAME).await?;
     log(format_args!("relaying {NAME} to {upstream}"));
-    let mut clients: HashMap<String, mpsc::UnboundedSender<Message>> = HashMap::new();
+    let mut clients: HashMap<String, mpsc::Sender<Message>> = HashMap::new();
     while let Some(msg) = stream.next().await {
         let msg = msg?;
         let header = msg.header();
@@ -210,11 +277,13 @@ pub async fn serve(session: Connection, upstream: &str) -> zbus::Result<()> {
                     continue;
                 }
                 let tx = clients.entry(sender.clone()).or_insert_with(|| {
-                    let (tx, rx) = mpsc::unbounded_channel();
+                    let (tx, rx) = mpsc::channel(MAX_CALLS);
                     tokio::spawn(client(session.clone(), upstream.to_owned(), sender.clone(), rx));
                     tx
                 });
-                let _ = tx.send(msg.clone());
+                if let Err(mpsc::error::TrySendError::Full(call)) = tx.try_send(msg.clone()) {
+                    refuse(&session, &call, "org.freedesktop.DBus.Error.LimitsExceeded", "too many open calls").await;
+                }
             }
             Type::Signal if header.member().map(|m| m.as_str()) == Some("NameOwnerChanged") => {
                 if let Ok((name, _old, new)) = msg.body().deserialize::<(&str, &str, &str)>() {
@@ -268,6 +337,14 @@ mod tests {
     /// The part of fprintd's device that pam_fprintd uses; `claims` records who claimed.
     struct Device {
         claims: Arc<Mutex<Vec<String>>>,
+        /// `wait` answers while this has permits.
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            Device { claims: Arc::default(), gate: Arc::new(tokio::sync::Semaphore::new(0)) }
+        }
     }
 
     #[zbus::interface(name = "net.reactivated.Fprint.Device")]
@@ -282,6 +359,9 @@ mod tests {
             Device::verify_status(&e, "verify-match", true).await?;
             Ok(())
         }
+        async fn wait(&self) {
+            let _ = self.gate.acquire().await;
+        }
         fn verify_stop(&self) -> zbus::fdo::Result<()> {
             Err(zbus::fdo::Error::Failed("nothing to stop".into()))
         }
@@ -294,6 +374,31 @@ mod tests {
     }
 
     const DEVICE: &str = "/net/reactivated/Fprint/Device/0";
+    const DEV: &str = "net.reactivated.Fprint.Device";
+
+    /// A fingerprint service on the bus at `address`.
+    async fn service(address: &str, device: Device) -> Connection {
+        let c = connect(address).await;
+        c.object_server().at(DEVICE, device).await.unwrap();
+        c.request_name(NAME).await.unwrap();
+        c
+    }
+
+    /// The next signal that reaches the client: its member and first argument.
+    async fn next_signal(signals: &mut MessageStream) -> (String, String) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let m = signals.next().await.unwrap().unwrap();
+                let header = m.header();
+                if m.message_type() == Type::Signal && header.interface().map(|i| i.as_str()) != Some(BUS) {
+                    let (result, _): (String, bool) = m.body().deserialize().unwrap();
+                    break (header.member().unwrap().to_string(), result);
+                }
+            }
+        })
+        .await
+        .expect("no signal")
+    }
 
     async fn call<B: serde::Serialize + zbus::zvariant::DynamicType>(
         c: &Connection,
@@ -335,10 +440,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn calls_signals_errors_and_one_upstream_connection_per_client() {
         let (session, system) = (bus(), bus());
-        let claims = Arc::new(Mutex::new(Vec::new()));
-        let daemon = connect(&system.1).await;
-        daemon.object_server().at(DEVICE, Device { claims: claims.clone() }).await.unwrap();
-        daemon.request_name(NAME).await.unwrap();
+        let device = Device::new();
+        let claims = device.claims.clone();
+        let daemon = service(&system.1, device).await;
 
         let relay = connect(&session.1).await;
         let upstream = system.1.clone();
@@ -348,7 +452,6 @@ mod tests {
         wait_owner(&a, NAME, true).await;
 
         let mut signals = MessageStream::from(&a);
-        const DEV: &str = "net.reactivated.Fprint.Device";
         call(&a, DEV, "Claim", &("someone",)).await.unwrap();
         call(&a, DEV, "VerifyStart", &("any",)).await.unwrap();
         let (result, done) = tokio::time::timeout(Duration::from_secs(20), async {
@@ -381,5 +484,97 @@ mod tests {
         a.close().await.unwrap();
         wait_owner(&daemon, &ua, false).await;
         assert!(owns(&daemon, &ub).await);
+    }
+
+    /// A signal addressed to the relay's connection reaches the client only if the service sent it, before and after a
+    /// restart of the service.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_services_signals_are_relayed() {
+        let (session, system) = (bus(), bus());
+        let device = Device::new();
+        let claims = device.claims.clone();
+        let daemon = service(&system.1, device).await;
+        let other = connect(&system.1).await;
+
+        let relay = connect(&session.1).await;
+        let upstream = system.1.clone();
+        tokio::spawn(async move { serve(relay, &upstream).await.unwrap() });
+        let a = connect(&session.1).await;
+        wait_owner(&a, NAME, true).await;
+        let mut signals = MessageStream::from(&a);
+        call(&a, DEV, "Claim", &("someone",)).await.unwrap();
+        let to = claims.lock().unwrap()[0].split_whitespace().nth(1).unwrap().to_owned();
+
+        // Each `send` returns when the bus has the message, so what is sent next arrives after it.
+        let send = |from: Connection, interface: &'static str, result: &'static str| {
+            let to = to.clone();
+            async move {
+                from.emit_signal(Some(to.as_str()), DEVICE, interface, "VerifyStatus", &(result, true)).await.unwrap();
+                owns(&from, NAME).await;
+            }
+        };
+        let genuine = ("VerifyStatus".to_owned(), "verify-match".to_owned());
+
+        send(other.clone(), DEV, "not the service").await;
+        let me = other.unique_name().unwrap().to_string();
+        other.emit_signal(Some(to.as_str()), BUS_PATH, BUS, "NameOwnerChanged", &(NAME, "", me.as_str())).await.unwrap();
+        send(other.clone(), DEV, "not the service, owner claimed").await;
+        send(daemon.clone(), "org.example.Other", "another interface").await;
+        call(&a, DEV, "VerifyStart", &("any",)).await.unwrap();
+        assert_eq!(next_signal(&mut signals).await, genuine);
+
+        // The service goes and comes back as another connection; the old one is still on the bus.
+        daemon.release_name(NAME).await.unwrap();
+        wait_owner(&other, NAME, false).await;
+        send(other.clone(), DEV, "nobody owns the name").await;
+        send(daemon.clone(), DEV, "no longer the service").await;
+        let again = service(&system.1, Device::new()).await;
+        send(other.clone(), DEV, "not the new service").await;
+        send(daemon.clone(), DEV, "the service before").await;
+        call(&a, DEV, "VerifyStart", &("any",)).await.unwrap();
+        assert_eq!(next_signal(&mut signals).await, genuine);
+        drop(again);
+    }
+
+    /// A client has a limited number of calls without an answer; another client is not affected.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_calls_are_limited_per_client() {
+        let (session, system) = (bus(), bus());
+        let device = Device::new();
+        let gate = device.gate.clone();
+        let _daemon = service(&system.1, device).await;
+        let relay = connect(&session.1).await;
+        let upstream = system.1.clone();
+        tokio::spawn(async move { serve(relay, &upstream).await.unwrap() });
+        let a = connect(&session.1).await;
+        let b = connect(&session.1).await;
+        wait_owner(&a, NAME, true).await;
+
+        let mut answers = MessageStream::from(&a);
+        let mut open = Vec::new();
+        for _ in 0..MAX_CALLS {
+            let m = Message::method_call(DEVICE, "Wait").unwrap().destination(NAME).unwrap().interface(DEV).unwrap().build(&()).unwrap();
+            a.send(&m).await.unwrap();
+            open.push(m.primary_header().serial_num());
+        }
+        let err = call(&a, DEV, "Wait", &()).await.unwrap_err();
+        assert!(err.to_string().contains("LimitsExceeded"), "{err}");
+        call(&b, DEV, "Claim", &("someone",)).await.unwrap();
+
+        // The calls within the limit are answered, and then there is room again.
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !open.is_empty() {
+                let m = answers.next().await.unwrap().unwrap();
+                let Some(serial) = m.header().reply_serial() else { continue };
+                if let Some(at) = open.iter().position(|s| *s == serial) {
+                    assert_eq!(m.message_type(), Type::MethodReturn);
+                    open.swap_remove(at);
+                }
+            }
+        })
+        .await
+        .expect("open calls not answered");
+        call(&a, DEV, "Claim", &("someone",)).await.unwrap();
     }
 }
