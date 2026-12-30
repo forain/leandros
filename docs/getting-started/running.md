@@ -89,7 +89,7 @@ Details that matter when something does not show up:
 - **`--venus` never autodetects and never degrades.** A non-GL device, an overridden `-display`, a QEMU without virglrenderer and a macOS host all produce a guest that merely reports "no Venus capset", so `--venus` either produces the proven device line or refuses with the reason. It refuses `-nographic` (which implies `-display none` and silently wins over the display it sets) and `--raspi4b`.
 - **Venus display**: a window when the host has a display server, `egl-headless` otherwise. `LEANDROS_VENUS_DISPLAY=<spec>` sets a literal `-display`; `--venus-headless` (or `LEANDROS_VENUS_HEADLESS=1`) forces offscreen.
 - **macOS** needs the GPU QEMU from `scripts/mac-qemu-gpu/build.sh` ([prerequisites](prerequisites.md#a-gpu-capable-qemu)). The runner prefers the `--angle-vulkan` install (guest GLES 3.1), then the Metal one (GLES 3.0), then `$PATH`; `LEANDROS_QEMU_PREFIX=<prefix>` picks one explicitly on any host. On a Mac, `auto` resolves to virgl: Venus on macOS is experimental and does not work yet. The ANGLE-on-Vulkan QEMU needs Homebrew's MoltenVK and Vulkan loader, and the runner points `VK_DRIVER_FILES` at MoltenVK's ICD itself and disables ANGLE's VkEvent barriers (`ANGLE_FEATURE_OVERRIDES_DISABLED`), because an unsatisfied VkEvent wait trips the Metal watchdog and after two of those the host refuses all further GPU work from QEMU.
-- **AMD hosts**: on a Linux host whose render node is `amdgpu`, the runner exports `GALLIUM_THREAD=0` to QEMU. With radeonsi's threaded context on, a virgl COSMIC session that opened `cosmic-term` faulted the *host* GPU in most boots (page faults at garbage addresses, a ring reset, QEMU exiting); Venus never did. Setting `GALLIUM_THREAD` yourself overrides this.
+- **AMD hosts**: on a Linux host whose render node is `amdgpu`, the runner exports `GALLIUM_THREAD=0` to QEMU. With radeonsi's threaded context on, a virgl COSMIC session that opens `cosmic-term` faults the *host* GPU in most boots; Venus does not. Setting `GALLIUM_THREAD` yourself overrides this.
 
 Inside the guest, software rendering is opt-in for debugging only: `touch /etc/leandros/allow-software-render` (or `LEANDROS_RENDERER=software`). See [graphics](../graphics/README.md), [Zink and virgl](../graphics/zink-and-virgl.md) and [Vulkan/Venus](../graphics/vulkan-venus.md).
 
@@ -136,13 +136,13 @@ Every QEMU NIC defaults to MAC `52:54:00:12:34:56`. Under `socket_vmnet` all VMs
 
 ## Audio and other devices
 
-QEMU **aborts at startup** if the requested audio backend cannot open, so the backend is probed rather than assumed: CoreAudio on macOS; on Linux, PulseAudio only when a live Pulse/PipeWire-pulse session exists (presence in `-audiodev help` only means it was compiled in), else PipeWire, else ALSA, else `none`. The guest sees one `virtio-sound-pci` stream ([audio](../audio.md)).
+QEMU **aborts at startup** if the requested audio backend cannot open, so the backend is probed rather than assumed: CoreAudio on macOS; on Linux, PulseAudio only when a live Pulse/PipeWire-pulse session exists (presence in `-audiodev help` only means it was compiled in), else PipeWire when its socket is there, else ALSA, else `none`. A run with `-display none` gets no sound backend. The guest sees one `virtio-sound-pci` stream ([audio](../audio.md)).
 
 Every PCI launch also attaches `virtio-rng-pci`, which seeds the kernel CSPRNG; under HVF, `-cpu host` exposes no `RNDR` and the seed would otherwise be timing jitter alone. Input is `virtio-keyboard-pci` + `virtio-tablet-pci` unless `--usb-input` is given ([input](../input.md)).
 
 A guest `reboot(2)` restarts the VM through the firmware, as on real hardware, and a guest power-off ends QEMU. `LEANDROS_NO_REBOOT=1` restores `-no-reboot` (QEMU exits on any guest reset, a triple fault included).
 
-On macOS the runner holds `caffeinate` for QEMU's lifetime: a MacBook idle-sleeps a few minutes after the last input whatever the CPU load, and a sleeping host freezes the guest, its serial line and its display together, indistinguishably from a guest wedge (the "6–8 minute stalls" of one test wave were exactly that). `LEANDROS_ALLOW_HOST_SLEEP=1` opts out.
+On macOS the runner holds `caffeinate` for QEMU's lifetime: a MacBook idle-sleeps a few minutes after the last input whatever the CPU load, and a sleeping host freezes the guest, its serial line and its display together, indistinguishably from a guest wedge. `LEANDROS_ALLOW_HOST_SLEEP=1` opts out.
 
 Before launching, the runner prints `STALE IMAGE` if the boot image is older than the last commit that changes what goes into it ([building](building.md#image-provenance-pitfalls)).
 
