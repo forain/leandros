@@ -18,7 +18,7 @@ fn err<T>(m: impl Into<String>) -> io::Result<T> {
 }
 
 /// Rewrite one cmdline value.
-fn fix_cmdline(val: &str, root_partuuid: &str, extra: Option<&str>) -> String {
+pub(crate) fn fix_cmdline(val: &str, root_partuuid: &str, extra: Option<&str>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut seen_root = false;
     for t in val.split_whitespace() {
@@ -127,6 +127,13 @@ fn norm_join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{}/{}", dir, name) }
 }
 
+/// Bytes of all files of a FAT volume.
+pub fn tree_bytes(src: &Dev) -> io::Result<u64> {
+    let mut tree = Vec::new();
+    walk(&fatfs::FileSystem::new(src.handle(), fatfs::FsOptions::new())?, "", &mut tree)?;
+    Ok(tree.iter().map(|(_, _, l)| *l).sum())
+}
+
 /// Files of the source tree: (path, is_dir).
 fn walk(fs: &Fs, dir: &str, out: &mut Vec<(String, bool, u64)>) -> io::Result<()> {
     let d = if dir.is_empty() { fs.root_dir() } else { fs.root_dir().open_dir(dir)? };
@@ -182,9 +189,22 @@ pub fn install_esp_ext(
     extra: Option<&str>,
     label: [u8; 11],
     extra_files: &[(String, Vec<u8>)],
+    progress: impl FnMut(u32),
+) -> io::Result<EspResult> {
+    copy_tree(src, dst, label, extra_files, is_conf, |t| rewrite_conf_rw(t, root_partuuid, extra), progress)
+}
+
+/// Format `dst` as FAT32 and copy the tree of `src` into it; files that `is_text` names go through `rewrite`.
+/// Everything is read back from the medium and compared.
+pub fn copy_tree(
+    src: &Dev,
+    dst: &Dev,
+    label: [u8; 11],
+    extra_files: &[(String, Vec<u8>)],
+    is_text: impl Fn(&str) -> bool,
+    rewrite: impl Fn(&str) -> String,
     mut progress: impl FnMut(u32),
 ) -> io::Result<EspResult> {
-    let nvme = extra;
     fatfs::format_volume(
         dst.handle(),
         fatfs::FormatVolumeOptions::new().fat_type(fatfs::FatType::Fat32).volume_label(label),
@@ -211,10 +231,10 @@ pub fn install_esp_ext(
         let mut df = dfs.root_dir().create_file(p)?;
         df.truncate()?;
         let mut h = Sha256::new();
-        if is_conf(p) {
+        if is_text(p) {
             let mut v = Vec::new();
             sf.read_to_end(&mut v)?;
-            let text = rewrite_conf_rw(&String::from_utf8_lossy(&v), root_partuuid, nvme);
+            let text = rewrite(&String::from_utf8_lossy(&v));
             h.update(text.as_bytes());
             df.write_all(text.as_bytes())?;
             done += v.len() as u64;

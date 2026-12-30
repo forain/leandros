@@ -127,6 +127,7 @@ Options:
                              ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, changed disc, S3; --kcfg ahci or ahcimod)
                              ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
+                             piinstall host:piinstalltest.py alone (leandros-install the way of a Raspberry Pi 5: from a stick laid out for the board to an empty USB disk, whose root is then started; aarch64 only, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
                              dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; x86_64 only, needs the fixture)
                              dbwindows host:dbwindowstest.py alone (dualboot-windows-test.sh: --mode dualboot --windows next to a made-up Windows disk, opt-in, slow)
@@ -1690,6 +1691,8 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane instsetup-tests: personalized wipe-mode install on nvme (alice / Europe/Berlin / de:nodeadkeys / --lock-root), ~25+ min per arch. Opt-in.
     "instsetup": ["host:instsetuptest.py"],
+    # The installer on a Raspberry Pi 5 (MBR, FAT boot files, cmdline.txt), from a USB stick to a USB disk of a virtual machine. Opt-in.
+    "piinstall": ["host:piinstalltest.py"],
     # lane rawwrite: raw block-node write rate (aligned + unaligned head/tail) with MB/s floors on virtio-blk and NVMe. Opt-in.
     "rawwrite": ["host:rawwritetest.py"],
     # lane rawwrite: dualboot-reinstall-test.sh (keep-home reinstall on the 60 GiB fixture). Opt-in, slow; skips without the fixture.
@@ -1918,6 +1921,7 @@ HOST_TIMEOUTS["stoplocktest.py"] = 5400
 HOST_TIMEOUTS["sdcardtest.py"] = 7200  # builds a kernel, then an emulated Pi 4
 HOST_TIMEOUTS["libfusetest.py"] = 900
 HOST_TIMEOUTS["f2fslxmeasure.py"] = 6000  # --minutes 60, and the volumes before and after it
+HOST_TIMEOUTS["piinstalltest.py"] = 10800
 HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
@@ -2025,6 +2029,7 @@ HOST_ARCH_ONLY = {"pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel
                   "stepaudittest.py": "x86_64",
                   "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "sdcardtest.py": "aarch64",
+                  "piinstalltest.py": "aarch64",
                   "tlbirepeattest.py": "aarch64", "userroottest.py": "aarch64",
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
@@ -3294,6 +3299,7 @@ BY_HAND = {
     "kexecblk": "needs a build with VIRTIO_BLK=m (--kcfg virtioblkmod, or scripts/kmod/kexecblktest.sh)",
     "ahciinst": "a whole installation onto a SATA disk (needs --kcfg ahci or ahcimod); run it after a change to the AHCI driver or the installer",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
+    "piinstall": "a whole installation to a USB disk; run it after a change to the installer or to the boot files of the Raspberry Pi 5",
     "dbwindows": "a whole installation next to a made-up Windows; run it after a change to the installer",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",

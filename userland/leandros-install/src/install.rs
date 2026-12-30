@@ -108,6 +108,32 @@ pub fn restore_ro() {
     }
 }
 
+/// `enable_nvme_write` for an SD card: the driver writes only to a card that is LeandrOS's own until root lifts this
+/// for the card, and `restore_ro` puts it back at the end.
+pub fn enable_card_write(dev: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let f = OpenOptions::new().read(true).open(dev).map_err(|e| format!("{}: {}", dev, e))?;
+        let mut cur: libc::c_int = 0;
+        let known = unsafe { libc::ioctl(f.as_raw_fd(), 0x125E as _, &mut cur as *mut libc::c_int) } == 0;
+        if known && cur == 0 {
+            return Ok(());
+        }
+        let zero: libc::c_int = 0;
+        if unsafe { libc::ioctl(f.as_raw_fd(), 0x125D as _, &zero as *const libc::c_int) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("the SD card {} stays read-only ({}); nothing was written", dev, e));
+        }
+        let mut v = RO_RESTORE.lock().unwrap();
+        if !v.iter().any(|d| d == dev) {
+            v.push(dev.to_string());
+        }
+    }
+    let _ = dev;
+    Ok(())
+}
+
 /// Drop guard: restores the read-only state on success, error and early return.
 pub struct RoGuard;
 
@@ -117,7 +143,7 @@ impl Drop for RoGuard {
     }
 }
 
-fn euid_is_root() -> bool {
+pub(crate) fn euid_is_root() -> bool {
     #[cfg(target_os = "linux")]
     {
         unsafe { libc::geteuid() == 0 }
@@ -128,7 +154,7 @@ fn euid_is_root() -> bool {
     }
 }
 
-fn round_up(v: u64, to: u64) -> u64 {
+pub(crate) fn round_up(v: u64, to: u64) -> u64 {
     (v + to - 1) / to * to
 }
 
@@ -142,6 +168,9 @@ pub fn need_account(o: &Opts) -> Result<(), String> {
 }
 
 pub fn install(o: &Opts) -> Result<(), String> {
+    if let Some(m) = crate::rpi::medium(&disks::whole_disks())? {
+        return crate::rpi::install(o, &m);
+    }
     if o.reinstall && !o.dualboot {
         return Err("--reinstall needs --mode dualboot".into());
     }

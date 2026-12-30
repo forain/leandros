@@ -37,13 +37,15 @@ pub struct DiskInfo {
     pub shrink: Option<(String, u64, u64)>,
     /// Session B state for this disk: "", "boot_linux" or "ready_b".
     pub finish: &'static str,
+    /// "rpi5" on a Raspberry Pi (rpi.rs), "" on a PC.
+    pub board: &'static str,
 }
 
 pub fn read_to_string(p: &str) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
-fn sys_u64(disk: &str, leaf: &str) -> Option<u64> {
+pub(crate) fn sys_u64(disk: &str, leaf: &str) -> Option<u64> {
     read_to_string(&format!("/sys/class/block/{}/{}", disk, leaf)).trim().parse().ok()
 }
 
@@ -61,7 +63,7 @@ pub fn bus_of(name: &str) -> &'static str {
     }
 }
 
-fn model_of(name: &str) -> String {
+pub(crate) fn model_of(name: &str) -> String {
     for leaf in ["device/model", "device/name"] {
         let m = read_to_string(&format!("/sys/class/block/{}/{}", name, leaf));
         if !m.trim().is_empty() {
@@ -179,13 +181,17 @@ pub fn min_disk_bytes(root_bytes: u64) -> u64 {
 }
 
 /// Is the disk plugged into USB? /sys/class/block/<disk> leads to `/sys/devices/platform/usb1/...`.
-fn on_usb(name: &str) -> bool {
+pub(crate) fn on_usb(name: &str) -> bool {
     std::fs::canonicalize(format!("/sys/class/block/{}", name))
         .map_or(false, |p| p.iter().any(|c| c.to_str().and_then(|c| c.strip_prefix("usb")).map_or(false, |b| !b.is_empty() && b.bytes().all(|x| x.is_ascii_digit()))))
 }
 
 pub fn gather(allow_removable: bool, root_bytes: u64) -> Vec<DiskInfo> {
     let names = disks::whole_disks();
+    match crate::rpi::medium(&names) {
+        Ok(None) => {}
+        m => return crate::rpi::gather(&names, m),
+    }
     let boot = boot_root_part(&names).map(|(d, _)| d);
     let mounted = mounted_disks(&names);
     let mut v = Vec::new();
@@ -254,6 +260,7 @@ pub fn gather(allow_removable: bool, root_bytes: u64) -> Vec<DiskInfo> {
             reinstall: !(is_boot || is_mounted) && crate::dualboot::has_set(&format!("/dev/{}", n), size),
             finish: if is_boot || is_mounted { "" } else { crate::shrink::finish_state_for(&format!("/dev/{}", n)) },
             shrink,
+            board: "",
         });
     }
     v
@@ -268,17 +275,23 @@ impl DiskInfo {
             .collect();
         let gaps: Vec<String> = self.gaps.iter().map(|g| format!("{{\"start\":{},\"sectors\":{}}}", g.0, g.1 - g.0 + 1)).collect();
         format!(
-            "{{\"ev\":\"disk\",\"name\":\"{}\",\"dev\":\"{}\",\"size\":{},\"bus\":\"{}\",\"model\":\"{}\",\"removable\":{},\"ro\":{},\"boot\":{},\"eligible\":{},\"reason\":\"{}\",\"parts\":[{}],\"gaps\":[{}],\"dualboot\":{},\"dualboot_reason\":\"{}\",\"reinstall\":{},\"finish\":\"{}\"{}}}",
+            "{{\"ev\":\"disk\",\"name\":\"{}\",\"dev\":\"{}\",\"size\":{},\"bus\":\"{}\",\"model\":\"{}\",\"removable\":{},\"ro\":{},\"boot\":{},\"eligible\":{},\"reason\":\"{}\",\"parts\":[{}],\"gaps\":[{}],\"dualboot\":{},\"dualboot_reason\":\"{}\",\"reinstall\":{},\"finish\":\"{}\"{}{}}}",
             esc(&self.name), esc(&self.dev), self.size, self.bus, esc(&self.model), self.removable, self.ro, self.boot, self.eligible, esc(&self.reason), parts.join(","),
             gaps.join(","), self.dualboot, esc(&self.dualboot_reason), self.reinstall, self.finish,
             match &self.shrink {
                 Some((d, c, m)) => format!(",\"shrink\":{{\"part\":\"{}\",\"cur_bytes\":{},\"min_bytes\":{}}}", esc(d), c, m),
                 None => String::new(),
-            }
+            },
+            if self.board.is_empty() { String::new() } else { format!(",\"board\":\"{}\"", self.board) }
         )
     }
 
     pub fn human(&self) -> String {
+        let line = self.human_disk();
+        if self.board.is_empty() { line + &self.human_dualboot() } else { line }
+    }
+
+    fn human_disk(&self) -> String {
         let flags = format!("{}{}{}", if self.boot { " BOOT" } else { "" }, if self.removable { " removable" } else { "" }, if self.ro { " ro" } else { "" });
         let kinds: Vec<String> = self.parts.iter().map(|p| format!("p{}:{}", p.pno, p.kind.name())).collect();
         format!(
@@ -289,7 +302,11 @@ impl DiskInfo {
             flags,
             if self.eligible { "eligible".to_string() } else { format!("NOT eligible: {}", self.reason) },
             kinds.join(" ")
-        ) + &format!(
+        )
+    }
+
+    fn human_dualboot(&self) -> String {
+        format!(
             "  | dual-boot: {}{}",
             if self.dualboot { "yes".to_string() } else { format!("no ({})", self.dualboot_reason) },
             self.gaps.iter().map(|g| format!(" gap@{}+{}MiB", g.0, (g.1 - g.0 + 1) / 2048)).collect::<String>()
