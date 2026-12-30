@@ -203,7 +203,7 @@ impl Held {
         for v in core::mem::take(&mut self.more) { for phys in v { shared |= !crate::pageref::unref_or_free(phys, 0); } }
         for (phys, order) in core::mem::take(&mut self.blocks) { buddy_free(phys, order); }
         let tables = core::mem::take(&mut self.tables);
-        if !tables.is_empty() { PT_PAGES_PRUNED.fetch_add(tables.free(), Ordering::Relaxed); }
+        tables.free();
         shared
     }
 }
@@ -1196,9 +1196,6 @@ pub struct MremapSource {
 
 /// Room kept free above the brk break when the heap lies in the window.
 const BRK_ROOM: usize = 256 << 20;
-
-/// Page-table pages `unmap_range` has returned (diagnostics).
-pub static PT_PAGES_PRUNED: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-process address space.
 pub struct AddressSpace {
