@@ -46,6 +46,8 @@ const DRAIN_MAX: Duration = Duration::from_secs(2);
 /// How long `apk update` may get nowhere. More than the 60 s that apk gives one address or one answer, so that a single
 /// dead address or repository still leaves the next one its turn.
 const SILENCE: Duration = Duration::from_secs(90);
+/// The processor time that counts as work, in clock ticks of 10 ms: one more attempt to connect takes less.
+const WORK: u64 = 200;
 /// From SIGTERM to SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 const IGNORED: [i32; 5] = [libc::SIGHUP, libc::SIGPIPE, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
@@ -189,35 +191,38 @@ fn named_pid(line: &[u8]) -> Option<i32> {
     std::str::from_utf8(line).ok()?.split(' ').next()?.parse().ok().filter(|&p| p > 1)
 }
 
-/// What process `pid` has done so far, to compare with later: its processor time in tenths of a second, its open files,
-/// and how far it is in each. What a server sends ends up in a file; the little that apk still holds in memory does not
-/// show. Sockets are left out: one more attempt to connect is no progress, nor is the moment of work that it takes.
-fn traces(pid: i32) -> String {
-    let mut s = String::new();
+/// What process `pid` has done so far, to compare with later: its processor time in clock ticks, and its open files with
+/// how far it is in each. What a server sends ends up in a file; the little that apk still holds in memory does not show.
+/// Left out is what only the next attempt changes: sockets, files with nothing in them yet, and apk's own log, which
+/// takes the warning about the last attempt.
+fn traces(pid: i32) -> (u64, String) {
+    let mut ticks = 0;
     if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
         let end = stat.iter().rposition(|&b| b == b')').map_or(0, |i| i + 1);
         // utime and stime, fields 14 and 15; the name is field 2.
-        let ticks: u64 = String::from_utf8_lossy(&stat[end..]).split_whitespace().skip(11).take(2).filter_map(|f| f.parse::<u64>().ok()).sum();
-        s = (ticks / 10).to_string();
+        ticks = String::from_utf8_lossy(&stat[end..]).split_whitespace().skip(11).take(2).filter_map(|f| f.parse::<u64>().ok()).sum();
     }
+    let mut s = String::new();
     let mut fds: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
     fds.sort();
     for fd in fds.iter().filter_map(|f| f.to_str()) {
         let to = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap_or_default();
-        if to.as_os_str().as_encoded_bytes().starts_with(b"socket:") {
+        if to.as_os_str().as_encoded_bytes().starts_with(b"socket:") || to.ends_with("log/apk.log") {
             continue;
         }
         let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
         let pos = info.lines().find_map(|l| l.strip_prefix("pos:")).unwrap_or("").trim();
-        s.push_str(&format!("\n{fd} {} {pos}", to.display()));
+        if !matches!(pos, "" | "0") {
+            s.push_str(&format!("{fd} {} {pos}\n", to.display()));
+        }
     }
-    s
+    (ticks, s)
 }
 
 /// Ends an apk that does nothing for `limit`.
 struct Watch {
     limit: Duration,
-    seen: String,
+    seen: (u64, String),
     /// The last sign of work, and the last look.
     active: Instant,
     looked: Instant,
@@ -228,12 +233,14 @@ struct Watch {
 impl Watch {
     fn new(limit: Duration) -> Watch {
         let now = Instant::now();
-        Watch { limit, seen: String::new(), active: now, looked: now, told: None }
+        Watch { limit, seen: (0, String::new()), active: now, looked: now, told: None }
     }
 
-    /// apk has printed something.
-    fn output(&mut self) {
-        self.active = Instant::now();
+    /// apk has printed `line`. That one more server did not answer is no progress.
+    fn output(&mut self, line: &str) {
+        if !line.starts_with("WARNING:") && !line.starts_with("ERROR:") {
+            self.active = Instant::now();
+        }
     }
 
     /// Look at the apk that `lock` names, a few dozen times per limit. The caller holds the lock.
@@ -249,7 +256,7 @@ impl Watch {
         match self.told {
             None => {
                 let now = traces(pid);
-                if now != self.seen {
+                if now.1 != self.seen.1 || now.0 >= self.seen.0 + WORK {
                     self.seen = now;
                     self.active = Instant::now();
                 }
@@ -377,7 +384,7 @@ fn apk(args: &[&str], limit: Option<Duration>, lock: &File, caller: &mut Caller,
             log(out, l);
             caller.output(l);
             if let Some(w) = &mut watch {
-                w.output();
+                w.output(l);
             }
         }
         match got {
@@ -583,18 +590,32 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_is_no_progress() {
+        let mut w = Watch::new(Duration::from_secs(2));
+        let t0 = w.active;
+        std::thread::sleep(Duration::from_millis(5));
+        w.output("WARNING: updating and opening https://a/APKINDEX.tar.gz: Operation timed out");
+        assert_eq!(w.active, t0);
+        w.output("(1/1) Installing a (1-r0)");
+        assert!(w.active > t0);
+    }
+
+    #[test]
     fn traces_show_files_and_positions() {
         let path = std::env::temp_dir().join(format!("pk-helper-traces.{}", std::process::id()));
         let mut f = File::create(&path).unwrap();
         let me = std::process::id() as i32;
-        let line = |s: String| s.lines().find(|l| l.contains("pk-helper-traces")).map(str::to_string);
-        let before = line(traces(me)).unwrap();
+        let line = || traces(me).1.lines().find(|l| l.contains("pk-helper-traces")).map(str::to_string);
+        // Empty, as the next attempt leaves it.
+        assert_eq!(line(), None);
         f.write_all(b"12345").unwrap();
-        let after = line(traces(me)).unwrap();
+        let before = line().unwrap();
+        f.write_all(b"678").unwrap();
+        let after = line().unwrap();
         let _socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        assert!(!traces(me).contains("socket:"));
+        assert!(!traces(me).1.contains("socket:"));
         let _ = std::fs::remove_file(path);
-        assert!(before.ends_with(" 0") && after.ends_with(" 5"), "{before} / {after}");
+        assert!(before.ends_with(" 5") && after.ends_with(" 8"), "{before} / {after}");
     }
 
     #[test]
