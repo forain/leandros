@@ -1209,6 +1209,8 @@ pub struct AddressSpace {
     pub regions: Vec<Option<VmaRegion>>,
     /// Which slot holds which range, sorted by address.
     index: VmaIndex,
+    /// The 2 MiB block whose empty page tables stay (`usize::MAX`: none yet), see [`Self::keeps_tables`].
+    kept_block: usize,
     /// Exactly the empty slots of `regions`; it has room for all of them, so emptying a slot takes no memory.
     free_slots: Vec<u32>,
     /// Resident pages of all VMAs (the sum of their `resident_pages`), for the peak `VmHWM`.
@@ -1532,6 +1534,7 @@ impl AddressSpace {
             page_table_root,
             regions,
             index: VmaIndex::new(),
+            kept_block: usize::MAX,
             free_slots: Vec::new(),
             rss: 0,
             locked: 0,
@@ -3497,6 +3500,23 @@ impl AddressSpace {
         next
     }
 
+    /// May the page tables of the just unmapped `[virt, end)` stay although they may be empty now? A program that maps, touches and
+    /// unmaps a small range again and again gets the same address each time; to clear, search and free a table and a directory
+    /// for it cost a tenth of the round. So one 2 MiB block of the address space keeps its tables, at most three pages, until a
+    /// larger unmap covers it or the process ends. Another block takes its place only while a VMA lies in it, so of the blocks
+    /// without a VMA no second one keeps tables by this. The entries of the pages are gone and flushed as always.
+    fn keeps_tables(&mut self, virt: usize, end: usize) -> bool {
+        const BLOCK: usize = 1 << 21;
+        let block = virt & !(BLOCK - 1);
+        if end - block > BLOCK || end - virt == BLOCK { return false; }
+        if self.kept_block == block { return true; }
+        // The block has other mappings: its table is most likely in use, and `prune` finds out.
+        if self.occupied(block, block + BLOCK) { return false; }
+        if self.kept_block != usize::MAX && !self.occupied(self.kept_block, self.kept_block + BLOCK) { return false; }
+        self.kept_block = block;
+        true
+    }
+
     fn unmap_range_inner(&mut self, virt: usize, len: usize, prune: bool) -> bool {
         if len == 0 { return true; }
         let virt = virt & !(PAGE_SIZE - 1);
@@ -3591,7 +3611,7 @@ impl AddressSpace {
         crate::lockprof::seg(1, q1);
         let q2 = crate::lockprof::t();
         let mut tables = crate::paging::TableList::default();
-        if prune { unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); } }
+        if prune && !self.keeps_tables(virt, end) { unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); } }
         crate::lockprof::seg(2, q2);
         // Nothing was in the page table: nothing to flush and nothing that waits for a flush.
         if !did_unmap && tables.is_empty() { return true; }
