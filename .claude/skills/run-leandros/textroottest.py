@@ -136,8 +136,14 @@ class Console:
         return (int(m[2]), m[1].replace("\r", "")) if m else (-1, out)
 
     def logout(self):
-        self.type("exit")
-        return self.expect(r"login: ", 60) is not None
+        """Leave the shell. A line typed while the shell takes the terminal back from a program is lost: ask for its prompt first."""
+        for _ in range(4):
+            self.type("")
+            if self.expect(r"brush-[0-9.]+[$#] ", 20) is not None:
+                self.type("exit")
+                if self.expect(r"session ended[\s\S]*login: ", 20) is not None:
+                    return True
+        return False
 
 
 def account(con, user, first, second):
@@ -165,7 +171,9 @@ def account(con, user, first, second):
         con.expect(r"(?i)retype.*: ?", 30)
         con.type(second)
         check(f"{user}_passwd_command", con.expect(r"(?i)password for \S+ changed|password changed|updated", 30) is not None)
-    con.logout()
+    if not con.logout():   # what follows would talk to the old shell
+        check(f"{user}_logout", False)
+        return
     con.login(user, user)
     check(f"{user}_published_password_refused", con.expect(r"Login incorrect[\s\S]*login: ", 30) is not None)
     con.login(user, second or first)
@@ -215,7 +223,7 @@ def main():
             return 1
         check("login_prompt", True)
         account(con, "leandro", "first-Pass7", "second-Pass8")
-        con.logout()
+        check("logout", con.logout())
         account(con, "root", "root-Pass9", None)
 
         programs(con)
@@ -235,6 +243,7 @@ def main():
 
         with open(cb.driver.SERIAL_FULL_LOG, "rb") as f:
             log = cb.driver._strip_ansi(f.read()).decode(errors="replace")
+        log = log[max(0, log.find("limine: Loading")):]   # the firmware's own complaints come before
         check("init_says_text_only", "no greetd in this image; text login only" in log)
         bad = [ln.strip()[:200] for ln in log.splitlines() if re.search(BAD_LOG, ln)]
         check("no_failing_service", not bad, "".join("\n      " + b for b in bad[:30]))
