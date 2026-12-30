@@ -234,6 +234,11 @@ impl M2mDriver for VdecAsync {
 pub(super) fn init(_port: u32) {
     let on = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "vdec.test=1");
     if !on { return; }
+    // Without the nodes every test of the codec fails, so a fault here is not overlooked.
+    if let Err(why) = m2m::check_two_planes() {
+        drivers::pci::serial_debug(&alloc::format!("[vdec-test] no nodes, NV12M: {}\n", why));
+        return;
+    }
     m2m::register(DEV_VDEC, &STATEFUL);
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);

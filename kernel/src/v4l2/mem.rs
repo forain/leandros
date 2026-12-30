@@ -5,6 +5,10 @@
 
 use super::*;
 
+/// Bytes that `Mem::write_back` has handled: an emulator shows no difference in the memory, so the check of the test
+/// codec goes by this count.
+pub(crate) static WRITTEN_BACK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) struct Mem {
     /// DRM object this memory holds its reference on: its own (`own`) or an
     /// imported dma-buf's. No client has a handle on an own one.
@@ -57,6 +61,23 @@ impl Mem {
         let n = n.min(self.cap);
         if n == 0 { return &mut []; }
         unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(self.phys) as *mut u8, n) }
+    }
+
+    /// The first `n` bytes, just written by the CPU, out of its caches: a display or a GPU that gets the buffer as a
+    /// dma-buf reads the RAM and does not see the caches (Pi 5). On x86_64 devices do see them.
+    pub fn write_back(&self, n: usize) {
+        let b = self.bytes(n);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (line, end) = (mm::dma_cache::dline(), b.as_ptr() as usize + b.len());
+            let mut a = b.as_ptr() as usize & !(line - 1);
+            while a < end {
+                unsafe { core::arch::asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)); }
+                a += line;
+            }
+            unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+        }
+        WRITTEN_BACK.fetch_add(b.len(), Ordering::Relaxed);
     }
 
     /// Frames of `[0, len)` for an mmap, each pinned (+1) for the VMA.
