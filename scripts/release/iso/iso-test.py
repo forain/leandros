@@ -2,7 +2,7 @@
 """iso-test.py: boot the PC release image in QEMU, install from it, boot the installed disk.
 
   iso-test.py <leandros-V-pc-x86_64.iso | .iso.xz> [--work DIR] [--steps usb,install,installed,cd,bios,desktop]
-                                                   [--bus nvme|virtio] [--smp N] [--mem SIZE]
+                                                   [--bus nvme|virtio|sata] [--cd usb|sata] [--smp N] [--mem SIZE]
 
 It needs nothing of the tree but this file and scripts/fsck-f2fs.py (when present), so it also tests an image that
 was downloaded. Everything goes over the serial console: the released image has no ssh key and no password, the
@@ -13,11 +13,12 @@ Steps (default: usb,install,installed,cd):
              the image's root partition below, read-only; root= names that partition; the live user has sudo
              without a password; root and the image's own accounts have no password, the image no host key and
              no machine id; the installer sees the stick as the boot disk
-  install    in that boot: leandros-install onto a blank disk (--bus, default nvme), with an account
+  install    in that boot: leandros-install onto a blank disk (--bus, default nvme; sata needs a kernel with the AHCI
+             driver), with an account
   installed  the installed disk alone: root and /home are its partitions, no leandros.live, the account of the
              install logs in with its password, sudo asks for it, nothing of the live session is there
-  cd         the image in a USB CD drive (2048-byte sectors, read-only), UEFI: the same checks as `usb`, and a
-             dry run of the installer
+  cd         the image in a CD drive (2048-byte sectors, read-only; --cd usb or sata, the second needs a kernel with
+             the AHCI driver), UEFI: the same checks as `usb`, and a dry run of the installer
   bios       the image as a USB stick with SeaBIOS instead of UEFI: the serial login comes
   desktop    the image as a USB stick with a GPU (virtio-gpu, OpenGL of this host): COSMIC comes up by itself, the
              installer does not; "Install LeandrOS" is an icon on the desktop, a double click on it opens the
@@ -349,12 +350,13 @@ class VM:
     def login(self, user, password, timeout=420):
         """Reach a shell on the serial console."""
         self.past_loader()
-        self.expect(r"login: ?$", timeout, "the serial login prompt")
+        # Not only at the end of the output: a daemon that starts late may write behind the prompt.
+        self.expect(r"login: ", timeout, "the serial login prompt")
         if b"Kernel panic" in self.buf or b"KERNEL PANIC" in self.buf:
             raise Fail(f"{self.name}: kernel panic during the boot")
         time.sleep(1)
         self.send(user + "\n")
-        m = self.expect(r"[Pp]assword: ?$|[$#] $", 60, "a password prompt or a shell")
+        m = self.expect(r"[Pp]assword: |[$#] $", 60, "a password prompt or a shell")
         if b"assword" in m.group(0):
             self.send(password + "\n")
         # A line of our own makes sure a shell answers, whatever its prompt looks like.
@@ -403,16 +405,18 @@ def usb_disk(path, boot=True, ro=False):
             "-device", f"usb-storage,bus=xhci.0,drive=stick{',bootindex=0' if boot else ''}"]
 
 
-def usb_cd(path):
+def cd_drive(path, kind):
+    dev = "usb-storage,bus=xhci.0" if kind == "usb" else "ide-cd,bus=ide.0"      # q35: ide.0 is its AHCI port 0
     return ["-drive", f"if=none,id=cd,format=raw,media=cdrom,readonly=on,file={path}",
-            "-device", "usb-storage,bus=xhci.0,drive=cd,bootindex=0"]
+            "-device", f"{dev},drive=cd,bootindex=0"]
 
 
 def target_disk(path, bus, boot=False):
     b = ",bootindex=0" if boot else ""
     if bus == "nvme":
         return ["-drive", f"if=none,id=tgt,format=raw,file={path}", "-device", f"nvme,drive=tgt,serial=leandrosiso{b}"]
-    return ["-drive", f"if=none,id=tgt,format=raw,file={path}", "-device", f"virtio-blk-pci,drive=tgt{b}"]
+    dev = "ide-hd,bus=ide.1" if bus == "sata" else "virtio-blk-pci"      # q35: ide.1 is its AHCI port 1
+    return ["-drive", f"if=none,id=tgt,format=raw,file={path}", "-device", f"{dev},drive=tgt{b}"]
 
 
 def image_layout(path):
@@ -592,7 +596,8 @@ def main():
     ap.add_argument("image")
     ap.add_argument("--work", default=None)
     ap.add_argument("--steps", default="usb,install,installed,cd")
-    ap.add_argument("--bus", default="nvme", choices=("nvme", "virtio"))
+    ap.add_argument("--bus", default="nvme", choices=("nvme", "virtio", "sata"))
+    ap.add_argument("--cd", default="usb", choices=("usb", "sata"))
     ap.add_argument("--smp", default="4")
     ap.add_argument("--mem", default="4G")
     a = ap.parse_args()
@@ -640,7 +645,9 @@ def main():
             vm.login(LIVE_USER, "")
             lst = live_checks(vm, root_uuid, "usb")
             if "install" in steps:
-                dev = "/dev/nvme0n1" if a.bus == "nvme" else "/dev/vda"
+                dev = {"nvme": "/dev/nvme0n1", "virtio": "/dev/vda"}.get(a.bus)
+                if dev is None:     # the stick is an sd disk too, and which of the two comes first is open: ask for the size
+                    dev = "/dev/" + vm.run(f"grep -lx {(24 << 30) // 512} /sys/block/sd*/size").strip().split("/")[-2]
                 if not re.search(r'"name":"%s"[^\n]*"eligible":true' % dev[5:], lst):
                     raise Fail(f"usb: {dev} is not an eligible target:\n{lst}")
                 rc, out = vm.run(f"sudo -n leandros-install install --target {dev} --yes --json > /tmp/noacct.log 2>&1", 120, check=False)
@@ -671,7 +678,7 @@ def main():
             if "leandros.live" in cmdline or "root=PARTUUID=" not in cmdline or (new_root and f"root=PARTUUID={new_root}" not in cmdline):
                 raise Fail(f"installed: unexpected kernel command line: {cmdline}")
             mounts = vm.run("cat /proc/mounts")
-            p = "/dev/nvme0n1p" if a.bus == "nvme" else "/dev/vda"
+            p = {"nvme": "/dev/nvme0n1p", "virtio": "/dev/vda", "sata": "/dev/sda"}[a.bus]
             if not re.search(rf"^{p}2 / f2fs ", mounts, re.M) or not re.search(rf"^{p}4 /home f2fs ", mounts, re.M):
                 raise Fail(f"installed: root and /home are not partitions 2 and 4 of the disk:\n{mounts}")
             ok("installed: boots alone, / and /home are its own partitions, no leandros.live")
@@ -699,7 +706,7 @@ def main():
             with open(blank, "wb") as f:
                 f.truncate(24 << 30)
             made.append(blank)
-            vm = VM("cd", work, usb_cd(image) + ["-drive", f"if=none,id=tgt,format=raw,file={blank}", "-device", "nvme,drive=tgt,serial=leandroscd"],
+            vm = VM("cd", work, cd_drive(image, a.cd) + ["-drive", f"if=none,id=tgt,format=raw,file={blank}", "-device", "nvme,drive=tgt,serial=leandroscd"],
                     smp=a.smp, mem=a.mem)
             vm.login(LIVE_USER, "")
             live_checks(vm, root_uuid, "cd")
