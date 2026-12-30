@@ -1937,7 +1937,7 @@ HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
-HOST_TIMEOUTS["textroottest.py"] = 7200  # a full build where there is none, a root image; the loader runs over every program
+HOST_TIMEOUTS["textroottest.py"] = 7200  # a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
@@ -2040,7 +2040,7 @@ HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvh
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
 # Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
-# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest and textroottest: on a machine without what an image build needs; the video
+# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs; the video
 # suite: on an aarch64 host, Linux or macOS, without ffmpeg.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
@@ -2373,8 +2373,6 @@ def host_run(c, timeout, arch=None, scale=1.0):
             st = "skip"
         # A full image build needs checkouts and files that only a build machine has.
         if c == "host:fastbuildtest.py --full" and r.returncode == 0 and re.search(r"^fastbuildtest: SKIP \(", out, re.M):
-            st = "skip"
-        if c == "host:textroottest.py" and r.returncode == 0 and re.search(r"^textroottest: SKIP \(", out, re.M):
             st = "skip"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
@@ -3275,7 +3273,7 @@ BY_HAND = {
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
-    "textroot": "may build the whole tree first, which takes long; run it after a change to scripts/release/text-profile.txt, the image "
+    "textroot": "the text-only card's root, which no other image has; run it after a change to scripts/release/text-profile.txt, the image "
                 "builder, init or login",
     "deadtimer": "host:deadtimertest.py in regress boots it",
     "s3guest": "host:s3guesttest.py in regress boots it",
