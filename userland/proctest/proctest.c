@@ -4233,7 +4233,10 @@ static void bench(int iters) {
     bench_one("lstat /proc/self/ns/net", 7, "/proc/self/ns/net", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
-    bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
+    int of = open("/proc/self/exe", O_RDONLY);
+    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", of);
+    bench_one("open+read /proc/self/fdinfo/N", 0, p, iters);
+    close(of);
     bench_one("getdents /proc/self/fdinfo", 1, "/proc/self/fdinfo", iters);
     bench_one("readlink /proc/self/cwd", 3, "/proc/self/cwd", iters);
     bench_one("lstat /proc/self/cwd", 7, "/proc/self/cwd", iters);
