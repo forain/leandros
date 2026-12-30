@@ -13,9 +13,11 @@ echo "$2" >> "$T/calls"
 case "$2" in
 *'" /farm "'*) [ ! -e "$T/nofarm" ] ;;
 *g.sh*) [ ! -e "$T/broken" ] || exit 1
+    N=guest-build-kernel.sh; L=build-x86_64.log
+    case "$2" in *guest-build-all.sh*) N=guest-build-all.sh; L=full-x86_64.log ;; esac
     U=$(grep -o 'http://10.0.2.2:[0-9]*' <<<"$2" | head -1); U=${U/10.0.2.2/127.0.0.1}
-    curl -fsS -o "$T/g.sh" "$U/guest-build-kernel.sh" && echo "[selfhost] cargo rc=0; cargo build 7 s" > "$T/log" &&
-    curl -fsS -T "$T/log" "$U/build-x86_64.log" && curl -fsS -T "$T/g.sh" "$U/kernel-x86_64-guest" ;;
+    curl -fsS -o "$T/g.sh" "$U/$N" && echo "[selfhost] cargo rc=0; cargo build 7 s" > "$T/log" &&
+    curl -fsS -T "$T/log" "$U/build-x86_64.log" && curl -fsS -T "$T/log" "$U/$L" && curl -fsS -T "$T/g.sh" "$U/kernel-x86_64-guest" ;;
 esac
 E
 chmod +x "$T/farmvm"; mkdir -p "$T/stage/x86_64"
@@ -36,4 +38,8 @@ cmp -s "$T/out/a/kernel-x86_64-guest" "$T/stage/x86_64/guest-build-kernel.sh"; o
 grep -q 'on 127.0.0.1:' "$T/out/a/serve.log" && ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/leandros-src.rev"; ok $? "server on the loopback only, and gone afterwards"
 "$B" kernel 8 a > /dev/null 2>&1; [ $? = 1 ]; ok $? "a used tag is refused"
 touch "$T/broken"; "$B" kernel 8 b > /dev/null 2>&1; [ $? = 1 ] && grep -q 'rc=1' "$T/out/b/summary.txt"; ok $? "a failed build is a failure"
+rm "$T/broken"
+"$B" full 8 f1 > /dev/null 2>&1; [ $? = 1 ]; ok $? "full without the sibling checkouts is refused"
+echo guest-all-script > "$T/stage/x86_64/guest-build-all.sh"; : > "$T/stage/x86_64/sibling-brush.tar.gz"
+"$B" full 8 f2 > /dev/null 2>&1; [ $? = 0 ] && cmp -s "$T/out/f2/kernel-x86_64-guest" "$T/stage/x86_64/guest-build-all.sh" && grep -q 'alpine-sysroot /farm/sk bash .* cmake ' "$T/calls"; ok $? "full: packages added, the other guest script runs"
 [ "$fails" = 0 ] && echo "farmvm-build-test: all ok"; exit $((fails > 0))
