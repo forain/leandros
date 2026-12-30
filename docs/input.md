@@ -1,170 +1,187 @@
 # Input
 
-Every keyboard and pointer source in LeandrOS — virtio-input, USB HID, the x86 PS/2 controller and even serial-console bytes — funnels into one evdev server that exposes the Linux `input_event` interface on `/dev/input/event*`. Real libinput, libevdev and libxkbcommon run unmodified on top of it, with small shims standing in for the seatd and udevd daemons LeandrOS does not have. Delivery is lossless and per-open, and the one recorded "input loss under load" turned out to be the measuring apparatus.
-
-## Overview
+Every keyboard and pointer (virtio-input, USB HID, the PS/2 controller of a PC, I2C touchpads, Bluetooth devices through uinput) feeds one evdev server in the kernel, which offers Linux's `input_event` interface on `/dev/input/event*`. Unmodified libinput, libevdev and libxkbcommon run on it; small shims stand in for seatd and for udev's device database. Every open has its own queue, and only the login session on screen can read keyboards and pointers.
 
 ```
- virtio-keyboard ─┐                                   ┌─► /dev/input/event0  (keyboard, 13:64)
- virtio-tablet ───┤  virtio-input driver (polled)     │
- USB HID kbd/mouse┤  xHCI interrupt pipes (polled)    ├─► /dev/input/event1  (absolute pointer, 13:65)
- PS/2 keyboard ───┤  i8042 IRQ 1 (x86_64)  ──► evdev_server::push_event ──┤
- serial UART ─────┘  console tap (synthetic EV_KEY)   └─► in-kernel console line discipline
-                                                          (VT chords, escape hatch, grabs)
- libinput + libevdev + mtdev ── libudev shim (device model) ── libseat shim (seat0, VT-aware) ── leandros-seat (seat=1)
- libxkbcommon + xkeyboard-config (/usr/share/X11/xkb, rules "evdev")
+ virtio keyboard, tablet ─┐                           ┌─► /dev/input/event0 (keyboard, 13:64)
+ USB HID keyboard, mouse ─┤                           ├─► /dev/input/event1 (absolute pointer, 13:65)
+ PS/2 keyboard, mouse ────┼─► evdev server ───────────┼─► /dev/input/event2… (USB, touchpad, switches, uinput)
+ I2C touchpad ────────────┤   (push_event)            └─► the kernel's console (line discipline, VT keys)
+ uinput (Bluetooth) ──────┘
+ serial UART ───────────────► console only
+
+ libinput + libevdev + mtdev ─ libudev shim ─ libseat shim ─ leandros-seat (with seat=1)
+ libxkbcommon + xkeyboard-config
  cosmic-comp (smithay) ─► Wayland clients
 ```
 
-| Piece | Code |
+| Part | Code |
 |---|---|
-| evdev server | [`servers/evdev/src/lib.rs`](../servers/evdev/src/lib.rs) |
-| virtio-input driver (keyboard and tablet) | [`drivers/src/virtio_keyboard.rs`](../drivers/src/virtio_keyboard.rs) |
-| USB HID boot keyboard/mouse | [`drivers/usb/src/hid/mod.rs`](../drivers/usb/src/hid/mod.rs), glue in [`drivers/src/usb_hid.rs`](../drivers/src/usb_hid.rs) |
-| PS/2 keyboard (x86_64) | [`arch/x86_64/src/keyboard.rs`](../arch/x86_64/src/keyboard.rs) |
-| libseat / libudev shims, build recipes | [`ports/input-stack/`](../ports/input-stack) |
-| the process that opens the devices for a login's compositor | [`leandros-seat`](../ports/sysbus/src/bin/leandros-seat.rs), see [tty-and-vt.md](servers/tty-and-vt.md) |
+| evdev server, uinput | [`servers/evdev/src/lib.rs`](../servers/evdev/src/lib.rs), [`uinput.rs`](../servers/evdev/src/uinput.rs) |
+| virtio-input driver | [`drivers/src/virtio_keyboard.rs`](../drivers/src/virtio_keyboard.rs) |
+| USB HID | [`drivers/usb/src/hid/mod.rs`](../drivers/usb/src/hid/mod.rs), [`drivers/src/usb_hid.rs`](../drivers/src/usb_hid.rs) |
+| PS/2 keyboard and mouse (x86_64) | [`arch/x86_64/src/keyboard.rs`](../arch/x86_64/src/keyboard.rs), `arch/x86_64/src/psmouse.rs`, [`drivers/src/psmouse.rs`](../drivers/src/psmouse.rs) |
+| I2C touchpad | [`drivers/src/i2c_hid.rs`](../drivers/src/i2c_hid.rs), [`hid_ptp.rs`](../drivers/src/hid_ptp.rs) |
+| Relative pointers into `event1` | [`drivers/src/rel_pointer.rs`](../drivers/src/rel_pointer.rs) |
+| `/sys/class/input` | [`servers/vfs/src/sysinput.rs`](../servers/vfs/src/sysinput.rs) |
+| libseat and libudev shims | [`ports/input-stack/`](../ports/input-stack) |
+| The process that opens the devices for a login's compositor | [`leandros-seat`](../ports/sysbus/src/bin/leandros-seat.rs); see [TTY and VT](servers/tty-and-vt.md) |
+
+## Kernel command-line options
+
+| Option | Effect |
+|---|---|
+| `seat=1` | A login's `leandros-seat` opens the input devices for its compositor (see [Who may open a node](#who-may-open-a-node)) |
+| `touchpad=auto\|i2c\|ps2\|ps2!` | Which touchpad driver to use; `auto` prefers I2C |
+| `touchpad.debug=1` | Log touchpad reports |
+| `evdev.serialkbd=1` | Add a `serial-kbd` node that turns serial bytes into key presses |
 
 ## The evdev server
 
 ### Devices and events
 
-The server implements the `struct input_event { timeval, type, code, value }` layout from `linux/input.h` (24 bytes on both 64-bit architectures) and supports `EV_SYN`, `EV_KEY`, `EV_REL`, `EV_ABS` and `EV_LED`. Two nodes always exist; USB devices, touchpads, buttons and uinput devices add more, up to 16. They are VFS character devices with real `st_rdev` numbers:
+`struct input_event` is Linux's (24 bytes). The event types are `EV_SYN`, `EV_KEY`, `EV_REL`, `EV_ABS`, `EV_LED`, `EV_SW` and `EV_FF`. Up to 16 nodes exist. Two are always there:
 
-- **`event0` — keyboard.** Full Linux scan-code mapping (`KEY_*`), so existing input libraries work without modification. Key down and up are delivered as separate events with no synthetic repeat; repeat is the application's job, and the tty layer repeats keys for the text consoles (250 ms delay, 33 ms period, `KDKBDREP` changes both). USB typematic is the exception (below). Advertises `EV_LED` (Num/Caps/Scroll).
-- **`event1` — absolute pointer.** QEMU's virtio-tablet, reporting `ABS_X`/`ABS_Y`, buttons, and `INPUT_PROP_POINTER` without `INPUT_PROP_DIRECT`, so libinput classifies it as a pointer rather than a touchscreen.
+- **`event0`, the keyboard.** Linux key codes. Key down and up are separate events and there is no repeat event; clients repeat by themselves, and the tty layer repeats for the text consoles (250 ms delay, 33 ms period, changed by `KDKBDREP`). It has the Num, Caps and Scroll Lock LEDs.
+- **`event1`, the absolute pointer.** QEMU's virtio-tablet: `ABS_X`, `ABS_Y`, buttons, `INPUT_PROP_POINTER` without `INPUT_PROP_DIRECT`, so libinput takes it for a pointer, not a touchscreen.
 
-**virtio-keyboard** (`event0`) and **virtio-tablet** (`event1`) are attached by default on both architectures. Every virtio-input function on the bus is bound and routed to evdev, rather than only the first.
+USB devices, touchpads, the lid and power-button switch device and uinput devices get nodes of their own, which go away with `ENODEV` and `POLLHUP` when the device does.
 
-The ioctl surface is what libinput queries during device probe: `EVIOCGVERSION` (written through its pointer, as Linux does — it was once returned as the ioctl's value), `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS`/`UNIQ` (empty), `EVIOCGPROP`, `EVIOCGBIT` for every event type, `EVIOCGABS`, `EVIOCGKEY`/`LED`/`SW`, `EVIOCSCLOCKID`, `EVIOCGRAB` and `EVIOCREVOKE`, plus `FIONREAD`. Reads go through the standard `read` path and readiness through `poll`/`epoll`.
+Ioctls: `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSW`, `EVIOCGMTSLOTS`, `EVIOCSCLOCKID` (per open; unknown clocks are refused), `EVIOCGRAB`, `EVIOCREVOKE`, the force-feedback ioctls, and `FIONREAD`.
 
-### Capabilities mirror the device
+Capabilities come from the device, not from a table: the virtio-input driver reads the device's own bitmaps and evdev reports them. This matters because libevdev drops every event that the node did not advertise, and libinput handles a wheel differently when `REL_WHEEL_HI_RES` is advertised.
 
-Capabilities are read from the device rather than hardcoded. The virtio-input driver reads the device's own `EV_BITS` bitmaps for `EV_REL` and `EV_KEY` from config space at probe and passes them to `set_device_caps()`; evdev mirrors the wheel axes (`REL_WHEEL`, `REL_HWHEEL` and their hi-res variants, never `REL_X/Y`) and the side/extra buttons.
+Events are stamped with the monotonic clock at full resolution when they are pushed.
 
-That is how **mouse-wheel scrolling** was fixed (`249c185`). Wheel events always reached `event1`, but `EVIOCGBIT` advertised no `EV_REL`, and libevdev inside libinput drops every event whose type/code the node did not advertise — so libinput never built an axis event and nothing scrolled. Hardcoding the bits was rejected because libinput ≥ 1.19 switches to hi-res-only handling when `REL_WHEEL_HI_RES` is advertised; claiming it on a device that never sends it would break scrolling again. QEMU 11.1's tablet reports `REL_WHEEL` only, and libinput synthesises v120 from it (verified: 15 detents move cosmic-term 90 lines, its 6 lines per detent; Firefox scrolls both ways).
+`/proc/bus/input/devices` lists the devices as Linux does.
 
-### Per-open queues
+### Queues per open
 
-Linux gives every `open()` of an event node its own queue and broadcasts each event to all of them. LeandrOS once had a single ring per *device*, so two readers robbed each other: a census measured 128 keystrokes pushed, 112 taken by the in-kernel console drain and 16 delivered to the userspace client. That is cosmetic while one consumer matters and fatal once two do — which is exactly a greeter handing over to a session compositor. Now:
+Every open of a node has its own queue, and each event goes to all of them, as on Linux.
 
-- Each open file description has a queue 256 events deep — enough for a whole fast drag (a tablet emits X, Y and SYN per motion frame) even for a reader waking at 60 Hz. Queues come from a pool of 80 shared across nodes. A user (by login uid) gets at most 16 and all users together 32; on top of that the compositor of a graphical session (the first process of the login to open a keyboard, mouse or touchpad) has 16 of its own, one for each node, so other programs cannot keep it from opening its devices again after a switch. That leaves 16 for the console and privileged processes. A full share answers `open` with `EMFILE`; a revoked open gives its place back at once.
-- **Overflow is Linux's**: the whole queue is discarded and `SYN_DROPPED` queued, meaning "your state is stale, resync" — never half a motion frame.
-- **Who may open a node** is stricter than Linux's file modes. On top of `root:input 0660`, a keyboard, mouse or touchpad opens only for a privileged process (`CAP_SYS_ADMIN`) or for a process of the login session whose VT is on screen; everyone else gets `EACCES`, whatever the mode or the group says. Linux leaves that to logind, which keeps users out of group `input` and hands out descriptors. With `seat=1` on the kernel command line a login's `leandros-seat` hands them out here, too: from the moment it has opened one, no other unprivileged process of that session opens a keyboard, mouse or touchpad, and what one had open is revoked. The login session is Linux's audit session id, `/proc/<pid>/sessionid`: login, sshd and greetd's session worker start one by writing `/proc/self/loginuid`, every process started from there inherits it, and changing it takes `CAP_AUDIT_CONTROL`. So an ssh login or a service gets no input devices, and tools like `evtest` need root there. A gamepad (joystick or gamepad buttons, no letter keys, no mouse button) opens for the login session of any VT, shown or not. `/dev/input/hotplug` carries no events and stays open to all. A process that has no login id at all opens by the file mode alone until the first graphical session with a login id begins, with one `[EVDEV] no graphical session has a login id yet` line in the kernel log: the kernel may run on a root whose greetd is older, and then the desktop's compositor has none. What was opened that way outside of a graphical session is revoked at that moment. Logins with an id, as over ssh, are gated from the start. `pi-sync` and `dev-sync` replace login and sshd only together with greetd. `remote.py deploy-kernel` and `pi-deploy` refuse such a root.
-- Each queue is tagged with the VT of the session that opened it (for a privileged process outside of a graphical session, the VT on screen at that time), and is skipped while another VT is on screen. A device opened while backgrounded therefore goes silent until its VT returns; registration logs the tag because the symptom is otherwise just "input stopped working".
-- `EVIOCGRAB` gives exclusive delivery to the holder (`f3e133f`); verified with two readers and 30 injected moves: grabber 30, other 0. `EVIOCREVOKE` kills an open for good (`ENODEV` on read/ioctl/write, `POLLERR|POLLHUP`, grab released) as seatd expects; `leandros-seat` uses it on seat disable and when its client is gone.
+| Property | Value |
+|---|---|
+| Depth of a queue | 256 events |
+| Queues in all | 80 |
+| Per user (login uid) | 16; all users together 32 |
+| For the compositor of a graphical session | 16 more, one per node, so that other programs cannot keep it from opening its devices again |
+| For the console and privileged processes | 16 |
+| No queue free | `open` fails with `EMFILE` |
+| Overflow | The queue is emptied and `SYN_DROPPED` is queued, as on Linux |
 
-### Timestamps
+- A queue is tagged with the VT of the session that opened it and gets nothing while another VT is on screen.
+- `EVIOCGRAB` gives its open exclusive delivery.
+- `EVIOCREVOKE` ends an open for good (`ENODEV` on read, write and ioctl; `POLLERR|POLLHUP`; its grab is released), as seatd expects.
+- Wake-ups of polling tasks are collected per burst and sent once from the tick.
 
-Events are stamped from `arch_monotonic_ns()` — the clock `clock_gettime(CLOCK_MONOTONIC)` reads, at full resolution — before interrupts are masked or any lock is taken (`05bb0fe`). They used to come from the 100 Hz tick, so every event drained in one tick carried the same time. The first fix attempt was reverted because it "broke input entirely", and the cause was recorded as libinput rejecting the timestamps. **That was wrong**: libinput's absolute-pointer path never uses the timestamp, and its sanity checks are compiled out of the shipped library. The real cause was the aarch64 kernel's FP/SIMD clobber: that attempt inlined 128-bit division into IRQ context on a kernel built with NEON while the trap frame saved no vector state (see [aarch64](kernel/arch-aarch64.md)).
+### Who may open a node
 
-### Wake-ups
+The rule is stricter than the file mode (`root:input 0660`):
 
-`push_event` used to wake the global poll channel — every polling task in the system — once per event, so a Shift press and release meant four whole-system wake storms. Wakes are now coalesced per burst and flushed once from the tick (`WAKE_MODE_BURST`, `7b62397`), about 8.75× fewer. This was built to fix a desktop input stall and did not — the stall had another cause entirely ([zink-and-virgl.md](graphics/zink-and-virgl.md#the-refuted-065-fps)) — but it is a real reduction and stayed.
+| Node | May open |
+|---|---|
+| Keyboard, mouse, touchpad | A privileged process (`CAP_SYS_ADMIN`), or a process of the login session whose VT is on screen. Everyone else gets `EACCES`, whatever the mode and groups say. |
+| Gamepad (joystick or gamepad buttons, no letter keys, no mouse button) | The login session of any VT |
+| `/dev/input/hotplug` | Everyone; it carries no input events |
 
-### Routing to the console and VTs
+The login session is Linux's audit session id (`/proc/<pid>/sessionid`): login, sshd and greetd's session worker start one by writing `/proc/self/loginuid`, and child processes inherit it. An ssh login or a service therefore gets no input devices, and `evtest` needs root there.
 
-`push_event` is the one choke point every keyboard source passes through, so VT policy lives there and covers new sources without being listed:
+With `seat=1`, a login's `leandros-seat` hands the descriptors to the compositor, as logind does on Linux. Once it has opened a device, no other unprivileged process of that session can open a keyboard, mouse or touchpad, and what such a process had open is revoked. The opens end with the session.
 
-- **Ctrl+Alt+Fn** switches VTs; the chord is consumed for every queue at once, so no client sees the F-key that moved the display out from under it. The switch itself runs later in task context.
-- **Ctrl+Alt+Del** (also with the keypad's Del) works on a text console, as on Linux; a graphical session gets the keys itself. Once init runs, it gets a SIGINT and restarts the machine in order; before that, or with `1` in `/proc/sys/kernel/ctrl-alt-del` (also `reboot(2)` `CAD_ON`), the kernel syncs and restarts at once.
-- **Ctrl+Alt+Esc** is the escape hatch back to VT 1 from a client that has both grabbed the keyboard and taken it out of `K_XLATE`. It sits upstream of the broadcast, which is the whole safety argument for enforcing `EVIOCGRAB` at all: this key is not routed, so it cannot be grabbed.
-- A keystroke is copied to the kernel's line discipline only while the console owns the keyboard — not while a compositor holds the active VT in `KD_GRAPHICS` or the VT's owner reads raw scancodes. Otherwise a shell replays everything typed into a full-screen client once it exits (measured: ten injected keys came back as `aaaaaaaaaa` at the prompt).
-- **Serial is exempt.** The serial line is the machine's primary console and is not a VT; the UART drain manufactures a synthetic `EV_KEY` with `value == 2` per byte on the keyboard node. Without the exemption the first compositor to take the display would cut off the only way to drive a headless boot.
+A process without any login id opens by the file mode alone until the first graphical session with a login id begins (`[EVDEV] no graphical session has a login id yet` in the log). This keeps a root file system with an older greetd usable; what was opened that way is revoked at that moment.
 
-Shift state tracking and printable-character mapping (including symbols) for the console are done in the tty layer; keys typed on text VTs are translated through the loaded console keymap (US by default, `loadkmap` changes it). See [TTY and VT](servers/tty-and-vt.md).
+### Console and VT keys
+
+Every keyboard source passes `push_event`, so the VT rules are applied there:
+
+| Keys | Effect |
+|---|---|
+| Ctrl+Alt+F*n* | Switch to VT *n*. No client sees the chord. |
+| Ctrl+Alt+Del | On a text console: init gets SIGINT and restarts the machine in order. Before init runs, or with `1` in `/proc/sys/kernel/ctrl-alt-del` (also `reboot(2)` with `CAD_ON`), the kernel syncs and restarts at once. A graphical session gets the keys itself. |
+| Ctrl+Alt+Esc | Back to VT 1, even from a client that grabbed the keyboard: the key is handled before delivery, so it cannot be grabbed. |
+
+A key goes to the kernel's line discipline only while the console owns the keyboard, not while a compositor holds the VT in `KD_GRAPHICS` or its owner reads raw scancodes. Keys on text VTs are translated by the console keymap (US by default; `loadkmap` changes it). See [TTY and VT](servers/tty-and-vt.md).
 
 ## Input sources
 
 ### virtio-input
 
-One generic driver serves every virtio-input function. It is **polled from the 100 Hz timer tick** on CPU 0 with `try_lock` only — it runs in IRQ context, and blocking on a lock held by the interrupted task would wedge the CPU — which caps sampling at 100 Hz and adds up to 10 ms latency. Device-config bytes are read with plain `ldrb`/`strb` assembly accessors: once inlining changed, LLVM compiled a `read_volatile` as a write-back `ldrb w8, [x19, #2]!`, which traps with `ISV=0` and aborts QEMU under HVF (`Assertion isv failed`). Other drivers' `read_volatile` MMIO has the same latent exposure. The ring publication has the volatile accesses and barriers it once lacked — not a bug on x86_64's TSO, but nothing ordered those stores on aarch64.
+One driver serves every virtio-input function on the bus. It is polled from the 100 Hz tick on CPU 0, taking locks only by `try_lock`; that limits sampling to 100 Hz. Device registers are read through assembly accessors (`ldrb`, `strb`), because a compiler-chosen addressing mode with write-back traps under HVF.
 
 ### USB HID
 
-Boot-protocol USB keyboards and mice work over xHCI interrupt pipes (`0fff571`), for real PCs and for `run-qemu.sh --usb-input` (which swaps virtio input for `usb-kbd`/`usb-mouse`):
+Boot-protocol keyboards and mice work over xHCI interrupt pipes, on real machines and with `run-qemu.sh --usb-input`. USB HID can be a loadable module ([Modules](kernel/modules.md)).
 
-- Each interrupt-IN pipe keeps eight one-packet transfers queued and is **harvested from the bootstrap CPU's tick**, next to the virtio-input poll. The controller lock is only `try_lock`ed, nothing in the tick path waits or allocates, and a halted endpoint is recovered by a small state machine spread across ticks (Reset Endpoint, Set TR Dequeue, `CLEAR_FEATURE(HALT)`), giving up after 16 recoveries.
-- Keyboards: the 8-byte boot report is diffed against the previous one into Linux key edges using Linux's usbkbd usage table. **Typematic** re-sends the newest held key as another *press* after the console's `KDKBDREP` delay at its period (default 250/33 ms) — how PS/2 and QEMU's virtio keyboard deliver repeats; libinput ignores a press for a key already down, so COSMIC does not double-repeat. Value 2 is never used (it is the serial marker). LEDs follow the VT on screen, or the `EV_LED` events a compositor writes to `event0`.
-- Mice feed `event1`. libinput rejects a node that is both absolute and relative, so relative motion is integrated into an absolute position (one count = one framebuffer pixel, clamped, no acceleration) and the buttons and wheel are OR-ed into `event1`'s capabilities (`add_device_caps`).
-- Only boot-protocol interfaces are used; report-protocol-only devices (QEMU's `usb-tablet`, media keys, game pads) are logged as unsupported. Devices behind a hub are enumerated (lane `usbhot2`). USB HID is a loadable module (`kmodusbin2`, see [kernel/modules.md](kernel/modules.md)), and each device gets its own evdev node, removed with `ENODEV`/`POLLHUP` on unplug (`evdyn`), so the original two-node limit no longer applies to USB. See [PC hardware](hardware/pc.md).
+- Each pipe keeps eight transfers queued and is harvested from the boot CPU's tick. A halted endpoint is recovered step by step across ticks, at most 16 times.
+- Keyboards: the boot report is compared with the previous one and turned into key events. A held key is sent again as a press after the console's repeat delay; libinput ignores a press of a key that is down. The LEDs follow the VT on screen, or the `EV_LED` events a compositor writes.
+- Mice: libinput rejects a node that is both absolute and relative, so relative motion is added up into an absolute position (one count is one pixel, no acceleration) on `event1`.
+- Devices that have no boot protocol (QEMU's `usb-tablet`, media keys, gamepads) are logged as unsupported. Devices behind a hub work.
 
-### PS/2 keyboard (x86_64)
+### PS/2 (x86_64)
 
-The i8042 driver decides a controller exists the way Linux does — the ACPI FADT `IAPC_BOOT_ARCH` 8042 bit, a status port that is not `0xFF`, a bounded flush, and a self-test with timeouts — and re-checks after the xHCI BIOS hand-off, because firmware often only *emulates* a PS/2 controller for USB keyboards until the OS takes the controller over. Before this, a real PC with no controller read floating ports as phantom keystrokes. The PS/2 devices carry Linux's names and ids on `BUS_I8042` (`AT Translated Set 2 keyboard`, `PS/2 Generic Mouse`, and a trackstick as `DualPoint Stick` with the `POINTING_STICK` property), so libudev tags the stick `ID_INPUT_POINTINGSTICK` as it does on Linux. The AUX port (PS/2 mouse, Synaptics touchpad, pass-through pointing stick) is driven by `arch/x86_64/src/psmouse.rs` + `drivers/src/psmouse.rs` and feeds `event1` through the shared `drivers/src/rel_pointer.rs` path, like USB mice; see `artifacts/notes/lane-pointer-2026-10-12.md`.
+The driver decides as Linux does whether a controller exists (the ACPI 8042 flag, the status port, a flush, a self-test with timeouts) and checks again after the xHCI hand-off from the BIOS, because firmware often only emulates the controller for USB keyboards. The devices have Linux's names and ids on `BUS_I8042`; a trackstick has the `POINTING_STICK` property. The mouse port (mouse, Synaptics touchpad, trackstick) feeds `event1` like a USB mouse.
 
 ### Touchpads and multitouch
 
-The EliteBook's pad is an I2C-HID Windows Precision Touchpad, driven by `drivers/src/i2c_hid.rs` and decoded in `hid_ptp.rs` (design and defaults in [hardware/pc.md](hardware/pc.md#touchpad-i2c-hid-precision-touchpad)). It registers as a separate evdev node (`DEVKIND_TOUCHPAD`, `BUS_I2C`, "CPD0 06CB:82F1 Touchpad"), which libinput treats as a touchpad because it has `BTN_TOOL_FINGER` and no `INPUT_PROP_DIRECT`.
+The laptop's pad is an I2C-HID Precision Touchpad ([PC hardware](hardware/pc.md#touchpad-i2c-hid-precision-touchpad)). It is a node of its own on `BUS_I2C`, which libinput takes for a touchpad because it has `BTN_TOOL_FINGER` and no `INPUT_PROP_DIRECT`.
 
-- **Protocol B.** Each contact is a slot: `ABS_MT_SLOT` 0..4, `ABS_MT_TRACKING_ID` 0..65535, `ABS_MT_POSITION_X/Y` (0..1273 by 0..672), `ABS_MT_TOOL_TYPE`, plus `BTN_TOUCH`, `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` and `BTN_LEFT`; `INPUT_PROP_POINTER|BUTTONPAD`. A frame with a contact whose confidence bit is clear (a palm) drops that contact.
-- **State queries.** `servers/evdev` keeps a per-device slot table updated by every `ABS_MT_*` event so `EVIOCGMTSLOTS` answers `{code; values[n]}` for tracking id, X, Y and tool type (other codes `EINVAL`); `EVIOCGPROP` reports property bits, and uinput accepts `UI_SET_PROPBIT` and `UI_ABS_SETUP(ABS_MT_SLOT)`, so a uinput device can be a multitouch touchpad too (`uinputtest` creates a five-slot pad shaped like the real one). `EVIOCGABS` used to be dispatched only below `0x60`, which made every `ABS_MT_*` axis fail with `ENOTTY`; libevdev would have rejected any multitouch device before the fix.
-- **Defaults and fallback.** The kernel prefers the I2C pad when ACPI lists it and falls back to the PS/2 Synaptics path on failure; the PS/2 trackstick stays a relative pointer either way. Knobs: `touchpad=ps2|ps2!|i2c|auto`, `touchpad.debug=1`.
-- **Polling.** The pad's interrupt GPIO is not wired; the driver polls the I2C device every 8 ms while fingers are down and every 100 ms when idle (`i2chidpoll`), which keeps the idle wake count low.
+- **Protocol B.** Five slots: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X/Y`, `ABS_MT_TOOL_TYPE`, with `BTN_TOUCH`, `BTN_TOOL_FINGER` to `BTN_TOOL_QUINTTAP` and `BTN_LEFT`; `INPUT_PROP_POINTER|BUTTONPAD`. A contact without the confidence bit (a palm) is dropped.
+- **State.** evdev keeps a slot table per device, so `EVIOCGMTSLOTS` answers.
+- **Fallback.** If the I2C pad fails, the PS/2 Synaptics path is used. The trackstick stays a relative pointer either way.
+- **Polling.** The pad's interrupt line is not wired. The driver polls every 8 ms while fingers are down and every 100 ms otherwise.
 
-Limits: libinput classification and gestures were verified by reading the capability probe and with `uinputtest`, not with a physical finger in a compositor; that test is still owed.
+Gestures were checked with the capability probe and `uinputtest`, not yet with a finger in a compositor.
 
-### uinput force feedback and input properties
+### uinput
 
-`servers/evdev/src/uinput.rs` implements force feedback the way Linux's uinput does (lane uinputff, 2026-11-21). A creator sets `UI_SET_FFBIT` and `ff_effects_max` (required whenever `EV_FF` is set; the table holds 32 effect slots, so a larger request is clamped, where Linux allows 96). `EVIOCSFF`, `EVIOCRMFF` and `EVIOCGEFFECTS` from a client are forwarded to the owner as `UI_BEGIN_FF_UPLOAD`/`UI_END_FF_UPLOAD` and `UI_BEGIN_FF_ERASE`/`UI_END_FF_ERASE` requests, and an `EV_FF` play event written by the client arrives in the owner's `read`. `uinputtest` has 27 force-feedback checks. Separately (lane inprops), the sysfs `device/properties` and `device/capabilities/ff` files share the evdev bitmaps with `EVIOCGPROP` and `EVIOCGBIT(EV_FF)`, so what libinput and udev read from sysfs always agrees with what the ioctls say; virtio-input now reports its property bits.
+`/dev/uinput` creates devices from userspace, as on Linux: keyboards, mice, gamepads and multitouch touchpads (`UI_SET_PROPBIT`, `UI_ABS_SETUP`).
 
-A creator can also give its device LEDs (`UI_SET_EVBIT(EV_LED)`, `UI_SET_LEDBIT`): a change that a client writes to the node arrives in the owner's `read`, a repeat of the same state does not, and `EVIOCGLED` answers the state. `bthid` lights the LEDs of Bluetooth keyboards this way.
+- **Keyboards** made through uinput also type on the text consoles, like a USB keyboard. `bthid` makes Bluetooth keyboards and mice this way.
+- **LEDs.** With `UI_SET_EVBIT(EV_LED)` and `UI_SET_LEDBIT`, a change that a client writes arrives in the creator's `read`; `bthid` lights a Bluetooth keyboard's Caps Lock with it.
+- **Force feedback.** `UI_SET_FFBIT` with `ff_effects_max` (at most 32 slots; Linux allows 96). `EVIOCSFF`, `EVIOCRMFF` and `EVIOCGEFFECTS` of a client are passed to the creator as `UI_BEGIN_FF_UPLOAD`/`UI_END_FF_UPLOAD` and `UI_BEGIN_FF_ERASE`/`UI_END_FF_ERASE`, and a play event arrives in the creator's `read`.
 
 ### Laptop keys and lid
 
-The laptop's PS/2 keyboard sends the brightness keys as set-1 `E0 12` and `E0 17`, mapped to `KEY_BRIGHTNESSDOWN`/`KEY_BRIGHTNESSUP`; `E0 20/2E/30` are mute and volume. Lid and power button come from an "ACPI Power Buttons" switch device (`SW_LID`) fed by the `kacpid` thread ([hardware/pc.md](hardware/pc.md#acpi-power-battery-backlight-and-hotkeys)). Unmapped extended scancodes are logged on the serial line (`kbd: unmapped sc e0 xx dn|up`, at most 10 per second). The compositor's brightness request goes through login1 `SetBrightness`, which writes `/sys/class/backlight/*/brightness`; group `video` may write that attribute.
+The brightness keys are `KEY_BRIGHTNESSDOWN` and `KEY_BRIGHTNESSUP`; mute and volume keys are mapped too. Lid and power button come from the switch device "ACPI Power Buttons" (`SW_LID`) ([PC hardware](hardware/pc.md#acpi-power-battery-backlight-and-hotkeys)). The compositor changes the brightness through login1 `SetBrightness`, which writes `/sys/class/backlight/*/brightness`. Unknown extended scancodes are logged (`kbd: unmapped sc e0 xx`).
 
 ### Serial
 
-UART input drains into the console tap's evdev queue. A full evdev queue is discarded Linux-style, which for a byte stream silently lost any burst over ~128 bytes arriving while the reader was busy. `serial_rx_drain` now keeps the tap below eight free slots, parks the excess in an ordered 4 KiB backlog, and stops reading the UART only when that is full — QEMU then back-pressures, since the 16550/PL011 accept only FIFO space; aarch64 masks the PL011 receive interrupts while throttled (`22c8e14`). Interrupt characters and Ctrl-T still act on arrival.
+The serial line is a terminal, not a keyboard. Its bytes go to the kernel's console queue only; no open of `event0` sees them, and a compositor on the display does not cut the serial console off. `evdev.serialkbd=1` (or root's ioctl `0x45f0` on `/dev/input/hotplug`) adds a separate node `serial-kbd` that gets each byte as a US-layout key press and release, for headless tests.
 
-### Serial receive on x86_64
-
-The 16550's receive FIFO trigger level matters more than it looks. The kernel never wrote the FCR, so COM1 kept the firmware's setting: FIFOs on with a 1-byte trigger. QEMU's 16550 advertises receive room only up to that trigger, so it handed the guest one byte per host main-loop pass, and x86 drains the UART only from the 100 Hz tick, stopping at the first empty line-status read. Serial input therefore arrived at a few hundred bytes per second, below the test harness's paced typing rate, and a 3-4 KB typed line queued in the host socket for tens of seconds with no echo. `uart_fifo_init` now programs FCR `0xC7` (FIFOs on and cleared, 14-byte trigger) at boot and logs IIR before and after, so QEMU offers up to 14 bytes per pass.
+- Bytes that the console queue cannot take wait in a 4 KiB backlog. When that is full the UART is no longer read, and QEMU holds the sender back. Interrupt characters and Ctrl-T act when they arrive.
+- On x86_64 the 16550's FIFO is set to a trigger level of 14 bytes (`uart_fifo_init`, FCR `0xC7`). With the firmware's level of one byte, QEMU delivered a few hundred bytes per second.
 
 ## Seat and device discovery
 
-Real **libinput**, **libevdev**, **mtdev** and **libxkbcommon** with xkeyboard-config run unmodified. They are Alpine's packages (`ports/alpine/world`, with the `-dev` parts unpacked into the sysroot by `scripts/alpine-dev.py`); only the two shims below are built here. The two pieces of Linux plumbing beneath them that assume a daemon LeandrOS does not have are replaced by **shims**, built from tracked sources rather than shipped as blobs:
+libinput, libevdev, mtdev and libxkbcommon with xkeyboard-config are Alpine's packages. Two shims replace the daemons they expect:
 
-- **libudev** ([`shims/libudev`](../ports/input-stack/shims/libudev/libudev.c)) — a small device model: `card0` and `renderD128` (subsystem `drm`) from a static table, and every evdev node, read from the kernel's `/dev/input/hotplug` records with its `ID_INPUT_*` properties derived from the `EVIOCGBIT` capabilities, with syspaths under `/sys/class/{drm,input}` matching the kernel's synthetic sysfs. Enumeration honours subsystem, sysname and property filters; an input monitor delivers `add` and `remove` as devices come and go, a DRM monitor `change` on a display hot-plug. It covers all 82 imports of `libudev-sys` and libinput's calls. libdrm does not use libudev — it reads sysfs directly — which is why the kernel also provides [synthetic sysfs](servers/vfs.md).
-- **libseat** ([`shims/libseat`](../ports/input-stack/shims/libseat/libseat.c)) — one seat, `seat0`, with `open_device` a plain `open()` (the compositor runs with permission to open DRM and evdev nodes, and calls `SET_MASTER` itself). It is **VT-aware**: it opens `/dev/tty0` (or, in a user's session, waits on `/sys/class/tty/tty0/active`), returns an fd from `get_fd()` that becomes readable when the active VT changes, and fires `enable_seat`/`disable_seat` exactly on transitions of *its* VT — latched once at open — to and from the foreground. `switch_session` is `VT_ACTIVATE`, and the seat's VT is in `KD_GRAPHICS` for the seat's lifetime (set by greetd's session worker, or by the shim when it runs as root). On a kernel without VTs it degrades to an always-active seat.
+- **libudev** ([`shims/libudev`](../ports/input-stack/shims/libudev/libudev.c)): `card0` and `renderD128` from a table, and every evdev node from the records of `/dev/input/hotplug`, with `ID_INPUT_*` properties derived from the node's capabilities and paths that match the kernel's sysfs. An input monitor reports `add` and `remove`; a DRM monitor reports `change` on a display hot-plug. There are no rules and no database.
+- **libseat** ([`shims/libseat`](../ports/input-stack/shims/libseat/libseat.c)): one seat, `seat0`. `open_device` is `open()`. The shim watches the active VT (`/dev/tty0`, or `/sys/class/tty/tty0/active` in a user's session) and calls `enable_seat` and `disable_seat` when its own VT comes to the foreground or leaves it. `switch_session` is `VT_ACTIVATE`.
 
-**The kernel's `/sys/class/input` is generated, not staged.** [`servers/vfs/src/sysinput.rs`](../servers/vfs/src/sysinput.rs) builds `/sys/class/input/event<N>` (and `/sys/dev/char/13:<64+N>`) from the evdev server's live registry, so a hot-plugged node appears the moment it registers and vanishes on unplug, and `capabilities/{ev,key,rel,abs,msc,led,sw,ff,snd}` are exactly what `EVIOCGBIT` answers. `input<N>` carries `name`, `phys`, `uniq`, `id/*` and `uevent`. [`servers/sysfs`](servers/vfs.md#synthetic-sys) places them in the mounted `/sys` tree. See [VFS](servers/vfs.md).
+There is no seatd. udevd runs for USB storage only ([`ports/udev`](../ports/udev/README.md)).
 
-There is no seatd, and input does not use udevd (that one serves USB sticks, [`ports/udev`](../ports/udev/README.md)). Measured across VT round trips, cosmic-comp drops and retakes DRM master itself through this shim, so no kernel-forced drop or `VT_PROCESS` handshake is needed.
+`/sys/class/input/event<N>` and `/sys/dev/char/13:<64+N>` are generated from evdev's live table, so a hot-plugged node appears when it registers. `capabilities/*` and `properties` are the same bitmaps that the ioctls answer. See [VFS](servers/vfs.md#synthetic-sys).
 
-## Delivery is lossless, and the instrument said otherwise
+## Testing input in QEMU
 
-Input reaching Wayland clients was recorded for a long time as lossy under load — the evdev path starving at high pointer rates, with a rate ladder of measurements behind the claim (2.00, 1.12, 0.91, 0.85 events per injected move at 2, 10, 30, 60 moves/s). The ladder reproduced byte-for-byte, and **the cause was the measuring apparatus**.
+- Inject pointer events with QMP `input-send-event` and absolute coordinates. HMP `mouse_move` sends relative events, which QEMU drops without a message because the only pointer is the absolute tablet. HMP `sendkey` cannot hold a chord, so Ctrl+Alt+F*n* needs QMP too. The runner opens a QMP socket per run.
+- A harness that stops reading the serial console must not be taken for lost input: console output waits only up to a deadline and is then dropped, so a full serial line cannot stall the timer interrupt that polls the devices.
 
-`putc` polled the UART transmitter with no bound on either architecture, and QEMU's 16550 withholds `LSR.THRE` for exactly as long as its chardev back end refuses the byte. `putc` is reached from IRQ context — the periodic event census runs off the timer tick — so a serial consumer that stopped reading parked CPU 0 inside the timer handler: the tick froze and `poll_events()` never drained the event queue. Every lost event was a host-side `virtio_input_queue_full` (1572 of them, exactly the injected-minus-delivered count); nothing was lost inside the guest. The census that should have caught it could not: its poll counter and tick counter stopped together, so their ratio stayed 1:1.
+| Test | Covers |
+|---|---|
+| [`userland/evtest2`](../userland/evtest2) | The tablet's capabilities, motion frames, timestamps, the wheel, the clock per open, poll without false wake-ups |
+| [`userland/evsplit`](../userland/evsplit) | Two readers of one node: both get every event; a grab excludes the other |
+| [`userland/vttest`](../userland/vttest) | Revoke, grabs, keys and VTs, the session rules (`evdev_*` cases) |
+| [`userland/uinputtest`](../userland/uinputtest) | uinput: a five-slot touchpad, force feedback, LEDs |
 
-Three 60 moves/s sweeps in one boot, differing only in who drained QEMU's serial chardev, settle it: **9.5% delivered with the consumer parked, 100% with it reading, 100% with nothing attached at all.** The harness caused what it measured, because it slept while holding the socket open. `putc` now waits against a cycle-counter deadline and latches a wedged flag so a back-pressured console costs one probe per byte (`af9f076`) — an iteration bound was not enough, because each emulated `in` is a host exit and 10,000 of them took ~100 ms, which moved the parked case only to 27%. Console output may be lost; an interrupt handler may not be stalled. After the fix the ladder reads 4.00 events per move at every rate (one move is `ABS_X, SYN, ABS_Y, SYN`), and a regression guard covers the console-stall shape. See [Methodology](development/methodology.md).
+## Limits
 
-## Testing pointer input in QEMU
-
-Inject with **QMP `input-send-event`** and absolute coordinates, never HMP `mouse_move`. `mouse_move` emits relative events, the only pointer is the absolute virtio-tablet, and QEMU's input core drops them with no diagnostic — 280 accepted `mouse_move` commands produced zero guest events, indistinguishable from a broken driver. HMP also cannot hold a chord (`sendkey` presses and releases in one shot), so Ctrl+Alt+Fn needs QMP too. The runner opens a permanent per-run QMP socket for this. Inside the guest, `evtest2` is the destination probe: `motion_abs_frame: PASS` proves motion arrived, and a button-only injection shows `motion_abs_frame: FAIL` with `motion_events > 0`, which is proof `EV_KEY` arrived.
-
-A historical trap: `run-qemu.sh` has four QEMU command lines (UEFI and direct boot, per architecture), and a commit that said it added the tablet to "both architecture branches" put both hunks in the aarch64 half. x86_64 guests got q35's PS/2 mouse, for which there is no driver, while the automated harness — which built its own device list — stayed green for weeks.
-
-## Limitations and open work
-
-- On aarch64, clicks in COSMIC have been reported as ignored while the pointer moves; delivery to evdev is proven on both architectures, and the leading hypothesis is aim (host cursor versus guest mapping under host display scaling), which only a physical mouse can test.
-- Horizontal wheel is mirrored but QEMU's tablet advertises none, so it is untested.
-- USB mice have no acceleration.
-- The libudev shim is not udev: no rules, no persistent database.
-- virtio-input is polled at 100 Hz rather than interrupt-driven.
-
-## Code and tests
-
-- [`servers/evdev/src/lib.rs`](../servers/evdev/src/lib.rs), [`drivers/src/virtio_keyboard.rs`](../drivers/src/virtio_keyboard.rs), [`drivers/usb/src/hid/mod.rs`](../drivers/usb/src/hid/mod.rs), [`drivers/src/usb_hid.rs`](../drivers/src/usb_hid.rs), [`arch/x86_64/src/keyboard.rs`](../arch/x86_64/src/keyboard.rs).
-- [`userland/evtest2`](../userland/evtest2) — tablet capabilities (including the wheel), absolute motion frames, monotonic and sub-tick timestamps, wheel events, idle poll without false wakes.
-- [`userland/evsplit`](../userland/evsplit) — two readers of one node: broadcast (60/60) and exclusive grab.
-- [`userland/vttest`](../userland/vttest) — revoke, grab release, VT keyboard routing.
+- virtio-input and USB HID are polled at 100 Hz.
+- USB mice and PS/2 mice have no acceleration of their own.
+- Only boot-protocol USB devices work.
+- The horizontal wheel is untested: QEMU's tablet has none.
+- On aarch64 under QEMU, clicks while the pointer moves have been reported as ignored. Delivery to evdev is proven; the cause is not known.
 
 ## See also
 
-- [TTY and VT](servers/tty-and-vt.md) — line discipline, VT switching, keymaps.
-- [Graphics](graphics/README.md) — the cursor plane and DRM master that pair with input.
-- [Desktop](desktop/README.md) — how cosmic-comp consumes all of this.
-- [Debugging](development/debugging.md) — serial capture pitfalls and QMP.
+- [TTY and VT](servers/tty-and-vt.md), [Graphics](graphics/README.md), [Desktop](desktop/README.md), [Debugging](development/debugging.md).
