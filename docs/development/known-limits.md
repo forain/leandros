@@ -1,61 +1,62 @@
 # Known limits and decisions
 
-Things that are not work items: by design, upstream-blocked, out of scope, deferred by the user, watch-only observations and resolved questions. Open work lives on the project board (see [workflow.md](workflow.md)). Entries are trimmed; the full text is in the git history. Desktop-specific limitations are in [../desktop/limitations.md](../desktop/limitations.md).
+Things that are not work items: limits by design, items blocked upstream, things out of scope or deferred by the user, observations that are only watched, and questions that were answered. Open work lives on the [project board](workflow.md#work-items-and-the-board). Limits of the desktop are in [desktop limitations](../desktop/limitations.md).
 
-## Out of scope / by design
+## Out of scope or by design
 
-- RESOLVED 2026-12-01 (lane ksyncsleep): sleep-in-atomic is now a debug-checked bug like Linux CONFIG_DEBUG_ATOMIC_SLEEP: the once-per-site `[KSYNC] sleep in atomic context` warning names file:line and pid/comm, and `ksync.atomic_sleep=strict` (set by runtests test boots) panics at the site. The spinning fallback stays (IRQ windows); parking under a spin::Mutex was refuted. ktest=ksyncsleep covers detection, strict trip and IRQ liveness.
-- **Laptop keyboard backlight (HP EliteBook 840 G5)**: the HP firmware changes the brightness itself on the Fn keys and does not forward them (user, 2026-11-29). The OS slider path (`/sys/class/leds/*::kbd_backlight`, UPower Get/Set/Max) works, but only on the fake `hp::kbd_backlight` (`acpi_power.fake=1`): no real HP backend, because the DSDT has no named keyboard-backlight method. Deferred: an EC/WMI register would be needed for OS-side control.
-- **Podman published ports, by design / Linux semantics**: rootful `podman run --network=pasta` is rejected by podman itself (pasta is a rootless-only mode), and `--internal` only means netavark adds no masquerade/DNAT for that network (LeandrOS forwards unchanged when FORWARD accepts, like Linux); locally generated ICMP errors (v4 time-exceeded, host-unreachable, ICMPv6 time-exceeded) leave through the OUTPUT hook as `ct state related`, not FORWARD, exactly as Linux icmp_send does (brtest nftfwd_local_te_*, nftfwd6_local_te_*); errors from a hairpin target are un-NATed and run through FORWARD as related (brtest nftnat_hairpin_icmp_*).
-- **Podman published ports, learn-miss parking**: v4/v6 DNAT and routed packets whose next hop has no ARP/NDP entry are parked (3 per next hop, 2 s) and replayed on the reply, brtest nftnat_xbridge/routed_l3 gate <100 ms.
-- **Interrupt paths**: virtio-input, virtio-net, virtio-gpu control queue and virtio-blk (hybrid: spin `virtio_blk.spin_us`, default 50 us, then park on the completion IRQ) are interrupt-driven. virtio-blk wait statistics are the "virtio-blk wait:" line of `/proc/interrupts`; x86_64 KVM box, dd 256 MiB conv=fsync, interleaved modes: hybrid 19-27 MB/s (mean 24), park 16-26 (22), spin 26-27 (27); lane/blkhyb's "hybrid 2x slower than park and spin" does not reproduce (no lost wakeup), so keep the hybrid default. Reference (aarch64 HVF, qemu CPU-s per 768 MiB: hybrid ~3.2, pure spin ~6.1, pure park ~4.1); virtio-snd TX stays tick-pumped.
-- **xdg-desktop-portal Screenshot needs a permission-store grant (by design)**: non-interactive Screenshot works once the permission store holds a "screenshot" grant for the caller (probe grants it; capture verified, 1280x800 PNG in 148 ms). Without a grant xdg-desktop-portal shows Access.AccessDialog and cosmic's dialog is never answered headless (the call then waits without a time limit) - by design, not a bug. (timedate1, SwitcherooControl and the a11y bus are activatable since lane portaldbus.)
-- **virtio-snd TX is reaped by the 100 Hz tick pump, not an interrupt (by design)**: the pump must run anyway to top the queue up with silence (QEMU 11.x loses the refill wakeup for good on an empty stream queue), so an IRQ would add nothing.
-- **Interrupt-context serial diagnostics can drop under back-pressure**: (by design).
-- **fd-limit fence loss**: EMFILE in a virgl client's submit kills its context (as Linux); fd headroom is the defence.
-- **XWayland, accountsservice, hotplug, multi-seat**: are explicitly out of scope.
+| Topic | State |
+|---|---|
+| XWayland, accountsservice, multi-seat | Out of scope |
+| cgroup v1 | Deferred by the user |
+| Sleeping in atomic context | A checked bug, as with Linux's `CONFIG_DEBUG_ATOMIC_SLEEP`: a `[KSYNC] sleep in atomic context` warning once per site, and a panic with `ksync.atomic_sleep=strict` (set by test boots). The spinning fallback stays |
+| W^X | `PROT_WRITE\|PROT_EXEC` is refused for every process. Programs that need both (QEMU's TCG) use two mappings ([farmvm](farmvm.md#running-runtests-inside-the-guest)) |
+| virtio-blk completion | Hybrid by design: spin for `virtio_blk.spin_us` (50 µs), then park on the interrupt. Statistics are the `virtio-blk wait:` line of `/proc/interrupts` |
+| virtio-snd TX | Reaped by the 100 Hz tick, not by an interrupt: the pump must run anyway to top the queue up with silence |
+| Serial diagnostics from interrupt context | Can be dropped under back-pressure |
+| A virgl client that hits `EMFILE` in a submit | Its context is killed, as on Linux; descriptor headroom is the defence |
+| Laptop keyboard backlight (HP EliteBook 840 G5) | The firmware changes the brightness on the Fn keys itself and does not forward them. The OS path (`/sys/class/leds/*::kbd_backlight`, UPower) works only on the fake `hp::kbd_backlight` (`acpi_power.fake=1`); a real backend would need an EC or WMI register |
+| xdg-desktop-portal Screenshot | Needs a "screenshot" grant in the permission store. Without one the portal shows a dialog, which nobody answers on a headless machine |
+| podman `--network=pasta` as root | Refused by podman itself (pasta is for rootless containers) |
+| podman `--internal` networks | netavark adds no masquerade or DNAT; LeandrOS forwards when FORWARD accepts, like Linux |
+| Locally generated ICMP errors | Leave through the OUTPUT hook as `ct state related`, as Linux `icmp_send` does |
+| Packets for a next hop without an ARP or NDP entry | Parked (3 per next hop, 2 s) and replayed on the reply |
+| Temperatures in `btm` on a VM | "No data": a QEMU guest has no hwmon or thermal zone, as on Linux |
+| sshd | Not implemented: KRL signature checks and a real `RDomain` |
 
-## Upstream and feature notes
+## Upstream and hardware limits
 
-- **Panel-embedded applets render with tiny-skia**: (root cause: cosmic-panel creates zwp_linux_dmabuf_v1 only if its GLES renderer exists at bind_display(); ours comes ~0.3 s later; measured 2026-11-13 aarch64: comp->panel start 0.42 s, no kernel DRM step visible in that window (handoff/klogms.md); needs a cosmic-panel source change, out of bounds - not a kernel bug); aarch64 desktop clicks need a physical-mouse check (P0 #5).
-- **gpuqtest DEAD_CTX_FAST is unreachable on QEMU Venus**: QEMU discards the renderer's verdict and retires a junk-stream fence at once, so a dead render worker is invisible to the guest; the case now SKIPs in that situation and only the unanswered-fence watchdog path (docs/graphics/virtio-gpu.md) covers dead hosts. aarch64 --venus cannot run on the Mac (host virglrenderer has no render server).
-- **Host-refused RING_IDX submit is never completed by QEMU**: (descriptors lost); Mesa cannot reach it. Do not rewrite RING_IDX kernel-side.
-- **A COSMIC leak patch we have to keep**: (`ports/cosmic-comp/0001-toplevel-info-weak-window.patch`) until upstream has an equivalent (checked 2026-11-13: pop-os/cosmic-comp#2084 and Smithay#1562 still OPEN, PR #2095 closed unmerged - patch stays).
-- **kmodnet 2026-11-29**: ENA and R8169 are tristate (modules/ena, modules/r8169; smoke in kmodsuite, no QEMU hardware for either). The old `UVC` bool gated nothing and is gone; `USB_VIDEO_CLASS` is the only UVC switch. Open: WIFI_SIM stays bool (it claims the built-in virtio-net at boot and drives the kernel-side wifi manager); `USB_VIDEO_CLASS` now has `drv-usb-video-class` (y builds uvc in, m builds modules/uvc only, n neither).
-- **Venus/Vulkan**: cross-open dmabuf import landed (venustest phase 5b 11/11 on x86_64 KVM + aarch64 TCG); Mac QEMU has no virtio-gpu-gl so Venus is box-only; EXECBUFFER is async; ISR-deferred reap, lock-free retire, per-(ctx, ring) fence timelines, per-timeline watchdog (guilty-context LOST, whole-host-silent write-off keeps pending fences signalled) and the `/proc/drm/fence_hold` modes 1-7 are BUILT (7 = whole-host-silent: ambient answers such as the periodic [fsync] console flush from klogpersist no longer count as host liveness; 7g regressed on that 2026-11-29, fixed lane venus7g) and gated by venustest phase7/7b-7g.
-- **VT console / btm (by design)**: the Temperatures widget shows "No data" (no /sys/class/hwmon or thermal in the guest, as on a QEMU Linux VM); ACS glyphs U+23BA..23BD/2264/2265/03C0/2260 depend on the console font.
-- **VT console glyphs**: double-width (CJK, kana, Hangul, BMP + common SMP emoji, 52.6k glyphs from GNU Unifont + Noto Emoji) and narrow Unicode glyphs (U+00A0..2BFF) draw real glyphs; combining marks stay overlays on the previous cell (marks without a bitmap or after a column-0 wrap are ignored). Still open: CJK Ext B-F (U+20000..) and Tangut (U+17000..) beyond Unifont's coverage (no free font in the pinned set) still show the placeholder box; emoji are 1-bit.
-- **sshd**: not implemented (OpenSSH parity): KRL signature checks (sshd does not verify them either) and a real `RDomain` (every connection is `default`).
-- **V3D 7.1 "UIF compression", "stride packing", AFBC-like compression (lane sanddesign 2026-12-06)**: none exists. UIF is a tiling with an optional bank-XOR swizzle and UB padding, all computed by Mesa (kernel only sizes the BO and exposes UIFCFG, which we do); V3D TLB/TFU formats are Raster/Lineartile/UBlinear/UIF(XOR) only, Broadcom DRM modifiers are T_TILED/SAND*/UIF only, HVS6 address modes LINEAR/128B/256B/MAP8/UIF (UIF never programmed by Linux).
+| Topic | State |
+|---|---|
+| Panel applets render with tiny-skia | cosmic-panel creates its dmabuf global only if its GLES renderer exists when the display is bound, and ours comes about 0.3 s later. Needs a cosmic-panel change; not a kernel bug |
+| `ports/cosmic-comp/0001-toplevel-info-weak-window.patch` | A leak fix we keep until upstream has an equivalent |
+| `gpuqtest` `DEAD_CTX_FAST` on QEMU Venus | Unreachable: QEMU discards the renderer's verdict, so a dead render worker is invisible to the guest. The case skips; the unanswered-fence watchdog covers dead hosts ([virtio-gpu](../graphics/virtio-gpu.md)) |
+| A `RING_IDX` submit the host refuses | QEMU never completes it. Do not rewrite `RING_IDX` in the kernel |
+| Venus on a Mac | The host QEMU has no render server, so `--venus` runs only on the Linux desktop |
+| V3D 7.1 compression | None exists: UIF is a tiling that Mesa computes; the kernel only sizes the buffer and exposes `UIFCFG` |
+| Console glyphs | Double-width and narrow Unicode glyphs draw from GNU Unifont and Noto Emoji; combining marks overlay the previous cell. CJK Extension B to F and Tangut show the placeholder box, and emoji are 1-bit |
+| `WIFI_SIM` | Stays built in (it claims the virtio-net device at boot). ENA and R8169 are modules without QEMU hardware to test on |
 
 ## Deferred by the user
 
-- **Deferred by the user**: Real-PC (RTX 3070) verification deferred ~1 month (user 2026-10-24), includes nvidia.kmod (merged untested on hardware 2026-11-29); r8169 RX stalls/chip resets on the PC: ISR-mask fix needs PC confirmation (module cannot reach config offsets >= 0x100, takes the CSI path); cgroup v1 and unsupported filesystems (ext4/FAT/iso9660/NTFS) deferred by the user.
-- **r8169 RX stalls/chip resets on the PC**: ISR-mask fix needs PC confirmation (R8169 =m builds and loads in QEMU with no device; not yet tried on the real NIC, where the module cannot reach config offsets >= 0x100 and takes the CSI path).
-- **Real-PC (RTX 3070) verification deferred ~1 month**: (user, 2026-10-24); includes nvidia.kmod (the NVIDIA=m module was merged untested on hardware 2026-11-29: GSP INIT_DONE from a module, CE self-test, NVK, EBUSY unload).
+- **Verification on the real PC (RTX 3070)**, which includes the NVIDIA module (builds and loads in QEMU; not tried on hardware) and the r8169 receive stalls (the interrupt-mask fix needs confirmation on the PC).
+- **File systems** not listed in [filesystems](../servers/filesystems.md), such as NTFS and iso9660.
 
-## Watch-only observations
+## Watched, not reproduced
 
-- **smoltcp "handle does not refer to a valid socket" panic (watch)**: hardened at the source (lane smolpanic2: vendored SocketSet get/get_mut resolve a stale handle to an inert stand-in, remove() of one is a no-op; brtest `stale_race` guards it); the 2026-11-14 recurrence on lane/ip6dnat was never reproduced. If a panic with this text shows again, the stale access is in a caller that kept a handle across a stack reap.
-- **Laptop SSH came up late on two 2026-10 boots**: (not reproduced in ten later boots; watch).
-- **Batocera Pi wired DHCP after a LeandrOS warm reboot (not reproduced, watch)**: 2 of 2 tryboot round trips on 2026-11-28 kept wired eth0 <ip>; the one failure on 11-27 was likely transient; reopen if it recurs.
-- **Stick write commands of 0.5-1.3 s are hidden, not removed**: (USB hubs now supported, usbhot2).
+- **smoltcp "handle does not refer to a valid socket" panic.** Hardened at the source: a stale handle resolves to an inert stand-in (`brtest stale_race`). If the text shows again, a caller kept a handle across a stack reap.
+- **Laptop SSH came up late** on two boots in October 2026; not seen in ten later boots.
+- **Batocera on the Pi gets no wired DHCP after a LeandrOS warm reboot.** Seen once; two later round trips were fine.
+- **Stick write commands of 0.5 to 1.3 s** are hidden from foreground work, not removed.
 
-## Resolved questions
+## Answered questions
 
-- **f2fs fsync vs statfs f_bfree: NOT a bug, nothing lags**: (lane fsyncbfree 2026-12-01; resolves the open question in lane flakeacct's accounting-flake note): `log_alloc` marks the SIT and bumps `valid_blocks` at write time, so by code reading statfs (Linux `valid_user_blocks` model) drops by the 256 blocks at write, before fsync, and fsync (`durable::fsync_rf`) writes the dirty data plus node record and flushes.
-- **f2fs small atomic writes: at Linux parity, not 2 checkpoints each (lane f2fsckpt3 2026-11-21)**: `/proc/f2fsstat cp_total` counted every unlocked checkpoint TWICE; fixed (counted once). Measured, 100 writes, `f2fsckpttest.py`: temp file + fsync + rename + fsync(dir) = 1.01 checkpoints/write, cosmic-config's mkdir + create + fsync + rename + fsync(tmpdir) + fsync(dir) = 2.00, exactly Linux's `need_do_checkpoint` rules. Test `f2fsckpt` (in regress) gates plain <= 1 and cfg <= 2 checkpoints per write and power-cuts after the file fsync, after the rename and after the last fsync.
-- **portalshot first activation 8.6-18.8 s = host page-cache coldness x serialized f2fs metadata I/O, no**: with the image files evicted from the host cache (`dd of=img oflag=nocache conv=notrunc count=0`) vs warm: QEMU backend read latency 121 us vs 24 us for the same ~15k reads / 500 MB; session busd -> xdg-desktop-portal start 8.1-8.7 s vs 0.8 s (every session activation is stretched alike); xdg-desktop-portal-cosmic start -> name claimed ~10 s vs 1.0-1.2 s, its main thread blocked in stat(4)/readlink(89)/open(2)/fstat(5) 0.5-2.3 s each (waiting on the f2fs/VFS path, not CPU); probe Screenshot 5.5-6.0 s (3/5 cold runs; 0.7-2.1 s in the others) vs 215 ms warm (3/3).
-- **UDP blocking recv/send path (lane udpblock 2026-12-07)**: a blocking UDP recv ran the full receive op 4 times before sleeping (net_block_lazy, net_block_timeo, top of `block_until_ready`, the pre-sleep re-check) plus three socket-table lookups (GETFL, sock_timeo, fd_wake_tag). Now one attempt, one lookup (`net_server::block_info`: O_NONBLOCK, timeout, park tag), and the pre-sleep re-check of a plain UDP socket is a readiness check (`udp_recv_maybe_ready`: queue and ICMP error only; the waker is registered first, so no lost wakeup). perfab x86 lo_udprr 72k/s p50 13 us -> 77-83k/s p50 11.3 us (Linux 9.4-9.7); lo_tcprr unchanged.
+- **f2fs `fsync` against `statfs` free blocks.** Nothing lags: allocation updates the counts at write time, before `fsync`.
+- **f2fs small atomic writes** cost what they cost on Linux: one checkpoint for temp file, fsync, rename and fsync of the directory; two for cosmic-config's sequence. Suite `f2fsckpt` holds these limits.
+- **First portal activation of 9 to 19 s** on a cold host is the host's page cache: every session activation is stretched alike when the image files are not cached. Warm, it takes about 1 s.
+- **virtio-blk "hybrid is twice as slow"** did not reproduce (hybrid 24 MB/s, park 22, spin 27 on a `dd` with fsync under KVM); the hybrid default stays.
 
-## Alpine edge tracking
+## Build and packages
 
-- **Alpine edge tracking**: LeandrOS tracks Alpine edge (user decision 2026-11-27; locks `# release edge`, `alpine-lock.py refresh` keeps edge, `LEANDROS_ALPINE_PIN=1` pins); every port/container script takes its release from `ports/alpine/toolchain.lock` via `scripts/lib/alpine-release.sh`; gst-pipewire vendored sources rebased to 1.6.8 (build fails loudly if Alpine's pipewire moves).
-- LeandrOS tracks Alpine **edge** (user decision 2026-11-27; was latest-stable 3.24). The locks say `# release edge`; `alpine-release.sh` gives ALPINE_REL=edge, ALPINE_IMAGE=alpine:edge, repo base .../alpine/edge, and /etc/apk/repositories in the image is edge main+community. Numbered releases still work. Edge is sticky: `alpine-lock.py refresh` keeps `edge` (first switch: `LEANDROS_ALPINE_RELEASE=edge`; `LEANDROS_ALPINE_PIN=1` keeps any release). Refresh and pin: `alpine-lock.py refresh aarch64|x86_64`, then `toolchain/toolchain-lock.py refresh`, `alpine-dev.py lock <arch>`, `alpine_firmware.py refresh`;
-- Every port/container script takes its Alpine release from `ports/alpine/toolchain.lock` via `scripts/lib/alpine-release.sh`; bumping `alpine-lock.py refresh` moves them all. Mesa 25.3.6 ship-set rebuilt on 3.24 (3 LeandrOS patches apply clean); gst-pipewire vendored sources rebased to 1.6.8 (build fails loudly if Alpine's pipewire moves).
-
-## Build and tooling conventions
-
-- **m6 session-binary staging dir is per-tree (lane/m6out)**: ports/*/build.sh stage into `<tree>/target/m6-out` (override `LEANDROS_M6_OUT`; helper `scripts/lib/m6out.sh`); mkfs reads it first, then falls back per file to the old shared `leandros-artifacts/m6-session-bins/out` (now a frozen baseline, nobody writes it). To carry a lane binary into another tree, copy it or set `LEANDROS_M6_OUT`.
-- **pi-deploy updates only kernel+initrd**: userland fixes (e.g. `reboot N`, userland/poweroff) reach the card's root only after the root is refreshed with `pi-sync`.
-- **e2fsprogs (lane apke2fs 2026-12-01)**: `e2fsprogs-leandros` (+`-libs`, `-extra`) from forain/leandros-apk (Alpine edge e2fsprogs 1.47.4 + the undo-durable, leandros-guard and e2undo-crash patches; provides/replaces Alpine's with provider_priority 100) is in ports/alpine/world; ports/e2fsprogs and `build_e2fsprogs` are gone (no container build, no ELF fix-ups). /bin names are symlinks to /sbin (e2fsck, mke2fs, mkfs/fsck.ext*) and /usr/sbin (resize2fs, dumpe2fs, e2undo, tune2fs, debugfs, e2image). Suite `e2fs` (apk db, tools, patched e2undo, mkfs/fsck/resize2fs -z/e2undo round trip).
+- **Alpine edge** is the release LeandrOS tracks ([conventions](conventions.md#alpine)). gst-pipewire's vendored sources follow Alpine's pipewire; the build fails loudly when that moves.
+- **e2fsprogs** is the package `e2fsprogs-leandros` from the LeandrOS package repository (Alpine's e2fsprogs with the undo and guard patches); suite `e2fs` checks it.
+- **`pi-deploy` updates only kernel and initrd.** Userland fixes reach the card through `pi-sync` ([remote](remote.md#the-raspberry-pi-5-flow)).
