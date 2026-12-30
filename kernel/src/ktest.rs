@@ -328,7 +328,58 @@ fn t_vmatable() -> T {
     let left = a.regions.iter().flatten().count();
     t.check(ok && cut == PIECES && left == 1 && good && holds == 3, &format!("{} equal pieces: {} left after {} holds", cut, left, holds));
     a.unmap_range(MMAP_BASE, PIECES * PG);
+    drop(a);
+    kept_tables(&mut t);
     t
+}
+
+/// The page tables that small unmaps leave (`AddressSpace::keeps_tables`): those of one 2 MiB block stay, no others.
+fn kept_tables(t: &mut T) {
+    use mm::vmm::{AddressSpace, MMAP_BASE};
+    use mm::paging::PageFlags as F;
+    const PG: usize = 4096;
+    const BLOCK: usize = 1 << 21;
+    let root = unsafe { sched::arch_alloc_page_table_root() };
+    if root == 0 { t.check(false, "page table root"); return; }
+    let Some(mut a) = AddressSpace::try_new(root) else { t.check(false, "address space"); return; };
+    let tables = |a: &AddressSpace| {
+        let (mut n, mut at) = (0, 0);
+        while at != usize::MAX { let (k, next) = a.page_table_pages(at); n += k; at = next; }
+        n
+    };
+    let map = |a: &mut AddressSpace, va: usize, pages: usize| a.map_lazy(va, pages * PG, F::PRESENT | F::USER | F::WRITABLE, false);
+    let touch = |a: &mut AddressSpace, va: usize| a.write_user_buf(va, &1u64.to_le_bytes());
+    // One round of map, touch, unmap; the tables that are left.
+    let round = |a: &mut AddressSpace, va: usize| { let ok = map(a, va, 1) && touch(a, va) && a.unmap_range(va, PG); if ok { tables(a) } else { usize::MAX } };
+    // Blocks of different directories, so that each has three tables of its own but for the shared top one.
+    let (x, y) = (MMAP_BASE, MMAP_BASE + (1 << 30));
+    let n = [round(&mut a, x), round(&mut a, x), round(&mut a, y), round(&mut a, x), round(&mut a, y), round(&mut a, y), round(&mut a, x)];
+    t.check(n == [0, 3, 3, 3, 3, 3, 3], &format!("the tables of one block stay: {:?}", n));
+    t.check(a.unmap_range(y, BLOCK) && tables(&a) == 0, "an unmap of the whole block takes them");
+
+    // A window that moves on, once and twice in each block.
+    let (mut once, mut twice) = (0, 0);
+    for i in 0..1000 { once = once.max(round(&mut a, x + i * BLOCK)); }
+    for i in 0..1000 { round(&mut a, x + i * BLOCK); twice = twice.max(round(&mut a, x + i * BLOCK)); }
+    t.check(once <= 3 && twice <= 3, &format!("a moving window keeps {} and {} tables at most", once, twice));
+
+    // Mappings that stay, untouched, beside the ones that go: their blocks keep no table either.
+    a.unmap_range(x, 1000 * BLOCK);
+    let mut ok = tables(&a) == 0;
+    for i in 0..64 { let v = x + i * BLOCK; ok &= map(&mut a, v, 1) && map(&mut a, v + PG, 1) && touch(&mut a, v); }
+    let full = tables(&a);
+    for i in 0..64 { ok &= a.unmap_range(x + i * BLOCK, PG); }
+    let left = tables(&a);
+    t.check(ok && full == 66 && left <= 3, &format!("64 blocks with a mapping left in each: {} tables, {} after the touched pages went", full, left));
+    // What a table still maps stays.
+    let v = x + 70 * BLOCK;
+    let ok = map(&mut a, v, 3) && touch(&mut a, v) && touch(&mut a, v + 2 * PG) && a.unmap_range(v, PG) && a.unmap_range(v + PG, PG);
+    let mut b = [0u8; 8];
+    t.check(ok && a.read_user_buf(v + 2 * PG, &mut b) && u64::from_le_bytes(b) == 1 && a.virt_to_phys(v + 2 * PG).is_some(), "a page beside the unmapped ones keeps its entry");
+
+    // The last pages of the address space: nothing is there, and nothing overflows.
+    let last = usize::MAX & !(PG - 1);
+    t.check(a.unmap_range(last - PG, PG) && a.unmap_range(last - PG, PG) && a.unmap_range(last, PG) && a.table_consistent(), "an unmap at the top of the address space");
 }
 
 // ── tlbirepeat ───────────────────────────────────────────────────────────────
