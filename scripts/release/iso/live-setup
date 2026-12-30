@@ -1,0 +1,65 @@
+#!/bin/sh
+# /usr/lib/leandros/live-setup: what only the live session of a release image has.
+#
+# init runs this once, as root, right after the root file system is in place and before /etc/fstab is read, when
+# the kernel command line carries leandros.live=1 (userland/init, live_hook). At that point / is an overlay: the
+# root volume of the medium below, read-only, and a tmpfs above. Everything written here lands in the tmpfs, so
+#   * the medium stays as it was built (also a USB stick, which could be written), and
+#   * an installed system has none of it: the installer copies the volume below block by block.
+#
+# The release image has no account with a password (root and the user are locked, `!` in /etc/shadow). The live
+# session logs its user in without one; sshd refuses an account without a password and a locked one, so nobody
+# comes in over the network. The installer creates the real account.
+#
+# Only shell built-ins and coreutils: the image has no sed and no awk.
+set -u
+LIVE_USER=leandro
+
+# The image's own name for this session, for scripts and tests.
+echo 1 > /run/leandros-live
+
+# 1. The live user logs in without a password (an empty field; root stays locked).
+umask 077
+: > /etc/shadow.live
+while IFS= read -r line; do
+    case "$line" in
+        "$LIVE_USER":*)
+            rest=${line#*:}; rest=${rest#*:}
+            printf '%s::%s\n' "$LIVE_USER" "$rest" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < /etc/shadow >> /etc/shadow.live
+mv /etc/shadow.live /etc/shadow
+umask 022
+
+# 2. sudo without a password: the installer GUI starts its backend through sudo.
+printf '\n# live session only (/usr/lib/leandros/live-setup)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$LIVE_USER" >> /etc/sudoers
+
+# 3. The desktop starts without a login screen.
+if [ -f /etc/greetd/greetd.conf ]; then
+    printf '\n[initial_session]\ncommand = "/bin/sh /bin/start-cosmic-leandros"\nuser = "%s"\n' "$LIVE_USER" >> /etc/greetd/greetd.conf
+fi
+
+# 4. No home volume of this machine: an installed LeandrOS on the internal disk has one with the same label, and
+#    the live session must not write to it. /home is the image's own skeleton, in memory.
+: > /etc/fstab.live
+while IFS= read -r line; do
+    case "$line" in
+        LABEL=leandros-home*) ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < /etc/fstab >> /etc/fstab.live
+mv /etc/fstab.live /etc/fstab
+
+# 5. The installer opens with the desktop.
+if [ -f /usr/share/applications/com.leandros.Installer.desktop ]; then
+    mkdir -p /etc/xdg/autostart
+    cp /usr/share/applications/com.leandros.Installer.desktop /etc/xdg/autostart/com.leandros.Installer.desktop
+fi
+
+# 6. What a console login reads.
+cat > /etc/motd <<'EOF'
+LeandrOS live session. Nothing you change here is kept: it lives in memory.
+Install to a disk:  the Installer on the desktop, or  sudo leandros-install list
+EOF
+exit 0

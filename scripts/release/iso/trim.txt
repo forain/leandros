@@ -1,0 +1,44 @@
+# Files the PC release image leaves out of the root volume (scripts/release/pc-iso.sh passes this list to the packer
+# as LEANDROS_IMAGE_REMOVE). One shell pattern per line on the whole path; `*` also crosses `/`. A pattern that matches
+# nothing stops the build, so the list cannot go stale; a leading `?` marks a pattern for a file that only some
+# checkouts have.
+#
+# Kept on purpose: the desktop (COSMIC, Firefox), the installer, the drivers' firmware with its licences, the
+# command line tools, podman and tailscale.
+
+# Regression suites, benchmarks and their data: test-only.
+/bin/?*test
+/bin/?*test2
+/bin/?*bench
+/bin/?*bench-musl
+/bin/exectest-*
+/bin/proctest-cold.bin
+/bin/dbusprobe
+/bin/drmsmoke
+/bin/schedstress
+/bin/spawnwedge
+/bin/sockrace
+/bin/mmapfixrace
+/bin/killmt
+/bin/tlbreuse
+/bin/procmax
+/bin/hello
+/bin/hello-dyn*
+/bin/m[0-9]*-*
+/car-horn.wav
+# The second kernel for kexec tests and trial boots over the network.
+/boot/kexec*
+
+# MAME and its data: 500 MiB that the desktop does not need. `apk fix mame` brings it back on an installed system.
+/usr/bin/mame
+/usr/share/mame/*
+# DOOM is built from a checkout that a public tree lacks; the SoundFont is only its music.
+?/bin/doom
+?/usr/share/soundfonts/*
+?/*.wad
+?/*.WAD
+?/captcomm.zip
+
+# NVIDIA's GSP firmware: taken out of NVIDIA's installer; whether an image may carry it is an open question
+# (scripts/release/THIRD-PARTY.md). The release kernel has no NVIDIA driver.
+?/lib/firmware/nvidia/*
