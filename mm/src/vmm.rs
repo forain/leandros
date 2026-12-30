@@ -3512,8 +3512,10 @@ impl AddressSpace {
     fn keeps_tables(&mut self, virt: usize, end: usize) -> bool {
         const BLOCK: usize = 1 << 21;
         let block = virt & !(BLOCK - 1);
-        if end - block > BLOCK || end - virt == BLOCK { return false; }
-        if self.kept_block == block || self.occupied(block, block + BLOCK) { return true; }
+        // The last block of the address space has no end that fits; no program has a page there.
+        let Some(top) = block.checked_add(BLOCK) else { return false };
+        if end > top || end - virt == BLOCK { return false; }
+        if self.kept_block == block || self.occupied(block, top) { return true; }
         if self.last_block != block { self.last_block = block; return false; }
         let old = core::mem::replace(&mut self.kept_block, block);
         // Only empty tables go, after a flush of their own.

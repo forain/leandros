@@ -3891,6 +3891,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return -17; // EEXIST
     }
 
+    // Before any path that maps, also those of a module: MAP_FIXED unmaps what is at its address.
+    if virt.checked_add(len).is_none_or(|e| e > USER_SPACE_END) { return -22; }
+
     // KVM vCPU fd: the kvm_run page (drv-kvm / mod-kvm; inert for every other fd).
     #[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
     if let Some(vfs::VnodeKind::KvmObj { .. }) = file.kind() {
@@ -3898,11 +3901,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if let Some(r) = crate::kvm_slot::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
 
-    let end = match virt.checked_add(len) {
-        Some(e) => e,
-        None    => return -22,
-    };
-    if end > USER_SPACE_END { return -22; }
     if let Err(e) = tr.lock.early(len) { return e; }
 
     // ── Anonymous mmap ────────────────────────────────────────────────────────
