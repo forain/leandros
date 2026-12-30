@@ -610,6 +610,3 @@ impl AddressSpaceOps for ModFs {
         }
     }
 }
-
-/// Convenience for the kernel: the adapter as the object `Serve` holds.
-pub fn into_fs(m: ModFs) -> Arc<dyn Fs> { Arc::new(m) }
