@@ -14187,7 +14187,7 @@ enum ProcTask<'a> {
     /// `/proc/<pid>/task`
     Dir { tgid: u32 },
     /// `/proc/<pid>/task/<tid>`
-    Tid { tgid: u32, tid: u32 },
+    Tid { tid: u32 },
     /// `/proc/<pid>/task/<tid>/<name>`, `name` in PROC_PID_FILES
     File { tgid: u32, tid: u32, name: &'a [u8] },
 }
@@ -14215,7 +14215,7 @@ fn proc_task_parse<'a>(path: &'a [u8], caller: u32) -> Option<Option<ProcTask<'a
         let name = t.strip_prefix(b"/").unwrap_or(t);
         let name = name.strip_suffix(b"/").unwrap_or(name);
         if proc_own_dir(name) { return None; }
-        if name.is_empty() { return Some(Some(ProcTask::Tid { tgid, tid })); }
+        if name.is_empty() { return Some(Some(ProcTask::Tid { tid })); }
         if !PROC_PID_FILES.iter().any(|f| *f == name) { return Some(None); }
         return Some(Some(ProcTask::File { tgid, tid, name }));
     }
@@ -14235,20 +14235,16 @@ fn proc_task_parse<'a>(path: &'a [u8], caller: u32) -> Option<Option<ProcTask<'a
     };
     let Some(tid) = proc_parse_num(t) else { return Some(None) };
     if !alive(tid) || sched::tgid_of(tid) != tgid { return Some(None); }
-    if name.is_empty() { return Some(Some(ProcTask::Tid { tgid, tid })); }
+    if name.is_empty() { return Some(Some(ProcTask::Tid { tid })); }
     if proc_own_dir(name) { return None; }
     if !PROC_PID_FILES.iter().any(|f| *f == name) { return Some(None); }
     Some(Some(ProcTask::File { tgid, tid, name }))
 }
 
-/// "/proc/<tgid>/task[/<tid>[/<name>]]" into `out`; returns the length.
-fn proc_task_path(out: &mut [u8; 96], tgid: u32, tid: Option<u32>, name: &[u8]) -> usize {
+/// "/proc/<tgid>/task/<tid>/<name>" into `out`; returns the length.
+fn proc_task_path(out: &mut [u8; 96], tgid: u32, tid: u32, name: &[u8]) -> usize {
     let mut b = Buf96 { b: out, n: 0 };
-    b.push(b"/proc/"); b.num(pv(tgid)); b.push(b"/task");
-    if let Some(t) = tid {
-        b.push(b"/"); b.num(pv(t));
-        if !name.is_empty() { b.push(b"/"); b.push(name); }
-    }
+    b.push(b"/proc/"); b.num(pv(tgid)); b.push(b"/task/"); b.num(pv(tid)); b.push(b"/"); b.push(name);
     b.n
 }
 
@@ -14267,22 +14263,13 @@ impl Buf96<'_> {
 }
 
 /// Open of a `/proc/<pid>/task...` or `/proc/thread-self...` path.
-fn open_proc_task(caller: u32, t: ProcTask, flags: u32) -> Result<VnodeKind, i32> {
+fn open_proc_task(caller: u32, t: ProcTask) -> Result<VnodeKind, i32> {
     let mut p = [0u8; 96];
     match t {
-        ProcTask::Dir { tgid } => {
-            if flags & 0o3 != 0 { return Err(-21); } // EISDIR
-            let n = proc_task_path(&mut p, tgid, None, b"");
-            proc_snapshot(&p[..n], b"", true).ok_or(-23)
-        }
-        ProcTask::Tid { tgid, tid } => {
-            if flags & 0o3 != 0 { return Err(-21); }
-            let n = proc_task_path(&mut p, tgid, Some(tid), b"");
-            proc_snapshot(&p[..n], b"", true).ok_or(-23)
-        }
+        ProcTask::Dir { .. } | ProcTask::Tid { .. } => Err(-2), // the synth mount's
         ProcTask::File { tgid, tid, name } => {
             if PROC_PID_GATED_FILES.contains(&name) && !proc_environ_allowed(caller, tid) { return Err(-13); }
-            let n = proc_task_path(&mut p, tgid, Some(tid), name);
+            let n = proc_task_path(&mut p, tgid, tid, name);
             gen_proc_self(tid, &p[..n])
         }
     }
@@ -14411,7 +14398,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     if let Some(r) = proc_task_parse(path, sched::current_tgid()) {
         return Some(r.map(|t| match t {
             ProcTask::Dir { tgid } => (true, tgid, &b""[..]),
-            ProcTask::Tid { tid, .. } => (true, tid, &b""[..]),
+            ProcTask::Tid { tid } => (true, tid, &b""[..]),
             ProcTask::File { tid, name, .. } => (false, tid, name),
         }));
     }
@@ -14435,9 +14422,8 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     None
 }
 
-/// One row of what `/proc/<pid>` (and, for `both`, `/proc/<pid>/task/<tid>`) lists: name, `d_type`, permission bits. The one
-/// table both listings read (the synth `PidProv` and the getdents of the tasks' snapshot directories), so they cannot disagree; rows whose name is
-/// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
+/// One row of what `/proc/<pid>` (and, for `both`, `/proc/<pid>/task/<tid>`) lists: name, `d_type`, permission bits.
+/// Read by the synth `PidProv`; rows whose name is in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false), (b"net", 4, 0o555, true),
     (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
@@ -14470,10 +14456,6 @@ fn proc_write_errno(idx: usize) -> i32 {
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
     PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
 }
-fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
-    proc_pid_entry(i, with_task).map(|e| (e.0, e.1))
-}
-
 
 /// Text of `loginuid` (`session` false: as the reader's user namespace calls it) or `sessionid` of task `tid`.
 fn audit_text(reader: u32, tid: u32, session: bool) -> Option<Vec<u8>> {
@@ -15552,7 +15534,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
         } else if let Some(t) = proc_task_parse(lookup_path, pid) {
             // /proc/<pid>/task[/<tid>[/<file>]], /proc/thread-self[/<file>]
             let Some(t) = t else { return err_reply(-2) };
-            match open_proc_task(pid, t, flags) {
+            match open_proc_task(pid, t) {
                 Ok(v) => v,
                 Err(e) => return err_reply(e),
             }
@@ -18780,43 +18762,6 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     if pos == 1 {
         if let Some(r) = write_dirent(buf, off, count, 1, b"..", 4) { off += r; pos += 1; }
         else { set_dir_pos(ent, pos); return val_reply(off as u64); }
-    }
-
-    // A `/proc/<pid>` directory snapshot holds exactly
-    // PROC_PID_FILES; nothing below applies to it.
-    // `/proc/<pid>` also lists `task`; `/proc/<pid>/task/<tid>` the files.
-    let task_dir = if dir_is_tmp { proc_task_parse(dir_path, pid) } else { None };
-    let pid_like = dir_is_tmp && proc_pid_dir(dir_path).is_some();
-    if pid_like || matches!(task_dir, Some(Some(ProcTask::Tid { .. }))) {
-        let mut i = pos - 2;
-        while let Some((name, dt)) = proc_dir_entry(i, pid_like) {
-            match write_dirent(buf, off, count, 0x6000_0000 + i as u64, name, dt) {
-                Some(r) => { off += r; i += 1; }
-                None => break,
-            }
-        }
-        set_dir_pos(ent, i + 2);
-        return val_reply(off as u64);
-    }
-    // `/proc/<pid>/task`: one directory per thread of the group. The cursor
-    // is tid-based like /proc's own (see below).
-    if let Some(Some(ProcTask::Dir { tgid })) = task_dir {
-        const TID_POS: usize = 1 << 24;
-        let mut next = if pos >= TID_POS { (pos - TID_POS) as u32 } else { 0 };
-        let mut tids = [0u32; 256];
-        let n = sched::thread_ids_from(tgid, next, &mut tids);
-        let mut stopped = false;
-        for &t in &tids[..n] {
-            let mut d = [0u8; 10]; let mut k = d.len(); let mut v = pv(t);
-            loop { k -= 1; d[k] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
-            match write_dirent(buf, off, count, 0x7800_0000 + t as u64, &d[k..], 4) {
-                Some(r) => { off += r; next = t + 1; }
-                None => { next = t; stopped = true; break; }
-            }
-        }
-        if off == 0 && stopped { return err_reply(-22); } // EINVAL: buffer too small
-        set_dir_pos(ent, TID_POS + next as usize);
-        return val_reply(off as u64);
     }
 
     // A tmpfs directory lists only TMP_FILES children (no static table or
