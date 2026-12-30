@@ -15,8 +15,8 @@ the early list modules/BOOT). A kernel without it is a skip. Boots, in turn:
            error, the port is reset, the command runs again; data stays right, the port is not given up
   timeout  `ahci.io_timeout=1` and a disk throttled, once it is up, to one 4 KiB block in 2 seconds, until a command
            timed out: the port is reset with the command in flight, nothing hangs, data stays right
-  slow     the disk throttled to 2 commands per second for 30 seconds, with 4 writers: each waits its turn for longer
-           than 20 seconds, none gets an error, no command times out
+  slow     the disk throttled to one 4 KiB block in 2 seconds for 45 seconds, with 16 writers: a write waits about 30
+           seconds for its turn, none gets an error, no command times out
   flush    QEMU fails the first cache flush of the disk (blkdebug): the fsync that caused it must return an error although
            the driver's second attempt succeeds, the next fsync must succeed, the port is not given up
 
@@ -40,7 +40,7 @@ MODES = {
     "poll":    dict(cmdline="ahci.ncq=0 ahci.irq=0", throttle=None),
     "err":     dict(cmdline="ahci.testerr=40", throttle=None),
     "timeout": dict(cmdline="ahci.io_timeout=1", throttle=dict(bps=2048)),
-    "slow":    dict(cmdline="", throttle=dict(iops=2)),
+    "slow":    dict(cmdline="", throttle=dict(bps=2048)),
     "flush":   dict(cmdline="", throttle=None),
 }
 
@@ -252,12 +252,12 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
             def lift():
                 # timeout: not before a command timed out, however long the shell needs to start the program.
                 end = time.monotonic() + 60
-                if name == "slow": time.sleep(30)
+                if name == "slow": time.sleep(45)  # the length is the test: longer than one turn
                 while name == "timeout" and time.monotonic() < end and late() <= before: time.sleep(0.3)
                 res["r"] = limit()
             check("error" not in limit(**m["throttle"]), f"{name}: disk throttled over QMP")
             th = threading.Thread(target=lift); th.start()
-            rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
+            rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t {16 if name == 'slow' else 4}; echo VERIFY_RC=$?", "400", timeout=500)
             th.join()
             check("error" not in res.get("r", {"error": 1}), f"{name}: throttle lifted over QMP", res)
             check("VERIFY_RC=0" in out and "ok" in out, f"{name}: every write and read of verify succeeds with the right data", out if len(out) < 400 else out[:1500] + " ... " + out[-200:])
