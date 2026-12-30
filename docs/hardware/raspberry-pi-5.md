@@ -554,6 +554,8 @@ order, the 10 s fence timeout, hangs, stuck or lost interrupts) is in
 - **Power.** The firmware leaves the graphics power island on without the `POWOK` bit, so the driver
   accepts that state. `v3d.pwr=fw` asks the firmware instead, `v3d.pwr=nogate` skips the check,
   `v3d.pwr=rst` resets the whole block when its interrupt stays asserted (not yet tried on the board).
+  To try on a healthy board: `v3d.pwr=rsttest` does that reset on every boot, and `v3d.irq=poll` requests no
+  interrupt line and polls, as with a stuck one.
 - **Kexec** stops the GPU and its bus traffic first.
 
 | Option | Meaning |
@@ -563,7 +565,8 @@ order, the 10 s fence timeout, hangs, stuck or lost interrupts) is in
 | `v3d.selftest=` | Kernel self-tests |
 | `v3d.headless=WxH` | Headless scanout sink ([above](#v3d-scanout-and-the-hvs)) |
 | `v3d.sweep=0` | The tick does not check the interrupt status register (the check keeps a lost interrupt from hanging the queue) |
-| `v3d.pwr=fw\|nogate\|rst` | Power check, see above |
+| `v3d.pwr=fw\|nogate\|rst\|rsttest` | Power check, see above |
+| `v3d.irq=poll` | Poll instead of requesting the interrupt lines |
 | `v3d.ctxstat=1`, `v3d.csdcheck=0` | See [pi-kms.md](../graphics/pi-kms.md#kernel-command-line-options) |
 
 **`/proc/leandros_v3d`** (root only) shows where GPU time goes: the V3D clock and throttle bits, then

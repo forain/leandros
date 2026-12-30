@@ -105,11 +105,12 @@ mod tests {
         delays: u64,
         sms_int: Rc<Cell<bool>>,
         rst_allowed: bool,
+        rst_forced: bool,
     }
 
     impl MockEnv {
         fn pi5(log: Log) -> Self {
-            MockEnv { log, pm: 0x0000_1000, grafx: 0x0000_1000, grafx_powok_at: Some(1), grafx_mrdone: true, pm_ignores: false, clk_state_reply: Some(CLK_STATE_ON), clk_max: Some(960_000_000), clk_rate_ok: true, now: 0, tick: 1, delays: 0, sms_int: Rc::new(Cell::new(false)), rst_allowed: false }
+            MockEnv { log, pm: 0x0000_1000, grafx: 0x0000_1000, grafx_powok_at: Some(1), grafx_mrdone: true, pm_ignores: false, clk_state_reply: Some(CLK_STATE_ON), clk_max: Some(960_000_000), clk_rate_ok: true, now: 0, tick: 1, delays: 0, sms_int: Rc::new(Cell::new(false)), rst_allowed: false, rst_forced: false }
         }
     }
 
@@ -137,6 +138,7 @@ mod tests {
         fn clk_get_max_rate(&mut self, id: u32) -> Option<u32> { self.log.borrow_mut().push(Ev::ClkMax(id)); self.clk_max }
         fn clk_set_rate(&mut self, id: u32, hz: u32) -> Option<u32> { self.log.borrow_mut().push(Ev::ClkRate(id, hz)); if self.clk_rate_ok { Some(hz) } else { None } }
         fn rst_pulse_allowed(&mut self) -> bool { self.rst_allowed }
+        fn rst_pulse_forced(&mut self) -> bool { self.rst_forced }
         fn delay_us(&mut self, us: u32) { self.delays += us as u64; self.now += us as u64; }
         fn now_us(&mut self) -> u64 { self.now += self.tick; self.now }
     }
@@ -466,6 +468,21 @@ mod tests {
         let (_, rep) = power_on(regs, &mut env).expect("power_on");
         assert_eq!(rep.sms_rst, None);
         assert_eq!(pm_v3d_writes(&log.borrow()), [true]);
+    }
+
+    #[test]
+    fn the_test_option_pulses_a_healthy_block_once() {
+        let (log, regs, mut env) = setup();
+        env.rst_forced = true;
+        let (dev, rep) = power_on(regs, &mut env).expect("power_on");
+        assert_eq!(dev.ver, 71);
+        assert_eq!(rep.sms_rst, Some([SMS_STATE_IDLE, SMS_STATE_IDLE]));
+        assert_eq!(pm_v3d_writes(&log.borrow()), [true, false, true]);
+        // With the interrupt held and both options, still one pulse.
+        let (log, regs, mut env) = setup_stuck(true);
+        env.rst_forced = true;
+        power_on(regs, &mut env).expect("power_on");
+        assert_eq!(pm_v3d_writes(&log.borrow()), [true, false, true]);
     }
 
     #[test]
