@@ -78,8 +78,10 @@ def as_user(cmd, t=60):
 def capture_stdout():
     """cosmic-session writes its own log, the lock screen's lines in it, to stdout; the image keeps only stderr. Keep both
     in this VM, before the login starts the session."""
-    out = ds.sh("""sed -i 's/^exec 2>>"$_slog"$/exec >>"$_slog" 2>\\&1/' /bin/start-cosmic-leandros; """
-                "echo N=$(grep -c '^exec >>' /bin/start-cosmic-leandros)", 30)
+    # The image has no sed: rewrite the line with the shell alone.
+    out = ds.sh("""f=/bin/start-cosmic-leandros; while IFS= read -r l; do [ "$l" = 'exec 2>>"$_slog"' ] && """
+                """l='exec >>"$_slog" 2>&1'; printf '%s\\n' "$l"; done < $f > /tmp/start && cat /tmp/start > $f; """
+                "echo N=$(grep -c '^exec >>' $f)", 30)
     if not re.search(r"^N=1\s*$", out, re.M):
         sys.exit("start-cosmic-leandros: the line that opens the session log has changed")
 
