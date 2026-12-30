@@ -1,5 +1,6 @@
-# Builds the release images (PC live/install ISO, Raspberry Pi 5 image), tests them and puts them into a DRAFT
-# release; a person reads the draft and publishes it. GitHub-hosted runners only (the repository is public).
+# Builds the four release images (PC: USB stick with live system and installer; Raspberry Pi 5: the same, and two SD
+# cards with LeandrOS installed, text only and full desktop), tests them and puts them into a DRAFT release; a person
+# reads the draft and publishes it. GitHub-hosted runners only (the repository is public).
 #   - a tag v<version> is pushed: build, test, draft release
 #   - manual run: the same for the version typed in; "dry run" (the default) stops after the tests and keeps the
 #     images as workflow artifacts only
@@ -65,7 +66,6 @@ jobs:
     timeout-minutes: 300
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      IMAGE: leandros-${{ needs.version.outputs.version }}-pc-x86_64.iso.xz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,11 +80,19 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Fetch and build the inputs
         run: .github/scripts/run-script.sh scripts/release/inputs.sh x86_64
-      - name: Build the ISO
-        # the .iso.xz is what the release carries; the unpacked .iso beside it only takes space from here on
+      - name: Build the image
+        # the release carries the .iso as it is when it fits (less than 2 GiB), else the .iso.xz; the other one only
+        # takes space from here on
         run: |
           .github/scripts/run-script.sh scripts/release/pc-iso.sh --version "$VERSION" --out out
-          rm -f "out/${IMAGE%.xz}" "out/${IMAGE%.xz}.sha256"
+          iso="leandros-$VERSION-pc-x86_64.iso"
+          if [[ -f "out/$iso" && "$(stat -c %s "out/$iso")" -lt $((2 * 1024 * 1024 * 1024)) ]]; then
+              rm -f "out/$iso.xz" "out/$iso.xz.sha256"
+          else
+              rm -f "out/$iso" "out/$iso.sha256"
+              iso="$iso.xz"
+          fi
+          echo "IMAGE=$iso" >> "$GITHUB_ENV"
       - name: Size limit and SHA-256
         run: .github/scripts/release-asset.sh "out/$IMAGE"
       - name: Smoke test, boot in QEMU
@@ -116,15 +124,19 @@ jobs:
           retention-days: 14
 
   rpi5:
-    name: Raspberry Pi 5 image (aarch64)
+    name: Raspberry Pi 5 images (aarch64)
     needs: version
     # A native arm64 runner: the Rust and C code would cross-compile, but the ports that are staged in a container
     # of the target architecture (PipeWire, GStreamer, libflatpak) would run under emulation on x86_64.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 300
+    # One job makes the three images in turn: the inputs, the userland and the kernel are the same for all of them, and
+    # a matrix would fetch and build those three times. Only the compressed images stay on the disk.
+    timeout-minutes: 360
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      IMAGE: leandros-${{ needs.version.outputs.version }}-rpi5-aarch64.img.xz
+      USB: leandros-${{ needs.version.outputs.version }}-rpi5-usb-installer.img.xz
+      SD_TEXT: leandros-${{ needs.version.outputs.version }}-rpi5-sdcard-text.img.xz
+      SD_DESKTOP: leandros-${{ needs.version.outputs.version }}-rpi5-sdcard-desktop.img.xz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,23 +147,53 @@ jobs:
         # and what the image script needs besides; the PATH entry is for the steps after this one
         run: |
           .github/scripts/run-script.sh scripts/release/deps-ubuntu.sh
-          sudo apt-get install -y -qq --no-install-recommends f2fs-tools >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends f2fs-tools mtools >/dev/null
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Fetch and build the inputs
         run: .github/scripts/run-script.sh scripts/release/inputs.sh aarch64
-      - name: Build the image
-        run: .github/scripts/run-script.sh scripts/release/rpi5-image.sh --version "$VERSION" --out out
-      - name: Size limit and SHA-256
-        run: .github/scripts/release-asset.sh "out/$IMAGE"
-      - name: Smoke test, structure of the image
-        run: .github/scripts/run-script.sh scripts/release/smoke.sh --work smoke "out/$IMAGE"
-      - name: Upload the image
+      - name: SD card, installed, full desktop
+        # this one builds the tree; the two after it make their root file system from the same build (--skip-build)
+        run: |
+          .github/scripts/run-script.sh scripts/release/rpi5-image.sh --variant sd-desktop --version "$VERSION" --out out
+          .github/scripts/release-asset.sh "out/$SD_DESKTOP"
+      - name: SD card, installed, text only
+        run: |
+          .github/scripts/run-script.sh scripts/release/rpi5-image.sh --variant sd-text --skip-build --version "$VERSION" --out out
+          .github/scripts/release-asset.sh "out/$SD_TEXT"
+      - name: USB stick, live system and installer
+        run: |
+          .github/scripts/run-script.sh scripts/release/rpi5-image.sh --variant usb --skip-build --version "$VERSION" --out out
+          .github/scripts/release-asset.sh "out/$USB"
+      - name: Kernel for the test in QEMU
+        # QEMU has no Pi 5, so the images' own kernel cannot start there. This is the same source, built for QEMU's
+        # arm64 machine; it replaces target/final-aarch64, so it comes after the last image.
+        run: KMOD_ONLY=1 .github/scripts/run-script.sh scripts/build-all.sh --arch aarch64
+      - name: Smoke test, content of the images and start of their system in QEMU
+        run: |
+          .github/scripts/ci-deps.sh none qemu-aarch64
+          for image in "$USB" "$SD_TEXT" "$SD_DESKTOP"; do
+              .github/scripts/run-script.sh scripts/release/smoke.sh --work smoke \
+                  --pi-boot leandros-limine-aarch64.img "out/$image"
+          done
+      - name: Keep the smoke test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-logs-rpi5
+          path: smoke/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload the images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-rpi5
           path: |
-            out/${{ env.IMAGE }}
-            out/${{ env.IMAGE }}.sha256
+            out/${{ env.USB }}
+            out/${{ env.USB }}.sha256
+            out/${{ env.SD_TEXT }}
+            out/${{ env.SD_TEXT }}.sha256
+            out/${{ env.SD_DESKTOP }}
+            out/${{ env.SD_DESKTOP }}.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
