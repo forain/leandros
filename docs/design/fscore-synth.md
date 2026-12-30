@@ -1,102 +1,87 @@
-# synth: synthetic-tree filesystem and sysfs on it (lane kernfs, 2026-12-09)
+# fscore design: synthetic trees (`synth`) and sysfs
 
-> **Record.** Built; `/sys` and `/proc` are on it. Current description: [fscore](../servers/fscore.md).
+`fscore::synth` ([`servers/fscore/src/synth.rs`](../../servers/fscore/src/synth.rs)) is the shared base of file systems whose content is generated and not stored, like Linux's kernfs. `/sys` ([`servers/sysfs`](../../servers/sysfs)) and `/proc` ([`servers/procfs`](../../servers/procfs)) are built on it; nothing specific to either is in `synth`. Both are ordinary [`Serve`](fscore-serve.md) mounts, so permissions, symlink walking, `st_dev`, mountinfo, `mount -t sysfs` in a namespace and file handles use the generic paths.
 
-`fscore::synth` (`servers/fscore/src/synth.rs`, host-tested in `servers/fscore/tests/synth.rs`) is the shared base for
-filesystems whose content is generated, not stored (Linux kernfs). `servers/sysfs` is its first user; procfs (lane 17)
-reuses it unchanged, so nothing sysfs-specific is in `synth`.
+This page records the design of `synth` and of sysfs. `/proc` has [its own record](fscore-procfs.md); the overview is [fscore](../servers/fscore.md). Related: [page cache](fscore-filemap.md), [mount API](fscore-mount.md), [memfs](fscore-memfs.md).
 
-## synth
-* **Nodes**: `Kind::Dir(Option<DirProvider>)`, `Attr{show, store, size}`, `Seq{next}`, `Pages{show}`, `Link(Fixed | Dyn)`, `Bin(bytes)`. A `Spec` adds
-  permission bits and uid/gid; `chmod`/`chown` are stored per node (udev rules).
-* **Static tree**: `Synth::add / add_path / remove / remove_path / set_provider / notify`. Inode numbers are a
-  never-reused counter; children are `BTreeMap<name, ino>` plus an insertion-order map, so lookup is O(log n) and the
-  readdir cookie is the creation sequence (stable across removals). `nlink = 2 + subdirectories`.
-* **Providers** (`DirProvider::{lookup(name), entry(idx)}`): children owned by a registry (input devices, block devices,
-  DRM connectors). Lookup is the provider's own O(1); every provider child is interned by `(dir, name)` so its inode
-  number is stable while it exists. Provider entries are revalidated on `getattr/open/readlink/iget` (ESTALE once the
-  provider no longer has the name) and carry a 1 s entry/attr TTL (static nodes: forever), negative lookups 1 s.
-  readdir lists the static children first (cookie < 2^40), then the provider's by index (cookie 2^40 + idx + 1).
-* **Reads**: seq-file semantics. `show` runs when a handle reads at offset 0 (or its first read); later offsets are cut
-  from that handle's snapshot, so a value changing between two `read(2)` calls never tears. Nothing regenerates a tree
-  per read. Attributes report size 4096 (Linux), `Bin` the exact length, links the target length. Open files are
-  `DIRECT_IO` (never page-cached). `read_user` (pread path) takes a fresh snapshot.
-* **Text that grows with the system** must not be one kernel block (that fails on fragmented memory). `Kind::Seq` makes it
-  while it is read, like Linux's `seq_file`: `next(cursor, piece)` appends the next whole records (about a page) and moves the
-  cursor, which the producer defines (maps: an address; argument lists: a byte). The handle keeps one piece and what the producer wants to
-  remember (`SeqCur::aux`, to be checked against the present before use); a small read, a
-  `pread` or an `lseek` is served from it or by making the text again up to the offset. A list that changes during the read
-  goes on at the next record. `Kind::Pages` is for a table that must come from one moment (mounts): a snapshot per handle in
-  page-sized pieces (`fscore::text::Text`). Both can fail: ENOMEM for the reader, or a short read when data was already copied.
-* **Writes**: `store(data, cx)`, only on attributes that have one (open for write is EACCES otherwise); other mutations are
-  EPERM (`create/link/unlink/rename`). `setattr(SIZE)` is ignored (O_TRUNC redirects work, as in Linux kernfs). A write longer
-  than 4096 is cut to 4096 (the count returned is what was taken). The sysfs `store`s require the initial userns and
-  CAP_DAC_OVERRIDE (`uevent_helper`, legacy class attributes), not just uid 0.
-* **poll/notify**: `notify(ino)` bumps the node version and calls the tree's waker (`set_waker`); a handle that has read an older
-  version polls `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 re-arms it. Wired for the sysfs mount: the VFS poll probe of
-  a `MountedFile` whose port is `fscore::serve::poll_port()` asks `Serve::poll_file` (`FileOps::poll_edge` gives the wake index and
-  the version as edge seq) and reports the exact key `poll_key(poll_class::SYSFS, ino)`, which the waker wakes (`wake_poll_key_soon`).
-  Every other mounted file keeps the static always-ready probe (one atomic compare). Test attribute: `/sys/kernel/notify_test`.
-* **Copying** to/from the caller goes through two function pointers (`Synth::with_copy`); the kernel passes the faulting-safe
-  `sched::uaccess::copy_raw` (returns bytes NOT copied), host tests use memcpy.
+## Why
+
+`/sys` used to be answered by path intercepts in the VFS (branches for open, stat, getdents, readlink, statfs and handles) plus files staged on the disk image by `scripts/mkfs-f2fs-populated.py`. Every new node meant a branch in each call, and stat, fstat and the listing could disagree. A tree of nodes declared in tables gives one answer for all calls. The intercepts and the staged files are gone; only the `/sys` mount point is on the image.
+
+## Nodes
+
+| Kind | Content |
+|---|---|
+| `Dir(Option<DirProvider>)` | a directory; with a provider its dynamic children follow the static ones |
+| `Attr`, `AttrCx`, `AttrTok`, `AttrBy` | an attribute file with `show` and optional `store`. `AttrCx` shows per caller, `AttrTok` gets the token its gate returned at open, `AttrBy` stores with the rights of whoever opened it |
+| `Seq` | a read-only file made piece by piece while it is read |
+| `Pages` | a read-only file whose snapshot is kept in page-sized pieces |
+| `Link(Fixed, Dyn, DynCx, Try)` | a symlink; `DynCx` sees the reader, `Try` may refuse the reader |
+| `Bin(bytes)` | fixed bytes with their exact length |
+
+A `Spec` adds permission bits, owner and an optional gate. `chmod` and `chown` are stored per node (udev rules use them).
+
+- **Static tree**: `Synth::add`, `add_path`, `remove`, `remove_path`, `set_provider`, `notify`. Inode numbers come from a counter and are never used again. Children are a name map plus an insertion-order map, so a lookup is O(log n) and the readdir cookie is the creation sequence, stable across removals.
+- **Readdir** lists the static children first (cookie below 2^40), then the provider's.
+
+## Providers
+
+A `DirProvider` gives the children that a registry owns (input devices, block devices, processes). `lookup(name)` and `entry(idx)` are enough; the rest are optional and exist because a registry knows things the tree cannot:
+
+| Method | Why it exists |
+|---|---|
+| `token(name)` | identity of a live child: a changed value means it was removed and added again, so it gets a new generation |
+| `ino_of(name)` | keeps an inode number that is already visible elsewhere, so `stat`, `fstat` and `d_ino` agree |
+| `entry_from`, `entries_from`, `dir_ents` | a cursor by key and batched listing: a member that exits between two `getdents` calls neither repeats nor skips an entry, and facts per member are computed once per batch |
+| `numbers` | children named by numbers (descriptors): a listing asks for the numbers only |
+| `listing_key` | a complete listing is cached with the node and replayed while the key is unchanged |
+| `alive`, `fresh` | cheap revalidation of a child without building its `Spec` again |
+| `per_caller` | the names depend on the caller: "no such name" is not remembered |
+| `key(name)` | the same name is another object for another caller (a link of the caller's network namespace, a pid of its pid namespace): each object has its own node and inode number |
+| `outlived` | open files of the directory go on when it is gone |
+
+- A provider child is interned by (directory, key), so its inode number is stable while it exists. It is revalidated on getattr, open, readlink and iget; `ESTALE` once the provider no longer has the name.
+- Entries from a provider live one second in the caches of `Serve` (static nodes for ever), negative lookups one second.
+- **Stamps.** A provider directory can be revalidated without a lock. The tree keeps a `Stamp` per such node and `Synth::set_memo_key` supplies one number that moves whenever anything outside the tree moves that `fresh` depends on. The key is read before the check, so a change during the check can only make the stamp look stale, never current. Stamps are never freed, so a reader's pointer cannot dangle.
+
+## Reads and writes
+
+- **A read never tears.** `show` runs when a handle first reads; later offsets are cut from that handle's snapshot, so a value that changes between two `read(2)` calls is not mixed. Reads go by handle (`FsFeatures::HANDLE_READ`): chunked reads of one descriptor cut one snapshot and do not make the text again per 4 KiB. Open files are never page-cached. Attributes report size 4096 as on Linux.
+- **Text that grows with the system must not be one kernel block**, because a large block fails on fragmented memory. `Kind::Seq` makes it while it is read, like `seq_file`: `next(cursor, piece)` appends the next whole records, about a page, and moves a cursor that the producer defines. A small read, a `pread` or an `lseek` is served from the kept piece or by making the text again up to the offset. A list that changes during the read goes on at the next record. `Kind::Pages` is for a table that must come from one moment (mounts). Both can fail with `ENOMEM`, or with a short read when data was already copied.
+- **Writes**: `store(data, cx)` only on attributes that have one; an open for writing is `EACCES` otherwise. A write longer than 4096 bytes is cut to 4096. `setattr` of the size is ignored so that `echo > attr` works. create, link, unlink and rename are `EPERM`.
+- **Gates.** `Spec::gated(Gate)` with `Access = Open(flags) | Search | Readlink | Follow`. `open` runs the gate once and keeps the returned token in the handle, so the right is decided at open as on Linux and a later read cannot be made with other credentials. `Serve` asks the gate on every walk through a gated directory, also on cache hits, and what lies behind a gate is not remembered. A read without a handle (a page fault, exec) of a gated node is `EACCES`.
+- **Poll.** `notify(ino)` bumps the node's version and wakes the waiters; a handle that has read an older version polls `POLLPRI|POLLERR` (`sysfs_notify`), and a read at offset 0 arms it again. Every other mounted file keeps the static always-ready answer. Test attribute: `/sys/kernel/notify_test`.
+- **Copying** to and from the caller goes through two function pointers (`Synth::with_copy`): the kernel passes its fault-safe copy, host tests use memcpy.
 
 ## sysfs
-* `sysfs_server::mount(rpi5)` registers a `Synth` at `/sys` at boot (`kernel/src/init.rs`; `sysfs.synth=0` on the kernel
-  command line leaves /sys to an older image). It is a normal fscore mount (`fscore::serve::Serve`), so permissions,
-  symlink walking, st_dev, mountinfo (`sysfs`), mount-namespace aliases (`mount -t sysfs`) and `open_by_handle_at` use the
-  generic paths.
-* `tree::build` is what `scripts/mkfs-f2fs-populated.py` used to stage on the disk image (now deleted; only the `/sys` mount
-  point stays): `bus/{pci,platform}`, `class/*`, `dev/{char,block}`, the DRM device under `devices/pci0000:00/<slot>` (or
-  `devices/platform/axi/2000000.v3d` on rpi5) with `vendor/device/class/config/uevent/...`, real symlinks
-  `class/drm/<node>`, `dev/char/226:N` -> `../../devices/.../drm/<node>`, `<node>/device -> ../..`, `<node>/subsystem`,
-  `<dev>/subsystem`, `<dev>/driver -> .../bus/pci/drivers/virtio-pci`, `bus/pci/devices/<slot>`, `/sys/block -> class/block`.
-* The five hook-backed synthesisers stay in `servers/vfs` (block, power/backlight/rtc/leds + cpu + ACPI tables
-  (`sysclass`), input, DRM connectors, V4L2); `servers/sysfs/src/legacy.rs` adapts all of them at once to a
-  `DirProvider` through `sysclass::{link,dir,attr,dirent,write}` / `block::sysfs_*`, attached at `class/{block,drm,input,
-  power_supply,backlight}`, `dev/{char,block}`, `devices/system/cpu`, `firmware/acpi/tables` and the DRM card directory
-  (the static children are skipped in the listing). Their link/dir/attr answers become real symlinks, directories and
-  attributes (video-writable backlight attrs 0664 gid 44, ACPI tables 0400).
 
-## Registry events (push, no polling)
-`servers/vfs/src/sysfs_ev.rs`: `emit(areas)` (lock-free, any context) ORs an area bit (`BLOCK INPUT DRM V4L CLASS CPU ACPI MODULE`)
-and bumps the uevent sequence number. Emitters: block (`sync_disks` finding new disks, `retire_removed`), evdev `hp_broadcast`
-(input add/remove, DRM `change`), v4l2 `sysfs_add`, `sysclass::set_sysclass_ops/set_acpi_tables`, attribute writes through
-`legacy.rs` (backlight), the kmod registry (add / state / remove). `servers/sysfs/src/lib.rs::apply_events()` runs before every
-fscore request in process context: it `take()`s the bits and calls `Synth::refresh(root)` on the registry roots of each area
-(`AREAS`) and bumps the mount's dcache epoch (`Serve::bump_ns_gen`), so unplugged nodes answer ENOENT and plugged ones appear at
-once. Provider-made nodes are revalidated; only this explicit event forgets a vanished node (a failed provider lookup in a
-request, e.g. from a chrooted caller, answers ESTALE/ENOENT to that caller without dropping a node others can see), and every
-revalidated node is `notify`'d unconditionally (no before/after `show()` snapshots). Nothing walks a registry on a timer; the 1 s entry TTL only bounds how long the
-kernel-side dentry cache may keep a name between two requests. `/sys/kernel/uevent_seqnum` is the bus sequence number.
+`sysfs_server::mount` registers the tree at `/sys` at boot (`kernel/src/init.rs`). `/sys/fs/cgroup` stays a separate cgroup2 mount.
 
-## The path intercepts are gone
-`/sys` is answered only by the synth mount (plus `/sys/fs/cgroup`, a separate cgroup2 mount): the VFS no longer has `sysclass`/`block`
-/`sysdrm`/DRM-identity branches for open/stat/getdents/readlink/statfs/handles (`servers/vfs/src/lib.rs`). The GPU backend's PCI
-identity (`drm_sysfs_attr`) is read by the device attributes of the tree (`tree.rs::pci_attr`, plus `BackendAttrs` for names only a
-backend has). `fscore::serve::Serve::canon` records the symlink-resolved path in open files (`/proc/self/fd` of a directory opened
-through a link, `card0-HDMI-A-1`), set for sysfs. Registered at `class/{rtc,leds,video4linux,media}`, `power`, `devices/cpu` too.
+| Source | What it builds |
+|---|---|
+| `tree.rs` | the static part: `bus`, `class`, `dev`, the DRM device with its PCI identity, real symlinks such as `class/drm/<node>` and `dev/char/226:N`, `/sys/block` |
+| `legacy.rs` | one adapter from the hook-based synthesisers that stay in `servers/vfs` (block, power supply, backlight, rtc, leds, input, DRM connectors, V4L2, ACPI tables) to providers |
+| `devtree.rs`, `usb.rs`, `mmc.rs` | disks and USB devices below `/sys/devices`, `/sys/bus/usb/devices`, the SD card and its host |
+| `cpu.rs` | `devices/system/cpu` with topology and caches, `devices/system/node` |
+| `net.rs` | `/sys/class/net` for the network namespace of the reader |
+| `thermal.rs`, `powercap.rs`, `dmi.rs`, `vt.rs` | thermal zones and hwmon, RAPL, SMBIOS strings, `class/tty/tty0/active` |
+| `kern.rs` | `/sys/kernel` (`uevent_seqnum`, `security/`) and `/sys/module/<name>/{initstate,coresize,refcnt,taint,parameters/,holders/}` for every module |
+| `params.rs` | `/sys/module/<module>/parameters/<name>` of built-in parts |
+| `f2fs.rs` | `/sys/fs/f2fs/<dev>/` per mounted volume, read-only, with `feature_list/` |
 
-## /sys/kernel, /sys/module
-`servers/sysfs/src/kern.rs`: `/sys/module/<name>/{initstate,coresize,refcnt,taint,parameters/,holders/}` for every module in the kmod
-registry (names from `arch_kmod_report`; a loadable module registers its changeable settings with `kapi_param_register`), `/sys/kernel/uevent_seqnum`,
-`/sys/kernel/security/` (empty directory, the mount point). `/sys/fs/cgroup` stays the cgroup2 mount point.
+- A `store` in sysfs requires the initial user namespace and `CAP_DAC_OVERRIDE`, not just uid 0.
+- **Module parameters.** `module.param=value` tokens of the kernel command line show read-only. The table in `params.rs` (`vfs.fast`, `f2fs.mra`, `f2fs.fsync_delay_ms`) is 0644: it shows the value in force and root of the initial user namespace can write it (`EINVAL` for anything but a decimal number in range). A loadable module registers its own with `kapi_param_register`; the files go with the module.
+- `Serve::canon` records the symlink-resolved path in open files, so `/proc/self/fd` of a directory opened through a link names the real directory.
+- The cleaner tunables of Linux's f2fs (`gc_urgent` and the like) are absent on purpose: blocks are updated in place here and there is no segment cleaner for them to act on.
+
+### Registry events are pushed
+
+Nothing walks a registry on a timer. `servers/vfs/src/sysfs_ev.rs`: `emit(areas)` is lock-free, callable from any context, sets an area bit (`BLOCK`, `INPUT`, `DRM`, `V4L`, `CLASS`, `CPU`, `ACPI`, `MODULE`, `USB`, `THERMAL`, `POWERCAP`, `F2FS`) and bumps the uevent sequence number. Before every request, in process context, `apply_events` takes the bits, refreshes the registry roots of each area and bumps the mount's cache epoch. An unplugged node answers `ENOENT` and a plugged one appears at once.
+
+Only such an event forgets a vanished node. A failed provider lookup inside a request (for example from a caller in a chroot) answers that caller and does not drop a node that others can see. The one-second lifetime of provider entries only bounds how long the name cache may keep a name between two requests.
 
 ## Tests
-Suite `systree`: tree checks, `mnttest sysfsmount` (`mount -t sysfs none DIR` in the root namespace, a new mount namespace and a
-uid-1000 user+mount+net namespace, mounted twice, with an alarm so a hang fails), `mnttest sysfshotplug` (uinput device appears in
-and leaves `/sys/class/input`, `uevent_seqnum` moves). `usbunplug` also checks that the unplugged disk leaves `/sys/class/block` and
-returns on re-plug. The `mount -t sysfs` hang of the first lane could not be reproduced on either arch after merging main (the
-regression test stays); the fix `mnttest mountinfo_*` (nested `strtok`) and the cgroup2 mountinfo parent (was literal 1, now the /sys
-mount) are from this lane.
 
-## Not done (open)
-* `/sys/fs/f2fs/<dev>/` is read-only (`servers/sysfs/src/f2fs.rs`: cp_version, features, free_segments, main_blkaddr, read_only, segment_count_main, valid_blocks, valid_nodes; list from `f2fs_server::sysfs_mounts`, refreshed by `sysfs_ev::F2FS` on mount/unmount). `feature_list/` says for each of Linux's features if the volume has it.
-* Module parameters: `/sys/module/<m>/parameters/<p>` come from `module.param=value` tokens of the kernel command line plus
-  `module.sig_enforce` (`arch_kmod_params`), read-only, and from the table in `servers/sysfs/src/params.rs`: `vfs.fast`, `f2fs.mra` and
-  `f2fs.fsync_delay_ms` are 0644, show the value in force and can be written by root of the initial user namespace (EINVAL for
-  anything but a decimal number in range). A built-in module with parameters has only `parameters/`. An =m module registers
-  its own with `kapi_param_register` (`kernel/src/kmod/exports/param.rs`; `e1000e.debug`, `hello.level`): the calls into the module go
-  through its gate and the files go with it.
-* f2fs `gc_urgent` and the other cleaner tunables of Linux have nothing to act on here: blocks are updated in place and there is no
-  segment cleaner.
-* Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.
+- Host: `servers/fscore/tests/synth.rs`, `synth_clock.rs`, `number_listing.rs`.
+- Suite `systree`: tree checks, `mnttest sysfsmount` (`mount -t sysfs` in the root namespace, in a new mount namespace and in a user, mount and network namespace of uid 1000, mounted twice, with an alarm so that a hang fails), `mnttest sysfshotplug` (a uinput device appears in and leaves `/sys/class/input`, `uevent_seqnum` moves).
+- Suite `usbunplug` checks that an unplugged disk leaves `/sys/class/block` and returns.
