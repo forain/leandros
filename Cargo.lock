@@ -978,13 +978,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leandros-libc-shim"
-version = "0.1.0"
-dependencies = [
- "leandros-lib",
-]
-
-[[package]]
 name = "limine"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

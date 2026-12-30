@@ -9,7 +9,6 @@ members = [
     "servers/vfs",
     "servers/net",
     "servers/tty",
-    "servers/libc-shim",
     "servers/drm",
     "servers/pipewire",
     "servers/f2fs",
