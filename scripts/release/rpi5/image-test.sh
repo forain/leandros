@@ -3,6 +3,8 @@
 # Usage: scripts/release/rpi5/image-test.sh      (prints PASS/FAIL lines; exit 1 when one failed)
 # Needs mkfs.vfat, mtools, python3. Without them the test fails: a machine that cannot run it proves nothing.
 set -uo pipefail
+# The release script refuses to run with some of these set, and a test machine may have them in its environment.
+for v in $(compgen -e | grep -E '^(LEANDROS|RPI5|KMOD)_'); do unset "$v"; done
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REL="$(cd "$HERE/.." && pwd)"
