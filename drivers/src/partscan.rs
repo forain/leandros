@@ -25,7 +25,9 @@
 //!   table with a hole at slot 2 yields `sda1`, `sda3`).
 //!
 //! All LBAs are in units of the device's logical sector size, which is also
-//! the unit GPT and MBR use on disk.
+//! the unit GPT and MBR use on disk. One exception: a GPT written for 512-byte
+//! sectors that is found on a device with larger sectors (a hybrid ISO image on
+//! an optical disc) is read with its own unit, see `gpt_512_on`.
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -216,6 +218,9 @@ pub fn scan<F: FnMut(u64, &mut [u8]) -> bool>(sector_size: u32, capacity: u64, m
         if capacity > 1 {
             if let Some(r) = gpt_at(capacity - 1, ss, capacity, true, &mut read) { return r; }
         }
+        if ss > 512 {
+            if let Some(r) = gpt_512_on(ss, capacity, &s0, &mut read) { return r; }
+        }
         return ScanResult::none();
     }
 
@@ -238,6 +243,72 @@ pub fn scan<F: FnMut(u64, &mut [u8]) -> bool>(sector_size: u32, capacity: u64, m
         });
     }
     ScanResult { table: Table::Mbr { disk_sig }, parts }
+}
+
+/// A GPT written for 512-byte sectors on a device with larger ones: an image made for a USB stick (a hybrid ISO
+/// image) that sits on an optical disc, whose sectors are 2048 bytes. The header is at byte 512, inside sector 0
+/// (`s0`), and every LBA in it counts 512 bytes. Only the primary header is used: the backup is at the end of the
+/// image, which the disc does not tell. A partition is reported when it starts and ends on a sector of the device.
+fn gpt_512_on<F: FnMut(u64, &mut [u8]) -> bool>(
+    ss: usize, capacity: u64, s0: &[u8], read: &mut F,
+) -> Option<ScanResult> {
+    const U: u64 = 512;
+    let h = s0.get(512..1024)?;
+    if &h[0..8] != b"EFI PART" { return None; }
+    let hsize = le32(h, 12) as usize;
+    if hsize < 92 || hsize > 512 { return None; }
+    let want = le32(h, 16);
+    let mut hc = [0u8; 512];
+    hc[..hsize].copy_from_slice(&h[..hsize]);
+    hc[16..20].fill(0);
+    if crc32(&hc[..hsize]) != want { return None; }
+    if le64(h, 24) != 1 { return None; }
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&h[56..72]);
+    let entry_lba = le64(h, 72);
+    let nent = le32(h, 80);
+    let esize = le32(h, 84) as usize;
+    let ecrc = le32(h, 88);
+    if nent == 0 || nent > GPT_MAX_ENTRIES { return None; }
+    if esize < 128 || esize > 4096 || !esize.is_power_of_two() { return None; }
+    let dev_bytes = capacity.checked_mul(ss as u64)?;
+    let bytes = nent as usize * esize;
+    let off = entry_lba.checked_mul(U)?;
+    if capacity != 0 && off.checked_add(bytes as u64)? > dev_bytes { return None; }
+    let first_sec = off / ss as u64;
+    let skip = (off % ss as u64) as usize;
+    let nsec = (skip + bytes + ss - 1) / ss;
+    let mut arr = Vec::new();
+    if arr.try_reserve_exact(nsec * ss).is_err() { return None; }
+    arr.resize(nsec * ss, 0u8);
+    if !read(first_sec, &mut arr) { return None; }
+    let arr = &arr[skip..skip + bytes];
+    if crc32(arr) != ecrc { return None; }
+
+    let per = ss as u64 / U;
+    let mut parts = Vec::new();
+    for i in 0..nent as usize {
+        let e = &arr[i * esize..i * esize + 128];
+        let mut tguid = [0u8; 16];
+        tguid.copy_from_slice(&e[0..16]);
+        if tguid == [0u8; 16] { continue; }
+        let mut uguid = [0u8; 16];
+        uguid.copy_from_slice(&e[16..32]);
+        let first = le64(e, 32);
+        let last = le64(e, 40);
+        if first > last || first < 2 { continue; }
+        let Some(end) = last.checked_add(1) else { continue };
+        if first % per != 0 || end % per != 0 { continue; }
+        if capacity != 0 && end / per > capacity { continue; }
+        parts.push(Partition {
+            pno: i as u32 + 1,
+            start_lba: first / per,
+            num_lbas: (end - first) / per,
+            ptype: PartType::Gpt(tguid),
+            uuid: PartUuid::Gpt(uguid),
+        });
+    }
+    Some(ScanResult { table: Table::Gpt { disk_guid, backup: false }, parts })
 }
 
 /// Parse and fully validate the GPT header at `lba`, then its entry array.

@@ -262,4 +262,38 @@ mod tests {
         let r = d.scan();
         assert!(matches!(r.table, Table::Gpt { backup: true, .. }));
     }
+
+    /// A hybrid ISO image: a GPT written for 512-byte sectors, read from a device with 2048-byte sectors (an optical
+    /// drive). Partitions that start and end on a 2048-byte boundary are found, with LBAs of the device.
+    #[test]
+    fn gpt_for_512_on_a_2048_byte_device() {
+        let u1 = [0x21u8; 16];
+        let u2 = [0x22u8; 16];
+        let u3 = [0x23u8; 16];
+        let nsec = 1u64 << 16;
+        // ESP at 256 KiB (2048-aligned, not 4096-aligned: 2050 KiB would be), root at 2 MiB, one entry off the grid.
+        let d512 = make_gpt(512, nsec, &[
+            (ESP_GUID, u1, 516, 4095),
+            (LEANDROS_ROOT_GUID, u2, 4096, 40_959),
+            (LINUX_FS_GUID, u3, 40_961, 41_000),
+        ]);
+        assert_eq!(d512.scan().parts.len(), 3);
+        let d = Disk { ss: 2048, data: d512.data.clone() };
+        let r = d.scan();
+        assert!(matches!(r.table, Table::Gpt { backup: false, .. }));
+        assert_eq!(r.parts.len(), 2);
+        assert_eq!((r.parts[0].pno, r.parts[0].start_lba, r.parts[0].num_lbas), (1, 129, 895));
+        assert!(!r.parts[0].aligned_4k(2048));
+        assert_eq!((r.parts[1].pno, r.parts[1].start_lba, r.parts[1].num_lbas), (2, 1024, 9216));
+        assert!(r.parts[1].aligned_4k(2048));
+        assert!(r.parts[1].ptype.is_linux_fs());
+        assert_eq!(r.parts[1].uuid, PartUuid::Gpt(u2));
+        // A damaged entry array is no table.
+        let mut bad = Disk { ss: 2048, data: d512.data.clone() };
+        bad.data[1024 + 130] ^= 1;
+        assert_eq!(bad.scan().table, Table::None);
+        // The same bytes on a 4096-byte device.
+        let d4 = Disk { ss: 4096, data: d512.data };
+        assert_eq!(d4.scan().parts.len(), 1);
+    }
 }
