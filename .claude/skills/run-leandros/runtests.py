@@ -720,6 +720,7 @@ ALONENEW = [
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
+                "host:macvlannictest.py",
                 "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:mkwritetest.py",
