@@ -4,7 +4,8 @@
 # Replaces cosmic-epoch/cosmic-session/data/start-cosmic. The upstream script is
 # bash and assumes systemd/systemctl, a login-shell re-exec, and gnome-keyring;
 # none of those exist on LeandrOS. This is a stripped POSIX-sh equivalent that is
-# brush-safe: no bashisms, no `sleep`, no `mkfifo`/FIFO, no login-shell recursion.
+# brush-safe: no bashisms, no `sleep`, no login-shell recursion, and no FIFO on
+# the normal path (only the log without leandros-sysbus uses one).
 #
 # Readiness is NOT handled here. cosmic-session blocks internally on a socketpair
 # rendezvous with cosmic-comp (COSMIC_SESSION_SOCK -> SetEnv{WAYLAND_DISPLAY});
@@ -244,7 +245,8 @@ if [ -d "$XDG_RUNTIME_DIR" ]; then _trace "runtime dir ok"; else _trace "runtime
 # panel, applets, notifications, the lock screen...) is kept in a log of the user's.
 # cosmic-session logs to stdout, its children's lines included, so both streams are
 # kept. logrun (ports/sysbus) limits the size: the log and one .1 of at most
-# LEANDROS_SESSION_LOG_MAX bytes each, also rotated at session start.
+# LEANDROS_SESSION_LOG_MAX bytes each, also rotated at session start. A value that
+# is no number means the default, here and in logrun.
 _slog="${XDG_RUNTIME_DIR:-$HOME}/cosmic-session.log" # a directory nobody else writes to
 
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
@@ -258,6 +260,23 @@ _trace "session output -> $_slog"
 if [ -x /usr/libexec/leandros-sysbus ]; then
 	exec /usr/libexec/leandros-sysbus logrun "$_slog" "${LEANDROS_SESSION_LOG_MAX:-4194304}" -- "$@"
 fi
-[ -f "$_slog" ] && mv -f "$_slog" "$_slog.1" 2>/dev/null
-exec >>"$_slog" 2>&1
+# Without logrun: the same limit, but a full log is not rotated, what comes after is
+# dropped. The reader goes on reading, so that no program blocks on a full pipe, and
+# nothing here may keep the session from starting.
+_smax="${LEANDROS_SESSION_LOG_MAX:-4194304}"
+case "$_smax" in *[!0-9]*) _smax=4194304 ;; esac
+if [ -f "$_slog" ]; then mv -f "$_slog" "$_slog.1" 2>/dev/null || :; fi
+rm -f "$_slog.pipe" 2>/dev/null || :
+if mkfifo -m 600 "$_slog.pipe" 2>/dev/null; then
+	(
+		trap '' HUP INT TERM
+		umask 077
+		head -c "$_smax" >"$_slog"
+		exec cat >/dev/null
+	) <"$_slog.pipe" 2>/dev/null &
+	exec >"$_slog.pipe" 2>&1
+	rm -f "$_slog.pipe" || :
+else
+	exec >/dev/null 2>&1
+fi
 exec "$@"

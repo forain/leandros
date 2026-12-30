@@ -4,6 +4,8 @@
 //! FILE (mode 0600) holds at most MAXBYTES; when it is full it becomes FILE.1, which replaces the one before, and a new
 //! FILE is begun, so a session keeps at most twice MAXBYTES. A FILE already there at the start becomes FILE.1.
 //!
+//! A MAXBYTES that is no number means `DEFAULT_BYTES`: a mistake in a setting must not keep the session from starting.
+//!
 //! The program is exec'd in this process (its pid stays the caller's child). A process of its own, not a child of the
 //! program, reads the pipe until every holder of it is gone. It goes on reading whatever happens to the file: a full file
 //! system must not block or kill the programs of the session.
@@ -16,6 +18,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 const MIN_BYTES: u64 = 4096;
+const DEFAULT_BYTES: u64 = 4 << 20;
 
 struct Capped {
     path: PathBuf,
@@ -154,14 +157,17 @@ fn capture(path: PathBuf, max: u64) -> std::io::Result<()> {
 }
 
 pub fn main(args: Vec<String>) -> ExitCode {
-    let parsed = match &args[..] {
-        [path, max, dashes, program, rest @ ..] if dashes == "--" => max.parse::<u64>().ok().map(|m| (path, m, program, rest)),
-        _ => None,
+    let (path, max, program, rest) = match &args[..] {
+        [path, max, dashes, program, rest @ ..] if dashes == "--" => (path, max, program, rest),
+        _ => {
+            eprintln!("usage: leandros-sysbus logrun FILE MAXBYTES -- PROGRAM [ARG...]");
+            return ExitCode::from(2);
+        }
     };
-    let Some((path, max, program, rest)) = parsed else {
-        eprintln!("usage: leandros-sysbus logrun FILE MAXBYTES -- PROGRAM [ARG...]");
-        return ExitCode::from(2);
-    };
+    let max = max.parse().unwrap_or_else(|_| {
+        eprintln!("logrun: {max:?} is no number of bytes, the limit is {DEFAULT_BYTES}");
+        DEFAULT_BYTES
+    });
     if let Err(e) = capture(path.into(), max) {
         // The session matters more than its log: run the program with what it was given.
         eprintln!("logrun: no log in {path}: {e}");

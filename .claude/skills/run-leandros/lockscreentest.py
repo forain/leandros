@@ -13,6 +13,7 @@ logs leandro in at the greeter and checks, each as its own PASS/FAIL line:
   crash_stays_locked  the lock screen is killed: a new one takes over, still locked; the password unlocks
   loginctl            `loginctl lock-session` locks
   idle                with a screen-off time of 10 s, being idle locks
+  typed_not_logged    neither the wrong password nor a line typed in a terminal is in the session log
   fprint_relay        net.reactivated.Fprint answers on the session bus (fprintd of the system bus)
 
 A fingerprint is not tested: a virtual machine has no reader.
@@ -36,6 +37,9 @@ import doomsession as ds  # noqa: E402  (key/typ/sh/wait_for helpers)
 A = sys.argv
 ARCH = A[1]
 PASSWORD = "leandro"
+WRONG = "notthepassword"
+TYPED = "typedinaterminal"
+PROOF = "/tmp/lockscreen-typed"
 RUN = "/run/user/1000"
 LOCKFILE = f"{RUN}/cosmic-greeter-c1.lock"
 LOG = f"{RUN}/cosmic-session.log"
@@ -73,6 +77,21 @@ def as_user(cmd, t=60):
     # su gives no session environment: busctl and loginctl need the session's bus.
     env = f"export XDG_RUNTIME_DIR={RUN} DBUS_SESSION_BUS_ADDRESS=unix:path={RUN}/bus"
     return ds.sh(f"su leandro -c '{env}; {cmd}; echo USER-RC=$?' 2>&1", t)
+
+
+def typed_line():
+    """Whether the terminal has carried out the line; types it again if not (the shell may not have been ready)."""
+    if TYPED in ds.sh(f"cat {PROOF}", 30):
+        return True
+    ds.typ(f"echo {TYPED} > {PROOF}")
+    ds.key("ret")
+    return False
+
+
+def in_logs(text):
+    """Lines with `text` in both parts of the session log; -1 without an answer."""
+    m = re.search(r"^N=(\d+)\s*$", ds.sh(f"echo N=$(cat {LOG} {LOG}.1 2>/dev/null | grep -a -i -c '{text}')", 30), re.M)
+    return int(m[1]) if m else -1
 
 
 class Lock:
@@ -124,7 +143,7 @@ def main():
     ds.shot("locked")
     ds.key("meta_l-t")
     refused = logged("authentication error")
-    ds.typ("notthepassword")
+    ds.typ(WRONG)
     ds.key("ret")
     answered = wait("refusal", lambda: logged("authentication error") > refused, 60)
     step("wrong_password", answered and locked_file() and logged("session unlocked") == lock.unlocked)
@@ -164,6 +183,12 @@ def main():
     ds.SER.pump(3 * ds.SCALE)
     step("idle", ok and lock.unlock("idle"))
 
+    # Default settings: nobody has set RUST_LOG here. The prompt is the proof that the lock screen's lines are in the log.
+    ds.key("meta_l-t")
+    typed = wait("terminal", ds.have("cosmic-term"), 90) and wait("typed", typed_line, 120, every=5)
+    found = {t: in_logs(t) for t in (WRONG, TYPED, "prompt_echo_off")}
+    step("typed_not_logged", typed and found[WRONG] == 0 and found[TYPED] == 0 and found["prompt_echo_off"] > 0, f"lines: {found}")
+
     out = as_user("busctl --user call net.reactivated.Fprint /net/reactivated/Fprint/Manager net.reactivated.Fprint.Manager GetDevices", 90)
     step("fprint_relay", re.search(r"^ao \d+", out, re.M) and "USER-RC=0" in out, out.strip()[-200:])
 
@@ -179,5 +204,5 @@ if __name__ == "__main__":
             if ds.SER:
                 ds.SER.close()  # `stop` reads the session log over the serial line
             ds.drv("stop", t=120)
-    wanted = 10
+    wanted = 11
     sys.exit(0 if len(VERDICT) == wanted and all(VERDICT.values()) else 1)
