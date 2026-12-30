@@ -426,6 +426,7 @@ fn prepare() -> Result<(), String> {
     }
     let apk = format!("{DIR}/apk");
     let script = format!("#!/bin/sh\necho \"begin $*\" >> {APK_LOG}\ncase \"$*\" in *slowstay*) sleep 8; sleep 40 & ;; *slow*) echo '(1/1) Installing pkauth-slow (1-r0)'; sleep 8;; *silent*) sleep 40 & ;; *chatty*) (i=0; while [ $i -lt 800 ]; do i=$((i+1)); echo chat; sleep 0.05; done) & ;; esac\n\
+         if [ \"$1\" = update ] && [ -e {DIR}/silent ]; then exec /sbin/apk.static --repositories-file {DIR}/silent update; fi\n\
          if [ \"$1\" = fix ] && [ -e {DIR}/fix ]; then read how < {DIR}/fix; [ \"$how\" = die ] && kill -KILL $$; exit 1; fi\necho \"end $*\" >> {APK_LOG}\necho OK\n");
     std::fs::write(&apk, script).and_then(|()| std::fs::set_permissions(&apk, PermissionsExt::from_mode(0o755))).map_err(io(&apk))?;
     std::fs::write(APK_LOG, "").map_err(io(APK_LOG))?;
@@ -617,6 +618,33 @@ fn root_stage(t: &mut Count) {
     let r = run("pkauth-next");
     t.check("the repair succeeds: the mark goes", r.0 == 0 && r.3 == format!("begin fix\nend fix\n{add}") && !mark.exists(), &r);
     let _ = std::fs::remove_file(mark);
+
+    // The real apk and a server that takes connections and never says a word. apk gives each of the four repositories
+    // 60 s; the helper ends it before that adds up.
+    let refresh = || {
+        let t0 = Instant::now();
+        let (rc, out) = output(Command::new(HELPER).arg("update").stdin(Stdio::null()));
+        (rc, out, t0.elapsed().as_secs())
+    };
+    let server = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| {
+        let at = l.local_addr()?;
+        std::fs::write(format!("{DIR}/silent"), (0..4).map(|i| format!("https://{at}/{i}\n")).collect::<String>())?;
+        Ok(l)
+    });
+    let (met, count) = std::sync::mpsc::channel();
+    if let Ok(l) = server {
+        // The connections stay open to the end of the program.
+        std::thread::spawn(move || l.incoming().flatten().for_each(|c| {
+            let _ = met.send(());
+            std::mem::forget(c);
+        }));
+    }
+    let r = refresh();
+    let met = count.try_iter().count();
+    t.check("a silent package server: the refresh ends with a reason", met >= 2 && r.0 == 1 && r.1.contains("does not answer") && (80..200).contains(&r.2), (met, &r));
+    let _ = std::fs::remove_file(format!("{DIR}/silent"));
+    let r = refresh();
+    t.check("and the next refresh runs", r.0 == 0 && r.2 < 60, &r);
 
     let log = std::fs::metadata("/var/log/leandros-packages.log").map(|m| (m.mode() & 0o777, m.uid()));
     let text = std::fs::read_to_string("/var/log/leandros-packages.log").unwrap_or_default();

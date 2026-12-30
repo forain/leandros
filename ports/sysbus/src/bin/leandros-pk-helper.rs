@@ -15,6 +15,10 @@
 //! `LOCK`, and the file names that apk, which may outlive both. `PENDING` exists while apk works; when it is found at the
 //! next start, apk was interrupted, and `apk fix` runs first. It stays until an `apk fix` succeeds.
 //!
+//! Refreshing the lists is ended when apk gets nowhere for `SILENCE`: apk gives up on a silent server after 60 s, but it
+//! does so for each address of the server and each repository in turn, many minutes in all. A change is never ended, it
+//! could stop between two files.
+//!
 //! With a socket as standard output it speaks the protocol of src/pkop.rs.
 
 use std::fs::{File, OpenOptions};
@@ -39,6 +43,11 @@ const LOG_MAX: u64 = 1 << 20;
 /// keep the pipe open, silently or not.
 const DRAIN_SILENCE: Duration = Duration::from_millis(300);
 const DRAIN_MAX: Duration = Duration::from_secs(2);
+/// How long `apk update` may get nowhere. More than the 60 s that apk gives one address or one answer, so that a single
+/// dead address or repository still leaves the next one its turn.
+const SILENCE: Duration = Duration::from_secs(90);
+/// From SIGTERM to SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
 const IGNORED: [i32; 5] = [libc::SIGHUP, libc::SIGPIPE, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
 
 /// The caller, on standard output. After the first line it does not take in time it gets no more.
@@ -175,13 +184,99 @@ fn group_lives(pgid: i32) -> bool {
     unsafe { libc::kill(-pgid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
 }
 
+/// The process named in a lock file's line.
+fn named_pid(line: &[u8]) -> Option<i32> {
+    std::str::from_utf8(line).ok()?.split(' ').next()?.parse().ok().filter(|&p| p > 1)
+}
+
+/// What process `pid` has done so far, to compare with later: its processor time in tenths of a second, its open files,
+/// and how far it is in each. What a server sends ends up in a file; the little that apk still holds in memory does not
+/// show. Sockets are left out: one more attempt to connect is no progress, nor is the moment of work that it takes.
+fn traces(pid: i32) -> String {
+    let mut s = String::new();
+    if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
+        let end = stat.iter().rposition(|&b| b == b')').map_or(0, |i| i + 1);
+        // utime and stime, fields 14 and 15; the name is field 2.
+        let ticks: u64 = String::from_utf8_lossy(&stat[end..]).split_whitespace().skip(11).take(2).filter_map(|f| f.parse::<u64>().ok()).sum();
+        s = (ticks / 10).to_string();
+    }
+    let mut fds: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    fds.sort();
+    for fd in fds.iter().filter_map(|f| f.to_str()) {
+        let to = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap_or_default();
+        if to.as_os_str().as_encoded_bytes().starts_with(b"socket:") {
+            continue;
+        }
+        let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
+        let pos = info.lines().find_map(|l| l.strip_prefix("pos:")).unwrap_or("").trim();
+        s.push_str(&format!("\n{fd} {} {pos}", to.display()));
+    }
+    s
+}
+
+/// Ends an apk that does nothing for `limit`.
+struct Watch {
+    limit: Duration,
+    seen: String,
+    /// The last sign of work, and the last look.
+    active: Instant,
+    looked: Instant,
+    /// When it was told to end, and whether by force.
+    told: Option<(Instant, bool)>,
+}
+
+impl Watch {
+    fn new(limit: Duration) -> Watch {
+        let now = Instant::now();
+        Watch { limit, seen: String::new(), active: now, looked: now, told: None }
+    }
+
+    /// apk has printed something.
+    fn output(&mut self) {
+        self.active = Instant::now();
+    }
+
+    /// Look at the apk that `lock` names, a few dozen times per limit. The caller holds the lock.
+    fn look(&mut self, lock: &File) {
+        if self.looked.elapsed() < self.limit / 30 {
+            return;
+        }
+        self.looked = Instant::now();
+        let mut line = [0u8; 48];
+        let Ok(n) = lock.read_at(&mut line, 0) else { return };
+        // Cleared by the keeper: apk has ended.
+        let Some(pid) = named_pid(&line[..n]) else { return };
+        match self.told {
+            None => {
+                let now = traces(pid);
+                if now != self.seen {
+                    self.seen = now;
+                    self.active = Instant::now();
+                }
+                if self.active.elapsed() < self.limit {
+                    return;
+                }
+                self.told = Some((Instant::now(), false));
+            }
+            Some((at, false)) if at.elapsed() >= GRACE => self.told = Some((at, true)),
+            Some(_) => return,
+        }
+        // Still the process that the line names, not another with its number.
+        let mut now = [0u8; 48];
+        if matches!(process_line(pid, &mut now), Ok(Some(m)) if line[..n].starts_with(&now[..m])) {
+            let signal = if matches!(self.told, Some((_, true))) { libc::SIGKILL } else { libc::SIGTERM };
+            // SAFETY: a plain call. apk leads a group of its own.
+            unsafe { libc::kill(-pid, signal) };
+        }
+    }
+}
+
 /// The apk named in the lock file, or a script of its, still runs: helper and keeper were killed. Yes
 /// when there is no telling.
 fn apk_runs(lock: &File) -> bool {
     let mut line = [0u8; 48];
     let Ok(n) = lock.read_at(&mut line, 0) else { return true };
-    let pid = std::str::from_utf8(&line[..n]).ok().and_then(|l| l.split(' ').next()?.parse().ok());
-    let Some(pid) = pid.filter(|&p: &i32| p > 1) else { return false };
+    let Some(pid) = named_pid(&line[..n]) else { return false };
     let mut now = [0u8; 48];
     match process_line(pid, &mut now) {
         // Somebody else has the number: it was free, and so was the group's.
@@ -224,10 +319,10 @@ unsafe fn keeper(apk: i32, lock: i32) -> ! {
 }
 
 /// Run apk to its end: the exit status, or `None` when a signal ended it. `lock` gets its name before
-/// it starts.
-fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) -> std::io::Result<Option<i32>> {
+/// it starts. With a `limit`, an apk that does nothing for that long is ended; that is an error, not an interruption.
+fn apk(args: &[&str], limit: Option<Duration>, lock: &File, caller: &mut Caller, out: &mut Option<File>) -> std::io::Result<Option<i32>> {
     let (rd, wr) = std::io::pipe()?;
-    let lock = lock.as_raw_fd();
+    let (lock_file, lock) = (lock, lock.as_raw_fd());
     let mut cmd = Command::new(APK);
     cmd.args(args)
         .env_clear()
@@ -273,6 +368,7 @@ fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) 
             l.clear();
         }
     });
+    let mut watch = limit.map(Watch::new);
     let mut status = None;
     let mut ended = Instant::now();
     loop {
@@ -280,6 +376,9 @@ fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) 
         if let Ok(l) = &got {
             log(out, l);
             caller.output(l);
+            if let Some(w) = &mut watch {
+                w.output();
+            }
         }
         match got {
             Err(RecvTimeoutError::Disconnected) => break,
@@ -291,6 +390,9 @@ fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) 
             status = child.try_wait()?;
             ended = Instant::now();
         }
+        if let (None, Some(w)) = (&status, &mut watch) {
+            w.look(lock_file);
+        }
     }
     let status = match status {
         Some(s) => s,
@@ -298,6 +400,12 @@ fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) 
     };
     if let Some(s) = status.signal() {
         log(out, &format!("apk was ended by signal {s}"));
+        if let Some(w) = watch.filter(|w| w.told.is_some()) {
+            let l = format!("ERROR: the package server does not answer: no data for {} seconds", w.limit.as_secs());
+            log(out, &l);
+            caller.output(&l);
+            return Ok(Some(1));
+        }
     }
     Ok(status.code())
 }
@@ -382,7 +490,7 @@ fn main() {
         if std::path::Path::new(PENDING).exists() {
             log(&mut out, "the last change was interrupted: apk fix");
             caller.output("Repairing an interrupted change");
-            match apk(&["fix"], &lock, &mut caller, &mut out) {
+            match apk(&["fix"], None, &lock, &mut caller, &mut out) {
                 Ok(Some(c)) => {
                     log(&mut out, &format!("apk fix: exit {c}"));
                     repaired = c == 0;
@@ -410,7 +518,7 @@ fn main() {
     // Names cannot start with "-", so no "--" is needed; stdin is no tty, so apk never prompts.
     let mut argv = vec![op.as_str()];
     argv.extend(names.iter().map(String::as_str));
-    let code = match apk(&argv, &lock, &mut caller, &mut out) {
+    let code = match apk(&argv, (!change).then_some(SILENCE), &lock, &mut caller, &mut out) {
         Ok(c) => c,
         Err(e) => {
             log(&mut out, &format!("{APK}: {e}"));
@@ -419,7 +527,8 @@ fn main() {
         }
     };
     if code.is_none() {
-        caller.output("leandros-pk-helper: apk was interrupted; the next change repairs the packages first");
+        let then = if change { "; the next change repairs the packages first" } else { "" };
+        caller.output(&format!("leandros-pk-helper: apk was interrupted{then}"));
     }
     // Ended by a signal, or still not repaired: the mark stays for the next start.
     if change && code.is_some() && repaired {
@@ -432,6 +541,61 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Watch `script` with a limit of 2 s for at most `secs`: how it ended and after how long.
+    fn watched(script: &str, secs: u64) -> (Option<std::process::ExitStatus>, bool, Duration) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pk-helper-watch.{}.{n}", std::process::id()));
+        let lock = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
+        let mut child = Command::new("sh").args(["-c", script]).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let mut line = [0u8; 48];
+        let n = process_line(child.id() as i32, &mut line).unwrap().unwrap();
+        lock.write_all_at(&line[..n], 0).unwrap();
+        let (mut w, t0) = (Watch::new(Duration::from_secs(2)), Instant::now());
+        let mut status = None;
+        while status.is_none() && t0.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+            w.look(&lock);
+            status = child.try_wait().unwrap();
+        }
+        let took = t0.elapsed();
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        let _ = std::fs::remove_file(path);
+        (status, w.told.is_some(), took)
+    }
+
+    #[test]
+    fn only_a_silent_apk_is_ended() {
+        let (st, told, took) = watched("exec sleep 60", 20);
+        assert!(told && st.is_some_and(|s| s.signal() == Some(libc::SIGTERM)), "{st:?}");
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(4), "{took:?}");
+        // One that does not listen is ended by force.
+        let (st, told, took) = watched("trap '' TERM; exec sleep 60", 20);
+        assert!(told && st.is_some_and(|s| s.signal() == Some(libc::SIGKILL)), "{st:?}");
+        assert!(took >= GRACE, "{took:?}");
+        // It writes a little to an open file all the time and prints nothing: work, for longer than the limit.
+        let f = std::env::temp_dir().join(format!("pk-helper-data.{}", std::process::id()));
+        let (st, told, _) = watched(&format!("exec 5>{}; for i in 1 2 3 4 5 6; do echo x >&5; sleep 0.8; done", f.display()), 20);
+        let _ = std::fs::remove_file(f);
+        assert!(!told && st.is_some_and(|s| s.success()), "{st:?}");
+    }
+
+    #[test]
+    fn traces_show_files_and_positions() {
+        let path = std::env::temp_dir().join(format!("pk-helper-traces.{}", std::process::id()));
+        let mut f = File::create(&path).unwrap();
+        let me = std::process::id() as i32;
+        let line = |s: String| s.lines().find(|l| l.contains("pk-helper-traces")).map(str::to_string);
+        let before = line(traces(me)).unwrap();
+        f.write_all(b"12345").unwrap();
+        let after = line(traces(me)).unwrap();
+        let _socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!traces(me).contains("socket:"));
+        let _ = std::fs::remove_file(path);
+        assert!(before.ends_with(" 0") && after.ends_with(" 5"), "{before} / {after}");
+    }
 
     #[test]
     fn a_process_is_known_by_number_and_start() {
