@@ -655,7 +655,7 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
             loaded != 0 && loaded != KERNEL_CR3.load(Ordering::Relaxed)
         } else { loaded == root };
         if !hit { continue; }
-        t.gens[c] = FLUSH_GEN[c].load(Ordering::SeqCst);
+        t.set_generation(c, FLUSH_GEN[c].load(Ordering::SeqCst));
         FLUSH_REQ[c].store(true, Ordering::SeqCst);
         mask |= 1 << c;
     }
@@ -675,7 +675,8 @@ fn flush_remote_poll(t: &mut mm::paging::FlushTicket) -> bool {
     while m != 0 {
         let c = m.trailing_zeros() as usize;
         m &= m - 1;
-        let moved = FLUSH_GEN[c].load(Ordering::Acquire) != t.gens[c];
+        // SAFETY: `c` is in the mask, so `flush_remote_start` wrote its generation.
+        let moved = FLUSH_GEN[c].load(Ordering::Acquire) != unsafe { t.generation(c) };
         // A CPU that switched to another root reloaded CR3 already
         // (the kernel-root store follows its CR3 write; a user-root
         // store precedes one that runs before any user access).
