@@ -1278,8 +1278,6 @@ impl KRawRwLock {
 
     /// Readers currently holding it (snapshot).
     pub fn readers(&self) -> u32 { unsafe { core::ptr::read_volatile(self.readers.get()) } }
-    /// Whether a writer holds it (snapshot).
-    pub fn write_locked(&self) -> bool { unsafe { core::ptr::read_volatile(self.writer.get()) } }
 }
 
 /// A sleeping reader/writer lock protecting `T`.

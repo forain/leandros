@@ -185,8 +185,6 @@ pub fn parent(cg: CgId) -> CgId { PARENT[cg as usize % CG_MAX].load(Acquire) }
 pub fn depth(cg: CgId) -> u8 { DEPTH[cg as usize % CG_MAX].load(Acquire) }
 /// Threads in the subtree of `cg` (zombies included).
 pub fn subtree_tasks(cg: CgId) -> u32 { NR_TASKS[cg as usize % CG_MAX].load(Acquire) }
-/// Threads directly in `cg`.
-pub fn direct_tasks(cg: CgId) -> u32 { DIRECT[cg as usize % CG_MAX].load(Acquire) }
 pub fn populated(cg: CgId) -> bool { subtree_tasks(cg) != 0 }
 pub fn nr_children(cg: CgId) -> u32 { NR_CHILDREN[cg as usize % CG_MAX].load(Acquire) as u32 }
 /// Live descendants (`cgroup.stat nr_descendants`).

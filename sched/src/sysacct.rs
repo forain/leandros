@@ -243,10 +243,7 @@ pub const NR_SUB_BASE: u32 = 0xE000;
 /// (charged as user time in `cpu_ns`/`sys_ns`, so NOT part of `sys_ns`).
 pub const NR_UFAULT: u32 = 0xfffb;
 
-/// Count one event of pseudo syscall `nr` for `tgid` taking `ns`.
-#[inline]
-pub fn note_ns(tgid: u32, nr: u32, ns: u64) { record(tgid, nr, ns, ns, false); }
-/// [`note_ns`] for `calls` events handled in one go (a batched page fault).
+/// Count `calls` events of pseudo syscall `nr` for `tgid` taking `ns`, handled in one go (a batched page fault).
 #[inline]
 pub fn note_ns_n(tgid: u32, nr: u32, ns: u64, calls: u64) { record_n(tgid, nr, ns, ns, false, calls); }
 
