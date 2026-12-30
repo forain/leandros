@@ -77,7 +77,8 @@ for arch in ${ARCHES:-aarch64 x86_64}; do
   sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\", \"-C\", \"link-arg=-lpam_misc\",|" "$SRC/.cargo/config.toml"
   (
     cd "$SRC"
-    cargo +nightly build --release -p greetd -p fakegreet --target "$target"
+    # the pinned compiler, not whatever `nightly` the machine installed last
+    cargo "+$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$HERE/../../rust-toolchain.toml" | head -1)" build --release -p greetd -p fakegreet --target "$target"
   )
   mkdir -p "$KEYED"
   install -m 0755 "$SRC/target/$target/release/greetd" "$KEYED/greetd"

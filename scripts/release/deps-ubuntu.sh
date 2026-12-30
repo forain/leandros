@@ -8,9 +8,8 @@
 #                  apt.llvm.org: Ubuntu 24.04 has LLVM 18. The tree looks for them in /usr/bin (scripts/toolchain/env.sh),
 #                  so the names in LLVM_TOOLS become links there. --no-usr-bin leaves /usr/bin alone; then set
 #                  LLVM_BIN=/usr/lib/llvm-$LLVM_VERSION/bin and put it first in PATH for every build command.
-#   Rust           rustup, the toolchain rust-toolchain.toml pins (with rust-src, llvm-tools and the four targets), and
-#                  a toolchain named `nightly` that is a link to the pinned one: some ports call `cargo +nightly`, and
-#                  the newest nightly would be a compiler nobody tested. --no-rust skips this part.
+#   Rust           rustup and the toolchain rust-toolchain.toml pins, with rust-src, llvm-tools and the four targets; it
+#                  becomes the default toolchain. No other toolchain is needed. --no-rust skips this part.
 #
 # Prints what it installed, with versions, at the end.
 set -euo pipefail
@@ -31,7 +30,7 @@ done
 # dosfstools mtools: the FAT boot partition.  pkg-config: host build scripts of crates.  cpio file: checks.
 # podman: the PipeWire, GStreamer and libflatpak ports unpack inside an Alpine container (docker works as well).
 # qemu-user-static binfmt-support: that container when the image is for the other CPU (aarch64 on an x86_64 host).
-APT_PKGS=(build-essential python3 git curl ca-certificates xz-utils zstd openssl dosfstools mtools pkg-config cpio file
+APT_PKGS=(build-essential patch python3 git curl ca-certificates xz-utils zstd openssl dosfstools mtools pkg-config cpio file
           podman uidmap slirp4netns fuse-overlayfs qemu-user-static binfmt-support gnupg)
 LLVM_PKGS=("clang-$LLVM_VERSION" "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION")
 LLVM_TOOLS=(clang clang++ ld.lld lld llvm-ar llvm-ranlib llvm-strip llvm-nm llvm-readelf llvm-objcopy llvm-objdump)
@@ -72,12 +71,8 @@ if [[ "$RUST" == 1 ]]; then
     rustup toolchain install "$PIN" --profile minimal -c rust-src -c rustfmt -c clippy -c llvm-tools \
         -t aarch64-unknown-none -t x86_64-unknown-none -t aarch64-unknown-linux-musl -t x86_64-unknown-linux-musl
     host="$(rustc "+$PIN" -vV | sed -n 's/^host: //p')"
-    # `nightly` is the pinned compiler under a second name (a real `nightly` that is installed already is left alone).
-    if ! rustup toolchain list | grep -Eq '^nightly(-[a-z]|[[:space:]]|$)'; then
-        rustup toolchain link nightly "$(rustup run "$PIN" rustc --print sysroot)"
-    fi
     rustup default "$PIN" >/dev/null
-    echo "rust: $(rustc "+$PIN" -V) host $host; nightly = $(rustc +nightly -V)"
+    echo "rust: $(rustc "+$PIN" -V) host $host"
 fi
 
 echo "llvm: $("/usr/lib/llvm-$LLVM_VERSION/bin/clang" --version | head -1); /usr/bin/clang -> $(readlink -f /usr/bin/clang 2>/dev/null || echo none)"
