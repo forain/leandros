@@ -4,7 +4,7 @@ through the vDSO and the syscall, on one CPU after the other), QEMU is stopped, 
 and a second QEMU with the same command line starts from that file. The host gives every vCPU a new TSC offset and new
 pvclock records then, as after a move. A move to a host with another TSC rate or kernel needs two machines: see
 "Live migration" in docs/kernel/time.md.
-Usage: LEANDROS_RUN_ID=<id> python3 vmmovetest.py [aarch64|x86_64]
+Usage: LEANDROS_RUN_ID=<id> python3 vmmovetest.py [x86_64]
   VMMOVE_PAUSE=<s>  how long no QEMU runs (default 5)
 """
 import os, re, shutil, subprocess, sys, tempfile, time
@@ -95,7 +95,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix="vmmove-", dir=os.environ.get("TMPDIR"))
     img, state = os.path.join(tmp, "boot.img"), os.path.join(tmp, "state")
     # QEMU cannot save virtio-sound and the 3D display device, but can save HD Audio and the plain display device.
-    env = dict(os.environ, LEANDROS_DISK_IMAGE=img, LEANDROS_SND="hda", LEANDROS_VIRGL="0")
+    # USB input: the guest's virtio-input driver does not accept VIRTIO_F_VERSION_1, so the second QEMU looks for its
+    # queue in the place of the old layout and refuses the state.
+    env = dict(os.environ, LEANDROS_DISK_IMAGE=img, LEANDROS_SND="hda", LEANDROS_VIRGL="0", LEANDROS_USB_INPUT="1")
     fails, second = [], None
 
     def check(name, ok, detail=""):

@@ -1995,6 +1995,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "sdcardtest.py": "aarch64",
                   "tlbirepeattest.py": "aarch64", "userroottest.py": "aarch64",
+                  "vmmovetest.py": "x86_64",  # the clock of the host (pvclock) is x86_64 only, and it reads /proc of the host
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
