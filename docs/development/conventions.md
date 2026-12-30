@@ -74,7 +74,7 @@ See [workflow](workflow.md).
 
 ## Two artifact trees
 
-`artifacts/` in the repository is the tracked tree: notes, small tools and the sources of staged payloads. `~/code/leandros-artifacts` is an unversioned host directory beside the checkout, from which the image build reads prebuilt blobs (`m4-input-ship`, `m3-gl-stack`, `m5-session-ship`, `s1-musl-spike`, …). Neither tree is a superset of the other. The repository copy is canonical for anything the build verifies against tracked sources; the host directory is canonical for binary blobs, which are never committed. Diff the two before trusting either (`diff -rq ~/code/leandros-artifacts artifacts`).
+`artifacts/` in the repository is the tracked tree: design notes and the notes that the code or the handbook names, small tools and the sources of staged payloads. `~/code/leandros-artifacts` is an unversioned host directory beside the checkout, from which the image build reads prebuilt blobs (`m4-input-ship`, `m3-gl-stack`, `m5-session-ship`, `s1-musl-spike`, …). Neither tree is a superset of the other. The repository copy is canonical for anything the build verifies against tracked sources; the host directory is canonical for binary blobs, which are never committed. Diff the two before trusting either (`diff -rq ~/code/leandros-artifacts artifacts`).
 
 Session binaries that the ports build are staged per tree in `<tree>/target/m6-out` (`LEANDROS_M6_OUT` overrides; `scripts/lib/m6out.sh`). The image build reads that first and falls back per file to the shared `leandros-artifacts/m6-session-bins/out`.
 
@@ -88,7 +88,7 @@ LeandrOS tracks Alpine **edge**. Every port and container script takes its relea
 
 ## Documentation
 
-The handbook describes the current design; dated history goes in [history](../overview/history.md), and investigation records stay in `artifacts/notes/`. When a change alters a design decision, update the handbook page that states it.
+The handbook describes the current design; dated milestones go in [history](../overview/history.md). Design notes, and notes that the code or the handbook names, stay in `artifacts/`; older lane notes are in the git history only, and the history of design decisions and the roadmap is kept outside this repository. When a change alters a design decision, update the handbook page that states it.
 
 ## See also
 
