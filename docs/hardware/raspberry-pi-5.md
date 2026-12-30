@@ -300,6 +300,7 @@ python3 scripts/remote.py pi-card commit     # make the slot the default (or: ab
   `deadline_s`, `left_s` and `holds`.
 - A kernel started by **kexec** ignores an inherited `leandros.tryboot=1` and never arms the deadline
   (suite `kexectryboot`).
+  `scripts/pi_trial_kexec_check.py` checks on a Pi that a kexec out of an uncommitted trial leaves the next boot untouched.
 - The deadline is a LeandrOS thread, not a firmware timer. It does not run while another system is up.
 
 **Dual boot.** `reboot [N] [tryboot]` follows Raspberry Pi OS: a leading number is a one-time boot

@@ -25,7 +25,7 @@ SCRIPT_TESTS = ["ports/apk/claude_code_install_test.py"]
 # test-smoltcp.sh (fetches crates).
 # release/rpi5/image-test.sh: the Raspberry Pi 5 release image tools with made-up parts (mkfs.vfat and mtools, which every build machine has).
 SCRIPTS = ("alloclint.py", "alpine_dev_test.py", "alpine_pins_test.py", "appstream_cache_test.sh", "clonecp-test.sh", "ec2-image-test.sh dryrun", "ec2bench/test-dryrun.sh", "idle_power_test.py", "imgmanifest_test.py",
-           "kernel_order_test.py", "laptop_display_trial_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "nvidia/seamcheck.sh selftest", "pi_card_test.py", "pi_sync_owner_test.py", "pi_sync_test.py",
+           "kernel_order_test.py", "laptop_display_trial_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "nvidia/seamcheck.sh selftest", "pi_card_test.py", "pi_trial_kexec_check_test.py", "pi_sync_owner_test.py", "pi_sync_test.py",
            "pkgcache-test.sh", "release/inputs-test.sh", "release/rpi5/image-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "selfhost/farmvm-build-test.sh", "selfhost/scaling-test.sh", "farmhost/qemuhost-shard-test.sh", "run-qemu-audio-test.sh", "sparseimg_gpt_test.py", "stale_check_test.py",
            "test_pi_sync_gate.py", "toolchain/tclock_test.py", "../.claude/skills/run-leandros/runtestsfiltertest.py")
 
