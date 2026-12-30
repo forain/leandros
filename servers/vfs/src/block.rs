@@ -199,7 +199,7 @@ pub struct DiskInfo {
     pub removable: bool,
     /// SCSI-class (`sd*`, Linux major 8) rather than virtio (`vd*`, 254).
     pub scsi: bool,
-    /// CD/DVD drive (`sr0`, Linux major 11): one minor, no partitions.
+    /// CD/DVD drive (`sr0`, Linux major 11, one minor) or a partition of its disc (`sr0p1`, major 259).
     pub cdrom: bool,
     /// NVMe namespace (`nvme0n1`, Linux major 259, "blkext").
     pub nvme: bool,
@@ -611,7 +611,11 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
 /// Linux SCSI_CDROM_MAJOR.
 const SR_MAJOR: u32 = 11;
 
-/// CD drives take no partitions (Linux GENHD_FL_NO_PART).
+/// Partitions of a disc: "blkext" as for every Linux partition without a minor in its disk's major, behind
+/// the numbers of the NVMe disks. A GPT has at most 1024 entries here. (`blkdev::uevent` has the same formula.)
+const fn sr_part_minor(ordinal: u32, pno: u32) -> u32 { 0x1000 + ordinal * 0x800 + pno }
+
+/// CD drives take no partitions from user space (Linux GENHD_FL_NO_PART); those of a GPT come from the registry.
 fn no_parts(dev: u16) -> bool { BDEVS.lock().get(dev as usize).map_or(false, |e| e.in_use && e.major == SR_MAJOR) }
 
 /// Add the node of backend entry `id`. False when the registry is full.
@@ -629,9 +633,10 @@ fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
             // A BLKPG/BLKRRPART node already made for this partition (the registry entry follows
             // it) is not mirrored twice.
             if b.iter().any(|e| e.in_use && e.backing == part) { return true; }
-            (part, base_minor + d.pno)
+            (part, if d.cdrom { sr_part_minor(d.ordinal as u32, d.pno) } else { base_minor + d.pno })
         }
     };
+    let major = if d.cdrom && d.parent.is_some() { 259 } else { major };
     let entry = BDev {
         in_use: true, seq: 0, name: d.name, nlen: d.nlen, backing, start: d.start, size: d.bytes, lbs: d.lbs,
         major, minor, removable: d.removable, ro: d.ro, special: d.special, private: d.private, ident: d.ident,
@@ -1828,7 +1833,8 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
                 _ if e.major == SR_MAJOR => b"CD/DVD Drive\n".as_slice(),
-                _ if e.major == 259 => b"NVMe SSD\n".as_slice(),
+                _ if e.major == 259 && e.name().starts_with(b"nvme") => b"NVMe SSD\n".as_slice(),
+                _ if e.major == 259 => b"CD/DVD Drive\n".as_slice(),
                 _ => b"VirtIO Block Device\n".as_slice(),
             })),
             b"vendor" => Some(put(out, 0, b"LeandrOS\n")),

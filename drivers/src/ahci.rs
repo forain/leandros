@@ -2,7 +2,7 @@
 //! IDENTIFY, 48-bit LBA DMA read/write (NCQ where the HBA and the disk have it), FLUSH CACHE, TRIM,
 //! error recovery by port reset, and orderly stop on power-off, sleep and kexec. Every ATA disk
 //! is registered with the block registry in the `sd` class (`sda`, `sdb`, ... in port order, as USB
-//! storage is); an ATAPI drive with a medium is `sr<N>`, read-only.
+//! storage is); an ATAPI drive with a medium is `sr<N>`, read-only, with the partitions of the disc's GPT.
 //!
 //! # Bring-up
 //!
@@ -61,8 +61,9 @@
 //!
 //! Hot plug (a pulled disk fails its requests, but stays in the registry; a new one is not seen), port
 //! multipliers, FIS-based switching, link power management (ICC stays active),
-//! devices without LBA48, native FUA (FUA is write + flush), zero-copy transfers, media change
-//! on ATAPI drives (a drive without a medium at probe time is reported and not registered).
+//! devices without LBA48, native FUA (FUA is write + flush), zero-copy transfers, use of
+//! a new medium in an ATAPI drive: a drive without a medium at probe time is reported and not registered, and
+//! once the medium was taken out or changed every read fails until the next boot.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -1011,6 +1012,8 @@ struct Disk {
     /// Flushes the drive failed: a caller that sees the number change has lost data.
     flush_errs: AtomicU64,
     no_trim: AtomicBool,
+    /// ATAPI: the medium of the probe has left the drive. Size and partitions are those of the old one.
+    gone: AtomicBool,
 }
 
 impl Disk {
@@ -1059,6 +1062,28 @@ impl Disk {
         Cmd { feat, lba: 0xFFFF << 8, len: bytes, cdb: Some(cdb), ..Cmd::new(ATA_PACKET) }
     }
 
+    /// One READ of an ATAPI drive, in the lane the caller holds. After an error the drive is asked for the reason before
+    /// the next attempt: the first command after a medium change fails, and the next would read the other disc.
+    fn read_disc(&self, li: usize, mem: &LaneMem, c: &Cmd, cx: Ctx) -> Result<(), BlkErr> {
+        for _ in 0..c.tries {
+            if self.gone.load(Ordering::Acquire) { return Err(BlkErr::Io); }
+            if self.port.run(li, mem, &Cmd { tries: 1, ..*c }, cx).is_ok() { return Ok(()); }
+            if !self.port.lanes[li].dev_err.load(Ordering::Relaxed) { continue; }
+            // REQUEST SENSE, fixed format: additional sense code in byte 12.
+            const SENSE: usize = 18;
+            let mut cdb = [0u8; 12];
+            cdb[0] = 0x03;
+            cdb[4] = SENSE as u8;
+            if self.port.run(li, mem, &Cmd { tries: 1, ..self.packet(cdb, SENSE) }, cx).is_err() { continue; }
+            let asc = unsafe { (mm::phys_to_virt(mem.buf_phys) as *const u8).add(12).read_volatile() };
+            // "Not ready to ready change, medium may have changed", "medium not present".
+            if matches!(asc, 0x28 | 0x3A) && !self.gone.swap(true, Ordering::AcqRel) {
+                alog!("ahci{} port {}: the disc was taken out or changed; reads fail until the next boot", self.port.hba.index, self.port.num);
+            }
+        }
+        Err(BlkErr::Io)
+    }
+
     fn rw(&self, write: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         if write && self.read_only { return Err(BlkErr::ReadOnly); }
@@ -1074,12 +1099,12 @@ impl Disk {
                 if n > mem.cap { return Err(BlkErr::Io); }
                 let buf = mm::phys_to_virt(mem.buf_phys) as *mut u8;
                 if write { unsafe { core::ptr::copy_nonoverlapping(ptr.add(done), buf, n); } }
-                let r = self.port.run(li, mem, &c, cx);
+                let r = if self.atapi { self.read_disc(li, mem, &c, cx) } else { self.port.run(li, mem, &c, cx) };
                 if r.is_ok() && !write { unsafe { core::ptr::copy_nonoverlapping(buf, ptr.add(done), n); } }
                 r
             }).map_err(|e| {
-                // Not on the panic path: a line allocates.
-                if !nowait { alog!("ahci{} port {}: {} of {} sectors at {} failed", self.port.hba.index, self.port.num, if write { "write" } else { "read" }, n / ss, at); }
+                // Not on the panic path: a line allocates. A disc that is gone was reported once.
+                if !nowait && !self.gone.load(Ordering::Relaxed) { alog!("ahci{} port {}: {} of {} sectors at {} failed", self.port.hba.index, self.port.num, if write { "write" } else { "read" }, n / ss, at); }
                 e
             })?;
             done += n;
@@ -1285,7 +1310,7 @@ fn probe_device(port: &'static Port, sig: u32) {
         port.w(PX_CMD, port.r(PX_CMD) | CMD_ATAPI);
         let mut d = Disk { port, atapi: true, ss: 2048, sectors: 0, ncq: false, flush_cmd: 0, wcache: false, trim: None, read_only: true,
             dmadir: w(62) & 0x8000 != 0, name: None, model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0), flush_errs: AtomicU64::new(0),
-            no_trim: AtomicBool::new(false) };
+            no_trim: AtomicBool::new(false), gone: AtomicBool::new(false) };
         // TEST UNIT READY: the first answers after a reset are unit attentions.
         let mut ready = false;
         for _ in 0..4 {
@@ -1340,7 +1365,7 @@ fn probe_device(port: &'static Port, sig: u32) {
             if ro { ", READ-ONLY (ahci.ro=1)" } else { "" });
         Disk { port, atapi: false, ss: info.ss, sectors: info.sectors, ncq, flush_cmd: info.flush_cmd, wcache: info.wcache, trim, read_only: ro,
             dmadir: false, name: None, model: info.model, flush_started: AtomicU64::new(0), flush_done: AtomicU64::new(0), flush_errs: AtomicU64::new(0),
-            no_trim: AtomicBool::new(false) }
+            no_trim: AtomicBool::new(false), gone: AtomicBool::new(false) }
     };
     if !atapi { port.ident.store(ident_hash(&id), Ordering::Release); }
     let disk: &'static Disk = Box::leak(Box::new(disk));

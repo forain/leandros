@@ -197,9 +197,14 @@ pub fn registry_generation() -> usize { REG_GEN.load(Ordering::Acquire) }
 fn uevent(action: &str, e: &Entry) {
     if e.stacked { return; } // the VFS announces its nodes itself
     let name = core::str::from_utf8(e.name()).unwrap_or("?");
-    // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk, one per CD drive.
-    let major = match e.class { "nvme" => 259, "sd" => 8, "sr" => 11, "mmcblk" => 179, _ => 254 };
-    let minor = if e.class == "sr" { e.ordinal as u32 } else { e.ordinal as u32 * 16 + e.pno };
+    // The numbers the VFS gives the node (`vfs_server::block`, `mirror`): 16 minors per disk, one per CD drive,
+    // whose partitions are in the "blkext" major.
+    let ord = e.ordinal as u32;
+    let (major, minor) = match (e.class, e.parent) {
+        ("sr", None) => (11, ord),
+        ("sr", Some(_)) => (259, 0x1000 + ord * 0x800 + e.pno),
+        (c, _) => (match c { "nvme" => 259, "sd" => 8, "mmcblk" => 179, _ => 254 }, ord * 16 + e.pno),
+    };
     let mut props = alloc::vec![
         ("SUBSYSTEM", alloc::string::String::from("block")),
         ("MAJOR", alloc::format!("{}", major)),
@@ -472,12 +477,14 @@ fn add_disk(dev: DevRef<'static>) -> Result<usize, BlkErr> {
 /// Read the partition table of whole disk `idx` and append its partitions.
 fn scan_partitions(idx: usize) {
     // The VFS reads the table of an SD card (`mmcblk`) itself; nothing reads a boot-firmware device.
-    // A CD drive has no partitions, as on Linux: a hybrid ISO image carries a table.
-    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" && !e.dev.special() => e, _ => return };
+    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && !e.dev.special() => e, _ => return };
     let dev = &e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     let disk_id = match res.table {
         Table::None => return,
+        // The GPT of a disc (a hybrid ISO image) is used, so that `root=PARTUUID=` finds the live system there; Linux
+        // shows no partitions on `sr` (GENHD_FL_NO_PART). An MBR is not: its units, 512 bytes or the disc's sector, are not known.
+        Table::Mbr { .. } if e.class == "sr" => return,
         Table::Mbr { disk_sig } => BootDisk::Mbr(disk_sig),
         Table::Gpt { disk_guid, backup } => {
             if backup {

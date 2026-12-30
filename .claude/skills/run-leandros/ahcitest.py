@@ -5,7 +5,8 @@ Needs a kernel with CONFIG_AHCI: `--kcfg ahci` (built in) or `--kcfg ahcimod` (m
 the early list modules/BOOT). A kernel without it is a skip. Boots, in turn:
 
   data     two SATA disks and a CD drive on a controller of their own; root stays on virtio. Reads of both disks and of
-           the disc are compared with the host's SHA-256; 16 MiB are copied from one disk onto the other with fsync and
+           the disc are compared with the host's SHA-256; the disc is a hybrid image, its GPT counts 512-byte sectors on
+           2048-byte ones: its partitions must be there as sr0p<N>, read-only; 16 MiB are copied from one disk onto the other with fsync and
            the image is hashed on the host after power-off; `nvmebench` verify from 8 threads (queued commands), fsync
            (FLUSH CACHE EXT), `vfstest discard` (TRIM). The log must name the interrupt mode, NCQ and the orderly stop.
   root     boot disk and root file system on SATA: the firmware starts the system from it, root is `/dev/sd?N`. With the
@@ -19,10 +20,12 @@ the early list modules/BOOT). A kernel without it is a skip. Boots, in turn:
            seconds for its turn, none gets an error, no command times out
   flush    QEMU fails the first cache flush of the disk (blkdebug): the fsync that caused it must return an error although
            the driver's second attempt succeeds, the next fsync must succeed, the port is not given up
+  disc     a second CD drive is empty (no block device, no harm). The disc in the first is changed over QMP for another with
+           the same table: reads of its partitions must fail from then on, never return the other disc's data
 
 Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 ahcitest.py [mode ...]
 """
-import hashlib, json, os, re, socket, subprocess, sys, threading, time
+import hashlib, json, os, re, socket, struct, subprocess, sys, threading, time, uuid, zlib
 import imgclone
 import driver
 
@@ -32,6 +35,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MB = 1024 * 1024
 D0_MB, D1_MB, CD_MB = 64, 48, 6
+# Partitions of the disc: number, first and last sector of 512 bytes. Number 3 does not start on a sector of the disc.
+CD_PARTS = [(1, 64, 2111), (2, 4096, 10239), (3, 10241, 11264)]
 RANGE = 40  # MiB nvmebench works in; its verify pass writes up to 1 MiB per thread behind that
 
 MODES = {
@@ -42,6 +47,7 @@ MODES = {
     "timeout": dict(cmdline="ahci.io_timeout=1", throttle=dict(bps=2048)),
     "slow":    dict(cmdline="", throttle=dict(bps=2048)),
     "flush":   dict(cmdline="", throttle=None),
+    "disc":    dict(cmdline="", throttle=None),
 }
 
 
@@ -93,6 +99,25 @@ def kernel_ahci(arch):
         return None
 
 
+def disc_image():
+    """Random data with a protective MBR and a GPT in 512-byte sectors, as on a hybrid ISO image."""
+    img = bytearray(os.urandom(CD_MB * MB))
+    last = len(img) // 512 - 1
+    ent = bytearray(128 * 128)
+    for n, a, b in CD_PARTS:
+        ent[(n - 1) * 128:n * 128] = struct.pack("<16s16sQQQ72s", uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le, uuid.uuid4().bytes_le, a, b, 0, f"part{n}".encode("utf-16le"))
+    disk = uuid.uuid4().bytes_le
+    def header(crc):
+        return struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, crc, 0, 1, last, 34, last - 33, disk, 2, 128, 128, zlib.crc32(ent))
+    mbr = bytearray(512)
+    mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\0\2\0", 0xEE, b"\xff\xff\xff", 1, last)
+    mbr[510:] = b"\x55\xaa"
+    img[:512] = mbr
+    img[512:1024] = header(zlib.crc32(header(0))).ljust(512, b"\0")
+    img[1024:1024 + len(ent)] = ent
+    return bytes(img)
+
+
 def sha(b): return hashlib.sha256(b).hexdigest()
 
 
@@ -140,15 +165,15 @@ def log_checks(check, name, log, arch):
     else:
         check(irq and "polled" not in irq, f"{name}: interrupts in use ({'/'.join(irq)})", str(irq))
         check(has("NCQ on"), f"{name}: queued commands (NCQ) in use")
-    if name in ("err", "flush"):
+    if name in ("err", "flush", "disc"):
         check(has("device or interface error"), f"{name}: the drive's error was seen")
     if name == "timeout":
         check(has("TIMED OUT"), "timeout: a command timed out")
-    if name in ("err", "timeout", "flush"):
+    if name in ("err", "timeout", "flush", "disc"):
         check(has("port reset done"), f"{name}: port reset done, commands run again")
     else:
         check(not has("TIMED OUT") and not has("port reset done") and not has("device or interface error"), f"{name}: no error, no timeout, no reset")
-    if name != "flush":
+    if name not in ("flush", "disc"):
         check(re.search(r"ahci\d+ port \d+: (read|write) of \d+ sectors at \d+ failed", log) is None, f"{name}: no read or write failed")
     check(not has("marked dead"), f"{name}: no port given up")
     check(not has("KERNEL PANIC"), f"{name}: no panic")
@@ -182,6 +207,36 @@ def kexec_part(check, run_id, is_mod):
     check(rc == 0 and mark in out and re.search(r"/dev/sd[a-z]\d* / ", out), "root: next kernel has root on SATA with the file written before", out.strip()[-200:])
 
 
+def disc_parts(check, img):
+    """data mode: the partitions of the disc in the first CD drive."""
+    out = drv("run", "cd /sys/class/block; for p in sr0p*; do echo \"PART $p $(cat $p/dev) $(cat $p/size) $(cat $p/start) $(cat $p/partition) $(cat $p/ro)\"; done; "
+              "grep sr0 /proc/partitions; ls -l /dev/sr0p2; echo PARTS_END", "30", timeout=90)[1]
+    got = re.findall(r"^PART (sr0p\d+) (\d+:\d+) (\d+) (\d+) (\d+) (\d)", out.replace("\r", ""), re.M)
+    want = [(f"sr0p{n}", f"259:{0x1000 + n}", str(b - a + 1), str(a), str(n), "1") for n, a, b in CD_PARTS[:2]]
+    check(got == want, "data: the disc's GPT of 512-byte sectors gives sr0p1 and sr0p2, read-only, 259:4097 and 259:4098, and no sr0p3 (off the disc's sectors)", out)
+    check(re.search(rf"^\s*259\s+4098\s+{(CD_PARTS[1][2] - CD_PARTS[1][1] + 1) // 2}\s+sr0p2\b", out, re.M), "data: sr0p2 is in /proc/partitions", out)
+    n, a, b = CD_PARTS[1]
+    h = guest_sha("/dev/sr0p2")
+    check(h == sha(img[a * 512:(b + 1) * 512]), "data: sr0p2 reads as that part of the disc image", h)
+    out = drv("run", "dd if=/dev/zero of=/dev/sr0p2 bs=2048 count=1 2>&1; echo DD_RC=$?; blockdev --rereadpt /dev/sr0 2>&1; echo RR_RC=$?", "30", timeout=90)[1]
+    check(re.search(r"DD_RC=[1-9]", out), "data: sr0p2 cannot be written", out)
+    check(re.search(r"RR_RC=[1-9]", out), "data: BLKRRPART on sr0 is refused, as on Linux", out)
+
+
+def change_disc(check, img, other):
+    """disc mode: another disc with the same partition table takes the place of the one the partitions are from."""
+    a = CD_PARTS[1][1] * 512
+    rd = lambda skip: drv("run", f"dd if=/dev/sr0p2 of=/tmp/disc bs=2048 count=64 skip={skip} 2>&1; echo DD_RC=$?; sha256sum /tmp/disc; rm -f /tmp/disc", "60", timeout=120)[1]
+    out = rd(0)
+    check("DD_RC=0" in out and sha(img[a:a + 128 * 1024]) in out, "disc: sr0p2 reads before the change", out)
+    r = qmp("blockdev-change-medium", dict(device="cd0", filename=other, format="raw"))
+    check("error" not in r, "disc: another disc put in over QMP", r)
+    # Each a part of the disc that was not read before, so not from the page cache.
+    for i, skip in enumerate((512, 1024)):
+        out = rd(skip)
+        check(re.search(r"DD_RC=[1-9]", out), f"disc: read {i + 1} of sr0p2 after the change fails", out)
+
+
 def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
     m = MODES[name]
     failed = check.failed
@@ -209,7 +264,8 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
             "-device ich9-ahci,id=ahcit "
             f"-drive if=none,id=sd0,format=raw,{file0},discard=unmap -device ide-hd,drive=sd0,bus=ahcit.0,serial=ahcitest0,discard_granularity=512 "
             f"-drive if=none,id=sd1,format=raw,file={d1} -device ide-hd,drive=sd1,bus=ahcit.1,serial=ahcitest1 "
-            f"-drive if=none,id=cd0,format=raw,file={cd},media=cdrom,readonly=on -device ide-cd,drive=cd0,bus=ahcit.2")
+            f"-drive if=none,id=cd0,format=raw,file={cd},media=cdrom,readonly=on -device ide-cd,drive=cd0,bus=ahcit.2"
+            + (" -drive if=none,id=cd1,media=cdrom,readonly=on -device ide-cd,drive=cd1,bus=ahcit.3" if name == "disc" else ""))
     try:
         drv("stop", timeout=60)
         rc, out = drv("start", arch, timeout=400, env=env)
@@ -261,6 +317,13 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
             th.join()
             check("error" not in res.get("r", {"error": 1}), f"{name}: throttle lifted over QMP", res)
             check("VERIFY_RC=0" in out and "ok" in out, f"{name}: every write and read of verify succeeds with the right data", out if len(out) < 400 else out[:1500] + " ... " + out[-200:])
+        elif name == "disc":
+            check(sr == ["/dev/sr0"], "disc: the drive with a disc is sr0, the empty one is no block device", out)
+            other = cd + ".2"
+            with open(other, "wb") as f:  # same table, other data
+                f.write(data[2][:MB // 32] + os.urandom(len(data[2]) - MB // 32))
+            try: change_disc(check, data[2], other)
+            finally: os.unlink(other)
         elif name == "flush":
             dd = f"dd if=/dev/zero of={a} bs=4096 count=1 conv=fsync"
             out = drv("run", f"{dd} 2>&1; echo DD1_RC=$?; {dd} 2>&1; echo DD2_RC=$?", "60", timeout=120)[1]
@@ -278,6 +341,7 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
                     check(got == sha(data[2]), f"data: {sr[0]} reads as the disc image (SHA-256 of {CD_MB} MiB, PACKET READ(10))", got)
                     ro = drv("run", f"dd if=/dev/zero of={sr[0]} bs=2048 count=1 2>&1; echo DD_RC=$?", "30", timeout=90)[1]
                     check("DD_RC=0" not in ro, "data: the disc cannot be written", ro)
+                    disc_parts(check, data[2])
                 out = drv("run", f"dd if={a} of={b} bs=1M count=16 seek=8 conv=fsync 2>&1 | tail -n 1; echo DD_RC=$?", "120", timeout=200)[1]
                 new_b = data[1][:8 * MB] + data[0][:16 * MB] + data[1][24 * MB:]
                 expect_b = sha(new_b)
@@ -315,7 +379,7 @@ def main():
         print("ahcitest: SKIP (kernel built without CONFIG_AHCI; build with --kcfg ahci or ahcimod)")
         return 0
     imgs = [os.path.join(REPO, f"ahci-{run_id}-{n}.img") for n in ("d0", "d1", "cd")]
-    data = [os.urandom(D0_MB * MB), os.urandom(D1_MB * MB), os.urandom(CD_MB * MB)]
+    data = [os.urandom(D0_MB * MB), os.urandom(D1_MB * MB), disc_image()]
     base = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
     ok = True
 
