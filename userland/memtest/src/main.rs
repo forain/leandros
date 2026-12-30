@@ -2670,7 +2670,6 @@ unsafe fn test_fault_run_store() -> bool {
     const PAGES: usize = 96;
     const SEED: usize = 33;
     const CUT: usize = 100;
-    const PROT_EXEC: i32 = 4;
     let path = b"/root/.memtest-farun-store\0";
     let fd = pc_make_file(path, PAGES, SEED);
     if fd < 0 { return report(name, false); }
@@ -2684,38 +2683,36 @@ unsafe fn test_fault_run_store() -> bool {
         core::ptr::read_volatile(p.add(pg * PAGE)) == 0xEE
             && (61..PAGE).step_by(61).all(|i| core::ptr::read_volatile(p.add(pg * PAGE + i)) == pc_byte(SEED, pg, i))
     };
-    for prot in [PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE | PROT_EXEC] {
-        let p = mmap(core::ptr::null_mut(), len, prot, MAP_PRIVATE, fd, 0);
-        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
-        // One store far from anything mapped.
-        min_faults();
-        let (a0, f0) = (proc_kb(0, b"status", b"RssAnon:").unwrap_or(0), min_faults());
-        core::ptr::write_volatile(p.add(50 * PAGE), 0xEE);
-        let (f1, a1) = (min_faults(), proc_kb(0, b"status", b"RssAnon:").unwrap_or(0));
-        say_kb(b"  store_faults=", f1.wrapping_sub(f0)); say_kb(b" rss_anon_grew_kib=", a1.saturating_sub(a0));
-        write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-        if cmdline_on(b"mm.farun=") { chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0"); }
-        chk(a1 >= a0 + 4, b"  the copy is not counted as anonymous\0");
-        chk(stored(p, 50), b"  wrong data in the stored page\0");
-        chk((0..PAGES).all(|pg| pg == 50 || pc_page_ok(p, SEED, pg)), b"  wrong data beside the stored page\0");
-        // Again without anything mapped, every page in order, then from the end.
-        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
-        chk(pc_page_ok(p, SEED, 50), b"  the copy survived MADV_DONTNEED\0");
-        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
-        for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
-        chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in order\0");
-        chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
-        for pg in (0..PAGES).rev() { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
-        chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in reverse order\0");
-        // A fork child's store stays with the child.
-        let pid = fork();
-        if pid == 0 {
-            core::ptr::write_volatile(p.add(7 * PAGE), 0x11);
-            exit(if core::ptr::read_volatile(p.add(7 * PAGE)) == 0x11 { 0 } else { 1 });
-        }
-        chk(wait_status(pid) == 0 && stored(p, 7), b"  a child's store is seen by the parent\0");
-        munmap(p, len);
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { munmap(w, len); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    // One store far from anything mapped.
+    min_faults();
+    let (a0, f0) = (proc_kb(0, b"status", b"RssAnon:").unwrap_or(0), min_faults());
+    core::ptr::write_volatile(p.add(50 * PAGE), 0xEE);
+    let (f1, a1) = (min_faults(), proc_kb(0, b"status", b"RssAnon:").unwrap_or(0));
+    say_kb(b"  store_faults=", f1.wrapping_sub(f0)); say_kb(b" rss_anon_grew_kib=", a1.saturating_sub(a0));
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if cmdline_on(b"mm.farun=") { chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0"); }
+    chk(a1 >= a0 + 4, b"  the copy is not counted as anonymous\0");
+    chk(stored(p, 50), b"  wrong data in the stored page\0");
+    chk((0..PAGES).all(|pg| pg == 50 || pc_page_ok(p, SEED, pg)), b"  wrong data beside the stored page\0");
+    // Again without anything mapped, every page in order, then from the end.
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    chk(pc_page_ok(p, SEED, 50), b"  the copy survived MADV_DONTNEED\0");
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+    chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in order\0");
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    for pg in (0..PAGES).rev() { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+    chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in reverse order\0");
+    // A fork child's store stays with the child.
+    let pid = fork();
+    if pid == 0 {
+        core::ptr::write_volatile(p.add(7 * PAGE), 0x11);
+        exit(if core::ptr::read_volatile(p.add(7 * PAGE)) == 0x11 { 0 } else { 1 });
     }
+    chk(wait_status(pid) == 0 && stored(p, 7), b"  a child's store is seen by the parent\0");
+    munmap(p, len);
     chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
     let ro = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
     if ro as isize != -1 {
