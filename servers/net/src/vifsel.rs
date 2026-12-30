@@ -274,6 +274,16 @@ pub(crate) fn look(st: &NetNsState, vifs: &VifTable, table: u32, dst: [u8; 4], o
     best.map(|(p, _, h)| (p, h))
 }
 
+/// Netns 0 keeps the subnets of the NICs apart from the other routes: which of the two best ones holds, each with its prefix
+/// length? A NIC keeps its subnet when a dynamic interface has the same one.
+pub(crate) fn longer(nic: Option<(u8, Sid)>, dynamic: Option<(u8, Sid)>) -> Option<Sid> {
+    match (nic, dynamic) {
+        (Some((n, _)), Some((d, sid))) if d > n => Some(sid),
+        (Some((_, sid)), _) | (None, Some((_, sid))) => Some(sid),
+        (None, None) => None,
+    }
+}
+
 /// A stack finds the next hop by the destination alone. Would route `new` give it two for one address, of different tables?
 /// `direct`: a route to addresses that are on the link of its interface, for which it asks no route.
 pub(crate) fn clash(routes: &[Route], new: &Route, direct: impl Fn(&Route) -> bool) -> bool {
@@ -400,6 +410,17 @@ mod tests {
         assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(lo)), None);
         vifs[tap as usize].as_mut().unwrap().admin_up = false;
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
+    }
+
+    #[test]
+    fn longest_prefix_of_nic_and_dynamic() {
+        let (nic, tun) = (1, FIRST);
+        assert_eq!(longer(None, None), None);
+        assert_eq!(longer(Some((24, nic)), None), Some(nic));
+        assert_eq!(longer(None, Some((0, tun))), Some(tun));
+        assert_eq!(longer(Some((24, nic)), Some((32, tun))), Some(tun));
+        assert_eq!(longer(Some((24, nic)), Some((24, tun))), Some(nic));
+        assert_eq!(longer(Some((24, nic)), Some((0, tun))), Some(nic));
     }
 
     #[test]

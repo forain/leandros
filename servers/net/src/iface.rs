@@ -7,8 +7,9 @@
 //!
 //! Route selection for a new flow ([`route_select`]): 127/8 goes to `lo`;
 //! otherwise the stack whose on-link subnet holds the destination (longest
-//! prefix, ties to the lower metric); otherwise the lowest-metric stack with
-//! a default route. Only stacks that hold an address and have carrier count.
+//! prefix, ties to the lower metric), unless a dynamic interface has a longer
+//! route to it; otherwise a dynamic interface with any route; otherwise the
+//! lowest-metric stack with a default route. Only stacks that hold an address and have carrier count.
 //!
 //! Everything here is a leaf lock: it is read and written with no stack lock
 //! held (the daemon updates a stack, drops it, then records the result here),
@@ -189,11 +190,12 @@ fn main_sid(d: [u8; 4]) -> Option<Sid> {
         };
         if better { best = Some((c.prefix, r.metric, i)); }
     }
-    if let Some((_, _, i)) = best { return Some(sid_of(i as u8)); }
     drop(t);
-    // Dynamic stacks of netns 0 (veth host ends, tap/tun): connected and explicit routes
-    // win over the NIC default route.
-    if let Some(s) = crate::vif::route_in_ns(0, d) { return Some(s); }
+    // Dynamic stacks of netns 0 (veth host ends, tap/tun): their connected and explicit routes win over a shorter
+    // subnet of a NIC and over the NIC default route.
+    let link = best.map(|(p, _, i)| (p, sid_of(i as u8)));
+    if link.is_some() && (is_nic_addr(d) || is_broadcast(IpAddress::v4(d[0], d[1], d[2], d[3]))) { return link.map(|l| l.1); }
+    if let Some(s) = crate::vif::longer(link, crate::vif::main_best(0, d)) { return Some(s); }
     let t = IFRT.lock();
     default_route_locked(&t, n).map(sid_of)
 }

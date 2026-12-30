@@ -73,6 +73,12 @@ pub(crate) fn main_look(ns: u16, d: [u8; 4], sid: Sid) -> Option<(u8, Hop)> {
     look(n.get(&ns)?, &VIFS.lock(), crate::rules::TABLE_MAIN, d, Some(sid), 0)
 }
 
+/// The best route of `ns` to `d` in its main table: the prefix length and the interface.
+pub(crate) fn main_best(ns: u16, d: [u8; 4]) -> Option<(u8, Sid)> {
+    let n = NETNS.lock();
+    look(n.get(&ns)?, &VIFS.lock(), crate::rules::TABLE_MAIN, d, None, 0).map(|(p, h)| (p, h.sid))
+}
+
 /// Ask the rules of `ns`. `main`: for netns 0 what the main table says, as most of that is in `iface`.
 pub(crate) fn ask(ns: u16, f: &crate::rules::Flow, main: Option<(u8, Hop)>, only: Option<Sid>) -> Option<Hop> {
     let nics = if ns == 0 { crate::iface::nics_usable() } else { 0 };
