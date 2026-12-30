@@ -1937,7 +1937,7 @@ HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
-HOST_TIMEOUTS["textroottest.py"] = 3600  # makes a root image; the loader runs over every program
+HOST_TIMEOUTS["textroottest.py"] = 7200  # a full build where there is none, a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
@@ -3275,6 +3275,8 @@ BY_HAND = {
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
+    "textroot": "may build the whole tree first, which takes long; run it after a change to scripts/release/text-profile.txt, the image "
+                "builder, init or login",
     "deadtimer": "host:deadtimertest.py in regress boots it",
     "s3guest": "host:s3guesttest.py in regress boots it",
     "pidnszap": "host:pidnszaptest.py in regress boots it",

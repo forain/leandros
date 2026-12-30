@@ -9,7 +9,8 @@ The kernel is the one of the tree (QEMU's virt machine), so this proves the root
   programs  the real loader resolves every dynamic program of the root (ld-musl --list); a sample of them runs
   system    no graphical process, sshd listens, eth0 has an address, the podman and tailscale programs answer
   packages  apk accepts its database without the network, and no file it lists is missing beyond the known ones
-A machine that gets images and no build tree cannot make the root: SKIP, no pass.
+Without a finished build beside it (a farm worker is sent the images only) the test first builds the tree in a private copy,
+as fastbuildtest.py --full does, 15 to 25 minutes. A machine that cannot build everything skips it: no pass.
 Usage: textroottest.py [aarch64]
 """
 import base64
@@ -33,6 +34,7 @@ os.environ["LEANDROS_ROOT_IMAGE"] = IMG
 os.environ["CS_REPO"] = REPO
 os.environ["CS_OUT"] = f"{VAR}/out"
 sys.path.insert(0, HERE)
+import fastbuildtest  # noqa: E402
 import vartree  # noqa: E402
 fails = []
 GRAPHICAL = r"cosmic|greet|Xwayland|firefox|pop-launcher|anvil|xdg-desktop|leandros-inst"
@@ -48,20 +50,34 @@ def check(name, ok, detail=""):
 
 
 def lacking():
-    """What the image builder needs of a finished build; a machine that was sent the images has none of it."""
+    """What the image builder needs of a finished build and the tree under test does not have."""
     need = [f"target/final-{ARCH}/kernel", "ports/alpine/aarch64.lock", "ports/apk/out"]
     return [n for n in need if not os.path.exists(os.path.join(SRC, n))] + ([] if shutil.which("cargo") else ["cargo"])
 
 
-def make_root():
+def build_copy():
+    """A full build in a copy of the tree, beside it: the same disk (reflink) and the same siblings. The path, or None."""
+    var = os.path.join(os.path.dirname(SRC), f".{os.path.basename(SRC)}-textroot-{os.environ['LEANDROS_RUN_ID']}")
+    shutil.rmtree(var, ignore_errors=True)
+    os.makedirs(var)
+    os.environ["SOURCE_DATE_EPOCH"] = "1700000000"   # the copy has no .git to take the time from
+    ents = [os.path.join(SRC, n) for n in sorted(os.listdir(SRC)) if n not in ("logs", ".git") and not n.startswith(".busy")]
+    clone = ["/bin/cp", "-pRc"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
+    r = subprocess.run([*clone, *ents, var + "/"], capture_output=True, text=True, errors="replace")
+    b = None if r.returncode else fastbuildtest.Build(var, ARCH, True, LEANDROS_KERNEL_TAG="textroot")
+    check("build", b is not None and b.rc == 0, f"{b.secs:.0f} s" if b else r.stderr[-600:])
+    return var
+
+
+def make_root(tree):
     env = dict(os.environ, LEANDROS_IMAGE_PROFILE="text", LEANDROS_IMAGE_LIST="1", LEANDROS_BUILD_REV="textroottest",
                SOURCE_DATE_EPOCH="1700000000", LEANDROS_COSMIC_FROM_SOURCE="0")
     env.pop("LEANDROS_IMAGE_REMOVE", None)
-    ship = subprocess.run([f"{SRC}/scripts/m5-ship-dir.sh", SRC], capture_output=True, text=True).stdout.strip()
+    ship = subprocess.run([f"{tree}/scripts/m5-ship-dir.sh", tree], capture_output=True, text=True).stdout.strip()
     if ship:
         env["LEANDROS_M5_SHIP"] = ship
     t = time.time()
-    r = subprocess.run([sys.executable, "scripts/mkfs-f2fs-populated.py", IMG, ARCH], cwd=SRC, env=env, stdout=subprocess.PIPE,
+    r = subprocess.run([sys.executable, "scripts/mkfs-f2fs-populated.py", IMG, ARCH], cwd=tree, env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True, errors="replace")
     ok = r.returncode == 0 and os.path.exists(IMG)
     check("root_made", ok, f"{time.time() - t:.0f} s, {os.path.getsize(IMG) >> 20 if ok else 0} MiB")
@@ -169,14 +185,20 @@ def programs(con):
 
 
 def main():
-    missing = lacking()
+    build = bool(lacking())
+    missing = fastbuildtest.lacking(ARCH) + ([] if shutil.which("cargo") else ["no cargo"]) if build else []
     if missing:   # runtests counts it apart from the passes
-        print(f"textroottest: SKIP (no finished build tree on this machine: {', '.join(missing)})")
+        print(f"textroottest: SKIP (this machine has neither a finished build nor what one needs: {'; '.join(missing)})")
         return 0
     os.makedirs(os.environ["CS_OUT"], exist_ok=True)
     vartree.guard(VAR, REPO, ARCH)
-    if not make_root():
-        return 1
+    tree = build_copy() if build else SRC
+    try:
+        if fails or not make_root(tree):
+            return 1
+    finally:
+        if build:
+            shutil.rmtree(tree, ignore_errors=True)
     import importlib.util
     spec = importlib.util.spec_from_file_location("cb", f"{HERE}/coldstart-bench.py")
     cb = importlib.util.module_from_spec(spec)

@@ -66,7 +66,7 @@ base = open(t + "/manifest").read()
 def manifest(name, *paths):
     open(t + "/" + name, "w").write(base + "".join("%064x 100755 0 0 10 %s\n" % (100 + i, p) for i, p in enumerate(paths)))
 TEXT = ["/bin/" + x for x in ("sh", "login", "sshd", "sudo", "netctl", "passwd", "podman", "tailscale", "aplay")] + ["/sbin/apk", "/etc/leandros/ask-new-password", "/etc/fstab", "/etc/passwd", "/etc/apk/world"]
-DESK = TEXT + ["/usr/bin/" + x for x in ("cosmic-comp", "cosmic-session", "cosmic-greeter", "greetd", "firefox")]
+DESK = TEXT + ["/usr/bin/" + x for x in ("cosmic-comp", "cosmic-session", "cosmic-greeter-login", "greetd", "firefox")]
 INST = ["/usr/sbin/leandros-install", "/bin/leandros-installer", "/usr/share/applications/com.leandros.Installer.desktop"]
 manifest("manifest", *DESK)
 manifest("manifest-text", *TEXT)

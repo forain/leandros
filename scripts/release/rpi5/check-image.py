@@ -70,7 +70,7 @@ LIVE_SETUP = "/usr/lib/leandros/live-setup"
 BINDIRS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/")
 # A name without / is a program in one of BINDIRS.
 INSTALLER = ["leandros-install", "leandros-installer", "/usr/share/applications/com.leandros.Installer.desktop"]
-DESKTOP = ["cosmic-comp", "cosmic-session", "cosmic-greeter", "greetd", "firefox"]
+DESKTOP = ["cosmic-comp", "cosmic-session", "cosmic-greeter-login", "greetd", "firefox"]
 # What a text system must have.
 TEXT_NEEDS = ["sh", "login", "sshd", "apk", "sudo", "passwd", "netctl", "podman", "tailscale", "aplay",
               "/etc/leandros/ask-new-password", "/etc/fstab", "/etc/passwd", "/etc/apk/world"]

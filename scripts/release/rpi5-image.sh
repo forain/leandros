@@ -92,6 +92,14 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/
 NAME="leandros-$VERSION-rpi5-$SUFFIX.img"
 T0=$(date +%s)
 
+# Rust programs carry the paths of their sources (panic locations): the checkout, the cargo registry and the
+# toolchain below the builder's home folder. cargo's trim-paths replaces them (checked by check-image.py --forbid).
+# RPI5_IMAGE_TRIM_PATHS=0 builds without it. The image writer reads the setting too: it chooses the greetd that was
+# built this way, so it is set with --skip-build as well.
+if [[ "${RPI5_IMAGE_TRIM_PATHS:-1}" != 0 ]]; then
+    export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_RELEASE_TRIM_PATHS=all
+fi
+
 # 1 + 2: build
 if [[ $SKIP_BUILD -eq 0 ]]; then
     if [[ -x "$HERE/inputs.sh" ]]; then
@@ -99,12 +107,6 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
         "$HERE/inputs.sh" aarch64
     else
         say "scripts/release/inputs.sh is not there: the build takes what this machine has"
-    fi
-    # Rust programs carry the paths of their sources (panic locations): the checkout, the cargo registry and the
-    # toolchain below the builder's home folder. cargo's trim-paths replaces them (checked by check-image.py --forbid).
-    # RPI5_IMAGE_TRIM_PATHS=0 builds without it.
-    if [[ "${RPI5_IMAGE_TRIM_PATHS:-1}" != 0 ]]; then
-        export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_RELEASE_TRIM_PATHS=all
     fi
     say "build: scripts/build-all.sh --arch aarch64 --rpi5"
     # shellcheck disable=SC2086

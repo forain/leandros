@@ -70,9 +70,16 @@ NVMe is not a target: the board's port for an NVMe HAT (`pcie1`) has no driver.
 
 ## Size of the image
 
-Measured with version `0.0.0-w9`: 4,895,801,344 bytes raw (4669 MiB: 512 MiB boot partition, the rest the root, about
-half of it free), 604,790,840 bytes as `.img.xz` (576 MiB; a release asset may have 2048 MiB). The script prints both
-numbers for each build and fails above the limit.
+Measured with version `0.0.0-w9`; the boot partition is 512 MiB of each, the rest is the root:
+
+| Variant | Raw (smallest card or stick) | Root | `.img.xz` | Time after the build |
+|---|---|---|---|---|
+| `sd-text` | 1,263,534,080 bytes (1205 MiB) | 692 MiB | 85,133,520 bytes (81 MiB) | 28 s |
+| `sd-desktop` | 4,899,995,648 bytes (4673 MiB) | 4160 MiB | 604,936,492 bytes (576 MiB) | 78 s |
+| `usb` | 3,473,932,288 bytes (3313 MiB) | 2800 MiB | 389,404,520 bytes (371 MiB) | 64 s |
+
+A release asset may have 2048 MiB. The script prints these numbers for each build and fails above the limit. One build
+serves all three (`--skip-build` for the second and third).
 
 ## Size of the root: fixed, it does not grow
 
