@@ -139,7 +139,8 @@ def disks(check, name):
     out = drv("run", 'for d in /sys/block/sd* /sys/block/sr*; do echo "BLK $d $(cat $d/size) $(cat $d/removable)"; done', "30", timeout=90)[1]
     found = re.findall(r"BLK /sys/block/(s[dr][a-z0-9]+) (\d+) (\d)", out)
     sd = {int(sz): "/dev/" + n for n, sz, _ in found if n.startswith("sd")}
-    sr = ["/dev/" + n for n, _, _ in found if n.startswith("sr")]
+    # /sys/block has the partitions too here.
+    sr = ["/dev/" + n for n, _, _ in found if re.fullmatch(r"sr\d+", n)]
     check(all(rm == "0" for n, _, rm in found if n.startswith("sd")), f"{name}: SATA disks are not removable", out)
     return sd, sr, out
 
@@ -220,7 +221,7 @@ def disc_parts(check, img):
     check(h == sha(img[a * 512:(b + 1) * 512]), "data: sr0p2 reads as that part of the disc image", h)
     out = drv("run", "dd if=/dev/zero of=/dev/sr0p2 bs=2048 count=1 2>&1; echo DD_RC=$?; blockdev --rereadpt /dev/sr0 2>&1; echo RR_RC=$?", "30", timeout=90)[1]
     check(re.search(r"DD_RC=[1-9]", out), "data: sr0p2 cannot be written", out)
-    check(re.search(r"RR_RC=[1-9]", out), "data: BLKRRPART on sr0 is refused, as on Linux", out)
+    check(re.search(r"RR_RC=[1-9]", out) and "not found" not in out, "data: BLKRRPART on sr0 is refused, as on Linux", out)
 
 
 def change_disc(check, img, other):
