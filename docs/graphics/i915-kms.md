@@ -1,6 +1,6 @@
 # i915 display driver
 
-`drivers/src/i915/` drives the Intel Gen9.5 GPU of the laptop (see [PC hardware](../hardware/pc.md#hp-elitebook-840-g5-laptop)). It answers the i915 UAPI for Mesa's iris and ANV, and provides KMS through the [`gpu_uapi` and `gpu_kms` seams](drm-kms.md#gpu_uapi-and-gpu_kms). The panel works by default, with linear, X-tiled and Y-tiled scanout. The external outputs (HDMI and DisplayPort on DDI-B and DDI-C) are opt-in and were proven with one HDMI monitor.
+`drivers/src/i915/` drives the Intel Gen9.5 GPU of the laptop (see [PC hardware](../hardware/pc.md#hp-elitebook-840-g5-laptop)). It answers the i915 UAPI for Mesa's iris and ANV, and provides KMS through the [`gpu_uapi` and `gpu_kms` seams](drm-kms.md#gpu_uapi-and-gpu_kms). With `i915.kms=1` the panel works, with linear, X-tiled and Y-tiled scanout. The external outputs (HDMI and DisplayPort on DDI-B and DDI-C) are opt-in and were proven with one HDMI monitor.
 
 `I915` in the kernel configuration is `y`, `m` or `n`; the module reaches the core through the `kapi_kms_*` exports.
 
@@ -8,7 +8,7 @@
 
 | Option | Default | Effect |
 |---|---|---|
-| `i915.kms=1` | | KMS on the device |
+| `i915.kms=1` | off | KMS on the device; without it the rest of this page does not apply |
 | `i915.fake=1\|2` | off | Fake registers, so that the driver runs under QEMU (which models no Intel GPU) |
 | `i915.extout=1` | off | Report the external connectors and handle hot-plug |
 | `i915.extout_aux=0` | 1 | Skip the AUX probe at boot |

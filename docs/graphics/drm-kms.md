@@ -144,7 +144,7 @@ A buffer is destroyed when its reference count reaches zero. References are held
 
 ### Fences
 
-- `EXECBUFFER` with `FENCE_FD_OUT` creates an eventfd that is signalled when the host retires the fence. The descriptor is reserved before the submission; without a free descriptor nothing is submitted and the call fails, as on Linux. Mesa's virgl then drops the command stream and the context dies, so clients need descriptor headroom (`RLIMIT_NOFILE` is 1024 by default).
+- `EXECBUFFER` with `FENCE_FD_OUT` creates an eventfd that is signalled when the host retires the fence. The descriptor is reserved before the submission; without a free descriptor nothing is submitted and `fence_fd` is -1, as on Linux. Mesa's virgl then drops the command stream and the context dies, so clients need descriptor headroom (`RLIMIT_NOFILE` is 1024 by default).
 - Every buffer keeps its last fence, attached from `EXECBUFFER`'s buffer list; `VIRTGPU_WAIT` waits on the fence of the buffer it names. An unknown handle fails the submission with `ENOENT` before the device is touched.
 - Retirement is a lock-free floor. A fence that retires out of order signals when the floor passes it: late, never early. After a CPU wait on a fence the kernel signals every out-fence the floor has passed.
 - `OUT_FENCE_PTR` of an atomic commit is per CRTC with Linux's semantics: the descriptor is installed only after a successful commit, a bad pointer is `EFAULT` before the commit, `TEST_ONLY` stores -1, duplicate pointers are `EINVAL`, a full table is `ENOMEM`. The fence signals with the flip event.
