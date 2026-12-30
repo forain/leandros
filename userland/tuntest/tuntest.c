@@ -12,6 +12,7 @@
  *   tcp_out / tcp_in  TCP in a netns over a tap: connect (SYN frame, injected
  *                SYN-ACK, data, FIN) and listen/accept (injected SYN)
  *   selfconn_*   connect to the ns's own tap address reaches its own listener, nothing on the tap
+ *   hostroute_*  initial namespace: a /32 route over a tun wins over the subnet of the NIC that holds the address
  * Run as root.
  */
 #define _GNU_SOURCE
@@ -1210,6 +1211,99 @@ static int persist_ns_cases(void)
     return nfail != 0;
 }
 
+/* The first interface with an IPv4 subnet of /8../28 that is no loopback and no tun: its address and mask. */
+static int nic_subnet(uint32_t *addr, uint32_t *mask)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0), found = 0;
+    struct if_nameindex *ni = if_nameindex();
+    for (struct if_nameindex *i = ni; i && i->if_index && !found; i++) {
+        struct ifreq r;
+        if (strncmp(i->if_name, "eth", 3) && strncmp(i->if_name, "en", 2) && strncmp(i->if_name, "wl", 2)) continue;
+        memset(&r, 0, sizeof r);
+        strncpy(r.ifr_name, i->if_name, IFNAMSIZ - 1);
+        if (ioctl(s, SIOCGIFADDR, &r) < 0) continue;
+        *addr = ntohl(((struct sockaddr_in *)&r.ifr_addr)->sin_addr.s_addr);
+        if (ioctl(s, SIOCGIFNETMASK, &r) < 0) continue;
+        *mask = ntohl(((struct sockaddr_in *)&r.ifr_netmask)->sin_addr.s_addr);
+        found = *addr && *mask >= 0xff000000u && *mask <= 0xfffffff0u;
+    }
+    if (ni) if_freenameindex(ni);
+    close(s);
+    return found;
+}
+
+static int host_route(int s, int type, uint32_t dst, int oif)
+{
+    struct rtmsg r = { .rtm_family = AF_INET, .rtm_dst_len = 32, .rtm_table = RT_TABLE_MAIN,
+                       .rtm_protocol = RTPROT_BOOT, .rtm_scope = RT_SCOPE_LINK, .rtm_type = RTN_UNICAST };
+    struct nlb m;
+    uint32_t d = htonl(dst);
+    nl_begin(&m, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 4);
+    nl_attr(&m, RTA_OIF, &oif, 4);
+    return nl_do(s, &m);
+}
+
+/* The interface RTM_GETROUTE names for `dst`, 0 without one. */
+static int route_oif(int s, uint32_t dst)
+{
+    struct rtmsg r = { .rtm_family = AF_INET, .rtm_dst_len = 32 };
+    struct nlb m;
+    uint32_t d = htonl(dst);
+    char b[2048];
+    nl_begin(&m, RTM_GETROUTE, 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 4);
+    ((struct nlmsghdr *)m.b)->nlmsg_len = m.len;
+    if (send(s, m.b, m.len, 0) != m.len) return 0;
+    ssize_t n = recv(s, b, sizeof b, 0);
+    struct nlmsghdr *h = (struct nlmsghdr *)b;
+    if (n < (ssize_t)NLMSG_HDRLEN || h->nlmsg_type != RTM_NEWROUTE) return 0;
+    int al = RTM_PAYLOAD(h);
+    for (struct rtattr *a = RTM_RTA(NLMSG_DATA(h)); RTA_OK(a, al); a = RTA_NEXT(a, al))
+        if (a->rta_type == RTA_OIF) return *(int *)RTA_DATA(a);
+    return 0;
+}
+
+/* Does a datagram to `dst` come out of the tun `fd`? */
+static int out_of_tun(int fd, uint32_t dst)
+{
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(dst) };
+    int u = socket(AF_INET, SOCK_DGRAM, 0), got = 0;
+    unsigned char b[2048];
+    sendto(u, "hr", 2, 0, (struct sockaddr *)&to, sizeof to);
+    for (int i = 0, n; i < 8 && !got && (n = rd_timeout(fd, b, sizeof b, 500)) > 0; i++)
+        got = n >= 20 && b[0] >> 4 == 4 && !memcmp(b + 16, &to.sin_addr, 4);
+    close(u);
+    return got;
+}
+
+static int host_route_cases(void)
+{
+    uint32_t addr, mask;
+    if (!nic_subnet(&addr, &mask)) { printf("hostroute: SKIP (no NIC with an IPv4 subnet)\n"); return 0; }
+    /* Two neighbours near the end of the subnet, neither this host nor the broadcast address. */
+    uint32_t far = (addr | ~mask) - 3, near = far - 1;
+    if (far == addr) far--, near--;
+    if (near == addr) near--;
+    int fd = tun_open("hrt0", F_TUN | F_NO_PI, NULL), s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK("hostroute_setup", fd >= 0 && s >= 0 && set_addr("hrt0", "10.231.7.1", "255.255.255.0") == 0);
+    int tun = if_nametoindex("hrt0"), nic = route_oif(s, far);
+    CHECK("hostroute_nic_before", nic && nic != tun);
+    CHECK("hostroute_add", host_route(s, RTM_NEWROUTE, far, tun) == 0);
+    CHECK("hostroute_lookup", route_oif(s, far) == tun);
+    CHECK("hostroute_traffic", out_of_tun(fd, far));
+    CHECK("hostroute_neighbour_stays", route_oif(s, near) == nic && !out_of_tun(fd, near));
+    CHECK("hostroute_del", host_route(s, RTM_DELROUTE, far, tun) == 0);
+    CHECK("hostroute_nic_after", route_oif(s, far) == nic && !out_of_tun(fd, far));
+    /* The address of the NIC stays its own. */
+    CHECK("hostroute_own_add", host_route(s, RTM_NEWROUTE, addr, tun) == 0);
+    CHECK("hostroute_own_address", !out_of_tun(fd, addr));
+    host_route(s, RTM_DELROUTE, addr, tun);
+    close(s); close(fd);
+    printf("host_route_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
 int main(void)
 {
     pid_t c = fork();
@@ -1266,6 +1360,11 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(persist_mapped()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_mapped: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(host_route_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("host_route_cases: FAIL (status %d)\n", st); }
 
     /* unprivileged, initial namespaces */
     c = fork();
