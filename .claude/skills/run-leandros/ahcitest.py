@@ -219,9 +219,9 @@ def disc_parts(check, img):
     n, a, b = CD_PARTS[1]
     h = guest_sha("/dev/sr0p2")
     check(h == sha(img[a * 512:(b + 1) * 512]), "data: sr0p2 reads as that part of the disc image", h)
-    out = drv("run", "dd if=/dev/zero of=/dev/sr0p2 bs=2048 count=1 2>&1; echo DD_RC=$?; blockdev --rereadpt /dev/sr0 2>&1; echo RR_RC=$?", "30", timeout=90)[1]
+    out = drv("run", "dd if=/dev/zero of=/dev/sr0p2 bs=2048 count=1 2>&1; echo DD_RC=$?; mbrtool rrpart /dev/sr0 2>&1; echo RR_RC=$?", "30", timeout=90)[1]
     check(re.search(r"DD_RC=[1-9]", out), "data: sr0p2 cannot be written", out)
-    check(re.search(r"RR_RC=[1-9]", out) and "not found" not in out, "data: BLKRRPART on sr0 is refused, as on Linux", out)
+    check("os error 22" in out, "data: BLKRRPART on sr0 is refused, as on Linux", out)
 
 
 def change_disc(check, img, other):
