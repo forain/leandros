@@ -635,7 +635,7 @@ boots and never prints a command line.
 | `--sync-root` | After the checks, update the root file system from the same build (`pi-sync`), then promote |
 
 Build the Pi kernel with `--rpi5`, never with `RPI5_USBROOT`. The laptop form of the script is in
-[pc.md](pc.md#updating-the-laptop-kernel).
+[laptop.md](laptop.md#updating-the-laptop-kernel).
 
 ## The `raspi4b` QEMU path
 
