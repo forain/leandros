@@ -3225,7 +3225,7 @@ BY_HAND = {
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
-    **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    **dict.fromkeys(("execsync", "jitmove", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
