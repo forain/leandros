@@ -749,19 +749,15 @@ pub fn mk_txs(entries: &[(u16, u8, bool)]) -> Vec<u8> {
     b
 }
 
-/// The RX data-ring encoding of a received 802.11 frame: RXD dwords 0..5, the
-/// P-RXV group (2 dwords, RCPI in every chain byte of the second) and the
-/// frame, 802.11 header intact (no header translation, no pad).
+/// The RX data-ring encoding of a received 802.11 frame: RXD dwords 0..5 (the
+/// channel in `RXD3.CH_FREQ`), the P-RXV group (2 dwords, RCPI in every chain
+/// byte of the second) and the frame, 802.11 header intact (no header
+/// translation, no pad).
 ///
 /// This is a legal subset of what `mt7921_mac_fill_rx` parses (groups are
 /// optional, in the order 4, 1, 2, 3, 5); the real hardware also sends groups
 /// 4 (frame control, seq, QoS), 1 (CCMP PN for decrypted frames) and 2 (TSF).
 /// `RxExtra` below builds those too.
-pub fn mk_rx_frame(frame: &[u8], rssi: i8) -> Vec<u8> {
-    mk_rx_frame_ch(frame, rssi, 0)
-}
-
-/// As `mk_rx_frame`, with the channel in `RXD3.CH_FREQ`.
 pub fn mk_rx_frame_ch(frame: &[u8], rssi: i8, chan: u8) -> Vec<u8> {
     mk_rx_frame_ext(frame, rssi, chan, &RxExtra::default())
 }
