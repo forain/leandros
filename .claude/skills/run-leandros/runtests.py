@@ -1477,6 +1477,9 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    # Every large driver as a module in one kernel (--kcfg bigmod, or the check fails): each is loaded and Live. kvm is only
+    # shown: its load needs virtualization in the guest, which the kvm suites of the same run require.
+    "bigmod": ["/bin/sh -c 'cat /proc/modules; r=0; for m in virtio_gpu wifi_stack amdgpu; do grep -q \"^$m .* Live \" /proc/modules || { echo MISSING $m; r=1; }; done; exit $r'"],
     # The build with the SD card driver (Pi) on QEMU's raspi4b, emulated: a private kernel, own boot. Not in the default list.
     "sdcard": ["host:sdcardtest.py"],
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
@@ -3231,6 +3234,7 @@ KCFG = {
     "kvmgen": "kvmmod",
     "nfs": "nfs",
     "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
+    "bigmod": "bigmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
 _SPEED = "a speed test without a verdict: run it with `fleet perf`"
@@ -3463,6 +3467,9 @@ def main(argv, _claimed=False):
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
+    if "bigmod" in suites:
+        # virtio_gpu first: modules.load= replaces the initrd's list, which loads it at boot.
+        cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["modules.load=virtio_gpu,wifi_stack,amdgpu,kvm", "amdgpu.fake=1", "wifi_stack.selftest=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
