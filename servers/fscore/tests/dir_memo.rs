@@ -73,6 +73,8 @@ fn a_directory_opens_from_memory_only_while_nothing_changed() {
         for _ in 0..2 { assert_eq!(send(path, DIR), 0); }
         assert_eq!(known(path, DIR, 1), Some(0), "{path}");
         assert_eq!(known(path, DIR | 0o2004000, 1), Some(0), "{path}: O_CLOEXEC, O_NONBLOCK");
+        let (v, dir) = sv.open_dir_memo(&h, path.as_bytes(), DIR, 1).unwrap();
+        assert_eq!((shut(v), dir.name()), (0, &b"/proc/p/1/fd"[..]), "{path}: the name without links");
         assert_eq!(known(path, DIR, 2), None, "{path}: another caller");
         for fl in [1, 2, 0o1000, 0o10000000] { assert_eq!(known(path, fl, 1), None, "{path}: flags {fl:o}"); }
         // The gate is asked every time.

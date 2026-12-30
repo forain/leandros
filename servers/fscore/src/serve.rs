@@ -337,7 +337,11 @@ struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
 /// A directory of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
 /// system's `dir_key` is `key`, which covers the caller, the walk and the directory.
-struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, path: Vec<u8>, cx: Cx }
+pub struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, path: Vec<u8>, cx: Cx }
+impl DirMemo {
+    /// The host path of the directory, without links.
+    pub fn name(&self) -> &[u8] { &self.path }
+}
 const DIR_MEMOS: usize = 16;
 
 /// One remembered walk (see `Serve::walk_memo_ns`): the key is the path, the caller (pid and every credential field the permission
@@ -3043,27 +3047,28 @@ impl Serve {
     }
     /// Open the directory `full` again as before: no walk, the gate of the directory asked anew. `None`: nothing is remembered.
     /// What is remembered came to this mount by the same name, so while the routing is unchanged the caller need not ask for the mount.
-    pub fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+    /// With the answer comes what was remembered: it has the name of the directory.
+    pub fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Arc<DirMemo>)> {
         let rel = self.rl(full);
         let e = self.dir_slot(pid, rel).lock().as_ref().filter(|e| e.pid == pid && e.follow == (flags & O_NOFOLLOW == 0) && e.rel == rel)?.clone();
         if self.dir_memo_key(host, full, flags)? != e.key { return None; }
         match self.fs.open_dir_known(Ino(e.ino), e.key.0, flags as u32, &e.cx)? {
             Err(ESTALE) => return None,
-            Err(x) => return Some(self.open_answer(erv(x))),
+            Err(x) => return Some((self.open_answer(erv(x)), e)),
             Ok(()) => {}
         }
         let mut path = Vec::new();
         path.try_reserve_exact(e.path.len()).ok()?;
         path.extend_from_slice(&e.path);
         let f = OFile { ino: e.ino, dir: true, pos: 0, path, fh: Fh(0), flags, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None };
-        Some(self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => erv(x) }))
+        Some((self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => erv(x) }), e))
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
     /// nothing observable done.
     fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
         if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 { return None; }
-        if let Some(v) = self.open_dir_memo(host, full, flags, pid) { return Some(v); }
+        if let Some((v, _)) = self.open_dir_memo(host, full, flags, pid) { return Some(v); }
         let rl = self.rl(full);
         let follow = flags & O_NOFOLLOW == 0;
         // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.

@@ -9858,9 +9858,10 @@ fn open_real_name(pid: u32, fd: usize, h: Held) -> Option<Vec<u8>> {
 /// File `fid` of the mount at `port` was opened as `path`, by a link that the file system followed itself: the name its events are
 /// on. None: `path`. (A watch made through a link has the link's name; as long as no other one is on the file, that counts.)
 fn inotify_real_name((port, fid): (u32, u32), path: &[u8], flags: u32, pid: u32) -> Option<Vec<u8>> {
-    let real = file_real_name((port, fid), path, flags & O_NOFOLLOW == 0, pid)?;
-    if real == path || inotify::on_name(path) && !inotify::on_name(&real) { None } else { Some(real) }
+    file_real_name((port, fid), path, flags & O_NOFOLLOW == 0, pid).filter(|real| inotify_by_real(path, real))
 }
+/// Are the events of a file opened as `path` on its name without links, `real`?
+fn inotify_by_real(path: &[u8], real: &[u8]) -> bool { real != path && (!inotify::on_name(path) || inotify::on_name(real)) }
 
 /// Is the file of a mount that descriptor `fd` has with the description `ofd` the one at `path`?
 fn inotify_fd_is_at(pid: u32, fd: usize, ofd: u32, path: &[u8]) -> bool {
@@ -26205,7 +26206,7 @@ pub mod op {
             if v <= -FIFO_BASE { fifo_ack(port, (-v - FIFO_BASE) as u64); }
             return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
         }
-        OpenRes::Done(install(port, v, path, mnt, flags, pid, linked, renames))
+        OpenRes::Done(install(port, v, path, mnt, flags, pid, if linked { Real::Ask } else { Real::Same }, renames))
     }
 
     /// The port of the tree at /proc while no other served mount lies there and none below, resolved once per routing-table generation.
@@ -26229,14 +26230,17 @@ pub mod op {
         if renames.is_some() && (inotify::perm_watched() || inotify::may_watch(ns)) { return None; }
         if mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return None; }
         let pid = sched::tgid_of(sched::current_pid());
-        let v = fscore::serve::with_direct_open(port, |sv| sv.open_dir_memo(&FSCORE_HOST, ns, flags as u64, pid))??;
+        let (v, dir) = fscore::serve::with_direct_open(port, |sv| sv.open_dir_memo(&FSCORE_HOST, ns, flags as u64, pid))??;
         if v < 0 { return if v >= -4095 { Some(v as isize) } else { None }; }
-        // (A link on the way, `self`, is no matter: `inotify_real_name` is asked as for any other.)
-        Some(install(port, v, ns, mnt, flags, pid, true, renames))
+        // (There may be a link on the way, `self`.)
+        Some(install(port, v, ns, mnt, flags, pid, Real::Is(dir.name()), renames))
     }
 
+    /// The name without links of a file that was just opened, for its events.
+    enum Real<'a> { Same, Ask, Is(&'a [u8]) }
+
     /// The descriptor of file `v` that `port` just opened as `path`, or the errno with the file closed again.
-    fn install(port: u32, v: i64, path: &[u8], mnt: Option<u32>, flags: u32, pid: u32, linked: bool, renames: Option<u32>) -> isize {
+    fn install(port: u32, v: i64, path: &[u8], mnt: Option<u32>, flags: u32, pid: u32, real: Real, renames: Option<u32>) -> isize {
         let kind = VnodeKind::MountedFile { port, file_id: v as u32 };
         let w = writer_port(&kind, flags);
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0, w), None => ofd::alloc_file(w) };
@@ -26255,8 +26259,13 @@ pub mod op {
             Ok(fd) => {
                 if inotify::armed() {
                     // The test above was on the link's name.
-                    let real = if linked { inotify_real_name((port, v as u32), path, flags, pid) } else { None };
-                    let (path, link) = match &real { Some(n) => (&n[..], Some(path)), None => (path, None) };
+                    let asked;
+                    let real = match real {
+                        Real::Same => None,
+                        Real::Ask => { asked = inotify_real_name((port, v as u32), path, flags, pid); asked.as_deref() }
+                        Real::Is(n) => Some(n).filter(|n| inotify_by_real(path, n)),
+                    };
+                    let (path, link) = match real { Some(n) => (n, Some(path)), None => (path, None) };
                     // Since the test above another thread may have added a watch and then given the file this name.
                     let isdir = if inotify::may_watch(path) {
                         let kind = inotify_kind(path);
