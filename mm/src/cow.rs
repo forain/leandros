@@ -24,7 +24,7 @@
 
 extern crate alloc;
 use crate::vmm::{AddressSpace, VmaRegion, MAP_SHARED};
-use crate::paging::{map_page, tlb_flush_as, unmap_page, PageFlags};
+use crate::paging::{map_page, map_run, tlb_flush_as, unmap_page, PageFlags};
 use crate::buddy::PAGE_SIZE;
 use crate::pageref;
 
@@ -160,6 +160,54 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
     Some(clone_as_finish(src, c))
 }
 
+/// Consecutive pages of one kind that parent and child share and whose table entries are still to be written: a fork maps the
+/// pages of a run with one walk per page table (and on aarch64 one barrier), where `map_page` pays for both on every page,
+/// and for the parent and the child each.
+///
+/// A page is in here only after its `pageref::inc`, and the entries are written before `COW_LOCK` is let go: `clone_as_step`
+/// declares the run after the guard, so on every way out it is dropped, and with that written, first.
+struct SharedRun {
+    child: usize,
+    parent: usize,
+    va: usize,
+    flags: PageFlags,
+    /// The parent's entries are written too (a private page: it becomes read-only there as well).
+    both: bool,
+    n: usize,
+    frames: [usize; SharedRun::MAX],
+}
+
+impl SharedRun {
+    const MAX: usize = 32;
+
+    fn new(child: usize, parent: usize) -> Self {
+        SharedRun { child, parent, va: 0, flags: PageFlags::empty(), both: false, n: 0, frames: [0; Self::MAX] }
+    }
+
+    #[inline]
+    fn push(&mut self, va: usize, phys: usize, flags: PageFlags, both: bool) {
+        if self.n == Self::MAX || self.n != 0 && (va != self.va + self.n * PAGE_SIZE || flags.bits() != self.flags.bits() || both != self.both) { self.flush(); }
+        if self.n == 0 { (self.va, self.flags, self.both) = (va, flags, both); }
+        self.frames[self.n] = phys;
+        self.n += 1;
+    }
+
+    fn flush(&mut self) {
+        if self.n == 0 { return; }
+        let f = &self.frames[..self.n];
+        // No memory for a table of the child: its pages from there on are in its page vector and fault in later.
+        unsafe {
+            map_run(self.child, self.va, f, self.flags);
+            if self.both { map_run(self.parent, self.va, f, self.flags); }
+        }
+        self.n = 0;
+    }
+}
+
+impl Drop for SharedRun {
+    fn drop(&mut self) { self.flush(); }
+}
+
 /// Clone up to `budget_pages` more pages. `Ok(true)` = done, `Ok(false)` = budget
 /// spent (the caller may drop the AS lock, then call again with the lock
 /// re-taken and `shape` unchanged; pages may have come and gone, see `sched::aswalk` for what that takes), `Err(Shape)` = `src.regions` changed shape,
@@ -188,6 +236,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
     c.steps += 1;
     let src_root = src.root();
     let new_page_table_root = c.new_root;
+    let mut run = SharedRun::new(new_page_table_root, src_root); // after `cow_guard`: written before the lock is let go
     let mut spent = 0usize;
 
     while c.region < src.regions.len() {
@@ -369,10 +418,9 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 dst_lazy_pages[i] = phys;
                 dst_lazy_count += 1;
                 let install_flags = if is_shared { region.flags } else { downgraded };
-                if !no_access { unsafe {
-                    map_page(new_page_table_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                    map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
+                if !no_access {
+                    run.push(region.start + i * PAGE_SIZE, phys, install_flags, true);
+                } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             }
             c.shared_pages += n_pages;
             if private_rw { c.private_rw_pages += n_pages; }
@@ -501,14 +549,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 let install_flags = if !is_shared { downgraded }
                     else if crate::vmm::is_file_backed(region.file_cap) { region.install_flags(i, region.flags) }
                     else { region.flags };
-                if !no_access { unsafe {
-                    map_page(new_page_table_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                    if !is_shared {
-                        map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                    }
-                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
+                if !no_access {
+                    run.push(region.start + i * PAGE_SIZE, phys, install_flags, !is_shared);
+                } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             } }
         }
+        run.flush();
         c.region += 1; c.page = 0; c.started = false;
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
