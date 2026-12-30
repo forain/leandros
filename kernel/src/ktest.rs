@@ -509,6 +509,8 @@ fn t_userroot() -> T {
             s.store(1, Ordering::Release);
             if !wait_for(&s, 2) { return; }
             unsafe { paging::unmap_page(root, VA); }
+            // Leaving does not flush: CPU 0 may still have the old entry. After this it can only find a page by walking the tables.
+            paging::tlb_flush_range(root, VA, 1);
             if unsafe { paging::map_page(root, VA, fb, flags) } { s.store(3, Ordering::Release); }
         });
         let there = move_to(0) && (0..1000).any(|_| { kthread::msleep(2); step.load(Ordering::Acquire) == 1 });
