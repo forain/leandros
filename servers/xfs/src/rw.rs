@@ -236,14 +236,18 @@ impl Rw {
 
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.
     /// One force serves everybody who asked before it began: many tasks that sync at once share the flushes.
+    /// A force that writes a checkpoint needs no flush of its own: the commit record asks for a flush before it, and everything
+    /// this caller needs had left the cache for the disk by then, and the record itself is written through (FUA). A force that
+    /// finds nothing to log writes nothing, so data written in place still needs the flush here.
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
         // (all that must become durable was committed, or written, before this)
         let before = self.forced.0.load(Ordering::SeqCst);
         self.with_mode(false, ENTER_WAIT_NS, |xl| {
             if self.forced.1.load(Ordering::SeqCst) > before { return Ok(()); }
             let mine = self.forced.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let checkpoints = xl.stats.checkpoints;
             xl.log_force()?;
-            if xl.dev.flush().is_err() {
+            if xl.stats.checkpoints == checkpoints && xl.dev.flush().is_err() {
                 // what the cache lost is unknown, and the pages are clean already: no later sync may say that all is well
                 return Err(if self.data.is_some() { xl.shutdown("a cache flush failed") } else { LogError::Io });
             }
