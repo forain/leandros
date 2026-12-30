@@ -73,6 +73,11 @@ def build():
         with open(log, errors="replace") as f:
             print(f"FAIL: variant build rc={r.returncode}\n" + "".join(f.readlines()[-25:]))
         return False
+    # The program that is `init` in the second boot: a test shard has the images of the build, not its programs.
+    r = subprocess.run(["./userland/fpostest/build.sh", "aarch64"], cwd=VAR, env=env, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        print(f"FAIL: fpostest build rc={r.returncode}\n" + r.stderr[-2000:])
+        return False
     return True
 
 
@@ -129,7 +134,7 @@ def make_foreign(card):
 
 def foreign(d, card):
     prog = os.path.join(VAR, "userland/fpostest/target/aarch64-unknown-linux-musl/release/fpostest")
-    if not os.path.exists(prog) or not make_foreign(card):
+    if not make_foreign(card):
         check("the card of another system is made", False)
         return
     top = os.path.join(VAR, "initrd-foreign")
