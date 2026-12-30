@@ -581,6 +581,9 @@ BTHID_STATS_CHECK = (
     "cat $O; grep -q \"^bthid counts\" $O && grep -qx 600 $O; __r=$?; rm -f $O /tmp/bthidstats.keys; exit $__r'"
 )
 BLUEZ_CHECK = "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test"
+# busctl prints the contents of a reply, not its signature alone.
+BUSCTL_CHECK = ("/bin/sh /usr/bin/dbus-run-session -- /bin/sh -c '/usr/bin/busctl --user call org.freedesktop.DBus /org/freedesktop/DBus "
+                "org.freedesktop.DBus NameHasOwner s org.freedesktop.DBus | grep -x \"b true\"'")
 # Minimum end-to-end serial input rate (bytes/s) on KVM/HVF; divided by
 # wait_scale on TCG. Fixed x86_64/KVM measures ~1 KB/s and up; the unfixed one
 # well under 400 B/s.
@@ -1121,7 +1124,7 @@ SUITES = {
                 # that claims its name after 40 s is waited for, one that exits
                 # unclaimed fails at once (Spawn.ChildExited), one that never claims
                 # fails at the 120 s cap with TimedOut, an unknown name is ServiceUnknown.
-                "/usr/libexec/leandros-sysbus activation-test",
+                "/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK,
                 # PackageKit facade over apk (cosmic-store backend): activation,
                 # resolve/search/install/remove through pkcon's client code,
                 # refusal of the helper to anybody but root. Needs network.
@@ -1244,7 +1247,7 @@ SUITES = {
     # /etc/resolv.conf, so it runs unchanged on slirp (10.0.2.x) and on
     # socket_vmnet (192.168.105.x); LEANDROS_NET=user forces slirp. Its DNS
     # cases resolve example.com, so the host needs internet access.
-    "busdact": ["/usr/libexec/leandros-sysbus activation-test"],
+    "busdact": ["/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK],
     "leakdns": ["/bin/leakns 16", "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],

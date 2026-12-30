@@ -177,7 +177,7 @@ def main():
     step("idle", ok and lock.unlock("idle"))
 
     out = as_user("busctl --user call net.reactivated.Fprint /net/reactivated/Fprint/Manager net.reactivated.Fprint.Manager GetDevices", 90)
-    step("fprint_relay", re.search(r"^ao\b", out, re.M) and "USER-RC=0" in out, out.strip()[-200:])
+    step("fprint_relay", re.search(r"^ao \d+", out, re.M) and "USER-RC=0" in out, out.strip()[-200:])
 
 
 if __name__ == "__main__":
