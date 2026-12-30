@@ -3,7 +3,6 @@
 //! The rules 0 (local), 32766 (main) and 32767 (default) are always there and cannot be changed. An own address is found before
 //! any rule is asked. Not there: packet marks (sockets have none and a forwarded packet gets its mark after the lookup), `goto`,
 //! ports, protocols and user ids. A request with one of them is refused, never taken without it.
-#![allow(dead_code)]
 
 use alloc::vec::Vec;
 
