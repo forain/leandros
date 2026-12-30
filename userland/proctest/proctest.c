@@ -3824,11 +3824,13 @@ static void pagemap(void) {
     volatile char *s = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (self < 0 || a == MAP_FAILED || f == MAP_FAILED || s == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); close(fd); return; }
     madvise((void *)a, 8 * pg, MADV_NOHUGEPAGE);
+    /* A fault may bring in neighbours of the page that was touched, so the pages that must be absent allow no access. */
+    if (mprotect((void *)a, 2 * pg, PROT_NONE) || mprotect((void *)(a + 4 * pg), 4 * pg, PROT_NONE)) { fail(n, "mprotect: %s", strerror(errno)); close(fd); return; }
     a[2 * pg] = 1; a[3 * pg] = 1; s[0] = 1; (void)f[0];
     uint64_t w[8];
     off_t at = (off_t)((uintptr_t)a / pg * 8);
     int root = geteuid() == 0;
-    /* A window over touched and untouched pages. */
+    /* A window over pages with and without memory. */
     if (pread(fd, w, sizeof w, at) != (ssize_t)sizeof w) { fail(n, "pread: %s", strerror(errno)); return; }
     for (int i = 0; i < 8; i++) {
         int on = i == 2 || i == 3;
