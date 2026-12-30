@@ -102,6 +102,14 @@ export PATH
 # path $XDG_RUNTIME_DIR/bus (see /usr/share/dbus-1/session.conf).
 export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
+# ---- session id and lock screen ---------------------------------------------
+# login1 (leandros-sysbus) knows one session, c1. The lock screen names a file
+# after the id and keeps it while the screen is locked, so that a lock screen
+# which crashed and was restarted locks again (the compositor stays locked
+# meanwhile). A file left by an earlier session would lock this one at its start.
+export XDG_SESSION_ID="${XDG_SESSION_ID:-c1}"
+rm -f "$XDG_RUNTIME_DIR/cosmic-greeter-$XDG_SESSION_ID.lock"
+
 # ---- desktop identity -------------------------------------------------------
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-COSMIC}"
 export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-COSMIC}"

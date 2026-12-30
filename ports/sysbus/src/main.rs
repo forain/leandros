@@ -20,6 +20,8 @@
 //!   leandros-sysbus pkcon <args>  PackageKit command-line client (/usr/bin/pkcon); pk-test = its self-test
 //!   leandros-sysbus pk-auth-test   the password question of package changes (as root)
 //!   leandros-sysbus seat-test  self-test of leandros-seat (src/bin/leandros-seat.rs), as root
+//!   leandros-sysbus fprint   net.reactivated.Fprint: relay to fprintd on the real system bus
+//!   leandros-sysbus loginctl <lock-session|unlock-session|lock-sessions|unlock-sessions>  client (/usr/bin/loginctl)
 //!   leandros-sysbus probe    client: exercises all of them, prints PASS/FAIL
 //!   leandros-sysbus portal <settings|screenshot|open-file|all> [timeout_s]
 //!                            client of org.freedesktop.portal.Desktop (ports/portal)
@@ -44,8 +46,10 @@
 mod act_test;
 mod a11y;
 mod bluez;
+mod fprint;
 mod locale1;
 mod login1;
+mod loginctl;
 mod nm;
 mod packagekit;
 mod pkresult;
@@ -87,10 +91,10 @@ pub(crate) fn log(service: &str, msg: std::fmt::Arguments<'_>) {
 /// shared by every worktree, so a sysbus rebuilt by a lane on an older tree
 /// would otherwise silently drop e.g. `bluez` or `power`. Add every new
 /// subcommand here.
-const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim,seat-test;";
+const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim,seat-test,fprint,loginctl;";
 
 fn usage() -> ExitCode {
-    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|seat-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
+    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|seat-test|act-claim NAME MODE|fprint|loginctl VERB|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
     eprintln!("{SERVICES}");
     ExitCode::from(2)
 }
@@ -123,8 +127,11 @@ fn main() -> ExitCode {
         };
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
+    if which == "loginctl" {
+        return loginctl::main(std::env::args().skip(2).collect());
+    }
     // The portal lives on the session bus proper.
-    let address = if which == "portal" || which == "activate" {
+    let address = if which == "portal" || which == "activate" || which == "fprint" {
         std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|v| !v.is_empty()).or_else(bus_address)
     } else {
         bus_address()
@@ -246,6 +253,11 @@ fn main() -> ExitCode {
         if which == "probe" {
             let (_pass, fail) = probe::run(builder.build().await?).await;
             return Ok(Some(fail == 0));
+        }
+        if which == "fprint" {
+            // Activated on the session bus; its upstream is the real system bus.
+            fprint::serve(builder.build().await?, fprint::SYSTEM_BUS).await?;
+            return Ok(Some(true));
         }
         let conn = match which.as_str() {
             "login1" => login1::serve(builder).await?,

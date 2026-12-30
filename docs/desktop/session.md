@@ -142,6 +142,29 @@ It serves what cannot run as the session user:
 and the policy denials; suite `udisks` checks removable media, and `udevhot` a USB
 keyboard plugged into a running session.
 
+### Lock screen
+
+Super+Escape, the panel's Lock entry, `loginctl lock-session` and cosmic-idle (after the screen
+went off) lock the session. The parts:
+
+| Part | What it does |
+|---|---|
+| `/usr/bin/loginctl` | `leandros-sysbus loginctl`: what `system_actions` runs for Super+Escape and idle; lock and unlock only |
+| login1 (`leandros-sysbus login1`) | sends `Session.Lock`; the panel calls it directly over D-Bus |
+| `/bin/cosmic-greeter` | the greeter's binary run by the session user is the lock screen; cosmic-session starts it and restarts it |
+| `/etc/pam.d/cosmic-greeter` | the finger (if `fprint-login enable` is on), else the password (`unix_chkpwd`) |
+| `net.reactivated.Fprint` on the session bus | `leandros-sysbus fprint`, a relay to fprintd on the real system bus, one connection per client |
+| `XDG_SESSION_ID=c1` | set by `start-cosmic-leandros`, which also removes a lock file left by an earlier session |
+
+The compositor holds the lock (ext-session-lock): if the lock screen dies, the outputs stay
+covered, and the restarted one finds its file in `$XDG_RUNTIME_DIR` and takes the lock over.
+
+What it protects: the screen and the keyboard of an unattended session against a person in front
+of the machine. What it does not: programs already running as the session user (they can ask
+login1 to unlock, as with systemd-logind, or claim the fingerprint service's name on their own
+session bus), root, remote logins of the same user, the text consoles, and the disk, which is not
+encrypted by locking. The `lockscreen` suite checks it (GPU host; no finger).
+
 ### System services: `leandros-sysbus`
 
 [ports/sysbus](../../ports/sysbus/README.md) is one static program; `argv[1]` picks the

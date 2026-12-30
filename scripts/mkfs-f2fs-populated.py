@@ -1148,7 +1148,7 @@ def main():
                 hp = os.path.join(dirpath, fn)
                 if not os.path.isfile(hp):
                     continue
-                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper", "polkit-agent-helper-1", "leandros-seat"):  # must be executable
+                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "loginctl", "leandros-pk-helper", "polkit-agent-helper-1", "leandros-seat"):  # must be executable
                     m5_exec_files.append((image_dir, fn, hp))
                 else:                                       # session.conf etc. = data
                     m4_share_files.append((image_dir, fn, hp))
@@ -1611,6 +1611,7 @@ def main():
                                       # defaults it ships live in /usr/lib/pam.d (base-auth,
                                       # login, other ...), these override/extend them.
                                       ("/etc/pam.d",  "greetd",      "pam.d-greetd"),
+                                      ("/etc/pam.d",  "cosmic-greeter", "../../pam-rundir/data/cosmic-greeter"),
                                       ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
@@ -2898,6 +2899,10 @@ def main():
         for _n in _cos:
             if _n not in _have:
                 bin_files.append((_n, f"/usr/bin/{_n}".encode(), S_IFLNK | 0o777))
+        # The lock screen. cosmic-session starts "cosmic-greeter" in the session; the binary is the login greeter's
+        # (it takes the role of the account it runs as: any but cosmic-greeter is the lock screen). The package keeps
+        # it out of /usr/bin, so the name is given here. It waits for login1's Lock signal (ports/sysbus).
+        bin_files.append(("cosmic-greeter", b"/usr/libexec/cosmic-greeter-login", S_IFLNK | 0o777))
         if "/usr/libexec/cosmic-greeter-login" not in _ap_owned or "/usr/bin/cosmic-comp" not in _ap_owned:
             sys.exit("mkfs: cosmic-greeter-leandros / cosmic-comp-leandros missing from the Alpine set (cosmic-leandros in ports/alpine/world)")
         bin_files.append(("cosmic-greeter-login", b"/usr/libexec/cosmic-greeter-login", S_IFLNK | 0o777))

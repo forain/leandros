@@ -1,0 +1,6 @@
+# net.reactivated.Fprint for the COSMIC session: a relay to fprintd on the real system bus
+# (ports/sysbus/src/fprint.rs), so that the lock screen can use the fingerprint reader. The session's
+# DBUS_SYSTEM_BUS_ADDRESS is the session busd, where fprintd itself is not.
+[D-BUS Service]
+Name=net.reactivated.Fprint
+Exec=/usr/libexec/leandros-sysbus fprint

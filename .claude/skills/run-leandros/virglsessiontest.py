@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|gpuevneg|minimize|notifpanel|flathub|storeclick|seatdesk|coreutils>
+"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|gpuevneg|minimize|notifpanel|flathub|storeclick|seatdesk|lockscreen|coreutils>
 
 Runs one of the virgl-COSMIC-session suites (or, for coreutils, the brush-guest
 coreutils suite) as a `host:` script of runtests.py; arch from LEANDROS_TEST_ARCH
@@ -20,6 +20,8 @@ the Mac GPU QEMU, or the box). Exit 0 iff the underlying test passes.
   storeclick storeclicktest.py: cosmic-store's own Install click installs a Flathub app (network)
   seatdesk   seatdesktest.py: the greeter and the desktop with `seat=1 greeter=user`: no compositor is root's, the seat
              process gives them their keyboard, no other program of the session gets it, a switch of the terminal and back
+  lockscreen lockscreentest.py: Super+Escape, the menu's call, loginctl and idle lock; a wrong password is refused, the right one
+             unlocks, a killed lock screen leaves the session locked, no lock at login
   coreutils  coreutils-test.py against a fresh brush guest (no GPU)
 """
 import json, os, platform, shutil, subprocess, sys, tempfile
@@ -138,6 +140,9 @@ elif name == "storeclick":
     ok = run([py, f"{HERE}/storeclicktest.py", arch, out]).returncode == 0
 elif name == "seatdesk":
     ok = run([py, f"{HERE}/seatdesktest.py", arch, out]).returncode == 0
+elif name == "lockscreen":
+    env["LOCKSESSION_OUT"] = out
+    ok = run([py, f"{HERE}/lockscreentest.py", arch, f"lockscreen-{arch}"]).returncode == 0
 elif name == "coreutils":
     env["LEANDROS_GPU"] = "none"
     env["LEANDROS_SERIAL_RAW"] = os.path.join(out, "serial-raw.txt")
