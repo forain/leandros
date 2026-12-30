@@ -506,11 +506,11 @@ impl Port {
     /// Wake every lane's waiter. Any context.
     fn notify_all(&self) { for l in self.lanes.iter() { l.wait.notify(); } }
 
-    /// Write the command header and table of lane `li`. The lane's holder is the only writer.
-    fn fill(&self, li: usize, mem: &LaneMem, c: &Cmd, ncq: bool, lba: u64) {
+    /// Write the command table of lane `li`, whose holder is the only writer. Returns the first word of
+    /// the command header, which `try_issue` writes.
+    fn fill(&self, li: usize, mem: &LaneMem, c: &Cmd, ncq: bool, lba: u64) -> u32 {
         let page = mm::phys_to_virt(self.page_phys);
         let tbl = page + TBL_OFF + li * TBL_SIZE;
-        let tbl_phys = (self.page_phys + TBL_OFF + li * TBL_SIZE) as u64;
         let mut fis = [0u8; 20];
         fis[0] = 0x27; // host to device
         fis[1] = 0x80; // command
@@ -546,15 +546,10 @@ impl Port {
                 prd.add(3).write_volatile(c.len as u32 - 1);
                 1u32
             } else { 0 };
-            let h = (page + li * 32) as *mut u32;
             let mut dw0 = 5 | prdtl << 16; // CFL: 5 dwords
             if c.write { dw0 |= 1 << 6; }
             if c.cdb.is_some() { dw0 |= 1 << 5; }
-            h.write_volatile(dw0);
-            h.add(1).write_volatile(0);
-            h.add(2).write_volatile(tbl_phys as u32);
-            h.add(3).write_volatile((tbl_phys >> 32) as u32);
-            for i in 4..8 { h.add(i).write_volatile(0); }
+            dw0
         }
     }
 
@@ -593,7 +588,7 @@ impl Port {
     }
 
     /// Hand lane `li`'s prepared command to the HBA if the port can take it now.
-    fn try_issue(&self, li: usize, ncq: bool, want: &mut bool, cx: Ctx) -> Issue {
+    fn try_issue(&self, li: usize, dw0: u32, ncq: bool, want: &mut bool, cx: Ctx) -> Issue {
         let mut st = if cx.nowait {
             match self.st.try_lock() { Some(s) => s, None => return Issue::Wait }
         } else { self.st.lock() };
@@ -627,6 +622,13 @@ impl Port {
         let bit = 1u32 << li;
         st.out |= bit;
         self.lanes[li].state.store(L_OUT, Ordering::Release);
+        // The command header only now, under the lock: a recovery uses the one of slot 0 for its own
+        // IDENTIFY, also while the owner of lane 0 waits here with its command prepared.
+        let tbl = (self.page_phys + TBL_OFF + li * TBL_SIZE) as u64;
+        let h = (mm::phys_to_virt(self.page_phys) + li * 32) as *mut u32;
+        for (i, v) in [dw0, 0, tbl as u32, (tbl >> 32) as u32, 0, 0, 0, 0].into_iter().enumerate() {
+            unsafe { h.add(i).write_volatile(v); }
+        }
         wmb();
         if ncq { self.w(PX_SACT, bit); }
         self.w(PX_CI, bit);
@@ -691,13 +693,13 @@ impl Port {
             // A command that was thrown away runs alone the next time: if it fails again, it is the one.
             let ncq = c.ncq && tries == 0;
             let lba = if c.bad_first && tries == 0 { c.lba | 1 << 46 } else { c.lba };
-            self.fill(li, mem, c, ncq, lba);
+            let dw0 = self.fill(li, mem, c, ncq, lba);
             let mut t0 = now();
             let (mut want, mut spins) = (false, 0u32);
             loop {
                 let mut seen = self.lanes[li].wait.seen();
                 self.reap(cx);
-                match self.try_issue(li, ncq, &mut want, cx) {
+                match self.try_issue(li, dw0, ncq, &mut want, cx) {
                     Issue::Done => break,
                     Issue::Fail => return Err(BlkErr::Io),
                     Issue::Wait => {}
@@ -722,6 +724,7 @@ impl Port {
                 // sleeps takes requests again when it wakes.
                 if !self.stopped.load(Ordering::Acquire) && now().saturating_sub(t0) > c.timeout_ns.saturating_mul(4) {
                     if want { self.st.lock().excl_want -= 1; }
+                    self.errors.fetch_add(1, Ordering::Relaxed);
                     return Err(BlkErr::Io);
                 }
                 let _ = self.pause(li, cx, t0, &mut seen, &mut spins);
@@ -811,7 +814,7 @@ impl Port {
     }
 
     /// Ask the device who it is and compare with the probe. Only while nothing else is issued (a recovery or
-    /// the resume runs): it takes slot 0, whose holder fills it again before its next attempt, with a table
+    /// the resume runs): it takes slot 0, whose header is written again at every issue, with a table
     /// and a buffer of its own. Polled, no lock, no allocation. On an error the engine is stopped.
     fn same_disk(&self, cx: Ctx) -> Result<(), &'static str> {
         let want = self.ident.load(Ordering::Acquire);
