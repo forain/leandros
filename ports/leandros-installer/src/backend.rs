@@ -91,6 +91,22 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// False when sudo asks for nothing (the live session of a release image, whose user has no password at all).
+/// Asked once: `-k` leaves out a password typed earlier, `-n` never prompts.
+pub fn needs_password() -> bool {
+    static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEEDS.get_or_init(|| {
+        !is_root()
+            && !Command::new("sudo")
+                .args(["-k", "-n", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
 /// Tolerant parse of one JSON line; unknown fields and unparsable lines are ignored.
 pub fn parse_line(line: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;

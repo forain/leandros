@@ -418,7 +418,7 @@ impl App {
     fn focus_task(&self) -> Task<Message> {
         let id = match self.page {
             Page::Keyboard => self.kb.search_id.clone(),
-            Page::Unlock if !backend::is_root() && self.interrupted.is_none() => self.pw_id.clone(),
+            Page::Unlock if backend::needs_password() && self.interrupted.is_none() => self.pw_id.clone(),
             Page::TimeZone => self.tz.search_id.clone(),
             Page::Account if self.acct.keep() => self.acct.pw_id.clone(),
             Page::Account => self.acct.name_id.clone(),
@@ -518,7 +518,7 @@ impl Application for App {
         log("window init");
         let max = core.maximize(None, true);
         let app = App::new(core);
-        let t = if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() };
+        let t = if !backend::needs_password() { start(backend::shrink_status_args(), app.pw()) } else { Task::none() };
         let f = app.focus_task();
         // The maximize task from init runs before the toplevel exists and is dropped
         // (no xdg_toplevel.set_maximized on the wire), so ask again shortly after.
@@ -590,7 +590,7 @@ impl Application for App {
                          fsck, GParted or other disk tools on it first. Installing and shrinking are disabled until recovery succeeds.",
                         self.interrupted.clone().unwrap_or_default()
                     )));
-                if !backend::is_root() {
+                if backend::needs_password() {
                     col = col
                         .push(widget::text::body("Enter your password to allow disk access:"))
                         .push(widget::secure_input("Password", &self.password, None, true).id(self.pw_id.clone()).on_input(Message::Password));
@@ -602,12 +602,12 @@ impl Application for App {
             }
             Page::Unlock => {
                 col = col
-                    .push(widget::text::title1("Unlock the installer"))
+                    .push(widget::text::title1(if backend::needs_password() { "Unlock the installer" } else { "Install LeandrOS" }))
                     .push(widget::text::body(
                         "This will install LeandrOS onto a disk in this computer, next to your \
                          existing system when there is room, or by erasing the disk.",
                     ));
-                if !backend::is_root() {
+                if backend::needs_password() {
                     col = col
                         .push(widget::text::body("Enter your password to allow disk access:"))
                         .push(
