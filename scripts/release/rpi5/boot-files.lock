@@ -1,0 +1,10 @@
+# Files of the Raspberry Pi 5 boot partition that are not built from this tree.
+# Read by scripts/release/rpi5/fetch-boot-files.sh (release image) and scripts/prepare-rpi5-sdcard.sh.
+# <sha256> <path on the boot partition> <URL at a fixed commit>
+# Source: github.com/raspberrypi/firmware, commit 88a0ae8876e800801ee5c27624138b3d02a21c63 (master of 2026-10-21),
+# device trees built from github.com/raspberrypi/linux commit 7bc8e3ebb16d7287ad155d8d33c01c04dda1ee3d (6.18.58).
+# Licences and what may be shipped: scripts/release/THIRD-PARTY.md.
+03ce4742452ad52e3e8ec2259a0c705b496970e2b75e6e0b4e5446475ea1b926 bcm2712-rpi-5-b.dtb https://raw.githubusercontent.com/raspberrypi/firmware/88a0ae8876e800801ee5c27624138b3d02a21c63/boot/bcm2712-rpi-5-b.dtb
+2d4617de880e377a6a63ee1a642ec69b22700ed1b74d0e89bc5e7653b333121a overlays/overlay_map.dtb https://raw.githubusercontent.com/raspberrypi/firmware/88a0ae8876e800801ee5c27624138b3d02a21c63/boot/overlays/overlay_map.dtb
+b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec overlays/bcm2712d0.dtbo https://raw.githubusercontent.com/raspberrypi/firmware/88a0ae8876e800801ee5c27624138b3d02a21c63/boot/overlays/bcm2712d0.dtbo
+af8067302947c01fd9eee72befa54c7e3ef8a48fecde7fd71277f2290b2bf0f7 licences/COPYING.linux https://raw.githubusercontent.com/raspberrypi/firmware/88a0ae8876e800801ee5c27624138b3d02a21c63/boot/COPYING.linux

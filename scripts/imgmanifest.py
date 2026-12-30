@@ -14,7 +14,10 @@ With LEANDROS_IMAGE_STRICT=1 the packer
 Compare the lists of two machines:  scripts/imgmanifest.py diff A.files B.files
 (exit 0: identical; 3: only contents differ; 1: files or their modes differ).
 
-Without the variable nothing here runs.
+LEANDROS_IMAGE_ABSENT_OK=<file> names a second list like scripts/image-absent-ok.txt (a release image: the
+inputs it leaves out on purpose).
+
+Without LEANDROS_IMAGE_STRICT nothing here runs.
 """
 import fnmatch
 import hashlib
@@ -70,6 +73,10 @@ class Recorder:
     def __init__(self, arch, out_file, accept=None):
         self.arch, self.out = arch, os.path.abspath(out_file)
         self.accept = load_accept(arch) if accept is None else accept
+        # A release leaves inputs out on purpose (what may not be passed on): its own list, same format.
+        extra = os.environ.get("LEANDROS_IMAGE_ABSENT_OK")
+        if accept is None and extra:
+            self.accept = self.accept + load_accept(arch, extra)
         self.absent = {}
         self._exists = os.path.exists
         for name in ("exists", "isfile", "isdir"):

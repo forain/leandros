@@ -355,21 +355,21 @@ fetch_gpu_firmware() {
 # it, so a fresh checkout fetches these from the firmware repo at a pinned
 # commit, sha256-checked. The kernel reads the stepping from the chip id
 # anyway (drivers/src/bcm2712_id.rs); the overlay keeps the DT honest.
-DTB_COMMIT="88a0ae8876e800801ee5c27624138b3d02a21c63"   # raspberrypi/firmware master, 2026-10-21
-DTB_SHA256_C1="03ce4742452ad52e3e8ec2259a0c705b496970e2b75e6e0b4e5446475ea1b926"
-OVERLAY_MAP_SHA256="2d4617de880e377a6a63ee1a642ec69b22700ed1b74d0e89bc5e7653b333121a"
-OVERLAY_D0_SHA256="b73210c9256ff4b4963365f9acc49c0f7449f17eeddf21355e23dd011da899ec"
+# The pins (sha256 and the URL at a fixed commit of raspberrypi/firmware) are in
+# scripts/release/rpi5/boot-files.lock, shared with the release image.
+BOOT_LOCK="$SCRIPT_DIR/release/rpi5/boot-files.lock"
 direct_boot_dtb() {
-    local name="$1" sum="$2" f
+    local name="$1" sum="" url="" f
+    read -r sum url < <(awk -v n="$name" '$2 == n { print $1, $3 }' "$BOOT_LOCK")
+    [[ -n "$sum" && -n "$url" ]] || die "$name is not in $BOOT_LOCK"
     for f in "$UEFI_DIR/$name" "${FIRMWARE_DIR:+$FIRMWARE_DIR/$name}"; do
         [[ -n "$f" && -f "$f" ]] && { echo "$f"; return; }
     done
-    f="$FW_CACHE_DIR/dtb-$DTB_COMMIT/$name"
+    f="$FW_CACHE_DIR/pinned-${sum:0:16}/$name"
     mkdir -p "$(dirname "$f")"
     if [[ ! -f "$f" ]]; then
         info "Downloading RPi 5 device tree ($name)..." >&2
-        curl -fsSL -o "$f.part" "https://raw.githubusercontent.com/raspberrypi/firmware/$DTB_COMMIT/boot/$name" || \
-            die "Failed to download $name at raspberrypi/firmware $DTB_COMMIT"
+        curl -fsSL -o "$f.part" "$url" || die "Failed to download $url"
         mv "$f.part" "$f"
     fi
     [[ "$(shasum -a 256 "$f" | cut -d' ' -f1)" == "$sum" ]] || { rm -f "$f"; die "sha256 mismatch for $name"; }
@@ -382,10 +382,10 @@ fetch_gpu_firmware
 
 if [[ "$BOOT_MODE" == "direct" ]]; then
     info "Copying direct-boot kernel + initrd..."
-    cp "$(direct_boot_dtb bcm2712-rpi-5-b.dtb "$DTB_SHA256_C1")" "$MOUNT_DIR/bcm2712-rpi-5-b.dtb"
+    cp "$(direct_boot_dtb bcm2712-rpi-5-b.dtb)" "$MOUNT_DIR/bcm2712-rpi-5-b.dtb"
     mkdir -p "$MOUNT_DIR/overlays"
-    cp "$(direct_boot_dtb overlays/overlay_map.dtb "$OVERLAY_MAP_SHA256")" "$MOUNT_DIR/overlays/overlay_map.dtb"
-    cp "$(direct_boot_dtb overlays/bcm2712d0.dtbo "$OVERLAY_D0_SHA256")" "$MOUNT_DIR/overlays/bcm2712d0.dtbo"
+    cp "$(direct_boot_dtb overlays/overlay_map.dtb)" "$MOUNT_DIR/overlays/overlay_map.dtb"
+    cp "$(direct_boot_dtb overlays/bcm2712d0.dtbo)" "$MOUNT_DIR/overlays/bcm2712d0.dtbo"
     # A card prepared by an older script may still carry the unused D0 dtb.
     rm -f "$MOUNT_DIR/bcm2712d0-rpi-5-b.dtb"
     # The *flat* image, not the ELF. The Raspberry Pi firmware does not parse
@@ -397,59 +397,9 @@ if [[ "$BOOT_MODE" == "direct" ]]; then
     cp "$KERNEL_DIRECT_BIN" "$MOUNT_DIR/kernel.img"
     cp "$INITRD" "$MOUNT_DIR/initrd.cpio"
 
-    cat > "$MOUNT_DIR/config.txt" <<'EOF'
-arm_64bit=1
-kernel=kernel.img
-
-# Where the firmware may actually put things.
-#
-# The VideoCore does the file loading during boot and reaches only low memory.
-# Ask for an address it cannot write and the load is refused *before the file is
-# read*: the log shows "Loading 'kernel.img' to ... <addr>" with no matching
-# "Read kernel.img bytes ..." completion line, and then nothing ever again. That
-# is what 0x40080000 -- QEMU virt's RAM base, inherited from
-# linkers/aarch64-direct.ld -- produced on this board, and no amount of fixing
-# the image mattered because the image was never read.
-#
-# 0x200000 is where the firmware loads its own kernel (confirmed from a stock
-# kernel_2712.img boot on this Pi), and build-all.sh links the --rpi5 direct
-# kernel for exactly that address.
-kernel_address=0x200000
-
-# Same low-memory rule, so this is NOT the 0x48000000 the QEMU path uses (see
-# run-qemu.sh's -device loader). Must match kernel/src/main.rs's rpi5
-# INITRD_PHYS. Above the kernel image, which ends near 0x1600000, and below the
-# firmware's framebuffer at 0x3f800000.
-initramfs initrd.cpio 0x10000000
-
-# Ask the firmware for a framebuffer, and publish it in the device tree.
-#
-# Real hardware has no VirtIO GPU (that is QEMU-only) and this kernel has no
-# Broadcom mailbox driver, so its only path to HDMI is a surface the *firmware*
-# allocates and advertises as a `framebuffer` DTB node (simple-framebuffer
-# binding: reg/width/height/stride). boot/src/device_tree.rs matches that node
-# by name and reads exactly those properties, and kernel/src/main.rs wires a
-# non-zero framebuffer_base into the raw-pixel console in drivers/framebuffer.rs
-# — a path completely independent of the VirtIO-GPU/DRM/KMS pipeline.
-#
-# Without these the firmware still lights the display for its own boot messages
-# (the log shows it allocating "FB0 ... 1920x1080 ... base 0x3f800000"), but
-# publishes no node, so the kernel reports "Physical base: 0x0, Resolution: 0x0"
-# and the console never renders. 1920x1080 matches the mode the firmware already
-# negotiated from EDID, so the surface is presented without rescaling.
-framebuffer_width=1920
-framebuffer_height=1080
-framebuffer_depth=32
-hdmi_force_hotplug=1
-
-# Serial console on the dedicated 3-pin debug connector (BCM2712 uart10 @
-# 0x10_7D001000), which is what arch/aarch64/src/uart.rs drives. 115200 8N1.
-enable_uart=1
-# Make the second-stage bootloader narrate what it loads and where. The
-# "Read <file> bytes ..." lines are the ones that matter: a "Loading" line
-# without its matching "Read" is a refused load, not a slow one.
-uart_2ndstage=1
-EOF
+    # The firmware configuration is one file, shared with the release image
+    # (scripts/release/rpi5-image.sh), so the two cannot drift apart.
+    cp "$SCRIPT_DIR/release/rpi5/config.txt" "$MOUNT_DIR/config.txt"
 
     # Name the root ourselves. Without cmdline.txt the firmware appends its
     # Raspberry Pi OS default, `root=/dev/mmcblk0p2 rootfstype=ext4 rootwait`,

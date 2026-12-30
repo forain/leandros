@@ -1,0 +1,6 @@
+# Inputs the Raspberry Pi 5 release image is built without, on purpose (LEANDROS_IMAGE_ABSENT_OK, format of
+# scripts/image-absent-ok.txt). Every other absent input still stops the build.
+# <*|x86_64|aarch64> <path pattern> -- <reason>
+aarch64 $SIB/doomgeneric/doom1.wad -- game data of another publisher: not passed on in a release
+aarch64 $SIB/mame/roms/* -- arcade ROMs: may not be passed on
+aarch64 $SIB/disks-rs/crates/provisioning/tests/use_whole_disk.kdl -- data of the test program disktester, which a release does not need

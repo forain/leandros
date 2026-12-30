@@ -38,6 +38,16 @@ with tempfile.TemporaryDirectory() as d:
     else: raise AssertionError("an absent input did not fail")
     os.path.exists, os.path.isfile, os.path.isdir = real
 
+    # LEANDROS_IMAGE_ABSENT_OK: a second accept list (a release leaves inputs out on purpose)
+    extra = os.path.join(d, "release.txt")
+    open(extra, "w").write("x86_64 */left-out/* -- may not be passed on\n")
+    os.environ["LEANDROS_IMAGE_ABSENT_OK"] = extra
+    rec = im.Recorder("x86_64", d + "/out2.img")
+    del os.environ["LEANDROS_IMAGE_ABSENT_OK"]
+    assert ("*/left-out/*", "may not be passed on") in rec.accept and len(rec.accept) == len(im.load_accept("x86_64")) + 1
+    assert len(im.Recorder("x86_64", d + "/out3.img").accept) == len(im.load_accept("x86_64"))
+    os.path.exists, os.path.isfile, os.path.isdir = real
+
     class Pop:
         entries = [(3, b"a", 10, 1), (3, b"b", 10, 1), (3, b"c", 11, 1)]
         files = {10: dict(path=b"hello", mode=0o100755, uid=0, gid=0), 11: dict(path=d + "/here", mode=0o100644, uid=0, gid=5)}

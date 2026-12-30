@@ -23,9 +23,10 @@ SCRIPT_TESTS = ["ports/apk/claude_code_install_test.py"]
 # Below scripts/, with arguments. Not here: stepcache_test.py and test-build-guards.sh (fastbuildtest.py runs them); the *-test.sh
 # that boot or build images; usbprofile-test.sh (needs sfdisk and tries the refusals on the disks of the machine);
 # test-smoltcp.sh (fetches crates).
+# release/rpi5/image-test.sh: the Raspberry Pi 5 release image tools with made-up parts (mkfs.vfat and mtools, which every build machine has).
 SCRIPTS = ("alloclint.py", "alpine_dev_test.py", "alpine_pins_test.py", "appstream_cache_test.sh", "clonecp-test.sh", "ec2-image-test.sh dryrun", "ec2bench/test-dryrun.sh", "idle_power_test.py", "imgmanifest_test.py",
            "kernel_order_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "nvidia/seamcheck.sh selftest", "pi_card_test.py", "pi_sync_owner_test.py", "pi_sync_test.py",
-           "pkgcache-test.sh", "release/inputs-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "selfhost/farmvm-build-test.sh", "run-qemu-audio-test.sh", "sparseimg_gpt_test.py", "stale_check_test.py",
+           "pkgcache-test.sh", "release/inputs-test.sh", "release/rpi5/image-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "selfhost/farmvm-build-test.sh", "run-qemu-audio-test.sh", "sparseimg_gpt_test.py", "stale_check_test.py",
            "test_pi_sync_gate.py", "toolchain/tclock_test.py", "../.claude/skills/run-leandros/runtestsfiltertest.py")
 
 

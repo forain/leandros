@@ -1,0 +1,5 @@
+# Kernel command line of the Raspberry Pi 5 release image (one line on the card; lines with # are left out).
+# The root is found by its f2fs label. Without a cmdline.txt the firmware adds its Raspberry Pi OS default
+# (root=/dev/mmcblk0p2 rootfstype=ext4), a name this kernel does not use.
+# Never here: leandros.vmimage=1 (sshd then takes the published default passwords), credentials.
+root=LABEL=leandros-root
