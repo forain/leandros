@@ -1,235 +1,234 @@
 # DRM and KMS
 
-LeandrOS implements the Linux Direct Rendering Manager interface — mode setting, buffer management, PRIME, fences and sync objects — closely enough that unmodified libdrm, Mesa, smithay (cosmic-comp) and `kmscube` drive the display through it. This page describes the device model, the ioctl surface and the design rules that keep a multithreaded compositor and several GPU clients from stepping on each other.
+LeandrOS implements the Linux Direct Rendering Manager interface: mode setting, buffers, PRIME, fences and sync objects. Unmodified libdrm, Mesa, smithay (cosmic-comp) and `kmscube` drive the display through it. The same core serves virtio-gpu, the Intel laptop ([i915-kms.md](i915-kms.md)), the Raspberry Pi 5 ([pi-kms.md](pi-kms.md)) the NVIDIA backend ([PC hardware](../hardware/pc.md)) and the AMD backend ([Drivers](../hardware/drivers.md)).
 
-## Overview
+## Parts
 
-| Piece | Where | Role |
+| Part | Place | Role |
 |---|---|---|
-| DRM server | [`servers/drm/src/lib.rs`](../../servers/drm/src/lib.rs) | Registers `/dev/dri/card0` and the render node `/dev/dri/renderD128` in the VFS, routes ioctls/read/poll/mmap to the interface |
-| UAPI handler | [`drivers/src/drm_device_interface.rs`](../../drivers/src/drm_device_interface.rs) | Every Linux DRM and virtgpu ioctl, BO lifetime, fences, syncobj, master, flip events |
-| Object model | [`drivers/src/drm/`](../../drivers/src/drm/) | CRTC/connector/encoder/plane objects, property trees, modes, auth, the software present path |
-| KMS / EDID | [`drivers/src/kms.rs`](../../drivers/src/kms.rs) | Reads EDID from the virtio-gpu device and configures the boot mode |
-| Vblank core | [`drivers/src/drm_vblank.rs`](../../drivers/src/drm_vblank.rs) | Per-CRTC refcounted vblank, `WAIT_VBLANK`, vblank and sequence events ([below](#vblank-and-sequences)) |
-| Extra pipes | [`drivers/src/gpu_kms.rs`](../../drivers/src/gpu_kms.rs) | `KmsPipe`/`KmsPipes`: the backend seam for CRTCs B and C ([below](#several-crtcs)) |
-| Device | [`drivers/src/virtio_gpu.rs`](../../drivers/src/virtio_gpu.rs) | See [virtio-gpu.md](virtio-gpu.md) |
-| Intel Gen9 device | [`drivers/src/i915/`](../../drivers/src/i915/mod.rs) | The real laptop's GPU: KMS, outputs, hot-plug, power wells; see [the i915 backend](#the-i915-backend) |
-| Pi 5 display | [`drivers/src/pi_kms/`](../../drivers/src/pi_kms/mod.rs) | HVS/pixelvalve/HDMI KMS for the Raspberry Pi 5; see [pi-kms.md](pi-kms.md) |
+| DRM server | [`servers/drm/src/lib.rs`](../../servers/drm/src/lib.rs) | Registers `/dev/dri/card0` and `/dev/dri/renderD128`; routes ioctl, read, poll and mmap |
+| UAPI handler | [`drivers/src/drm_device_interface.rs`](../../drivers/src/drm_device_interface.rs) | The DRM and virtgpu ioctls, buffer lifetime, fences, sync objects, master, flip events |
+| Object model | [`drivers/src/drm/`](../../drivers/src/drm/) | CRTCs, connectors, encoders, planes, properties, modes, legacy authentication, the CPU present path |
+| Boot mode and EDID | [`drivers/src/kms.rs`](../../drivers/src/kms.rs) | Reads the EDID of the virtio-gpu device and sets the boot mode |
+| Vblank core | [`drivers/src/drm_vblank.rs`](../../drivers/src/drm_vblank.rs) | Vblank counting, `WAIT_VBLANK`, vblank and sequence events |
+| Backend seams | [`drivers/src/gpu_uapi.rs`](../../drivers/src/gpu_uapi.rs), [`drivers/src/gpu_kms.rs`](../../drivers/src/gpu_kms.rs) | Let a GPU driver own the driver ioctls and the scanout; pipes B and C |
+| Limits per user | [`drivers/src/drm_quota.rs`](../../drivers/src/drm_quota.rs) | Page charge and object counts |
+| sysfs connectors | [`servers/vfs/src/sysdrm.rs`](../../servers/vfs/src/sysdrm.rs) | `/sys/class/drm/card0-*` |
 
-Like every server, the DRM server is a `no_std` crate linked into the kernel whose port handler is called directly on the sending task's thread (see [Servers](../servers/README.md)). Its ioctl handler therefore runs **synchronously in the caller's address space**, so ioctl arguments are dereferenced directly — under the rule that no user memory is touched while any spinlock is held (see [Invariants](../kernel/invariants.md)): input structs are copied in before the device lock is taken and outputs copied back after it is dropped. That rule is not decorative; a demand fault taken under a scheduler-adjacent spinlock froze every vCPU once (`82d0cc3`), and `GETCONNECTOR` was still writing user memory under the device lock as late as October 2026.
+The DRM server is linked into the kernel, and its handler runs on the calling task's thread in the caller's address space (see [Servers](../servers/README.md)). No user memory is touched while a spinlock is held: arguments are copied in before the device lock is taken and results are copied out after it is dropped (see [Invariants](../kernel/invariants.md)).
 
-Userspace opens a node, authenticates, and drives the pipeline with standard ioctls. libdrm discovers the device through a synthetic, read-only sysfs (`/sys/class/drm`, `/sys/dev/char/226:0`, `uevent` with a bus identity) and real `st_rdev` numbers; without a bus in sysfs `drmGetDevices2` silently drops card0. That plumbing lives in the VFS — see [VFS](../servers/vfs.md).
+libdrm finds the device through sysfs (`/sys/class/drm`, `/sys/dev/char/226:0`, a `uevent` with a bus identity) and real device numbers; see [VFS](../servers/vfs.md).
 
-## How it works
+## The two nodes
 
-### Mode setting and EDID
+The node rules are Linux's (`drm_ioctl_permit`).
 
-The KMS driver autodetects the native display resolution through **EDID**: it reads the EDID block from the virtio-gpu device, validates header and checksum, parses the first detailed timing descriptor for preferred width, height and refresh, and configures the framebuffer accordingly. No display size is hard-coded, so the kernel configures itself correctly on first boot across display sizes (1920×1080 on the x86_64/OVMF path, 1280×800 on the usual aarch64 run).
+| Node | Accepts |
+|---|---|
+| `/dev/dri/renderD128` | Only the ioctls marked for rendering: buffers of the GPU backends, PRIME, sync objects. Everything else is `EACCES`, including `CREATE_DUMB`, `ADDFB` and `GETRESOURCES`. |
+| `/dev/dri/card0` | Everything; the ioctls that write the scanout need DRM master. |
 
-`GETCONNECTOR` reports the native mode first (`PREFERRED|DRIVER`) followed by the standard sizes that fit inside it, each at exactly 60.000 Hz, with a physical size computed at 100 DPI (QEMU's EDID convention). Before 2026-10-02 it listed one mode with a refresh computed from an integer clock (59.99x Hz) and a fixed 320×200 mm, so COSMIC Settings had nothing to switch to; `cosmic-randr` mode and scale changes are now verified on both architectures (`59057ac` carries an atomic `MODE_ID` into the CRTC mode).
-
-### Object model and properties
-
-A CRTC, a connector, an encoder, a primary plane and a cursor plane, each with a full property tree (`OBJ_GETPROPERTIES`, `GETPROPERTY`, property blobs); virtio-gpu and the NVIDIA backend have exactly one of each, backends with more outputs add CRTCs ([below](#several-crtcs)). Two constraints from consumers shape it:
-
-- drm-rs indexes `values[0]`/`values[1]` of RANGE/SIGNED_RANGE/OBJECT properties unchecked, so a property reporting `count_values = 0` panics the compositor.
-- `GETPROPERTY` is a two-pass ioctl and drm-ffi `set_len`s from the second call's count, so both passes must return identical counts.
-
-### Legacy and atomic KMS
-
-- **Legacy** — `SETCRTC`, `PAGE_FLIP`, `ADDFB`, `RMFB`, `DIRTYFB`. `SETCRTC` presents the framebuffer immediately, so a mode-setting compositor's frame 0 actually appears.
-- **Atomic** — `DRM_CLIENT_CAP_ATOMIC` and `DRM_IOCTL_MODE_ATOMIC`, including `TEST_ONLY` and `ALLOW_MODESET`, with the legacy handlers still live for clients that do not opt in. Atomic is the preferred path because the legacy path cannot drive a cursor plane.
-
-**Why atomic was the real gate.** The ~1 fps pointer on the softpipe desktop (measured 0.9 page flips/s under 60 pointer moves/s, kernel flip path only 1.7 ms of a ~1.1 s frame) was a missing cursor plane. Reading smithay's source settled that no kernel-side cursor plane could help while `DRM_CLIENT_CAP_ATOMIC` was refused: its DRM compositor clears cursor and overlay planes on legacy surfaces, and its only legacy `set_cursor` is a teardown. Atomic KMS (`dc3419b`) plus a real cursor plane (`d15a657`) took the desktop from 0.9 to 6.0 flips/s, with the cursor image uploaded once and every later pointer update a bare `MOVE_CURSOR`. An in-kernel cursor composite was rejected: it would recover ~0.15% of a frame and show two cursors.
-
-A configuration trap hid this for a while: `COSMIC_DISABLE_DIRECT_SCANOUT=1` clears smithay's `ALLOW_SCANOUT`, a union that *includes* cursor-plane scanout, so the plane silently never engaged. The launchers set `COSMIC_DISABLE_OVERLAY_SCANOUT=1` instead, which expresses the actual intent.
-
-### VRR properties
-
-The CRTC carries `VRR_ENABLED` (0..1, mutable) and the connector `vrr_capable` (immutable; 0 unless the simulated sink `drm.vrrsim=1` is on: [`edid_vrr.rs`](../../drivers/src/edid_vrr.rs) then reads the EDID's FreeSync VSDB / HDMI Forum VRR / range limits, with 48-144 Hz when the sink has none). They exist because compositors probe them: libdrm and smithay look for `vrr_capable` to decide whether to offer adaptive sync. `VRR_ENABLED` is stored and read back the way Linux's core does (the core accepts a 1 on a non-capable sink; drivers merely leave adaptive sync off), through both atomic commits and the legacy `DRM_IOCTL_MODE_OBJ_SETPROPERTY` (master only; any other property, a value above 1 or a write to the immutable property is `EINVAL`). Nothing programs variable refresh: virtio-gpu has no such scanout and i915 does not yet parse the EDID range descriptor or DP `MSA_TIMING_PAR_IGNORED`. `drmsmoke` guards the round trip.
-
-### Several CRTCs
-
-The core serves up to **three CRTCs** (A, B, C; `possible_crtcs` bits 0..2, CRTC B is id 2). CRTC A is the backend's primary pipe (`KmsFlip`/`KmsModesetA`); B and C are registered through [`gpu_kms`](../../drivers/src/gpu_kms.rs) as `KmsPipe` hooks (frame counter, flip, cursor, queue for a fenced flip, console restore) plus one global `KmsPipes { check, apply }` modeset entry, because DDB, DPLLs and CDCLK are shared between pipes. Everything is gated on a registered pipe, so a single-pipe backend answers exactly as before. Rules the core enforces:
-
-- **Check, then apply.** `check` backs `TEST_ONLY` and must predict `apply`. A multi-CRTC atomic commit is all-or-nothing: out fences, every extra pipe's flip check and every extra pipe's event are taken before any modeset or queue happens, and a drop guard cancels the events of a commit that fails half way. A refused pipe C leaves pipe B unchanged (`drmsmoke --multi` `ATOMIC_B_OK_C_REFUSED`, `ATOMIC_MULTI_PRECHECK`). A modeset the hardware fails is taken back, with the pictures the pipes had (`ATOMIC_FAILED_MODESET_TAKEN_BACK`). What is not covered is a failure after the flips are queued.
-- **Validation.** A plane on another pipe's CRTC, more than one connector per CRTC, an active CRTC without a connector or a valid mode blob, and eDP on CRTC B are refused. A commit touching only B skips pipe A's busy check. Flip events carry the CRTC id of the pipe.
-- **Ownership.** An extra pipe is owned by the open that committed to it.
-- **Planes and connectors.** Overlay planes use Linux's blend enum, connectors have `link-status` and `non-desktop`, and EDIDs are served with all extension blocks (trimmed to `128 * (1 + extensions)` bytes, as Linux; virtio-gpu used to report 1024 zero-padded bytes).
-- **Fences.** `NONBLOCK` commits and `IN_FENCE_FD` work on B and C too ([below](#vblank-and-sequences)).
-
-Backends: virtio-gpu (second head in Venus mode), the i915 laptop pipes ([below](#the-i915-backend)) and the Pi 5's HDMI1 ([pi-kms.md](pi-kms.md)). `drmsmoke --crtc3`, `--multi`, `--both` and `--mirror` and the `i915multi` suite cover the core.
-
-### Vblank and sequences
-
-[`drm_vblank.rs`](../../drivers/src/drm_vblank.rs) is Linux's `drm_vblank.c` per CRTC. `get`/`put` refcount the backend's vblank interrupt (0 to 1 enables it through a size-gated op and starts a timer; 1 to 0 stops both). A backend without an interrupt (virtio-gpu, NVIDIA, the i915 fake device) gets a 60 Hz timer source; one with an interrupt falls back to polling the counter every 2 ms when 1.5 frames pass with no interrupt, and counts from the clock while the hardware counter is frozen (PSR, pipe off) so the sequence stays monotonic. The interrupt path is hard-IRQ safe: events are collected under the core lock and completed after it is dropped.
-
-- `DRM_IOCTL_WAIT_VBLANK` sleeps on the interrupt with Linux semantics (relative, absolute, `NEXTONMISS`; `EINTR` on a signal), and `DRM_VBLANK_EVENT` queues a `DRM_EVENT_VBLANK` (64 slots, 16 per open).
-- `DRM_IOCTL_CRTC_GET_SEQUENCE` takes a vblank reference and reads the core counter; `DRM_IOCTL_CRTC_QUEUE_SEQUENCE` delivers a `DRM_EVENT_CRTC_SEQUENCE` (`RELATIVE`, `NEXT_ON_MISS`; a target already past is delivered at once, as on Linux). The reference is held until delivery or until the open closes.
-- **Out fences.** `OUT_FENCE_PTR` is per CRTC with Linux semantics: the fd is installed only after a successful commit, a bad pointer is `EFAULT` before the commit, `TEST_ONLY` stores -1, duplicate pointers are `EINVAL`, and the fence signals with the flip event (or when a flip is dropped). A failed commit cancels its event. A full flip-fence table fails the commit with `ENOMEM`. An out fence can be an operand of a pending `IN_FENCE_FD` or of `SYNC_IOC_MERGE`. Out fences of flips still pending when the open closes signal when the flip completes, as Linux keeps the commit.
-- **In fences.** A `NONBLOCK` atomic commit with `IN_FENCE_FD` returns at once; the backend's flip worker waits for the fence (no timeout drop, as Linux), arms the flip, and the event follows. A second commit while one waits is `EBUSY`; `RMFB` and the console hand-off cancel the wait. This holds on i915 pipes A and B, including a commit that does a modeset. `TEST_ONLY` commits never wait on in-fences.
-
-### sysfs view of the connectors
-
-libdrm, udev and cosmic-monitor read DRM state from sysfs, so [`servers/vfs/src/sysdrm.rs`](../../servers/vfs/src/sysdrm.rs) generates `/sys/class/drm/card0-<TYPE>-<n>/{status,enabled,modes,dpms,edid}` from the same live connector state `GETCONNECTOR` answers (the DRM stack registers a hook table, since the VFS cannot depend on the drivers). The same directories answer under `/sys/devices/.../drm/card0/`. The overlay is deliberately narrow: only `card0-*` connector paths are claimed, because an earlier overlay that shadowed all of `/sys` blacked out the desktop. The rest of the tree (class directory, `card0`/`renderD128` links, `/sys/dev/char/226:*`, `device/*`) is served by [`servers/sysfs`](../servers/vfs.md#synthetic-sys) Linux-shaped: real directories under `/sys/devices/pci.../drm/cardN` with the class and dev-char entries as symlinks into them, so `realpath` and udev's parent walk behave.
-
-**EDID in sysfs.** The connector's `edid` file returns the same bytes as the immutable `EDID` blob property (lane sysedid, 2026-11-19). The virtio-gpu EDID is fetched lazily, so the x86_64 path (virtio-vga with the GOP framebuffer, which never runs the console-framebuffer setup that used to fetch it) fills it too (lane edidx86). The i915 extra connectors serve their DDC/AUX EDID the same way ([below](#the-i915-backend)). The PCI directory of the DRM device has `device`, `driver`, `irq`, `resource` and `modalias` entries so a sandboxed process (Firefox's RDD broker for the VA-API driver) is allowed to read what it expects. Every synthesised sysfs directory also has a real fd path (`readlink`, `openat`, bind or `open_tree` mounts as bwrap does), and `/sys/class/block` no longer resolves to the ACPI tables directory (lane sysfsbind).
-
-### Planes and the cursor
-
-The primary plane is the scanout; the **cursor plane** is driven from the virtio-gpu cursor queue. Before it existed, every pointer movement forced a full-screen software recomposite; now moving the pointer costs a cursor-queue update. QEMU hard-caps the cursor at exactly 64×64 and silently drops other sizes, which `DRM_CAP_CURSOR_WIDTH/HEIGHT` report. A working hardware cursor disappears from QMP `screendump` (QEMU keeps it off the display surface) — that is evidence of success, not a regression.
-
-### Framebuffers and presenting
-
-`ADDFB`/`ADDFB2` create framebuffers over dumb buffers, virgl 3D resources or blob buffers, and a present takes one of two shapes:
-
-- **CPU present** — for dumb and guest-backed buffers, copy into the console's resource 1 and flush. `perform_software_scaling` ([`drivers/src/drm/device.rs`](../../drivers/src/drm/device.rs)) copies directly when sizes match and otherwise scales **nearest-neighbour**, which lets a fixed-resolution client (DOOM) fill a high-resolution display without layout changes.
-- **Zero-copy present** — for a blob BO that lives in host memory (every buffer Zink renders) or a virgl 3D resource, the framebuffer records the resource and a present points the scanout at it with `SET_SCANOUT_BLOB`/`SET_SCANOUT` plus `RESOURCE_FLUSH`. That is upstream's `virtio_gpu_primary_plane_update` model and the whole point of rendering on the host GPU. Before `5c3c552` there was no scanout path for host-memory buffers at all: `ADDFB2` built a 2D resource over guest address 0, QEMU refused the attach (`ctrl 0x106, error 0x1200`), and cosmic-comp flipped at ~20 fps into a black screen. "Flipping at N fps into black" now reads, diagnostically, as "KMS accepted a framebuffer it cannot present".
-
-Since `b1d9975` framebuffers hold a BO reference and die with their open: `RMFB` refuses another open's framebuffer, unlinks it from planes, and if the host is scanning it out sends `SET_SCANOUT res 0` first; `drm_release_open` sweeps an open's framebuffers before its handles, mirroring `drm_fb_release`. Before that a framebuffer could outlive its BO's host resource, which showed up as `SET_SCANOUT error 0x1203 (invalid resource id)` and a 2D present reading freed pages.
-
-### Damage
-
-`FB_DAMAGE_CLIPS` blobs are decoded and only the named sub-rectangles copied, with one flush over their bounding union (`c5abb8d`). Clips are clamped and degenerate ones dropped rather than rejecting the commit: a bad clip list is a hint the kernel is free to ignore, and failing the commit would stall the compositor.
-
-Measured honestly, the win is small: smithay damages ~97% of the output on every present while anything moves and never skips the primary plane. A source analysis refuted the recorded explanation (buffer age 0 / per-frame reallocation): the age-0 fallback fires exactly twice during bring-up, and during an idle stretch damage is a precise 1280×32 strip (the panel clock). The near-full damage during motion is genuine element damage rounded *up* by smithay's `DamageShaper`. The `[DRMSTAT]` damage counters (behind `DRM_STATS`, off by default) exist to keep that honest.
-
-### Page-flip events
-
-Flip completions are not delivered at submission — that lets a compositor's render loop resubmit with zero delay and peg a CPU, since there is no real vblank. They queue in `PENDING_FLIPS` with the fence of the present they stand for, and are promoted to readable events by whichever comes first:
-
-- the present's fence retiring, observed on the GPU completion interrupt (the host has shown the frame); or
-- the 100 Hz `drm_tick` fallback, for unfenced commits (cursor-only) and for fenced ones unanswered within `FLIP_FALLBACK_NS` (two full tick periods, 20 ms).
-
-Events are **per open**: a client killed with a flip in flight used to leave its event for the next client, whose first `read()` returned the wrong `user_data` and every later read one event behind. The fallback deadline is measured with `arch_monotonic_ns()`, not tick counts — a tick counter sampled at an arbitrary phase let "two ticks" elapse after one real tick period, and real virgl presents at 11–16 ms lost that race intermittently (the same class as the `FUTEX_WAIT_BITSET` and timerfd bugs; see [Time](../kernel/time.md)). With the completion interrupt, flip-event latency on aarch64/HVF fell from 9.8 ms mean to 1.3–1.75 ms and the presentable flip ceiling rose from 101 to 570–740 per second.
-
-### PRIME and dmabuf
-
-`PRIME_HANDLE_TO_FD` / `FD_TO_HANDLE` export buffers as borrowed VMOs in the VFS, with `DRM_CAP_PRIME` reported so GBM takes the DRIimage path. The export is correct for multithreaded clients, and the ephemeral export node is unlinked so it cannot leak the tmpfs pool. Venus **blob** handles export through the same path.
-
-**Imports mint the importer its own handle.** Handles are scoped per open file description, as upstream scopes them per `drm_file`. Two bugs came from echoing the exporter's handle instead:
-
-- Blob BOs (`51d9248`) — the importer's `RESOURCE_INFO` was refused; one of the three fixes behind the first real Zink frames.
-- Dumb and virgl-3D BOs (`4544e3d`) — Mesa's virgl winsys imports every client dmabuf and closes the handle when the `wl_buffer` dies, which retired the *exporter's* handle. Every later import landed on a dead handle; cosmic-comp posted `invalid_wl_buffer` ("Protocol error 7") and the panel never appeared under virgl. Each importing open now gets an alias handle holding one reference on the primary record, deduplicated per (object, open).
-
-### Buffer-object lifetime
-
-A BO is destroyed when its reference count reaches zero. References are held by each GEM handle naming it and by each **exporting VMO slot** in the VFS — per slot rather than per fd, because `dup`/`fork`/`SCM_RIGHTS` copies of one dmabuf fd share one slot, which is destroyed exactly once. Before this rule, `GEM_CLOSE` after export freed the frames while the dmabuf fd still named them, and a `read()` returned whatever the buddy allocator had since handed out — page tables, slab, another process's memory — with no panic, because the frames stay HHDM-mapped and merely belong to someone else.
-
-The opposite failure, double release, corrupts the allocator rather than leaking, so two structural guards exist: every decrement is a test-and-remove under one acquisition of the object map, and the teardown lives inside the zero arm of the unref function, so there is no `release(record)` entry point for a caller to misuse. An underflow logs `[DRM] bo refcount underflow` and frees nothing. The handle and object maps are separate leaf locks taken one at a time; `VIRTIO_GPU` is never taken with a BO map held.
-
-### Per-open state
-
-State that upstream scopes per open file is scoped per open file here: the virtio-gpu 3D context, GEM handle ownership, fences, flip events and framebuffers are keyed by the VFS's per-open cookie (`open_id`), refcounted across `dup`/`dup2`/`dup3`/`F_DUPFD`/`fork`/`SCM_RIGHTS`. That is what lets a multithreaded compositor and a Vulkan client hold the device at the same time. The original Venus transport had one process-global context, so `CONTEXT_INIT` tore down whoever came before (`997a45e` fixed it). A scan of the fd tables was rejected as the keying mechanism because an fd in flight through `SCM_RIGHTS` is in no table.
-
-Ownership is an owner tag on a global handle space: a caller may reach a BO it owns, an unowned one, or any if it has no identity (the legacy path). Everything else is a miss indistinguishable from a never-allocated handle, so one client cannot probe for another's buffers. **Dumb buffers are deliberately not scoped**: `ADDFB` and the console path consume them with no open identity, and scoping them would break the compositor for no gain. Up to 256 per-open GPU contexts exist (raised from 16, which capped a desktop at about ten wgpu terminals with no error message).
-
-An NVIDIA sysmem mmap is checked in two steps (`drivers/nvidia/src/mmap_tokens.rs`): the mmap ioctl, which sees the address and the open, checks ownership of the buffer containing the address and records an authorization tagged with that buffer's generation; the page pin, which sees the length, requires the whole `[addr, addr + len)` inside that same live buffer (page-aligned, non-empty, no overflow). A buffer freed, or freed and its pages reused, between the two steps is refused rather than falling back to an unpinned device mapping. Host-tested in `drivers/uapi-tests` together with the pin refcounts of `mm/src/pageref.rs`.
-
-### Fences
-
-- `EXECBUFFER` with `FENCE_FD_OUT` mints a real eventfd, created at zero and signalled when the host retires the fence. The fd is reserved **before** submission; on `EMFILE`/`ENFILE` nothing is submitted and `fence_fd = -1`, which is upstream semantics. Mesa's virgl winsys then discards the command stream ("expect bad rendering"), the host sees a later reference to an object that never arrived, and that context dies — exactly as on Linux. The defence is fd headroom (`RLIMIT_NOFILE`, 1024 by default); the refusal is logged once per power of two.
-- Each BO carries a `last_fence`, attached from `EXECBUFFER`'s `bo_handles`; `VIRTGPU_WAIT` waits on the fence of the BO it names. An unknown handle fails the whole submission with `ENOENT` before the device is touched. The per-open last fence is deliberately *not* a WAIT fallback — that would recreate the wrong-fence coupling the per-BO model removed.
-- Retirement is published as a lock-free floor; an out-of-order retirement signals when the floor passes it — late by one older submission, never early.
-
-### Sync objects
-
-`DRM_IOCTL_SYNCOBJ_*` (create, destroy, handle/fd conversion, wait, reset, signal, timeline variants, query, transfer, eventfd) are implemented with real fences and errno values Mesa branches on (`ETIME` vs `ENOENT` vs `EINVAL`). Virtgpu's Mesa paths can simulate syncobjs, but v3d's `drm_v3d_submit_cl` passes them unconditionally, so this is a prerequisite for the Raspberry Pi 5 GPU that is fully testable under QEMU. Retirement is a lock-free watermark so it can be called from a completion ISR.
-
-Two additions came with the NVIDIA bring-up. `syncobj_core` models a payload as Linux's fence chain (binary or timeline, `WAIT_FOR_SUBMIT`/`WAIT_AVAILABLE`, prefix lookup for `TRANSFER`), and `TIMELINE_WAIT`, `QUERY`, `TIMELINE_SIGNAL` and `TRANSFER` are answered while a GPU backend is registered; `WAIT` accepts the 40-byte struct current libdrm sends. **Sync files** — `SYNCOBJ_HANDLE_TO_FD`/`FD_TO_HANDLE` with the sync-file flags, `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`/`IMPORT_SYNC_FILE` (per-object reservation fences, i.e. dma-buf implicit sync), `DMA_BUF_IOCTL_SYNC`, `SYNC_IOC_MERGE` and `SYNC_IOC_FILE_INFO` — are an eventfd signalled from the DRM tick when the fence retires; pure semantics are in `sync_file_core.rs` (host-tested), and the whole family is gated on a GPU UAPI backend (or `drm.syncfile=1`), so the virtio paths answer exactly as before.
+A software renderer (Mesa's `kms_swrast`) therefore has to open `card0`; the login environment of a software desktop sets `COSMIC_RENDER_DEVICE=226:0`.
 
 ### Driver identity
 
-`DRM_IOCTL_VERSION` reports `virtio_gpu` 0.1.0 on both nodes. card0 used to report `leandros-drm` on purpose, so Mesa's loader would fall through to software while the megadriver was softpipe-only; once virgl was in the megadriver that same choice made Mesa report `renderer: "softpipe"` against a working virglrenderer host. The render node must say `virtio_gpu` at major 0 or Venus refuses it. When the v3d backend is armed, both nodes report `v3d` instead (a single-device design; see [mesa.md](mesa.md#v3d-for-the-raspberry-pi-5)).
+`DRM_IOCTL_VERSION` reports `virtio_gpu` 0.1.0 on both nodes; Venus refuses a render node that says anything else at major 0. A registered GPU backend reports its own name (`i915`, `nouveau` 1.4.0, `v3d`), on both nodes.
 
-### GPU backends: `gpu_uapi` and `gpu_kms`
+## Mode setting
 
-Two seams let a driver in another crate own what the DRM server would otherwise answer itself. **`gpu_uapi`** (lane nvuapi) lets a backend own the device identity, the driver-private ioctl block, `GEM_CLOSE`, mmap tokens, PRIME and per-open teardown, and the PCI identity the VFS serves for the DRM nodes' sysfs files; `DriverError::Errno` carries exact errnos, and `/proc/cmdline` is readable so launchers can see the options. The NVIDIA backend (`drivers/nvidia/src/uapi.rs`) registers as `nouveau` 1.4.0 ([pc.md](../hardware/pc.md#stage-m5m6-the-nouveau-uapi-and-nvk)). **`gpu_kms`** (lane nvkms) is a second, separate seam for scanning out framebuffers a GPU backend owns: wrap a backend GEM handle in a framebuffer (`ADDFB`/`ADDFB2`), present it, destroy it. The synthetic connector, CRTC and plane, the atomic properties, flip events, DRM master and the console hand-off are reused unchanged; presents of backend framebuffers run with no DRM lock held and queue an unfenced event, delivered by an hrtimer at a 60 Hz synthetic vblank (per-frame and fence-wait counters, a `[nvkms]` frames line every 5 s while presenting). While a KMS backend is registered the connector lists only its fixed mode and other modes are refused, the primary plane gets `IN_FORMATS`, `ADDFB2_MODIFIERS` is 1, the cursor plane is hidden, and a VT switch landing during a backend copy repaints the text VT. Unregistered, every path is as before. `nvkmstest` reports SKIP when another client holds DRM master ([pc.md](../hardware/pc.md#stage-m8-kms-by-copy-engine-blits)).
+### Modes and EDID
 
-### The v3d backend
+Nothing about the display is hard-coded. On virtio-gpu the driver reads the EDID, checks header and checksum, and takes the preferred size and refresh rate from the first detailed timing. The EDID is fetched on first use and asked for again until the host has answered three times without a usable one.
 
-On a Raspberry Pi 5 the v3d UAPI is backed by a real driver (`drivers/src/v3d/`, submit queue, MMU, IRQ; see [hardware/raspberry-pi-5.md](../hardware/raspberry-pi-5.md#v3d-gpu)), reached through a `kenv` seam and a `KV3dOps` table so that `V3D` can be built in, a module or absent. Display is the single-device design: `ADDFB2` takes a v3d GEM handle directly, and [`v3d_scanout.rs`](../../drivers/src/v3d_scanout.rs) puts it on screen through the HVS (zero copy), a stride copy into the firmware framebuffer, or a headless RAM surface; see [V3D scanout and the HVS](../hardware/raspberry-pi-5.md#v3d-scanout-and-the-hvs). Page-flip events complete when the HVS has latched the new list, with the vblank phase predicted from observed latches; with the display driver enabled (`pi.kms`), the HVS lists, planes, modesets and HDMI hot-plug are described in [pi-kms.md](pi-kms.md). The rest of this section describes the **stub** backend that runs everywhere else (QEMU models no V3D) and that keeps the UAPI decode testable without a board:
+`GETCONNECTOR` lists the native mode first (`PREFERRED|DRIVER`) and then the standard sizes that fit inside it, each at 60.000 Hz, with a physical size computed at 100 DPI. `cosmic-randr` changes of mode and scale work on both architectures.
 
-[`drm_device_interface.rs`](../../drivers/src/drm_device_interface.rs) carries the V3D 7.1 UAPI as a stub backend: `GET_PARAM` (a fixed, self-consistent V3D 7.1 identity with `MAX_PERF_COUNTERS = 0`), `CREATE_BO`, `MMAP_BO`, `GET_BO_OFFSET`, `WAIT_BO`, `GEM_CLOSE`, and `SUBMIT_CL`'s decode — BO-list validation, in-sync resolution, fence allocation, deferred retirement. There is no GPU behind it: QEMU models no V3D, so the command lists are not even read and `SUBMIT_TFU`/`SUBMIT_CSD`/`PERFMON_*` are `ENOSYS`. What it closes is the half of a GPU driver that is pure decode and is expensive to debug with a board on the desk.
+### Objects and properties
 
-v3d ioctl numbers collide bit-for-bit with virtgpu's (`V3D_WAIT_BO == VIRTGPU_MAP`, `V3D_MMAP_BO == VIRTGPU_GETPARAM`), because DRM numbers are per driver. The v3d arms therefore sit in a separate dispatch ahead of the virtgpu `match`, gated by one atomic armed through `DRM_IOCTL_SET_CLIENT_CAP` with private capability `0x10000003` — an existing entry point that already ignores unknown ids and can be toggled within one boot (by an administrator, or off again by the open that armed it), which is what made A/B evidence possible (`drmsmoke --arm-v3d` / `--disarm-v3d`). Default off; disarmed it is one relaxed load. Nothing auto-detects it: "there is no virtio-GPU" is the wrong proxy (also true of headless QEMU).
+virtio-gpu and the NVIDIA backend have one CRTC, connector, encoder, primary plane and cursor plane; backends with more outputs add CRTCs. Every object has its property tree (`OBJ_GETPROPERTIES`, `GETPROPERTY`, property blobs). Two rules come from the consumers:
+
+- A RANGE, SIGNED_RANGE or OBJECT property never reports `count_values = 0`: drm-rs indexes the first two values unchecked.
+- Both passes of the two-pass `GETPROPERTY` return the same counts.
+
+Each plane has its own format list and an `IN_FORMATS` blob. `drm.testfmts=1` gives the primary plane one when no backend is registered.
+
+### Legacy and atomic
+
+| Interface | Ioctls |
+|---|---|
+| Legacy | `SETCRTC` (presents at once), `PAGE_FLIP`, `ADDFB`, `ADDFB2`, `RMFB`, `DIRTYFB`, `SETPLANE`, `OBJ_SETPROPERTY` |
+| Atomic | `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_ATOMIC` with `TEST_ONLY`, `ALLOW_MODESET`, `NONBLOCK`, `PAGE_FLIP_ASYNC` |
+
+Atomic is the path compositors use. smithay drives a cursor plane only on atomic surfaces, so without atomic every pointer move was a full recomposite. The launchers set `COSMIC_DISABLE_OVERLAY_SCANOUT=1`, not `COSMIC_DISABLE_DIRECT_SCANOUT=1`: the second also turns off the cursor plane.
+
+### Several CRTCs
+
+The core serves up to three CRTCs (A, B, C; `possible_crtcs` bits 0 to 2; CRTC B has id 2). CRTC A is the backend's primary pipe. B and C are registered through [`gpu_kms`](../../drivers/src/gpu_kms.rs) as `KmsPipe` hooks (frame counter, flip, cursor, fenced flip, console restore) and one global `KmsPipes { check, apply }` modeset entry, because pipes share clocks and display buffer. A backend with one pipe answers as if the others did not exist.
+
+| Rule | Detail |
+|---|---|
+| Check, then apply | `check` backs `TEST_ONLY` and must predict `apply`. |
+| All or nothing | Out fences, every pipe's flip check and every pipe's event are taken before any modeset or flip is queued. A commit that fails releases them. A modeset that the hardware fails is taken back, with the pictures the pipes had. A failure after the flips are queued is not rolled back. |
+| Refused | A plane on another pipe's CRTC, more than one connector per CRTC, an active CRTC without a connector or without a valid mode, eDP on CRTC B, a cursor image the display cannot show (`EINVAL` in the check). |
+| Ownership | An extra pipe belongs to the open that committed to it. |
+| Cursor | The cursor plane works on every pipe. A modeset clears it with the pipe, and the image is loaded again afterwards. |
+| Connectors | `link-status` and `non-desktop` properties; EDIDs are served with all extension blocks. |
+| Events | A flip event carries the CRTC id of its pipe. |
+
+Backends with extra pipes: virtio-gpu (a second head in Venus mode), the laptop's external outputs ([i915-kms.md](i915-kms.md)) and the Pi 5's second HDMI output ([pi-kms.md](pi-kms.md)).
+
+### VRR properties
+
+The CRTC has `VRR_ENABLED` (0 or 1) and the connector the immutable `vrr_capable`. They exist because compositors probe them; no driver programs variable refresh. `vrr_capable` is 0 unless `drm.vrrsim=1` simulates a capable sink ([`edid_vrr.rs`](../../drivers/src/edid_vrr.rs) reads the range from the EDID, 48 to 144 Hz when it has none). `VRR_ENABLED` is stored and read back as Linux's core does.
+
+### Vblank and sequences
+
+[`drm_vblank.rs`](../../drivers/src/drm_vblank.rs) follows Linux's `drm_vblank.c`, per CRTC. References enable and disable the backend's vblank interrupt. A backend without an interrupt (virtio-gpu, NVIDIA, the fake i915 device) gets a 60 Hz timer. One with an interrupt falls back to polling every 2 ms when 1.5 frames pass without one, and counts from the clock while the hardware counter stands still, so the sequence never goes back.
+
+| Ioctl | Behaviour |
+|---|---|
+| `WAIT_VBLANK` | Relative, absolute and `NEXTONMISS` waits; `EINTR` on a signal. `DRM_VBLANK_EVENT` queues an event (64 slots, 16 per open). |
+| `CRTC_GET_SEQUENCE` | Reads the core counter. |
+| `CRTC_QUEUE_SEQUENCE` | Delivers `DRM_EVENT_CRTC_SEQUENCE` (`RELATIVE`, `NEXT_ON_MISS`); a target already past is delivered at once. The vblank reference is dropped before the event reaches the program, or when the open closes. |
+
+A wait for a vblank, a fence or a sync object ends when its process is to be frozen or stopped.
+
+### Planes, the cursor and damage
+
+- The cursor plane on virtio-gpu is driven through the cursor queue. QEMU accepts only 64×64 cursors, which `DRM_CAP_CURSOR_WIDTH/HEIGHT` report. A hardware cursor does not appear in a QMP `screendump`.
+- Overlay planes use Linux's blend enum.
+- `FB_DAMAGE_CLIPS` blobs limit a CPU present to the named rectangles. Bad clips are clamped or dropped, never an error: damage is a hint. smithay damages nearly the whole output while anything moves, so the gain is small.
+
+### Framebuffers and presenting
+
+`ADDFB2` is checked like Linux's `drm_gem_fb_size_check`: every plane of the format must fit its buffer, by the real buffer size. The format is recorded, and a commit or `SETPLANE` checks it against the plane's list. A framebuffer holds a reference on the buffer of every plane and ends with its open; `RMFB` of another open's framebuffer is refused. Removing a framebuffer that is on screen turns the scanout off first.
+
+| Buffer | Present |
+|---|---|
+| Dumb or guest-backed | Copied into the console's resource and flushed. If the sizes differ the copy scales nearest-neighbour (`perform_software_scaling`). |
+| Host blob or virgl 3D resource | Zero copy: the scanout is pointed at the resource (`SET_SCANOUT_BLOB` or `SET_SCANOUT`, then `RESOURCE_FLUSH`). |
+| Backend buffer (i915, v3d, NVIDIA, AMD) | The backend's `gpu_kms` hooks. |
+
+A compositor that flips at a steady rate into a black screen usually means that KMS accepted a framebuffer it cannot present.
+
+### Page-flip events
+
+A flip event is not delivered when the flip is submitted; a render loop would then spin. On virtio-gpu it is delivered when the fence of the present retires (seen on the GPU's completion interrupt), or by the 100 Hz `drm_tick` for commits without a fence and for fences not answered within 20 ms (`FLIP_FALLBACK_NS`, measured on the monotonic clock). Backends with a real vblank complete the event there. Events belong to the open that asked for them.
+
+## Buffers
+
+### Per-open state
+
+Everything that Linux keeps per `drm_file` is kept per open file here, keyed by the VFS's cookie of the open (`open_id`), which is shared across `dup`, `fork` and `SCM_RIGHTS`: the virtio-gpu 3D context, buffer handles, framebuffers, sync objects, property blobs, fences and flip events. A compositor and its clients can therefore hold the device at the same time. Up to 256 GPU contexts exist.
+
+A handle that belongs to another open looks like one that was never allocated. Another open gets its own handle by importing the dma-buf. A property blob ends with its open, and `DESTROYPROPBLOB` of another open's blob is `EPERM`.
+
+### Limits per user
+
+| Resource | Limit |
+|---|---|
+| Buffer pages (dumb, virgl, blob, v3d, the GEM objects of i915, amdgpu and nvidia in system memory, camera frame buffers) | Three quarters of memory; none with `CAP_SYS_RESOURCE` |
+| Sync objects | 131072 |
+| Framebuffers | 16384 |
+| Property blobs | 16 MiB |
+| Video memory of an NVIDIA card | Three quarters |
+
+Above a limit the call fails with `ENOMEM`. Pages are charged to the user who created the buffer until they are free: a buffer that is still mapped when its last handle goes is freed and uncharged after the last unmapping.
+
+### Buffer-object lifetime
+
+A buffer is destroyed when its reference count reaches zero. References are held by every handle that names it, by every framebuffer, and by every exported dma-buf file (one per file, however many descriptors share it). The decrement and the removal from the object map happen under one lock acquisition, and the teardown exists only inside the zero branch, so no caller can release twice. An underflow logs `[DRM] bo refcount underflow` and frees nothing. New buffers are zeroed.
+
+### PRIME and dmabuf
+
+`PRIME_HANDLE_TO_FD` exports a buffer as a file without a name; `PRIME_FD_TO_HANDLE` gives the importing open a handle of its own, one per object and open. Both, and the sync-file calls of sync objects, need a DRM descriptor: `ENOTTY` for another file, `EBADF` for a closed one. `DRM_CAP_PRIME` is reported, so GBM takes the DRIimage path. Venus blob buffers export the same way.
+
+### Fences
+
+- `EXECBUFFER` with `FENCE_FD_OUT` creates an eventfd that is signalled when the host retires the fence. The descriptor is reserved before the submission; without a free descriptor nothing is submitted and the call fails, as on Linux. Mesa's virgl then drops the command stream and the context dies, so clients need descriptor headroom (`RLIMIT_NOFILE` is 1024 by default).
+- Every buffer keeps its last fence, attached from `EXECBUFFER`'s buffer list; `VIRTGPU_WAIT` waits on the fence of the buffer it names. An unknown handle fails the submission with `ENOENT` before the device is touched.
+- Retirement is a lock-free floor. A fence that retires out of order signals when the floor passes it: late, never early. After a CPU wait on a fence the kernel signals every out-fence the floor has passed.
+- `OUT_FENCE_PTR` of an atomic commit is per CRTC with Linux's semantics: the descriptor is installed only after a successful commit, a bad pointer is `EFAULT` before the commit, `TEST_ONLY` stores -1, duplicate pointers are `EINVAL`, a full table is `ENOMEM`. The fence signals with the flip event.
+- `IN_FENCE_FD` with `NONBLOCK` returns at once; the backend's flip worker waits for the fence, without a timeout, and then arms the flip. A second commit meanwhile is `EBUSY`. `RMFB` and the hand-over to the console cancel the wait. `TEST_ONLY` never waits.
+
+`/proc/pollfds` shows the fence floor, the out-fence queue, the waiter counts and the last fence of every open context.
+
+### Sync objects
+
+`DRM_IOCTL_SYNCOBJ_*` (create, destroy, handle and fd conversion, wait, reset, signal, the timeline variants, query, transfer, eventfd) are implemented with real fences and the errno values Mesa branches on (`ETIME`, `ENOENT`, `EINVAL`). `syncobj_core` models a payload as Linux's fence chain.
+
+Sync files are eventfds signalled when the fence retires: `SYNCOBJ_HANDLE_TO_FD` and `FD_TO_HANDLE` with the sync-file flags, `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and `IMPORT_SYNC_FILE` (implicit sync), `DMA_BUF_IOCTL_SYNC`, `SYNC_IOC_MERGE` and `SYNC_IOC_FILE_INFO`. They are offered when a GPU backend is registered or with `drm.syncfile=1`.
+
+## DRM master, one per VT
+
+Master decides who may write the shared scanout. The gated ioctls are exactly those that reach a write of the scanout: `SETCRTC`, `PAGE_FLIP`, `ATOMIC`, `DIRTYFB` and the private codes `0x1001`, `0x1004` and `0x1005`. A non-master gets `EACCES` before the dispatch, so a refused call cannot claim the scanout. Render ioctls are not gated.
+
+- A grant belongs to an open of `card0` and to the VT that was on screen when it was made. There is one grant per VT (`MASTER_BY_VT`).
+- A grant is in force only while its VT is in the foreground. This is derived from the active VT, not written at a switch, so a switch cannot race a present, and switching back needs no new `SET_MASTER`.
+- An open that dropped master does not get it back by presenting.
+- Legacy authentication (`GET_MAGIC`, `AUTH_MAGIC`) is answered.
+
+cosmic-comp drops and retakes master itself at every switch. See [TTY and VT](../servers/tty-and-vt.md) and [console.md](console.md#sharing-the-scanout-with-drm-clients).
+
+## sysfs view of the connectors
+
+`/sys/class/drm/card0-<TYPE>-<n>/{status,enabled,modes,dpms,edid}` come from the same state that `GETCONNECTOR` answers; the same directories exist under `/sys/devices/.../drm/card0/`. `edid` returns the bytes of the `EDID` blob property. The overlay claims only the `card0-*` paths. The rest of the tree (`/sys/class/drm`, `/sys/dev/char/226:*`, the PCI directory with `device`, `driver`, `irq`, `resource` and `modalias`) is served by [sysfs](../servers/vfs.md#synthetic-sys).
+
+A change of connection or modes sends a DRM `change` uevent: evdev writes `change card0 drm` to `/dev/input/hotplug`, and the libudev shim reports it as a `card0` record with `HOTPLUG=1`.
+
+## GPU backends
+
+### `gpu_uapi` and `gpu_kms`
+
+Two seams let a driver in another crate, or a module, own what the DRM server would answer itself.
+
+| Seam | The backend owns |
+|---|---|
+| `gpu_uapi` | Driver name, the driver-private ioctls, `GEM_CLOSE`, mmap, PRIME, teardown of an open, buffer sizes (`bo_size`), the PCI identity in sysfs |
+| `gpu_kms` | Scanout of its framebuffers: wrap a handle in a framebuffer, present it, destroy it; optionally pipes B and C |
+
+The core's connector, CRTC and planes, the atomic properties, flip events, master and the hand-over to the console are reused. A backend without a vblank gets flip events from a 60 Hz timer. Ioctl structures may be larger or smaller than the kernel's, as in Linux.
 
 ### The i915 backend
 
-On the laptop (Intel Gen9.5, see [hardware/pc.md](../hardware/pc.md#hp-elitebook-840-g5-laptop)) `drivers/src/i915/` plugs into the same `gpu_uapi`/`gpu_kms` seams: it answers the i915 UAPI for Mesa iris and ANV (GEM, execbuffer2 with relocations, `MMAP_OFFSET`, a PPGTT per context) and provides KMS for the eDP panel. QEMU cannot emulate an Intel GPU, so `i915.fake=1|2` with `i915.kms=1` serves fake registers to run the decode, bring-up and `drmsmoke` paths; real behaviour is only provable on the laptop. The display-specific pieces:
+The laptop's Intel GPU is driven by `drivers/src/i915/`: the i915 UAPI for Mesa's iris and ANV, and KMS for the panel and, as an option, the external outputs. See [i915-kms.md](i915-kms.md).
 
-- **Scanout memory and flips.** `I915_GEM_MMAP_OFFSET` hands out one opaque offset per (BO, caching mode); WC and UC requests map with write-combining PTEs (x86 PAT WC), and the legacy `GEM_MMAP` goes through the same path (`i915wc`, `i915ddb`). A flip flushes the cache (`clflush`) only for BOs that are bound cached, have a CPU write-back mapping or had a CPU write since the last flip (`i915.kms_clflush=2`, default; `=3` is the old always-flush-PRIME rule). cosmic-comp PRIME-exports GBM buffers that Mesa marks uncached, so its cost was already zero. Flips are dirty-tracked and complete on real vblanks; `/proc/i915` carries a FIFO underrun counter.
-- **Watermarks and DDB.** Watermarks come from the PCODE latencies (`skl_compute_wm`). With pipe A the only lit pipe, the display data buffer is split the way Linux does: plane 1A gets blocks 0..860 and the cursor 860..892 of the 892 usable blocks, and the plane and cursor watermarks are recomputed; if another pipe is lit the firmware allocation is kept, and since `lapdispC2a` the arithmetic (`i915/ddb.rs`) is a proportional split across lit pipes. `i915.ddb=0` restores the old behaviour; `i915.ddb_test=1` shrinks plane 1A for ten seconds while counting underruns.
-- **External outputs** (`i915/outputs.rs`, lanes `lapdisp`, `lapdispA`). The external DDI ports are read from the VBT child devices (DDC pin, AUX channel, type), falling back to `SFUSE_STRAP`; the laptop has DDI-B and DDI-C, both DP++, so each becomes a DP connector and an HDMI-A connector as on Linux. Live presence comes from `SDEISR`; native DP AUX (`DP_AUX_CH_CTL` at `0x64010 + ch*0x100`, power well 2 held for the transaction, defer/timeout retries) reads the EDID over I2C-over-AUX, HDMI reads it over GMBUS; EDID detailed timings become DRM modes. The extra connectors have ids `0x100+i` and encoders `0x180+i`; while any is registered connector 1 is reported as eDP (type 14, it used to be 11). **Default off**: `i915.extout=1` enables it, `i915.extout_aux=0` skips the boot AUX probe, `i915.extout_show=1` also shows connectors that have no CRTC (they are hidden as disconnected otherwise). It stays off because a trial meant to check that cosmic-comp tolerates the extras found the laptop unreachable before deployment, so compositor health with them is unverified.
-- **Hot-plug** (`lapdispB`). With `extout`, the PCH hotplug interrupt (`SDEIMR`/`SDEIER` bits 21..23, DDI B..D, only once the display MSI is live) is acknowledged in the ISR and handed lock-free to the `i915-hpd` kernel thread, which debounces (`i915.hpd_debounce_ms`, 100), re-probes, and on a change of connection or modes sends a DRM `change` uevent: evdev pushes `change card0 drm` on `/dev/input/hotplug` and the libudev shim turns a DRM-only monitor into a `card0` record with `HOTPLUG=1`. A short pulse is only logged; `i915.hpd=0` leaves a 2 s poll of the live bit. A 300 s `hpd stats:` line summarises it. `kexec_irq_off` masks the SDE interrupts too. `drmsmoke --hotplug [--fake]` waits up to 60 s for the record; a root-only ioctl `0x100B` (`DRM_DEBUG_FAKE_HPD`) fakes one.
-- **Extra pipes.** The DRM core's B and C pipes ([above](#several-crtcs)) have two implementations. The test stub (`i915.pipeb_stub=1` 60 Hz flips from a kernel thread, `=2` the register simulator, `=3` pipes B and C with the global `KmsPipes`, `=4` the real HDMI/DP sequencers running on simulated sinks with plug, unplug and short-pulse ioctls) runs under QEMU: `drmsmoke --crtc2`/`--crtc3`/`--multi` and the `i915crtc2`, `i915multi` and `i915hotplug` suites. On the laptop, **`i915.extout=1 i915.extpipe=1`** (both opt-in, `extpipe` needs `extout`) makes the real sequencers drive DDI-B and DDI-C: the HDMI and DP SST light-up, shared DDB split, DPLL and CDCLK handling. HDMI on the laptop is proven (desktop on the 4K external display, eDP and HDMI together). `i915.extpipe=1` registers pipe B/C through `KmsPipes` (`i915/pipeb.rs`); a pipe already lit by the greeter is accepted and re-modeset when its configuration changed, so the greeter-to-session hand-over keeps the external display; a framebuffer being destroyed is replaced by a black surface on every pipe that scans it. External flips program `PLANE_SURF` from the framebuffer slot and take stride and size from the framebuffer. A hot-plug drop within `i915.hpd_settle_ms` (default 200, at most 10000) of a modeset is absorbed.
-- **Pipe B prerequisites.** `i915/power.rs` refcounts power well 2 and the DDI IO wells (a well the BIOS requested is never released), `wrpll.rs` is Linux's `skl_ddi_calculate_wrpll` and CFGCR packing, `buf_trans.rs` the Skylake/KBL-U HDMI and DP voltage-swing tables. `i915.pipeb_test=pll` locks the DPLL for 148.5 MHz and releases it, `=dryrun` logs the HDMI register plan as `pipeb: plan 0x<reg> <- 0x<val>` without writing; `i915.pipeb_port` (default 1, DDI-B) and `i915.pipeb_dpll` choose resources.
-- **Scanout formats and tiling.** The primary plane (and the extra pipes) scan out three modifiers: `LINEAR`, `I915_FORMAT_MOD_X_TILED` and `I915_FORMAT_MOD_Y_TILED`, offered in `IN_FORMATS` and accepted by `ADDFB2` (a legacy `ADDFB` of a BO with GEM tiling X works too). X-tiled sets `PLANE_CTL` tiling bits 12:10 = 1 with `PLANE_STRIDE` in 512-byte units (pitch a multiple of 512); Y-tiled sets 4 with 128-byte units, a pitch multiple of 128 and whole 32-row tile rows, and the surface 4 KiB aligned (`hw::plane_stride_reg`, `plane_ctl_tiling_bits`, `y_tiled_pixel_offset`, `tile_rows`, host-tested in `drivers/i915-tests`). Y-tiled framebuffers use Linux's `skl_compute_plane_wm` Y watermarks (`ddb::skl_plane_wm_y`); the programmed primary-plane watermarks are the per-level maximum of the linear and Y results, so any modifier a later flip uses is covered, at the price of fewer enabled levels on a big pipe. cosmic-comp picks Y-tiled for every scanout framebuffer on the eDP panel and a 4K HDMI output. Still linear-only: the hardware cursor image copy of a tiled framebuffer is refused, `i915.kmsdump` skips tiled framebuffers, Yf is `EINVAL`.
-- **CCS (opt-in).** `I915_FORMAT_MOD_Y_TILED_CCS` (Gen9 render-compression: `PLANE_CTL` bit 15, `PLANE_AUX_DIST`/`PLANE_AUX_OFFSET`, WA #1125, `ADDFB2` plane 1 as the aux surface) is implemented but **off by default**: it is offered in `IN_FORMATS` only with `i915.ccs=1`, because the laptop booted into an intermittent hang right after KMS registration with CCS offered (2 of 3 trials) and a pipe-CRC A/B between settings was inconclusive. `i915.ccstrace=1` writes one flushed klog line per CCS step (addfb, plane programming, flip arm, first vblank) and a 250 ms heartbeat, for finding where such a hang stops.
-- **KBL display workarounds.** At KMS bring-up on Gen9.5 the driver replays Linux's display workarounds (`i915/dispwa.rs`): `CHICKEN_PAR1_1` bits 15 and 3 (WA #0390, compressed-resource hash mode), `CHICKEN_DCPR_1` `MASK_WAKEMEM`, `DISP_ARB_CTL` bits 31 and 15, and logs the values read back. `i915.dispwa=0` skips them.
-- **Pipe CRCs.** `i915.kmscrc=1` (hardware only, `i915.kmscrc_src` selects the CRC source, 0 = plane) enables the pipe CRC after every flip and logs it for real framebuffers of any size, once a second per pipe, on change or every tenth frame. Two images that differ only in layout (linear, X-tiled, Y-tiled) produce the same CRC; that is how the tiling code was proven on hardware, and `i915test` has tests that scan a known image out each way (`xt`, `xtb`, `yt`, `ytb`).
-- **eDP EDID.** The panel's EDID is read over AUX A and served in sysfs and as the EDID blob (a 128-byte block, 1920x1080 on the laptop); its preferred detailed timing becomes the primary mode when it matches the native size, with the GOP mode as fallback (kmod export `kapi_kms_set_panel_edid`).
-- **Cursors, async flips, watermarks.** Cursors of 64, 128 and 256 ARGB are accepted (`DRM_CAP_CURSOR_WIDTH/HEIGHT` report 256; `/proc/i915` shows `cursor_size`), and their watermarks and DDB blocks are computed for the wide cursor as part of the whole-pipe allocation. `DRM_MODE_PAGE_FLIP_ASYNC` (atomic flag and legacy flip) sets PLANE_CTL's async-flip bit with the new `PLANE_SURF` so the surface changes at once; combining it with `ALLOW_MODESET` is `EINVAL`, async pitch and size changes are refused, and `DRM_CAP_ASYNC_PAGE_FLIP` is 1. A plane's `IN_FENCE_FD` is resolved in `kernel/src/syscall.rs`, where the fd table lives ([above](#vblank-and-sequences) for the non-blocking path). `WAIT_VBLANK` and the sequence ioctls sit on the generic vblank core, fed by the display interrupt (`i915.vblank_irq=0` polls instead, `i915.vblank=0` is the old synchronous 60 Hz path); on the laptop 600 vblanks measured 16.661 ms with 5 us standard deviation.
-- **Module.** i915 builds as a kernel module as well as built in (`I915` is `y`/`m`/`n`); the module reaches the core through `kapi_kms_*` exports (register, event complete, vblank handle, fake HPD, panel EDID).
+### The v3d backend
 
-Open: pipe-CRC proof of CCS needs a repeat on a single output (the A/B so far scanned different content), and VRR is not programmed (see [VRR properties](#vrr-properties)).
+On a Raspberry Pi 5 the v3d UAPI is backed by the real driver in `drivers/src/v3d/` (see [pi-kms.md](pi-kms.md#v3d-kernel-rules) and [Raspberry Pi 5](../hardware/raspberry-pi-5.md#v3d-gpu)). `ADDFB2` takes a v3d handle directly and [`v3d_scanout.rs`](../../drivers/src/v3d_scanout.rs) shows it.
 
-### DRM master, one per VT
+Everywhere else a stub answers the UAPI, so that the decoding can be tested under QEMU, which models no V3D: `GET_PARAM` (a fixed V3D 7.1 identity), `CREATE_BO`, `MMAP_BO`, `GET_BO_OFFSET`, `WAIT_BO`, `GEM_CLOSE`, and the decoding of `SUBMIT_CL` (buffer list, in-sync, a fence that retires 10 ms later). It executes nothing; `SUBMIT_TFU`, `SUBMIT_CSD` and `PERFMON_*` are `ENOSYS`.
 
-**Node rules** are Linux's (`drm_ioctl_permit`). The render node takes only the ioctls marked for rendering: buffers of the GPU backends, PRIME, sync objects. Everything else there is `EACCES`, `CREATE_DUMB`, `ADDFB` and `GETRESOURCES` included, so a software renderer (Mesa's `kms_swrast`) has to open card0. A software desktop does: the login environment sets `COSMIC_RENDER_DEVICE=226:0`.
+The v3d ioctl numbers are the same as virtgpu's, so the stub is switched on with `DRM_IOCTL_SET_CLIENT_CAP`, private capability `0x10000003`. That changes the identity of both nodes for every client, so it needs `CAP_SYS_ADMIN`; the open that armed it may disarm it. The default is off. `drmsmoke --arm-v3d` and `--disarm-v3d` use it.
 
-**Ownership.** Buffer handles, framebuffers, sync objects and property blobs belong to one open. Another open gets its own handle by importing the dma-buf. Buffer pages are charged to the user who created them, at most three quarters of the memory without `CAP_SYS_RESOURCE`. That covers dumb, virgl, blob and v3d buffers and the GEM objects of i915, amdgpu and (in system memory) nvidia; a buffer counts with the whole block it takes. The charge lasts as long as the pages: a block that is still mapped when its last handle goes stays with the kernel (`pages_free`, the lingering list) and is freed and uncharged after the last unmapping, as a Linux mapping holds the whole object. A user may hold 131072 sync objects, 16384 framebuffers and 16 MiB of property blobs over all of their opens, and three quarters of the video memory of an nvidia card in buffers. The frame buffers of a camera are charged like graphics buffers.
+## LeandrOS-private ioctls
 
-Master is per open of card0 and decides who may move pixels into the shared surface. The gated ioctls are derived, not guessed: every path that writes the scanout bumps `SCANOUT_WRITES`, and those sites are reachable only from `SETCRTC`, `PAGE_FLIP`, `ATOMIC`, `DIRTYFB` and the custom codes `0x1001`/`0x1004`/`0x1005`. Exactly that set is refused with `EACCES` for non-masters, before the dispatch `match`, so a refused ioctl can never claim the scanout. No render ioctl can reach it, so Vulkan clients are untouched.
+| Code | Purpose |
+|---|---|
+| `0x1001`–`0x1007` | The original DOOM path: set mode, create framebuffer, flip, mmap |
+| `0x1008` | GPU interrupt census |
+| `0x1009` | Root only: how long the control queue spins before it parks |
+| `0x100B` | Root only: fake a hot-plug event |
 
-Master became a real grant with VT-scoped suspension in `959710d`. A grant remembers the VT that was on screen when it was made and is armed only while that VT is foreground. Suspension is derived from the active VT rather than written on a switch, so a switch cannot race a present; switching back re-arms it without the client re-issuing `SET_MASTER`, because a compositor that does not re-ask would otherwise return to a permanently dead display. There is **one grant per VT** (`MASTER_BY_VT`, `869014d`): with a single device-wide slot a KMS client on a text VT (DOOM) took the slot while COSMIC was backgrounded, and COSMIC's `SET_MASTER` was `EBUSY` on return. That is logind's "the foreground session is master" rule with the revocation derived instead of performed. An open that held and dropped master is not re-granted implicitly by its next present, as on Linux. Legacy authentication (`GET_MAGIC`/`AUTH_MAGIC` tokens, [`drivers/src/drm/auth.rs`](../../drivers/src/drm/auth.rs)) is answered for clients that still use it; render-node clients skip it. Measured: cosmic-comp drops and retakes master itself on every switch, so the libseat shim stays passive. See [TTY and VT](../servers/tty-and-vt.md).
+Private `GETPARAM`s give diagnostic counters. `DRM_STATS` (off by default) prints `[DRMSTAT]` damage counters.
 
-**Out-fence flush.** After a CPU wait on a fence (`FENCE_FD_IN`) the kernel now signals every out-fence fd whose fence the floor has already passed (`out_fence_flush`), instead of waiting for the next `gpu_fence_event` tick. On Venus the host retires work instantly, so the fd could still read "pending" after the wait that proved it done. A second hole was a lost wake: `out_fence_service` skips the queue when it reads the out-fence count as zero, so a retirement that ran between a submitter's floor check and its count store left the fence stranded until the next unrelated event (an aarch64 greeter hang, lane blanksess2). The count store is now sequentially consistent and the queue is re-checked after it. `/proc/pollfds` (try-lock only, never blocks) shows the GPU fence floor, the out-fence queue (each entry with its retired flag), the waiter counts and every open DRM context's last fence, for diagnosing such a hang.
+## Limits
 
-### LeandrOS-private ioctls
+- Software scaling is nearest-neighbour only.
+- A multi-CRTC commit is not rolled back after its flips are queued.
+- An `EXECBUFFER` that finds no free descriptor for its out-fence kills a virgl client's context, as on Linux.
+- Variable refresh is not programmed.
 
-The original DOOM path uses custom codes `0x1001`–`0x1007` (set mode, create framebuffer, flip, mmap); `0x1008` returns the GPU interrupt census and `0x1009` (root only) sets the control-queue spin-before-park. Private `GETPARAM`s expose diagnostic counters (live dumb objects, framebuffer sweep statistics, the per-open last fence). `DRM_IOCTL_VIRTGPU_MAP` is backed by `map_kernel_device`, so userspace maps buffers directly and display updates bypass the VFS write path — the "non-blocking DRM mmap" decision that made full-frame rendering throughput possible.
+## Tests
 
-### Framebuffer and ioctl validation (December 2026)
-
-- **`ADDFB2` is checked like Linux's `drm_gem_fb_size_check`.** Every plane (including the SAND planes of NV12/P030) must fit its buffer object, using the real BO size reported by the backend (`bo_size` hook for i915 and NVIDIA, the core's dumb and blob objects otherwise); the fourcc of every framebuffer is recorded, and an atomic commit or `SETPLANE` checks the framebuffer's format against the plane's table.
-- **Per-plane format lists and `IN_FORMATS`.** Each plane advertises its own format list and an `IN_FORMATS` blob; `drm.testfmts=1` exposes one on the primary plane when there is no backend (the `drmsmoke` test accepts a plane without it).
-- **Ioctl size tolerance.** As in Linux, a caller may pass a larger or smaller structure than the kernel knows for virtio-gpu and V3D ioctls (Mesa 26.3 sends a 56-byte `create_blob`); the virtio-gpu canonical-command table is indexed from number `0x40` (`MAP` is `0x41`). `gpu-env` runs `gpuprobe` under a 20 s timeout.
-
-## Design decisions
-
-| Decision | Why | Rejected alternative |
-|---|---|---|
-| Extend the live UAPI handler, not the old `drm_driver.rs` | The latter used a bespoke wire format with invented command numbers; only Linux UAPI is useful to Mesa | Reusing the "richer" dormant driver |
-| Derive ioctl request codes from `_IOC(dir,type,nr,size)` and compiled struct sizes | Two guessed codes cost whole sessions; the pre-Venus virtgpu constants omitted `DRM_COMMAND_BASE` and had stale sizes | Hand-copied constants |
-| Gate master on what *writes the scanout*, counted | A hardcoded ioctl list once missed `MODE_ATOMIC`, the one path a real compositor drives | A hand-maintained list (kept only where a refusal must precede the call, and checked by the counter) |
-| Per-open state keyed by VFS cookie | Matches `drm_file`; survives fd passing | Per-process state; fd-table scans |
-| Clamp bad damage clips | A hint must not stall the compositor | Rejecting the commit |
-| Deliver flip events on the fence, tick as fallback | Gives a stable cadence, idle CPU at zero (`idletest` guards it) | Delivering at submit |
-
-## Limitations and open work
-
-- Only nearest-neighbour software scaling exists; there is no bilinear mode.
-- Multi-head: the core routes three CRTCs ([above](#several-crtcs)). virtio-gpu's second head (Venus mode), the Pi 5's HDMI1 ([pi-kms.md](pi-kms.md)) and, behind `i915.extout=1 i915.extpipe=1`, the laptop's DDI-B/C external outputs implement the extra pipes; the i915 external path is opt-in and was proven with one HDMI monitor.
-- Multi-CRTC atomicity covers every refusal that can be known before the first pipe is touched; a failure after flips are queued is not rolled back.
-- `EXECBUFFER` out-fence fd exhaustion is still fatal to a virgl client's context, as on Linux. "Submit, then fail the fence" would be survivable but needs a review of Mesa's fence-NULL paths.
-- The stub v3d backend described above executes nothing. On the Raspberry Pi 5 a real V3D driver exists separately and Mesa's `v3d` gallium driver renders GLES and Vulkan (`scripts/pi-v3d-sysfs.sh` fixes the card's sysfs identity); scanout works through the HVS on a real monitor, with its own KMS driver ([pi-kms.md](pi-kms.md)). See [mesa.md](mesa.md#v3d-for-the-raspberry-pi-5) and [Raspberry Pi 5](../hardware/raspberry-pi-5.md).
-- Damage tracking is honest but cannot help much while smithay damages nearly the whole output.
-
-## Code and tests
-
-- Code: [`drivers/src/drm_device_interface.rs`](../../drivers/src/drm_device_interface.rs), [`drivers/src/drm/`](../../drivers/src/drm/), [`drivers/src/kms.rs`](../../drivers/src/kms.rs), [`servers/drm/src/lib.rs`](../../servers/drm/src/lib.rs).
-- [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs) — raw-ioctl smoke test against card0: a real atomic commit, the console/scanout handoff, flip timestamps and fence-path delivery, the interrupt census, framebuffer lifetime (`FB_HOLDS_BO_REF`, `FB_SWEPT_ON_CLOSE`, `FB_RMFB_SCANOUT_DISABLES_PLANE`), out-fence atomicity, PRIME import semantics, master gating. KMS cases SKIP with a diagnosis when a compositor holds master. `--hold` paints a checkable frame for capture.
-- [`userland/i915test`](../../userland/i915test/src/main.rs) — on-device i915 UAPI and KMS tests (`kms_*` cases, `xt`/`xtb`/`yt`/`ytb` tiling CRC proofs); the QEMU `i915*` suites run it against the fake device.
-- [`userland/venustest`](../../userland/venustest) — transport conformance including per-open GEM ownership, dmabuf/blob lifetime and cross-open blob import.
-- [`userland/vttest`](../../userland/vttest) — `master_per_vt` and VT arbitration.
-- [`userland/idletest`](../../userland/idletest) — guards that flip delivery does not busy-loop.
+| Test | Covers |
+|---|---|
+| [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs) | Raw ioctls on `card0`: atomic commit, console hand-over, flip timing and fences, framebuffer lifetime, PRIME, master, limits per user, property blobs, vblank and sequences, VRR (`--vrr`), formats (`--fmts`). `--list` names the cases. KMS cases report SKIP when a compositor holds master. `--crtc2`, `--crtc3`, `--multi`, `--both`, `--mirror` cover several CRTCs; `--hotplug [--fake]` and `--hotplug-sim` hot-plug; `--hold` leaves a frame on screen. |
+| [`userland/venustest`](../../userland/venustest) | Per-open handles, dmabuf and blob lifetime, import across opens |
+| [`userland/vttest`](../../userland/vttest) | `master_per_vt` and arbitration between VTs |
+| [`userland/idletest`](../../userland/idletest) | Flip delivery does not busy-loop |
+| `drivers/uapi-tests` (host) | Quota, sync-object and sync-file semantics |
 
 ## See also
 
-- [virtio-gpu.md](virtio-gpu.md) — the device underneath.
-- [console.md](console.md) — the other user of the scanout.
-- [pi-kms.md](pi-kms.md) — the Raspberry Pi 5 display driver and V3D kernel details.
-- [zink-and-virgl.md](zink-and-virgl.md) — the render paths that drive this interface.
-- [VFS](../servers/vfs.md) — synthetic sysfs, VMOs, per-open cookies.
-- [K4 design record](../design/k4-drm-design.md).
+- [virtio-gpu.md](virtio-gpu.md), [console.md](console.md), [zink-and-virgl.md](zink-and-virgl.md).
+- [K4 design record](../design/k4-drm-design.md): why the interface was built this way.
