@@ -13,8 +13,10 @@ the early list modules/BOOT). A kernel without it is a skip. Boots, in turn:
   poll     `ahci.ncq=0 ahci.irq=0`: one command at a time, completion by polling
   err      `ahci.testerr=40`: every 40th transfer is first sent with a block address beyond the disk; the drive reports an
            error, the port is reset, the command runs again; data stays right, the port is not given up
-  timeout  the disk throttled to 2 commands per second with `ahci.io_timeout=1`: commands time out, the port is reset
-           with commands in flight, nothing hangs, data stays right
+  timeout  `ahci.io_timeout=1` and a disk throttled, once it is up, to one 4 KiB block in 2 seconds, until a command
+           timed out: the port is reset with the command in flight, nothing hangs, data stays right
+  slow     the disk throttled to 2 commands per second for 30 seconds, with 4 writers: each waits its turn for longer
+           than 20 seconds, none gets an error, no command times out
   flush    QEMU fails the first cache flush of the disk (blkdebug): the fsync that caused it must return an error although
            the driver's second attempt succeeds, the next fsync must succeed, the port is not given up
 
@@ -33,12 +35,13 @@ D0_MB, D1_MB, CD_MB = 64, 48, 6
 RANGE = 40  # MiB nvmebench works in; its verify pass writes up to 1 MiB per thread behind that
 
 MODES = {
-    "data":    dict(cmdline="", throttle=""),
-    "root":    dict(cmdline="", throttle=""),
-    "poll":    dict(cmdline="ahci.ncq=0 ahci.irq=0", throttle=""),
-    "err":     dict(cmdline="ahci.testerr=40", throttle=""),
-    "timeout": dict(cmdline="ahci.io_timeout=1", throttle=",throttling.iops-total=2"),
-    "flush":   dict(cmdline="", throttle=""),
+    "data":    dict(cmdline="", throttle=None),
+    "root":    dict(cmdline="", throttle=None),
+    "poll":    dict(cmdline="ahci.ncq=0 ahci.irq=0", throttle=None),
+    "err":     dict(cmdline="ahci.testerr=40", throttle=None),
+    "timeout": dict(cmdline="ahci.io_timeout=1", throttle=dict(bps=2048)),
+    "slow":    dict(cmdline="", throttle=dict(iops=2)),
+    "flush":   dict(cmdline="", throttle=None),
 }
 
 
@@ -145,6 +148,8 @@ def log_checks(check, name, log, arch):
         check(has("port reset done"), f"{name}: port reset done, commands run again")
     else:
         check(not has("TIMED OUT") and not has("port reset done") and not has("device or interface error"), f"{name}: no error, no timeout, no reset")
+    if name != "flush":
+        check(re.search(r"ahci\d+ port \d+: (read|write) of \d+ sectors at \d+ failed", log) is None, f"{name}: no read or write failed")
     check(not has("marked dead"), f"{name}: no port given up")
     check(not has("KERNEL PANIC"), f"{name}: no panic")
     check(has("flush ok, standby ok"), f"{name}: caches emptied and drives parked at power-off")
@@ -202,7 +207,7 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
                      "file.inject-error.0.errno=5,file.inject-error.0.once=on,werror=report")
         env["LEANDROS_QEMU_EXTRA"] = (
             "-device ich9-ahci,id=ahcit "
-            f"-drive if=none,id=sd0,format=raw,{file0},discard=unmap{m['throttle']} -device ide-hd,drive=sd0,bus=ahcit.0,serial=ahcitest0,discard_granularity=512 "
+            f"-drive if=none,id=sd0,format=raw,{file0},discard=unmap -device ide-hd,drive=sd0,bus=ahcit.0,serial=ahcitest0,discard_granularity=512 "
             f"-drive if=none,id=sd1,format=raw,file={d1} -device ide-hd,drive=sd1,bus=ahcit.1,serial=ahcitest1 "
             f"-drive if=none,id=cd0,format=raw,file={cd},media=cdrom,readonly=on -device ide-cd,drive=cd0,bus=ahcit.2")
     try:
@@ -236,23 +241,26 @@ def one_mode(arch, run_id, name, base, imgs, data, cfg, check):
         if not (a and b): return
         print(f"info: {name}: disks {a} ({D0_MB} MiB) and {b} ({D1_MB} MiB), CD drives {sr}")
         expect_b = sha(data[1])
-        if name == "timeout":
+        if m["throttle"]:
             res = {}
+            limit = lambda **kw: qmp("block_set_io_throttle", {**dict(device="sd0", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0), **kw})
             def late():
                 try: return len(driver.full_log_pieces(open(f"/tmp/leandros-{run_id}-serial-full.log", errors="replace").read(), "TIMED OUT")) - 1
                 except OSError: return 0
             before = late()
 
             def lift():
-                # Not before a command timed out, however long the shell needs to start the program.
+                # timeout: not before a command timed out, however long the shell needs to start the program.
                 end = time.monotonic() + 60
-                while time.monotonic() < end and late() <= before: time.sleep(0.3)
-                res["r"] = qmp("block_set_io_throttle", dict(device="sd0", bps=0, bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0))
+                if name == "slow": time.sleep(30)
+                while name == "timeout" and time.monotonic() < end and late() <= before: time.sleep(0.3)
+                res["r"] = limit()
+            check("error" not in limit(**m["throttle"]), f"{name}: disk throttled over QMP")
             th = threading.Thread(target=lift); th.start()
             rc, out = drv("run", f"nvmebench {a} -r {RANGE} -v -t 4; echo VERIFY_RC=$?", "400", timeout=500)
             th.join()
-            check("error" not in res.get("r", {"error": 1}), "timeout: throttle lifted over QMP", res)
-            check("VERIFY_RC=0" in out and "ok" in out, "timeout: verify correct after the resets", out if len(out) < 400 else out[:1500] + " ... " + out[-200:])
+            check("error" not in res.get("r", {"error": 1}), f"{name}: throttle lifted over QMP", res)
+            check("VERIFY_RC=0" in out and "ok" in out, f"{name}: every write and read of verify succeeds with the right data", out if len(out) < 400 else out[:1500] + " ... " + out[-200:])
         elif name == "flush":
             dd = f"dd if=/dev/zero of={a} bs=4096 count=1 conv=fsync"
             out = drv("run", f"{dd} 2>&1; echo DD1_RC=$?; {dd} 2>&1; echo DD2_RC=$?", "60", timeout=120)[1]
