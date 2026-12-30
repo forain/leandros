@@ -37,7 +37,6 @@ pub const MAX_BASIC: u32 = 0x10;
 /// Highest extended leaf we report.
 pub const MAX_EXT: u32 = 0x8000_0022;
 /// KVM paravirtual leaves.
-pub const KVM_SIG_LEAF: u32 = 0x4000_0000;
 pub const KVM_FEAT_LEAF: u32 = 0x4000_0001;
 /// KVM_FEATURE_CLOCKSOURCE | CLOCKSOURCE2 | CLOCKSOURCE_STABLE_BIT: the only PV features offered.
 pub const KVM_FEATURES: u32 = (1 << 0) | (1 << 3) | (1 << 24);
