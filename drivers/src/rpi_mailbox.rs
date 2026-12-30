@@ -162,7 +162,7 @@ const FB_ALIGN: u32 = 4096;
 
 // ── Property buffer ───────────────────────────────────────────────────────────
 
-use crate::rpi_mailbox_logic::{Event, Link, Port, Sim, SimPort, Start, SLOTS, WORDS as BUF_WORDS};
+use crate::rpi_mailbox_logic::{Answered, Event, Link, Port, Sim, SimPort, Start, SLOTS, WORDS as BUF_WORDS};
 
 // 64 words = 256 B = four 64-byte cache lines per message; the longest message below is 35 words.
 
@@ -505,6 +505,22 @@ fn log_event(e: Event) {
     }
 }
 
+/// What the firmware answered before it stopped: the only trace of what led there.
+fn log_history(total: usize, last: &[Option<Answered>], now: u64) {
+    log("[MBOX] messages answered before: ");
+    log_dec(total as u32);
+    log("; the last ones, oldest first:\n");
+    for a in last.iter().flatten() {
+        log("[MBOX]   tag ");
+        log_h32(a.tag);
+        log(" took ");
+        log_dec((a.took / 1000) as u32);
+        log(" us, ");
+        log_dec((now.saturating_sub(a.at) / 1_000_000) as u32);
+        log(" ms ago\n");
+    }
+}
+
 /// How the calling context may wait for the firmware.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
@@ -615,7 +631,15 @@ unsafe fn call(hhdm_offset: usize, words: &[u32], ctx: Ctx, early: bool) -> Resu
             (ev, done)
         });
         let Some((ev, done)) = step else { break Err(MboxError::Unavailable) };
-        if let Some(e) = ev { log_event(e); }
+        if let Some(e) = ev {
+            log_event(e);
+            // Copied under the lock, printed outside it.
+            if matches!(e, Event::Died { .. }) {
+                if let Some((total, last)) = with_state(ctx == Ctx::Masked, |s| s.link.history()) {
+                    log_history(total, &last, now_ns());
+                }
+            }
+        }
         match done {
             Some(true) => break Ok(()),
             Some(false) => break Err(if slot.is_some() { MboxError::Timeout } else { unsent }),

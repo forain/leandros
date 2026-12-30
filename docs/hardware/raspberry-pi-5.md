@@ -334,7 +334,7 @@ On the serial console, `[MBOX] fb code=0x80000000` means success; `alloc_bus=0x0
 All firmware property calls (clocks, power, reboot flags, throttling) go through the same module, one
 message at a time with a 1 s limit. When the firmware stops answering, one `[MBOX] firmware stopped
 answering` line is logged, later calls fail at once, and a probe goes out every 1 to 60 s until
-`[MBOX] firmware answers again`. `mbox.dead=<start s>[,<length s>][,take]` simulates that for tests.
+`[MBOX] firmware answers again`. The first line is followed by the last 8 answered messages (tag, time taken, age). `mbox.dead=<start s>[,<length s>][,take]` simulates that for tests.
 
 The BCM2712 has no 2D engine, so console text is drawn by the CPU; see
 [graphics/console.md](../graphics/console.md).
