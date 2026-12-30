@@ -12777,6 +12777,35 @@ fn fetch_hidden(l: mm::vmm::HiddenLoad) -> Option<alloc::vec::Vec<u8>> {
     ok.then_some(page)
 }
 
+/// The memory of a process for somebody who need not trace it: /proc/<pid>/mem, process_vm_readv and process_vm_writev. It is
+/// the memory the process had when the right to it was checked. After an execve or an exit it is gone, and whoever holds
+/// this gets nothing of the next program or of a process that takes over the pid. It keeps no page of it alive.
+pub struct ProcMem(TraceeMem);
+
+impl ProcMem {
+    /// For `caller`, both thread ids. Decided as for ptrace, in the lock hold and of the program image that the memory
+    /// belongs to. None: the task has no memory (a kernel thread, a zombie). Err: ESRCH, EPERM, EINTR.
+    pub fn open(caller: Pid, target: Pid, mode: cred::PtraceMode) -> Result<Option<ProcMem>, isize> {
+        of_one_image(target, || 0, || {
+            let rq = RUN_QUEUE.lock();
+            let (Some(c), Some(t)) = (rq.find_pid(caller), rq.find_pid(target)) else { return Err(-3) };
+            // Without ptrace(2) there is no way into another process here either.
+            if t.tgid != c.tgid && !ptrace::enabled() { return Err(-1); }
+            if !cred::may_access(&rq, c, t, mode) { return Err(-1); }
+            Ok(TraceeMem::of(&rq, t).map(ProcMem))
+        })?
+    }
+
+    /// Bytes within one page. `force`: also where the mapping forbids it to the process itself (a debugger's access).
+    pub fn read(&self, src: usize, dst: &mut [u8], force: bool) -> bool { self.0.read_as(src, dst, force) }
+
+    /// As [`read`](Self::read). A forced write changes the process's own copy of a private page, never the file behind it.
+    pub fn write(&self, dst: usize, src: &[u8], force: bool) -> bool { self.0.write_as(dst, src, force) }
+
+    /// The process has exited or executed another program: why an access failed.
+    pub fn gone(&self) -> bool { self.0.with(|_| ()).is_none() }
+}
+
 impl TraceeMem {
     /// The memory `t` runs in. Under RUN_QUEUE, in the hold that decided that the caller may have it: an execve that comes
     /// later gives the task other memory, not the caller.
@@ -12792,15 +12821,18 @@ impl TraceeMem {
         with_foreign_as(&self.space, self.pid, f)?.ok()
     }
 
-    /// Bytes within one page.
-    pub(crate) fn read(&self, src: usize, dst: &mut [u8]) -> bool {
+    /// Bytes within one page, whatever the rights of the mapping are: Linux reads with FOLL_FORCE.
+    pub(crate) fn read(&self, src: usize, dst: &mut [u8]) -> bool { self.read_as(src, dst, true) }
+
+    /// Without `force` only what the task itself could read.
+    fn read_as(&self, src: usize, dst: &mut [u8], force: bool) -> bool {
         use mm::vmm::HiddenLoad;
         if dst.is_empty() { return true; }
         let n = dst.len();
         let mut hidden = None;
         let ok = self.each(src, |a| {
-            // Whatever the rights are: Linux reads with FOLL_FORCE.
             if !uaccess::user_range_ok(src, n) || src == 0 || a.find(src).is_none() { return MemStep::Done(false); }
+            if !force && !foreign_range_ok(a, src, n, false) { return MemStep::Done(false); }
             match a.load_no_access(src, dst) {
                 None => {}
                 Some(HiddenLoad::Done) => return MemStep::Done(true),
@@ -12819,7 +12851,10 @@ impl TraceeMem {
     }
 
     /// Bytes within one page, also into code (see `debug_store`).
-    pub(crate) fn write(&self, dst: usize, src: &[u8]) -> bool {
+    pub(crate) fn write(&self, dst: usize, src: &[u8]) -> bool { self.write_as(dst, src, true) }
+
+    /// Without `force` only what the task itself could write.
+    fn write_as(&self, dst: usize, src: &[u8], force: bool) -> bool {
         use mm::vmm::DebugStore;
         if src.is_empty() { return true; }
         let mut page: Option<(mm::vmm::HiddenFrom, alloc::vec::Vec<u8>)> = None;
@@ -12828,6 +12863,7 @@ impl TraceeMem {
             let mut want = None;
             let ok = self.each(dst, |a| {
                 if !uaccess::user_range_ok(dst, src.len()) || dst == 0 { return MemStep::Done(false); }
+                if !force && !foreign_range_ok(a, dst, src.len(), true) { return MemStep::Done(false); }
                 match a.debug_store(dst, src, page.as_ref().map(|(f, b)| (f, &b[..]))) {
                     DebugStore::Done => MemStep::Done(true),
                     DebugStore::Refused => MemStep::Done(false),
