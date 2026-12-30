@@ -85,7 +85,8 @@ fn is_whole_disk(name: &str) -> bool {
         // nvme0n1, not nvme0n1p1
         return rest.contains('n') && !rest.contains('p') && rest.bytes().all(|c| c.is_ascii_digit() || c == b'n');
     }
-    if let Some(rest) = name.strip_prefix("mmcblk") {
+    // sr0: a CD drive, which the live image can be booted from; not sr0p1.
+    if let Some(rest) = name.strip_prefix("mmcblk").or_else(|| name.strip_prefix("sr")) {
         return !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit());
     }
     false
@@ -219,4 +220,20 @@ pub fn scan_disk(disk: &str) -> Vec<Part> {
 
 pub fn scan_all() -> Vec<Part> {
     whole_disks().iter().flat_map(|d| scan_disk(d)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_disk_names() {
+        for n in ["sda", "vdb", "nvme0n1", "mmcblk0", "sr0", "sr10"] {
+            assert!(is_whole_disk(n), "{n}");
+        }
+        for n in ["sda1", "nvme0n1p1", "mmcblk0p1", "sr", "sr0p1", "srx", "loop0"] {
+            assert!(!is_whole_disk(n), "{n}");
+        }
+        assert_eq!(part_dev("sr0", 2), "/dev/sr0p2");
+    }
 }
