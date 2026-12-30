@@ -379,6 +379,39 @@ fn a_live_file_is_read_and_written_in_place() {
     assert!(matches!(s.read_user(Ino(ino), 4096, b.as_mut_ptr(), 4), Err(e) if e == EACCES));
 }
 
+/// An open live file outlasts what it was opened by: it is written to and says itself that nothing is left. By name it is gone.
+#[test]
+fn an_open_live_file_outlasts_its_name() {
+    struct One(Arc<AtomicU64>);
+    impl DirProvider for One {
+        fn lookup(&self, name: &[u8]) -> Option<Spec> {
+            if name != b"7" || self.0.load(Ordering::SeqCst) == 0 { return None; }
+            let left = self.0.clone();
+            let open: OpenBy = Arc::new(|_f, _cx: &Cx| Ok(Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>));
+            let read: LiveRead = Arc::new(|_, _, _| Ok(0));
+            let write: LiveWrite = Arc::new(move |_, _, b| Ok(if left.load(Ordering::SeqCst) != 0 { b.len() } else { 0 }));
+            Some(Spec::live(open, read, write))
+        }
+        fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { if i > 0 { return None; } Some((b"7".to_vec(), self.lookup(b"7")?)) }
+    }
+    let there = Arc::new(AtomicU64::new(1));
+    let s = Synth::new("proc");
+    let d = s.add_path("d", Spec::dir_with(Arc::new(One(there.clone())))).unwrap();
+    let sv = fscore::serve::Serve::new(s.clone(), "/");
+    sv.set_fastw(true);
+    let cx = Cx::root();
+    let ino = s.lookup(Ino(d), b"7", &cx).unwrap().ino;
+    let (fh, _) = s.open(ino, 2, &cx).unwrap();
+    let put = || { sv.kill_priv_at_w(ino.0, &xattr::Cred::ROOT, &cx, 0, false, 0)?; s.write_file(ino, fh, 0, b"abc".as_ptr(), 3, &cx) };
+    assert_eq!(put().unwrap(), 3);
+    there.store(0, Ordering::SeqCst);
+    sv.drop_inode(ino.0);
+    assert!(matches!(s.lookup(Ino(d), b"7", &cx), Err(e) if e == ENOENT));
+    assert_eq!(put().unwrap(), 0);
+    s.release(ino, fh);
+    assert!(s.getattr(ino).is_err(), "closed, it is gone");
+}
+
 fn rd(s: &Synth, ino: u64, fh: Fh, off: u64, len: usize) -> R<Vec<u8>> {
     let mut b = vec![0u8; len];
     let n = s.read_file(Ino(ino), fh, off, b.as_mut_ptr(), len, &Cx::root())?;

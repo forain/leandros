@@ -1253,13 +1253,15 @@ impl InodeOps for Synth {
             Err(e) => Err(e),
         }
     }
-    fn getattr(&self, ino: Ino) -> R<Attr> {
-        self.revalidate(ino.0)?;
-        self.attr_of(&self.st.lock(), ino.0)
-    }
+    fn getattr(&self, ino: Ino) -> R<Attr> { self.getattr_ttl(ino).map(|a| a.0) }
     fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
-        self.revalidate(ino.0)?;
+        let there = self.revalidate(ino.0);
         let st = self.st.lock();
+        // An open live file outlasts what it was opened by, and says itself what is left: its attributes are the last ones known.
+        if let Err(e) = there {
+            let open = st.nodes.get(&ino.0).is_some_and(|n| n.dead && n.opens > 0 && matches!(n.spec.kind, Kind::Live { .. }));
+            return if open { Ok((self.attr_of(&st, ino.0)?, 0)) } else { Err(e) };
+        }
         let a = self.attr_of(&st, ino.0)?;
         Ok((a, Self::ttl_of(&st.nodes[&ino.0])))
     }
