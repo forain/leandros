@@ -134,6 +134,7 @@ Options:
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
+                             textroot host:textroottest.py alone (the root of the text-only Raspberry Pi 5 card in QEMU: login, first password, every library, services, apk)
                              rootpick host:rootpicktest.py alone (extra modern virtio disk ahead: root still found by LABEL)
                              net-e2e  netctltest + nmtest (mock, full and --ro) + host:nmrealtest.py
                                       (the NM shim on the real /dev/netctl + wifi_sim stack, own boot)
@@ -1684,6 +1685,7 @@ SUITES = {
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
              "host:pagecache-crashtest.py", *PARTS["host:usbunplugtest.py"], "host:powerctltest.py",
              "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
+    "textroot": ["host:textroottest.py"],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
     "cmdline": ["host:cmdlinetest.py"],
@@ -1935,6 +1937,7 @@ HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
+HOST_TIMEOUTS["textroottest.py"] = 3600  # makes a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
@@ -2015,7 +2018,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "s3guesttest.py": "x86_64", "mcfgsegtest.py": "x86_64",
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
@@ -2037,7 +2040,7 @@ HOST_ARCH_ONLY = {"pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
 # Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
-# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs; the video
+# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest and textroottest: on a machine without what an image build needs; the video
 # suite: on an aarch64 host, Linux or macOS, without ffmpeg.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
@@ -2370,6 +2373,8 @@ def host_run(c, timeout, arch=None, scale=1.0):
             st = "skip"
         # A full image build needs checkouts and files that only a build machine has.
         if c == "host:fastbuildtest.py --full" and r.returncode == 0 and re.search(r"^fastbuildtest: SKIP \(", out, re.M):
+            st = "skip"
+        if c == "host:textroottest.py" and r.returncode == 0 and re.search(r"^textroottest: SKIP \(", out, re.M):
             st = "skip"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
