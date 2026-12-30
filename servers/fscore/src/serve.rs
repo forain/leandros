@@ -335,11 +335,11 @@ pub struct Node { pub ino: u64, pub v: IView }
 /// The tries of one call by path that met ESTALE ([`Serve::retry`]); `at`: the epoch before this try, for a remote file system.
 struct Again { left: Cell<u32>, free: Cell<u32>, at: Cell<Option<u64>> }
 
-/// A directory of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
+/// A directory, or a regular file behind a link, of a canonical-path mount that `pid` opened as `rel`, for its next open (`Serve::open_dir_memo`): good while the file
 /// system's `dir_key` is `key`, which covers the caller, the walk and the directory.
-pub struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, path: Vec<u8>, cx: Cx }
+pub struct DirMemo { key: (u64, u64), pid: u32, follow: bool, rel: Vec<u8>, ino: u64, dir: bool, path: Vec<u8>, cx: Cx }
 impl DirMemo {
-    /// The host path of the directory, without links.
+    /// The host path of what was opened, without links.
     pub fn name(&self) -> &[u8] { &self.path }
 }
 const DIR_MEMOS: usize = 16;
@@ -3020,7 +3020,7 @@ impl Serve {
         if n.v.acl.is_some() || want & !perm_all(a.mode) != 0 { return None; }
         Some((-(DEVNODE_BASE + (a.rdev & 0xFFFF_FFFF) as i64), DevNode { ino: n.ino, gen: a.gen }))
     }
-    /// The key an open of a directory with `flags` is remembered under, taken before its walk. `None`: such an open is not remembered,
+    /// The key an open for reading with `flags` is remembered under, taken before its walk. `None`: such an open is not remembered,
     /// or something looks at every walk of this caller.
     fn dir_memo_key(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(u64, u64)> {
         // O_NONBLOCK, O_LARGEFILE (both numbers), O_CLOEXEC change nothing here.
@@ -3031,37 +3031,42 @@ impl Serve {
         self.fs.dir_key()
     }
     fn dir_slot(&self, pid: u32, rel: &[u8]) -> &Mutex<Option<Arc<DirMemo>>> { &self.dir_memo[fnv(pid as u64, rel) % DIR_MEMOS] }
-    /// Remember that `pid` opened directory `ino` as `rel`, whose real name is `canon`.
-    fn dir_memo_put(&self, key: (u64, u64), cx: &Cx, rel: &[u8], follow: bool, ino: u64, full: &[u8], canon: &[u8]) {
+    /// Remember that `pid` opened `ino`, a directory or a regular file, as `rel`, whose real name is `canon`. A file only when a link led
+    /// to it: the other walks to files are in `walk_memo`, and a program that reads a file of every process leaves these slots alone.
+    fn dir_memo_put(&self, key: (u64, u64), cx: &Cx, rel: &[u8], follow: bool, ino: u64, dir: bool, full: &[u8], canon: &[u8]) {
         // A link may only be the first name (`self`): then every directory of the walk is the root or above `ino`.
         let below = |p: &[u8]| -> Option<usize> { let p = p.strip_prefix(b"/").unwrap_or(p); Some(p.len() - p.iter().position(|&c| c == b'/')?) };
         let (Some(a), Some(b)) = (below(rel), below(canon)) else { return };
+        if !dir && rel == canon { return; }
         let last = &rel[rel.len() - a..];
         if last != &canon[canon.len() - b..] && (last[1..].contains(&b'/') || !canon.ends_with(last)) { return; }
         if last.windows(2).any(|w| w == b"//" || w == b"/.") || last.len() < 2 || last.ends_with(b"/") || !self.fs.dir_lasting(Ino(ino)) { return; }
         let copy = |s: &[u8]| -> Option<Vec<u8>> { let mut v = Vec::new(); v.try_reserve_exact(s.len()).ok()?; v.extend_from_slice(s); Some(v) };
         let Some(rel_) = copy(rel) else { return };
-        let Ok(e) = crate::room::arc(DirMemo { key, pid: cx.pid, follow, rel: rel_, ino, path: self.real_path(full, canon), cx: *cx }) else { return };
+        let Ok(e) = crate::room::arc(DirMemo { key, pid: cx.pid, follow, rel: rel_, ino, dir, path: self.real_path(full, canon), cx: *cx }) else { return };
         let old = self.dir_slot(cx.pid, rel).lock().replace(e);
         drop(old);
     }
-    /// Open the directory `full` again as before: no walk, the gate of the directory asked anew. `None`: nothing is remembered.
+    /// Open the directory or file `full` again as before: no walk, its gate asked anew. `None`: nothing is remembered.
     /// What is remembered came to this mount by the same name, so while the routing is unchanged the caller need not ask for the mount.
-    /// With the answer comes what was remembered: it has the name of the directory.
+    /// With the answer comes what was remembered: it has the name without links.
     pub fn open_dir_memo(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Arc<DirMemo>)> {
         let rel = self.rl(full);
         let e = self.dir_slot(pid, rel).lock().as_ref().filter(|e| e.pid == pid && e.follow == (flags & O_NOFOLLOW == 0) && e.rel == rel)?.clone();
         if self.dir_memo_key(host, full, flags)? != e.key { return None; }
-        match self.fs.open_dir_known(Ino(e.ino), e.key.0, flags as u32, &e.cx)? {
-            Err(ESTALE) => return None,
-            Err(x) => return Some((self.open_answer(erv(x)), e)),
-            Ok(()) => {}
-        }
+        if !e.dir && flags & O_DIRECTORY != 0 { return None; }
         let mut path = Vec::new();
         path.try_reserve_exact(e.path.len()).ok()?;
         path.extend_from_slice(&e.path);
-        let f = OFile { ino: e.ino, dir: true, pos: 0, path, fh: Fh(0), flags, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None };
-        Some((self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => erv(x) }), e))
+        let opened = if e.dir { self.fs.open_dir_known(Ino(e.ino), e.key.0, flags as u32, &e.cx)?.map(|_| (Fh(0), OpenFlags::default())) }
+            else { self.fs.open(Ino(e.ino), flags as u32, &e.cx) };
+        let (fh, ofl) = match opened {
+            Err(ESTALE) => return None,
+            Err(x) => return Some((self.open_answer(erv(x)), e)),
+            Ok(o) => o,
+        };
+        let f = OFile { ino: e.ino, dir: e.dir, pos: 0, path, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino), by: By::new(&e.cx), share: None };
+        Some((self.open_answer(match self.add_file(f) { Ok(slot) => rv(slot as i64), Err(x) => { if !e.dir { self.fs.release(Ino(e.ino), fh); } erv(x) } }), e))
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
@@ -3205,9 +3210,10 @@ impl Serve {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
         lc.ask.set(a(3) & OPEN_ASK != 0 && flags & O_PATH == 0);
-        let dir = node.v.attr.is_dir().then_some(node.ino);
+        let (ino, dir) = (node.ino, node.v.attr.is_dir());
+        let known = known.filter(|_| dir || node.v.attr.kind() == S_IFREG);
         let m = self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget);
-        if let (Some(key), Some(ino)) = (known, dir) { if arg(&m, 0) as i64 >= 0 { self.dir_memo_put(key, cx, self.rl(full), follow, ino, full, &canon_path); } }
+        if let Some(key) = known { if arg(&m, 0) as i64 >= 0 { self.dir_memo_put(key, cx, self.rl(full), follow, ino, dir, full, &canon_path); } }
         m
     }
 

@@ -105,3 +105,96 @@ fn a_directory_opens_from_memory_only_while_nothing_changed() {
     assert_eq!(send("/proc/self/fd", DIR), ENOENT.neg());
     assert_eq!(sv.open_files(), 0);
 }
+
+/// `/1` and in it `text`, a file of [`BIG`] bytes made in pieces, and `shut`, the same behind a gate; all while `up`.
+#[derive(Clone)]
+struct Files { top: bool, up: Arc<AtomicBool>, gate: Gate }
+const BIG: usize = 10_000;
+fn piece(c: &mut fscore::synth::SeqCur, o: &mut Vec<u8>) -> R<bool> {
+    let from = c.pos as usize;
+    let to = (from + 3000).min(BIG);
+    o.extend((from..to).map(|i| (i % 251) as u8));
+    c.pos = to as u64;
+    Ok(to < BIG)
+}
+impl DirProvider for Files {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if !self.up.load(SeqCst) { return None; }
+        let next: fscore::synth::SeqNext = Arc::new(|c: &mut _, o: &mut _, _: &Cx, _| piece(c, o));
+        match (self.top, name) {
+            (true, b"1") => Some(Spec::dir_with(Arc::new(Files { top: false, ..self.clone() })).with_mode(0o555)),
+            (false, b"text") => Some(Spec::seq(next).with_mode(0o444)),
+            (false, b"shut") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone())),
+            _ => None,
+        }
+    }
+    fn fresh(&self, name: &[u8], _: u64, _: u32, _: u32) -> Option<bool> { Some(self.lookup(name).is_some()) }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> {
+        let n: &[u8] = if self.top { [&b"1"[..]].get(i)? } else { [&b"text"[..], b"shut"].get(i)? };
+        Some((n.to_vec(), self.lookup(n)?))
+    }
+}
+
+#[test]
+fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
+    let (up, may) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+    let m = may.clone();
+    let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
+    let s = Synth::new("proc");
+    s.set_memo_key(|| Some(1));
+    s.add_path("p", Spec::dir_with(Arc::new(Files { top: true, up: up.clone(), gate })).with_mode(0o555)).unwrap();
+    s.add(ROOT, b"self", Spec::link(b"p/1")).unwrap();
+    let sv = Serve::new(s.clone(), "/proc");
+    sv.canon.store(true, SeqCst);
+    sv.walk_memo_ns.store(1 << 40, SeqCst);
+    sv.set_direct_open(true);
+    let h = H { creds: AtomicU32::new(0), watch: AtomicBool::new(false) };
+    let send = |path: &str, fl: u64| {
+        let p = path.as_bytes().to_vec();
+        let mut m = Message::empty();
+        m.tag = VFS_OPEN;
+        for (i, x) in [&p as *const Vec<u8> as u64, fl].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+        let v = i64::from_le_bytes(sv.handle(&h, &m, 1).data[0..8].try_into().unwrap());
+        if v >= 0 { sv.close_direct(v as u64); 0 } else { v }
+    };
+    let memo = |path: &str, fl: u64| sv.open_dir_memo(&h, path.as_bytes(), fl, 1).map(|(v, e)| {
+        if v >= 0 { assert_eq!(e.name(), path.replace("self", "p/1").as_bytes()); sv.close_direct(v as u64); 0 } else { v }
+    });
+    const DIR: u64 = 0o200000;
+    for path in ["/proc/self/text", "/proc/self/shut"] {
+        assert_eq!(memo(path, 0), None, "{path}: never opened");
+        for _ in 0..2 { assert_eq!(send(path, 0), 0); }
+        assert_eq!(memo(path, 0), Some(0), "{path}");
+        assert_eq!(memo(path, DIR), None, "{path}: O_DIRECTORY goes the general way");
+        assert_eq!(send(path, DIR), ENOTDIR.neg(), "{path}");
+        for fl in [1, 2, 0o1000, 0o10000000] { assert_eq!(memo(path, fl), None, "{path}: flags {fl:o}"); }
+    }
+    may.store(false, SeqCst);
+    assert_eq!(memo("/proc/self/shut", 0), Some(EACCES.neg()), "the gate is asked every time");
+    may.store(true, SeqCst);
+    // Without a link the walk memory serves the file: no slot here.
+    for _ in 0..2 { assert_eq!(send("/proc/p/1/text", 0), 0); }
+    assert_eq!(memo("/proc/p/1/text", 0), None);
+    // More handles than spare read states, each at its own place, over and over: no text of another handle, every offset right.
+    let ino = [&b"p"[..], b"1", b"text"].iter().fold(Ino(ROOT), |d, n| s.lookup(d, n, &Cx::root()).unwrap().ino);
+    for round in 0..3 {
+        let fhs: Vec<Fh> = (0..7).map(|_| s.open(ino, 0, &Cx::root()).unwrap().0).collect();
+        for (off, len) in [(0, 100), (100, 5000), (9000, 4000), (BIG, 10), (4095, 2), (0, 4096)] {
+            for (k, fh) in fhs.iter().enumerate() {
+                let (off, mut b) = (off + k, vec![0u8; len]);
+                let n = s.read_direct(ino, *fh, off as u64, &mut b).unwrap();
+                assert_eq!(n, len.min(BIG.saturating_sub(off)), "round {round}, {off}+{len}");
+                assert!(b[..n].iter().enumerate().all(|(i, x)| *x == ((off + i) % 251) as u8), "round {round}, {off}+{len}");
+            }
+        }
+        for fh in fhs { s.release(ino, fh); }
+    }
+    // Closed to others: the file itself.
+    s.setattr(ino, &SetAttr { mask: sa::MODE, mode: 0o400, ..Default::default() }, &Cx::root()).unwrap();
+    assert_eq!(send("/proc/self/text", 0), 0);
+    assert_eq!(memo("/proc/self/text", 0), None, "chmod of the file");
+    up.store(false, SeqCst);
+    assert_eq!(memo("/proc/self/shut", 0), None, "it is gone");
+    assert_eq!(send("/proc/self/shut", 0), ENOENT.neg());
+    assert_eq!(sv.open_files(), 0);
+}

@@ -221,13 +221,13 @@ pub trait FileOps {
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
     /// Numbers that change whenever anything changes that an answer of `dir_lasting` or `open_dir_known` rests on: the caller and its
-    /// rights, the objects behind the names, the attributes set here. `None`: directories are not opened from memory.
+    /// rights, the objects behind the names, the attributes set here. `None`: nothing is opened from memory.
     fn dir_key(&self) -> Option<(u64, u64)> { None }
-    /// May the walk to directory `ino` be left out while `dir_key` stays as it is? Yes when everybody may search every directory above
+    /// May the walk to directory or regular file `ino` be left out while `dir_key` stays as it is? Yes when everybody may search every directory above
     /// it, with no gate there, and everybody may read `ino` or its gate alone decides.
     fn dir_lasting(&self, _ino: Ino) -> bool { false }
     /// Open of directory `ino`, for which `dir_lasting` said yes at the `dir_key` whose first number is `k`; its gate is asked each time.
-    /// `None`: not known to be current any more.
+    /// `None`: not known to be current any more. (A file goes through `open`, which makes the handle and tests the same: ESTALE then.)
     fn open_dir_known(&self, _ino: Ino, _k: u64, _flags: u32, _cx: &Cx) -> Option<R<()>> { None }
     /// The same for another inode: an open that looks at nothing of the caller. `gen` as in `open_gen`.
     fn open_plain(&self, _ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { None }

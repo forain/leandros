@@ -377,6 +377,8 @@ pub fn try_box<T>(v: T) -> Option<alloc::boxed::Box<T>> {
 /// moment starts from the beginning with a state of its own and goes forward to its offset.
 struct SeqSt { next: SeqNext, ver: u64, cur: SeqCur, buf: Vec<u8>, base: u64, eof: bool }
 impl SeqSt { fn new(next: SeqNext, ver: u64) -> SeqSt { SeqSt { next, ver, cur: SeqCur::default(), buf: Vec::new(), base: 0, eof: false } } }
+/// How many read states of closed handles are kept, each with its buffer, for the next first reads (`St::seq_spare`).
+const SEQ_SPARE: usize = 4;
 
 struct Handle { by: Option<Arc<dyn core::any::Any + Send + Sync>>, seq: Option<alloc::boxed::Box<SeqSt>>, snap: Arc<Snap>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
 
@@ -433,6 +435,8 @@ struct St {
     sweep_cursor: u64,
     /// Stamps of reaped nodes, recycled for the next published one (see the hit path of `revalidate_ev`).
     stamp_pool: Vec<&'static Stamp>,
+    /// Read states of closed handles, empty: a small file read once needs neither the state nor its buffer from the allocator.
+    seq_spare: [Option<alloc::boxed::Box<SeqSt>>; SEQ_SPARE],
 }
 
 impl St {
@@ -480,7 +484,7 @@ impl Synth {
         let mut nodes = map();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(), sets: core::sync::atomic::AtomicU64::new(0),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new(), seq_spare: [const { None }; SEQ_SPARE] }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(), sets: core::sync::atomic::AtomicU64::new(0),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -1397,7 +1401,7 @@ impl FileOps for Synth {
     fn dir_lasting(&self, ino: Ino) -> bool {
         let st = self.st.lock();
         let Ok(a) = self.attr_of(&st, ino.0) else { return false };
-        if !a.is_dir() || a.attributes & ATTR_GATE_ALL == 0 && a.mode & 0o444 != 0o444 { return false; }
+        if !a.is_dir() && a.kind() != S_IFREG || a.attributes & ATTR_GATE_ALL == 0 && a.mode & 0o444 != 0o444 { return false; }
         let mut at = ino.0;
         for _ in 0..16 {
             if at == ROOT { return true; }
@@ -1463,12 +1467,18 @@ impl FileOps for Synth {
     }
     fn release(&self, _ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
-        let _by; // dropped after the lock
+        let (_h, epoch, ino); // the handle is dropped after the lock
         let mut st = self.st.lock();
         let Some(mut h) = st.handles.take(&fh.0) else { return };
-        _by = h.by.take();
-        if h.epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
-        let ino = h.ino;
+        if h.seq.as_ref().is_some_and(|s| s.cur.aux.is_none() && s.buf.capacity() <= 2 * SEQ_PIECE) {
+            if let Some(to) = st.seq_spare.iter_mut().find(|s| s.is_none()) {
+                *to = h.seq.take();
+                if let Some(s) = to { s.buf.clear(); s.cur.pos = 0; s.base = 0; s.eof = false; }
+            }
+        }
+        (epoch, ino) = (h.epoch, h.ino);
+        _h = h;
+        if epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
         let gone = match st.nodes.get_mut(&ino) { Some(n) if n.dead => { n.opens = n.opens.saturating_sub(1); n.opens == 0 } _ => false };
         if gone { Self::reap_chain(&mut st, ino); }
     }
@@ -1487,8 +1497,22 @@ impl FileOps for Synth {
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let (tok, hgen, hpar, hep, mut seq);
+        // The first read of a [`Kind::Seq`] file takes its producer in the same lock round. (A version read this early can only be too
+        // old: one `poll` too many.)
+        let mut first = None;
         let cached = { let mut st = self.st.lock(); match st.handles.get_mut(&fh.0) {
-            Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take(); if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
+            Some(h) => {
+                tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take();
+                let have = h.have;
+                let c = if off == 0 || !have { None } else { Some(h.snap.clone()) };
+                if seq.is_none() && !have && off == 0 {
+                    let stm = &mut *st;
+                    if let Some(Node { spec: Spec { kind: Kind::Seq { next }, .. }, ver, .. }) = stm.nodes.get(&ino.0) {
+                        first = Some((next.clone(), *ver, stm.seq_spare.iter_mut().find_map(|s| s.take())));
+                    }
+                }
+                c
+            },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
@@ -1497,7 +1521,11 @@ impl FileOps for Synth {
                 let current = self.handle_current(ino.0, hgen, hpar, hep)
                     .or_else(|e| { let p = Self::provider(&self.st.lock(), hpar); if p.is_some_and(|p| p.outlived()) { Ok(()) } else { Err(e) } }).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
                 // A handle that read before has its producer in the state; its version can only be old at offset 0.
-                let kind = if seq.is_some() && off != 0 { None } else { match self.kind_of(ino.0) {
+                let kind = if seq.is_some() && off != 0 { None } else if let Some((next, ver, spare)) = first {
+                    current?;
+                    seq = Some(match spare { Some(mut s) => { s.next = next; s.ver = ver; s } None => try_box(SeqSt::new(next, ver)).ok_or(ENOMEM)? });
+                    None
+                } else { match self.kind_of(ino.0) {
                     Ok((Kind::Seq { next }, ver)) => {
                         match seq.as_mut() { Some(s) => s.ver = ver, None if current.is_ok() => seq = Some(try_box(SeqSt::new(next, ver)).ok_or(ENOMEM)?), None => {} }
                         if seq.is_none() && off != 0 { return Ok(0); }
