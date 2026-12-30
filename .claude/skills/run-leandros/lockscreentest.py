@@ -70,7 +70,18 @@ def locker_pids():
 
 
 def as_user(cmd, t=60):
-    return ds.sh(f"su leandro -c '{cmd}; echo USER-RC=$?' 2>&1", t)
+    # su gives no session environment: busctl and loginctl need the session's bus.
+    env = f"export XDG_RUNTIME_DIR={RUN} DBUS_SESSION_BUS_ADDRESS=unix:path={RUN}/bus"
+    return ds.sh(f"su leandro -c '{env}; {cmd}; echo USER-RC=$?' 2>&1", t)
+
+
+def capture_stdout():
+    """cosmic-session writes its own log, the lock screen's lines in it, to stdout; the image keeps only stderr. Keep both
+    in this VM, before the login starts the session."""
+    out = ds.sh("""sed -i 's/^exec 2>>"$_slog"$/exec >>"$_slog" 2>\\&1/' /bin/start-cosmic-leandros; """
+                "echo N=$(grep -c '^exec >>' /bin/start-cosmic-leandros)", 30)
+    if not re.search(r"^N=1\s*$", out, re.M):
+        sys.exit("start-cosmic-leandros: the line that opens the session log has changed")
 
 
 class Lock:
@@ -102,6 +113,7 @@ def main():
         sys.exit("serial login failed")
     ds.SER = driver._Serial()
     wait("greeter", ds.have("cosmic-greeter-login"), 180)
+    capture_stdout()
     ds.SER.pump(3 * ds.SCALE)
     ds.typ(PASSWORD)
     ds.key("ret")
