@@ -138,7 +138,7 @@ impl FdinfoProv {
         let v = Nm::new(&self.vname)?;
         let t = match self.tname.as_deref() { Some(n) => Some(Nm::new(n)?), None => None };
         let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_fdinfo_show(v.s(), t.as_ref().map(Nm::s), fd, tok, o).map_err(errno));
-        Some(Spec::attr_tok(show).gated(may_look(v, t)).owned(u, g).mute(EINVAL).per_caller())
+        Some(Spec::attr_tok(show).gated(may_look(v, t)).gate_of_dir().owned(u, g).mute(EINVAL).per_caller())
     }
 }
 impl fscore::synth::DirProvider for FdinfoProv {

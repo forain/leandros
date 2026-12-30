@@ -106,9 +106,10 @@ fn a_directory_opens_from_memory_only_while_nothing_changed() {
     assert_eq!(sv.open_files(), 0);
 }
 
-/// `/1` and in it `text`, a file of [`BIG`] bytes made in pieces, and `shut`, the same behind a gate; all while `up`.
+/// `/1` and in it `text`, a file of [`BIG`] bytes made in pieces, and `shut`, the same behind a gate; all while `up`. `/1/in` is behind the
+/// gate, `same` in it names that rule as its own, `other` has the gate but does not say so.
 #[derive(Clone)]
-struct Files { top: bool, up: Arc<AtomicBool>, gate: Gate }
+struct Files { at: u8, up: Arc<AtomicBool>, gate: Gate }
 const BIG: usize = 10_000;
 fn piece(c: &mut fscore::synth::SeqCur, o: &mut Vec<u8>) -> R<bool> {
     let from = c.pos as usize;
@@ -121,16 +122,19 @@ impl DirProvider for Files {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         if !self.up.load(SeqCst) { return None; }
         let next: fscore::synth::SeqNext = Arc::new(|c: &mut _, o: &mut _, _: &Cx, _| piece(c, o));
-        match (self.top, name) {
-            (true, b"1") => Some(Spec::dir_with(Arc::new(Files { top: false, ..self.clone() })).with_mode(0o555)),
-            (false, b"text") => Some(Spec::seq(next).with_mode(0o444)),
-            (false, b"shut") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone())),
+        match (self.at, name) {
+            (0, b"1") => Some(Spec::dir_with(Arc::new(Files { at: 1, ..self.clone() })).with_mode(0o555)),
+            (1, b"text") => Some(Spec::seq(next).with_mode(0o444)),
+            (1, b"shut") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone())),
+            (1, b"in") => Some(Spec::dir_with(Arc::new(Files { at: 2, ..self.clone() })).with_mode(0o555).gated(self.gate.clone())),
+            (2, b"same") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone()).gate_of_dir()),
+            (2, b"other") => Some(Spec::seq(next).with_mode(0o444).gated(self.gate.clone())),
             _ => None,
         }
     }
     fn fresh(&self, name: &[u8], _: u64, _: u32, _: u32) -> Option<bool> { Some(self.lookup(name).is_some()) }
     fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> {
-        let n: &[u8] = if self.top { [&b"1"[..]].get(i)? } else { [&b"text"[..], b"shut"].get(i)? };
+        let n: &[u8] = [&[&b"1"[..]][..], &[b"text", b"shut", b"in"], &[b"same", b"other"]][self.at as usize].get(i)?;
         Some((n.to_vec(), self.lookup(n)?))
     }
 }
@@ -142,8 +146,9 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
     let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
     let s = Synth::new("proc");
     s.set_memo_key(|| Some(1));
-    s.add_path("p", Spec::dir_with(Arc::new(Files { top: true, up: up.clone(), gate })).with_mode(0o555)).unwrap();
+    s.add_path("p", Spec::dir_with(Arc::new(Files { at: 0, up: up.clone(), gate })).with_mode(0o555)).unwrap();
     s.add(ROOT, b"self", Spec::link(b"p/1")).unwrap();
+    s.add(ROOT, b"me", Spec::link(b"p")).unwrap();
     let sv = Serve::new(s.clone(), "/proc");
     sv.canon.store(true, SeqCst);
     sv.walk_memo_ns.store(1 << 40, SeqCst);
@@ -158,7 +163,7 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
         if v >= 0 { sv.close_direct(v as u64); 0 } else { v }
     };
     let memo = |path: &str, fl: u64| sv.open_dir_memo(&h, path.as_bytes(), fl, 1).map(|(v, e)| {
-        if v >= 0 { assert_eq!(e.name(), path.replace("self", "p/1").as_bytes()); sv.close_direct(v as u64); 0 } else { v }
+        if v >= 0 { assert_eq!(e.name(), path.replace("self", "p/1").replace("/me/", "/p/").as_bytes()); sv.close_direct(v as u64); 0 } else { v }
     });
     const DIR: u64 = 0o200000;
     for path in ["/proc/self/text", "/proc/self/shut"] {
@@ -169,8 +174,11 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
         assert_eq!(send(path, DIR), ENOTDIR.neg(), "{path}");
         for fl in [1, 2, 0o1000, 0o10000000] { assert_eq!(memo(path, fl), None, "{path}: flags {fl:o}"); }
     }
+    for path in ["/proc/me/1/in/same", "/proc/me/1/in/other"] { for _ in 0..2 { assert_eq!(send(path, 0), 0); } }
+    assert_eq!(memo("/proc/me/1/in/same", 0), Some(0), "its gate stands for that of its directory");
+    assert_eq!(memo("/proc/me/1/in/other", 0), None, "the gate of the directory was not asked");
     may.store(false, SeqCst);
-    assert_eq!(memo("/proc/self/shut", 0), Some(EACCES.neg()), "the gate is asked every time");
+    for path in ["/proc/self/shut", "/proc/me/1/in/same"] { assert_eq!(memo(path, 0), Some(EACCES.neg()), "{path}: the gate is asked every time"); }
     may.store(true, SeqCst);
     // Without a link the walk memory serves the file: no slot here.
     for _ in 0..2 { assert_eq!(send("/proc/p/1/text", 0), 0); }
@@ -194,7 +202,7 @@ fn a_file_behind_a_link_opens_from_memory_and_reads_the_same() {
     assert_eq!(send("/proc/self/text", 0), 0);
     assert_eq!(memo("/proc/self/text", 0), None, "chmod of the file");
     up.store(false, SeqCst);
-    assert_eq!(memo("/proc/self/shut", 0), None, "it is gone");
+    for path in ["/proc/self/shut", "/proc/me/1/in/same"] { assert_eq!(memo(path, 0), None, "{path}: it is gone"); }
     assert_eq!(send("/proc/self/shut", 0), ENOENT.neg());
     assert_eq!(sv.open_files(), 0);
 }
