@@ -377,7 +377,7 @@ The Pi 5's fan and `/proc/thermal` are in [raspberry-pi-5.md](raspberry-pi-5.md#
 | Machine | Watchdog |
 |---|---|
 | Raspberry Pi 5 | The BCM2712 PM watchdog, on by default (`wdt.off=1`) |
-| AMD desktops | The FCH watchdog, with `wdt.fch=SECS` or during a `trial.deadline=MIN` trial |
+| AMD desktops | The FCH watchdog, with `wdt.fch=SECS` (at least 10 s) or during a `trial.deadline=MIN` trial |
 | Others | A software watchdog thread that restarts the machine |
 
 - The kernel feeds the watchdog until userspace first opens the device. Then `/bin/wdtd` does (60 s

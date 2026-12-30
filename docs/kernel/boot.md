@@ -214,7 +214,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `reboot.quiesce=`, `reboot.method=`, `reboot.type=`, `reboot.hda_crst=`, `reboot.xhci_hcrst=`, `reboot.usb_vbus=`, `reboot.busmaster=` | see `power.rs` | device quiesce and reset method of a restart | [above](#restart-power-off-and-the-pi-5-tryboot) |
 | `kexec.devreset=`, `kexec.sbr=`, `kexec.fbreset=`, `kexec.cpuoff=`, `kexec.el2=`, `kexec.el2dump=`, `kexec.fdt_low=`, `kexec.keep_fdt_hole=` | `1`, `1`, `0`, auto, `1`, `0`, `0`, `0` | PCI resets, CPU parking and EL2 hand-over of a kexec | [above](#kexec-leandros-to-leandros) |
 | `leandros.tryboot=1`, `tryboot.deadline=SECS`, `tryboot.arm=SECS` | off, `900`, off | Pi 5 trial boot and its deadline; arm a kexec trial deadline | [above](#restart-power-off-and-the-pi-5-tryboot), [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
-| `wdt.user=`, `wdt.fch=SECS`, `trial.deadline=MIN` | on, off, off | `/dev/watchdog`; AMD FCH hardware watchdog (a deadline trial turns it on) | [raspberry-pi-5](../hardware/raspberry-pi-5.md), [pc](../hardware/pc.md) |
+| `wdt.user=`, `wdt.fch=SECS`, `trial.deadline=MIN` | on, off, off | `/dev/watchdog`; AMD FCH hardware watchdog, at least 10 s (a deadline trial turns it on) | [raspberry-pi-5](../hardware/raspberry-pi-5.md), [pc](../hardware/pc.md) |
 | `hb=`, `hb.secs=` | on for the Pi 5, `300` | periodic heartbeat line on the console | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `mm.hhdmfill=`, `direct.acpimap=` | on | `0`: do not fill HHDM gaps; do not map ACPI tables on a direct x86-64 boot | above |
 | `acpi=force` | off | AArch64: take the platform from ACPI, ignore the DTB | [arch-aarch64](arch-aarch64.md#acpi-only-boot-acpiforce) |
