@@ -13,6 +13,8 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] --placement GroupName=ec2bench-x86_64 --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A i-P
 + boot probes for L A P (running, ssh banner, ssh command)
++ ssh L: cat /proc/uptime; dmesg; cat /var/log/sshd.log > OUT/boot-L.txt
++ ssh A: cat /proc/uptime; systemd-analyze; sudo journalctl -b -o short-monotonic --no-pager -u sshd -u cloud-init-local -u cloud-init > OUT/boot-A.txt
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
@@ -51,6 +53,7 @@ ami: ami-DRYRUN
 + ssh L:  nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
 + ssh L: cat /tmp/sink.out  [case udp_rx rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 before the disk rows]
 + ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
@@ -63,6 +66,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 after the disk rows]
 == rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
@@ -75,6 +79,7 @@ ami: ami-DRYRUN
 + ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: o=$(sed 's/.*\[\(.*\)\].*/\1/' /sys/kernel/mm/transparent_hugepage/enabled); echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo /tmp/ec2bench memcpy; echo $o | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null  [case nothp_memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os al2023]
@@ -89,6 +94,7 @@ ami: ami-DRYRUN
 + ssh A: sudo nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
 + ssh A: cat /tmp/sink.out  [case udp_rx rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 before the disk rows]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
@@ -101,6 +107,7 @@ ami: ami-DRYRUN
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 after the disk rows]
 ### x86_64 (c6id.large)
 
 | benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
@@ -135,6 +142,8 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A
 + boot probes for L A P (running, ssh banner, ssh command)
++ ssh L: cat /proc/uptime; dmesg; cat /var/log/sshd.log > OUT/boot-L.txt
++ ssh A: cat /proc/uptime; systemd-analyze; sudo journalctl -b -o short-monotonic --no-pager -u sshd -u cloud-init-local -u cloud-init > OUT/boot-A.txt
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
@@ -168,6 +177,7 @@ ami: ami-DRYRUN
 + ssh L:  nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh L:  /tmp/ec2bench udpblast 127.0.0.1 5204 64 8  [case udp_lo_tx rep 1 os leandros]
 + ssh L: cat /tmp/sink.out  [case udp_lo_rx rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 before the disk rows]
 + ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
@@ -180,6 +190,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 after the disk rows]
 == rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
@@ -192,6 +203,7 @@ ami: ami-DRYRUN
 + ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: o=$(sed 's/.*\[\(.*\)\].*/\1/' /sys/kernel/mm/transparent_hugepage/enabled); echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo /tmp/ec2bench memcpy; echo $o | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null  [case nothp_memcpy rep 1 os al2023]
 + ssh A: sudo nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & sudo nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & sudo nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
 + ssh A: sudo /tmp/ec2bench tcp 127.0.0.1 5201 8 1 S  [case lo_tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp 127.0.0.1 5201 8 1 R  [case lo_tcp rep 1 os al2023]
@@ -204,6 +216,7 @@ ami: ami-DRYRUN
 + ssh A: sudo nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh A: sudo /tmp/ec2bench udpblast 127.0.0.1 5204 64 8  [case udp_lo_tx rep 1 os al2023]
 + ssh A: cat /tmp/sink.out  [case udp_lo_rx rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 before the disk rows]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
@@ -216,6 +229,7 @@ ami: ami-DRYRUN
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 after the disk rows]
 ### x86_64 (c6id.large)
 
 | benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
@@ -251,6 +265,8 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] --placement GroupName=ec2bench-aarch64 --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A i-P
 + boot probes for L A P (running, ssh banner, ssh command)
++ ssh L: cat /proc/uptime; dmesg; cat /var/log/sshd.log > OUT/boot-L.txt
++ ssh A: cat /proc/uptime; systemd-analyze; sudo journalctl -b -o short-monotonic --no-pager -u sshd -u cloud-init-local -u cloud-init > OUT/boot-A.txt
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
@@ -289,6 +305,7 @@ ami: ami-DRYRUN
 + ssh L:  nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
 + ssh L: cat /tmp/sink.out  [case udp_rx rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 before the disk rows]
 + ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
@@ -301,6 +318,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 after the disk rows]
 == rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
@@ -313,6 +331,7 @@ ami: ami-DRYRUN
 + ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: o=$(sed 's/.*\[\(.*\)\].*/\1/' /sys/kernel/mm/transparent_hugepage/enabled); echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo /tmp/ec2bench memcpy; echo $o | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null  [case nothp_memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os al2023]
@@ -327,6 +346,7 @@ ami: ami-DRYRUN
 + ssh A: sudo nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
 + ssh A: cat /tmp/sink.out  [case udp_rx rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 before the disk rows]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
@@ -339,6 +359,7 @@ ami: ami-DRYRUN
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 after the disk rows]
 ### aarch64 (c7gd.large)
 
 | benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
@@ -373,6 +394,8 @@ ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
 + ec2-watchdog.sh start 45 us-east-1 leandros-ec2 i-L i-A
 + boot probes for L A P (running, ssh banner, ssh command)
++ ssh L: cat /proc/uptime; dmesg; cat /var/log/sshd.log > OUT/boot-L.txt
++ ssh A: cat /proc/uptime; systemd-analyze; sudo journalctl -b -o short-monotonic --no-pager -u sshd -u cloud-init-local -u cloud-init > OUT/boot-A.txt
 == push the benchmark binary
 + ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
@@ -406,6 +429,7 @@ ami: ami-DRYRUN
 + ssh L:  nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh L:  /tmp/ec2bench udpblast 127.0.0.1 5204 64 8  [case udp_lo_tx rep 1 os leandros]
 + ssh L: cat /tmp/sink.out  [case udp_lo_rx rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 before the disk rows]
 + ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
@@ -418,6 +442,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L: cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic  [rep 1 after the disk rows]
 == rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
@@ -430,6 +455,7 @@ ami: ami-DRYRUN
 + ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: o=$(sed 's/.*\[\(.*\)\].*/\1/' /sys/kernel/mm/transparent_hugepage/enabled); echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo /tmp/ec2bench memcpy; echo $o | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null  [case nothp_memcpy rep 1 os al2023]
 + ssh A: sudo nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & sudo nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & sudo nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
 + ssh A: sudo /tmp/ec2bench tcp 127.0.0.1 5201 8 1 S  [case lo_tcp rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench tcp 127.0.0.1 5201 8 1 R  [case lo_tcp rep 1 os al2023]
@@ -442,6 +468,7 @@ ami: ami-DRYRUN
 + ssh A: sudo nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
 + ssh A: sudo /tmp/ec2bench udpblast 127.0.0.1 5204 64 8  [case udp_lo_tx rep 1 os al2023]
 + ssh A: cat /tmp/sink.out  [case udp_lo_rx rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 before the disk rows]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
@@ -454,6 +481,7 @@ ami: ami-DRYRUN
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
 + ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: cat /proc/uptime /proc/interrupts  [rep 1 after the disk rows]
 ### aarch64 (c7gd.large)
 
 | benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
