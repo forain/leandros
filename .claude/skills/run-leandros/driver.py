@@ -2031,6 +2031,14 @@ def cmd_login(user, password, timeout=20):
         sys.exit(2)
 
 
+def _echo_end(buf, needle):
+    """Where the echo of the sent line `needle` ends in `buf`, or -1. Kernel lines do not count: a short command is part of many
+    of them ("dir" in "(dirty 0 KiB"), and one that came between the send and the echo ended the read at the prompt that was
+    painted before the command ran, with no output."""
+    pos = _KLOG_LINE_RE.sub(lambda m: bytes(len(m.group())), buf).find(needle)
+    return -1 if pos == -1 else pos + len(needle)
+
+
 def _serial_send(command, timeout=8):
     """Send one command to the shell, return output up to next prompt."""
     s = _connect_with_retry(SERIAL_SOCK)
@@ -2128,10 +2136,10 @@ def _serial_send(command, timeout=8):
                 # already printed RC=0 and redrawn its prompt. Only bytes after
                 # the echo count, so the pre-command repaint cannot match.
                 if not armed:
-                    pos = buf.find(echo_needle)
-                    if pos != -1:
+                    end = _echo_end(buf, echo_needle)
+                    if end != -1:
                         armed = True
-                        echo_end = pos + len(echo_needle)
+                        echo_end = end
                 if armed and _at_prompt(buf[max(echo_end, len(buf) - 4096):]):
                     break
             except BlockingIOError:

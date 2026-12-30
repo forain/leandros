@@ -359,6 +359,10 @@ check("the_limit_holds", _r is None and 3 <= _t < 4)
 _banner = "\n######\n## NO GPU RENDERER: the graphical login was NOT started.\n## Details: /var/log/greetd.log.\n######\nStarting getty loop...\n\nLeandrOS\n\n"
 check("no_part_of_a_banner_is_a_prompt", not [i for i in range(len(_banner) + 1) if driver._at_prompt(_banner[:i].encode())])
 check("a_banner_after_the_password_is_no_prompt", not driver._login_prompt_seen(_banner.encode()))
+_kl = b"[   20.261089] [pcache] 5 s: hits 23697 (dirty 0 KiB, written back 0)\n"
+check("a_kernel_line_is_not_the_echo_of_a_command",
+      driver._echo_end(_kl, b"dir") == -1 and driver._echo_end(_kl[:40] + b"[   20.3] x dir", b"dir") == -1
+      and driver._echo_end(_kl + b"brush-0.5#   dir\x1b7", b"dir") == len(_kl) + len(b"brush-0.5#   dir"))
 check("shell_prompts_are_seen", all(driver._at_prompt(b"\n" + p) for p in (b"brush-0.5# ", b"# ", b"$ ", b"user@host:~$ "))
       and driver._login_prompt_seen(b"\n" + _banner.encode() + b"brush-0.5# "))
 check("a_start_waits_for_the_login_behind_a_banner", (_boot(["\n######\n## ", "NO GPU RENDERER\n######\n", "login: "], 0.7, timeout=6)[0] or "").endswith("login: "))
