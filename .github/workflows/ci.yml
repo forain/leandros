@@ -1,0 +1,150 @@
+# Fast checks of every push to main and every pull request, on GitHub-hosted runners only (the repository is public:
+# no self-hosted runner may ever run this). The farm (FleetCI) runs the full tests; this is what a public checkout
+# can build: the kernel, the modules, the in-tree programs and one boot to init. Handbook: "Continuous integration and releases".
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the run that is still going.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  LEANDROS_APK_LOCKED: "1"     # the committed Alpine locks exactly, as on the farm
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lint:
+    name: Handbook links, scripts, workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck
+        run: .github/scripts/ci-deps.sh none shellcheck
+      - name: Handbook links
+        run: python3 scripts/doclinks.py .
+      - name: shellcheck
+        run: shellcheck --severity=warning .github/scripts/*.sh scripts/release/smoke.sh
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          dir="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$dir/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $dir/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/actionlint.tar.gz" -C "$dir" actionlint
+          "$dir/actionlint" -color
+
+  hostunit:
+    name: Host unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build tools
+        run: .github/scripts/ci-deps.sh
+      - name: Restore the cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/host-unit
+          key: hostunit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install the pinned Rust toolchain
+        run: .github/scripts/rust-toolchain.sh
+      - name: Host unit tests (the *-tests crates)
+        run: .github/scripts/hostunit.sh
+      - name: Save the cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/host-unit
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  build:
+    name: Build and boot (${{ matrix.arch }})
+    runs-on: ubuntu-24.04      # aarch64 is cross-compiled, as on every machine of the project
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build tools and QEMU
+        run: .github/scripts/ci-deps.sh "qemu-$ARCH"
+      - name: Restore the cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            userland/target
+          key: build-${{ matrix.arch }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install the pinned Rust toolchain
+        run: .github/scripts/rust-toolchain.sh
+      - name: musl sysroot from the locked Alpine packages
+        run: scripts/toolchain/ensure.sh "$ARCH"
+      - name: In-tree programs (warnings denied)
+        run: scripts/build-userland.sh --target "$ARCH" --release
+      - name: Kernel, initrd and boot image (warnings denied)
+        env:
+          KMOD_ONLY: "1"
+        run: scripts/build-all.sh --arch "$ARCH"
+      - name: Every loadable module
+        run: python3 .claude/skills/run-leandros/kmodbuildtest.py "$ARCH"
+      - name: Raspberry Pi 5 kernel variant
+        if: matrix.arch == 'aarch64'
+        run: scripts/check-rpi5.sh
+      - name: Boot in QEMU until init runs
+        run: .github/scripts/boot.sh "$ARCH"
+      - name: Keep the boot log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: boot-log-${{ matrix.arch }}
+          path: target/ci-boot-${{ matrix.arch }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Trim what the cache does not need
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: .github/scripts/trim-cache.sh
+      - name: Save the cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            userland/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
