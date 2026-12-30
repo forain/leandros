@@ -53,8 +53,8 @@ pub fn bl_set(duty: u32) -> bool {
 }
 
 /// Keyboard backlight (`/sys/class/leds/<vendor>::kbd_backlight`): a hardware
-/// driver registers `get`/`set` (brightness on the LED's 0..=max scale) with
-/// `kbd_register`; `acpi_power.fake=1` serves a fake `hp::kbd_backlight`
+/// driver sets `get`/`set` (brightness on the LED's 0..=max scale) in `KBD`;
+/// `acpi_power.fake=1` serves a fake `hp::kbd_backlight`
 /// (max 2: off, low, high) whose level a test moves by writing
 /// `brightness_hw_changed`, as the Fn key would.
 #[derive(Clone, Copy)]

@@ -310,9 +310,8 @@ impl Xhci {
         let cmd = ProducerRing::new(dma32).ok_or("oom: command ring")?;
         let evt = EventRing::new(dma32).ok_or("oom: event ring")?;
         crate::dma::dma_wmb();
-        usb_dbg!("[XHCI] bus {}: DCBAA {:#x}, command ring {:#x}, event ring {:#x}, ERST {:#x}{}\n",
-                 bus, dcbaa.phys(), cmd.phys(), evt.seg_phys(), evt.erst_phys(),
-                 if crate::platform::force_dma32() { " (forced below 4 GiB)" } else { "" });
+        usb_dbg!("[XHCI] bus {}: DCBAA {:#x}, command ring {:#x}, event ring {:#x}, ERST {:#x}\n",
+                 bus, dcbaa.phys(), cmd.phys(), evt.seg_phys(), evt.erst_phys());
 
         regs.set_op64(OP_DCBAAP, dcbaa.phys());
         regs.set_op64(OP_CRCR, cmd.dequeue_ptr());

@@ -1748,7 +1748,7 @@ impl VirtioGpuDevice {
 
             // Report every Venus prerequisite the host withheld.  The driver
             // stays up (the 2D console must keep working on plain `virtio-gpu-pci`,
-            // which offers none of these), but `venus_available()` goes false and
+            // which offers none of these), but Venus is unavailable and
             // every 3D entry point below refuses with a diagnostic instead of
             // issuing commands the host will silently drop.
             let checks: [(u32, &str); 3] = [
@@ -3805,7 +3805,7 @@ impl VirtioGpuDevice {
         // Venus protocol for a capset-4 context, virgl commands for a virgl
         // one. The command is the same either way and needs only VIRGL; the
         // blob/context-init requirements belong to Venus's *resources*, not to
-        // submission. Gating here on `venus_available()` let a virgl context be
+        // submission. Gating here on Venus let a virgl context be
         // created and then refused at its first draw, which surfaces as Mesa's
         // "got error from kernel - expect bad rendering" and a compositor that
         // dies with "Backend initialized without output".
@@ -4147,7 +4147,7 @@ pub trait GpuSync {
         // Venus superset. Classic virgl (capset 1/2) needs neither host-visible
         // blob resources nor, for the default context, CONTEXT_INIT — and
         // `virtio-vga-gl` offers exactly VIRGL + CONTEXT_INIT with
-        // RESOURCE_BLOB=0. Gating all of 3D on `venus_available()` refused
+        // RESOURCE_BLOB=0. Gating all of 3D on Venus refused
         // every context on that device, so a host advertising working virgl
         // (SUPPORTED_CAPSET_IDs = 0b110) could never be used at all.
         // Blob remains gated where it belongs, in `resource_create_blob`.

@@ -1617,7 +1617,7 @@ fn sg_token_of_obj(obj: u32) -> Option<usize> {
 }
 
 /// A dumb buffer's real mmap token and byte size: its buddy base, or for a
-/// scattered buffer its first frame (see `sg_mmap_runs`) and the frames' sum.
+/// scattered buffer its first frame and the frames' sum.
 /// `drm_offset` turns the token into the opaque offset userspace sees.
 fn dumb_token(b: &DumbBuf) -> Option<(u64, u64)> {
     if b.sg {
@@ -11693,7 +11693,7 @@ impl DrmDeviceInterface {
             None => {
                 let b = dumb_lookup(handle, open_id).ok_or(DriverError::InvalidParameter)?;
                 // Scattered backing: the first frame is the token (sys_mmap
-                // maps the frame runs, see `sg_mmap_runs`).
+                // maps the frame runs).
                 dumb_token(&b).ok_or(DriverError::Unsupported)?
             }
         };
