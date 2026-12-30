@@ -112,6 +112,8 @@ and the size gate say which Windows volume has it and how much to enter there.
   "Shut down", counts), dirty, encrypted with BitLocker, part of a dynamic disk or of
   Storage Spaces, or cannot be read. Shut Windows down with `shutdown /s /t 0` first. The
   gate names every Windows it looked at, also on other disks when the ESP starts one.
+- Gate `H1` refuses when a swap partition of the disk holds the image of a hibernated Linux. A
+  swap file and swap inside LVM or LUKS are not seen.
 - An ESP with only Windows' boot manager is accepted with `--windows` (a check box in the
   GUI). No boot menu entry is written, Windows stays the default, and the run ends with
   the `bcdedit` commands that add a firmware entry from Windows.
