@@ -1338,6 +1338,30 @@ static void mount_userns_perm(void) {
 }
 
 
+/* A plain open below /tmp: the pool's file, the file of a mount that covers its directory, and the pool's file again. */
+static int first_byte(const char *p) {
+    char b = 0; int fd = open(p, O_RDONLY);
+    if (fd < 0) return -errno;
+    ssize_t r = read(fd, &b, 1); close(fd);
+    return r == 1 ? b : 0;
+}
+static void tmp_open_covered(void) {
+    const char *d = "/tmp/opencov.d", *f = "/tmp/opencov.d/f";
+    mkdir(d, 0755); put(f, "a", 0644);
+    int a1 = first_byte(f);
+    int m = mount("none", d, "tmpfs", 0, NULL);
+    if (m != 0) { printf("  opencov: mount errno=%d\n", errno); report("tmp_open_covered", 0); unlink(f); rmdir(d); return; }
+    int none = first_byte(f);
+    put(f, "b", 0644);
+    int b1 = first_byte(f), b2 = first_byte("/tmp//opencov.d/f");
+    int u = umount(d);
+    int a2 = first_byte(f);
+    int ok = a1 == 'a' && none == -ENOENT && b1 == 'b' && b2 == 'b' && u == 0 && a2 == 'a';
+    if (!ok) printf("  opencov: before %d, covered %d, new %d, by // %d, umount %d, after %d\n", a1, none, b1, b2, u, a2);
+    report("tmp_open_covered", ok);
+    unlink(f); rmdir(d);
+}
+
 /* setns(CLONE_NEWNS) (lane mntsetns, M7). A helper child unshares into its own
  * mount namespace and mounts a tmpfs; joiners are forked from the parent so the
  * parent's own namespace never changes. */
@@ -6312,6 +6336,7 @@ int main(int argc, char **argv) {
     mountinfo_tests();
     pool_tests();
     mount_userns_perm();
+    tmp_open_covered();
     setns_mnt_suite();
     tmpfs_anywhere();
     tmpfs_devs();

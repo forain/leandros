@@ -12281,6 +12281,8 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && (dirfd as u32 as i32 as isize as usize != AT_FDCWD || vfs::cwdref::on()) { return None; }
     if path_needs_walk(&raw[..rn]).0 || dots_ask(&raw[..rn]) { return None; }
+    // A file in /tmp ends at `open_early_decline` below: before the walk and its lock, for the general path does both again.
+    if abs && raw[..rn].starts_with(b"/tmp/") && vfs::op::open_early_decline(&raw[..rn]) { return None; }
     // One mount's own read-only state, which matters to opens for writing only. (With a nosymfollow mount somewhere the walk below
     // ends at the first link: that one may lead there.)
     if flags & 3 != 0 && vfs::own_flags() & 1 != 0 { return None; }
