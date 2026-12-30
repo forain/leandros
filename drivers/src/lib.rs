@@ -292,6 +292,9 @@ pub mod ahci;
 pub mod ahci;
 #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
 pub mod sdhci;
+/// Its devices in the disk registry.
+#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+pub mod sdhci_blk;
 /// VideoCore mailbox — the only source of a framebuffer on a Raspberry Pi 5,
 /// whose firmware publishes no `simple-framebuffer` DTB node. Compiled for
 /// `raspi4b` too, where QEMU models the same property interface and the whole
@@ -368,23 +371,12 @@ pub mod discard;
 pub mod batch;
 /// Pure MBR/GPT parser (host-tested in drivers/partscan-tests).
 pub mod partscan;
-/// `/proc/diskstats` counters shared by both blkdev backends (host-tested in drivers/iostats-tests).
+/// `/proc/diskstats` counters of the disk registry (host-tested in drivers/iostats-tests).
 pub mod iostats;
 
-/// The block layer callers use (kernel/src/init.rs, kernel/src/syscall.rs,
-/// servers/f2fs). On QEMU `virt`/x86_64 it is the runtime registry
-/// (`blkdev.rs`): virtio disks at boot, USB disks via `blkdev::register` at
-/// any time, partitions scanned from both. On rpi5/raspi4b it stays the
-/// compile-time SD-card path (`blkdev_sdhci.rs` over `sdhci`; no PCI bus
-/// exists on either target), with the registry behind it for loop devices only. Both expose the same functions.
-#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
-#[path = "blkdev_sdhci.rs"]
-pub mod blkdev;
-/// The runtime registry on such a board: it holds the mounted loop devices only, `blkdev` passes their indices on to it.
-#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
-#[path = "blkdev.rs"]
-pub mod blkreg;
-#[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
+/// The block layer callers use (kernel/src/init.rs, kernel/src/syscall.rs, servers/f2fs): the runtime registry of every
+/// board. Virtio disks and the built-in SD card (`sdhci_blk`) register at boot, USB, NVMe and AHCI disks when they appear,
+/// module drivers through `kapi_blk_register`; partitions are scanned from them.
 pub mod blkdev;
 
 /// Per-device metadata surfaced to userspace via the block-device-enumeration

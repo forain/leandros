@@ -418,18 +418,25 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 drivers::blkdev::set_access(i, drivers::blockdev::Access::Writable),
-            // SD whole-card node: stays read-only; true only on LeandrOS's own
-            // (granted) card, so BLKWRWIN may open a window there (window-only).
+            // An SD card of another system, for an installer. LeandrOS's own card stays read-only outside a window.
             #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
-            Some(d) if d.class == "mmcblk" && d.parent.is_none() => drivers::sdhci::window_grantable(),
-            // The SDHCI module exposes the whole card only when it is LeandrOS's own.
-            #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
-            Some(d) if d.class == "mmcblk" && d.parent.is_none() => true,
+            Some(d) if d.class == "mmcblk" && d.parent.is_none() => {
+                let ok = drivers::sdhci::unlock_foreign();
+                if ok { let _ = drivers::blkdev::rescan(i); } // its partitions can be mounted from now on
+                ok
+            }
             _ => false,
         },
+        // LeandrOS's own SD card only: the driver refuses a write to any other.
+        #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+        window: |_| drivers::sdhci::window_grantable(),
+        #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
+        window: |_| true,
         set_ro: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 drivers::blkdev::set_access(i, drivers::blockdev::Access::ReadOnly),
+            #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+            Some(d) if d.class == "mmcblk" && d.parent.is_none() => drivers::sdhci::lock_foreign(),
             _ => false,
         },
     };

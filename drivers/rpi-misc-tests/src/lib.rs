@@ -442,6 +442,27 @@ mod tests {
         }
     }
 
+    /// BLKROSET 0 opens a locked card only: not one that is not there or our own, not one the boot forbade, not one put in later.
+    #[test]
+    fn unlock_foreign_card() {
+        use sdgrant::*;
+        for r in [R_NO_LABEL, R_OTHER_ROOT, R_BAD_CMDLINE, R_NO_F2FS] {
+            for state in 0..=5u8 { assert_eq!(unlock_allowed(state, r, true, false), state == 2, "state {state} reason {r}"); }
+            assert!(!unlock_allowed(2, r, false, false) && !unlock_allowed(2, r, true, true));
+        }
+        for r in [R_RW_OFF, R_READ_ERROR, R_CARD_CHANGED] { assert!(!unlock_allowed(2, r, true, false)); }
+    }
+
+    #[test]
+    fn partuuid_of_card() {
+        use sdgrant::partuuid_matches;
+        assert!(partuuid_matches("0a1b2c3d-02", 0x0a1b_2c3d, 2) && partuuid_matches("0A1B2C3D-2", 0x0a1b_2c3d, 2));
+        for v in ["0a1b2c3d-01", "0a1b2c3e-02", "a1b2c3d-02", "0a1b2c3d", "0a1b2c3d-", "0a1b2c3d-002", ""] {
+            assert!(!partuuid_matches(v, 0x0a1b_2c3d, 2), "{v}");
+        }
+        assert!(!partuuid_matches("0a1b2c3d-00", 0x0a1b_2c3d, 0));
+    }
+
     #[test]
     fn app_cmd_response() {
         use sdgrant::*;

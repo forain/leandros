@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Select the sdhci SD-card driver as drivers::blkdev instead of virtio_blk.
+# Boards with an SD card (sdhci.rs).
 # rpi5 targets real BCM2712 hardware; raspi4b targets QEMU's -M raspi4b
 # generic-sdhci model (used only as a testable stepping stone — see
 # drivers/src/sdhci.rs's top-of-file comment).

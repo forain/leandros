@@ -44,10 +44,6 @@ use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
 
 /// Registry capacity: disks plus their partitions.
 pub const MAX_ENTRIES: usize = 128;
-/// Slots that are never used: with the built-in SD driver the numbers 0 to 7 are its devices (`blkdev_sdhci`), so an index of this
-/// registry never is one of them.
-pub const RESERVED: usize =
-    if cfg!(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")) { 8 } else { 0 };
 const BLOCK: usize = 4096;
 
 #[derive(Clone)]
@@ -101,7 +97,7 @@ struct Registry {
 }
 
 static REG: Mutex<Registry> = Mutex::new(Registry { e: [const { None }; MAX_ENTRIES], n: 0 });
-/// Published `Registry::n`: a slot below it, from `RESERVED` on, always holds an entry (perhaps a retired one).
+/// Published `Registry::n`: a slot below it always holds an entry (perhaps a retired one).
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-entry I/O accounting for `/proc/diskstats`: [read ios, read sectors,
@@ -417,8 +413,8 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
     };
     e.name = name;
     e.nlen = nlen as u8;
-    let slots = t.e[RESERVED..].iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
-    let slot = RESERVED + crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
+    let slots = t.e.iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
+    let slot = crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
     e.id = entry_id::<MAX_ENTRIES>(slot, t.e[slot].as_ref().map(|old| old.id));
     drop(t);
     e.path = intern_path(&name[..nlen]).ok_or(BlkErr::Full)?;
@@ -474,12 +470,44 @@ fn add_disk(dev: DevRef<'static>) -> Result<usize, BlkErr> {
     Ok(idx)
 }
 
+/// Whether whole disk `e` has its partitions in here. An SD card only while it is open for writing as a card of another
+/// system (an installer mounts what it wrote): on LeandrOS's own card the root partition is the device vdb already.
+fn takes_parts(e: &Entry) -> bool {
+    if e.class == "sr" { return false; }
+    #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+    if e.class == "mmcblk" { return crate::sdhci::foreign_open(); }
+    e.class != "mmcblk"
+}
+
+/// The partition table of whole disk `e`, in sectors of the entry.
+fn read_table(e: &Entry) -> partscan::ScanResult {
+    let dev = &e.dev;
+    if e.class != "mmcblk" { return partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok()); }
+    // The table of an SD card counts 512-byte sectors, its device 4096-byte ones.
+    let mut res = partscan::scan(512, e.nsectors.saturating_mul(8), |lba, buf| {
+        let skip = (lba % 8) as usize * 512;
+        let mut b = alloc::vec::Vec::new();
+        let n = (skip + buf.len()).next_multiple_of(BLOCK);
+        if b.try_reserve_exact(n).is_err() { return false; }
+        b.resize(n, 0u8);
+        let ok = dev.read_sectors(lba / 8, &mut b).is_ok();
+        buf.copy_from_slice(&b[skip..skip + buf.len()]);
+        ok
+    });
+    res.parts.retain_mut(|p| {
+        let fits = p.start_lba % 8 == 0 && p.num_lbas >= 8;
+        p.start_lba /= 8;
+        p.num_lbas /= 8;
+        fits
+    });
+    res
+}
+
 /// Read the partition table of whole disk `idx` and append its partitions.
 fn scan_partitions(idx: usize) {
     // The VFS reads the table of an SD card (`mmcblk`) itself; nothing reads a boot-firmware device.
     let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && !e.dev.special() => e, _ => return };
-    let dev = &e.dev;
-    let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
+    let res = read_table(&e);
     let disk_id = match res.table {
         Table::None => return,
         // The GPT of a disc (a hybrid ISO image) is used, so that `root=PARTUUID=` finds the live system there; Linux
@@ -563,7 +591,7 @@ pub fn part_indices(disk: usize) -> alloc::vec::Vec<usize> {
 /// rescan fills them in). Errors: EBUSY same number or overlap, EINVAL range.
 pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<usize, BlkErr> {
     let _g = REGISTER.lock();
-    let e = match get(disk) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" => e, _ => return Err(BlkErr::NoDevice) };
+    let e = match get(disk) { Some(e) if e.parent.is_none() && takes_parts(&e) => e, _ => return Err(BlkErr::NoDevice) };
     let ss = e.ss as u64;
     if start_bytes % ss != 0 || bytes % ss != 0 || bytes == 0 { return Err(BlkErr::Unsupported); }
     let (start, n) = (start_bytes / ss, bytes / ss);
@@ -597,9 +625,8 @@ pub fn part_del(disk: usize, pno: u32) -> bool {
 /// PARTUUID as always, so a rescan never makes an unlisted partition writable.
 pub fn rescan(idx: usize) -> Result<(), BlkErr> {
     let _g = REGISTER.lock();
-    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" && e.class != "sr" => e, _ => return Err(BlkErr::NoDevice) };
-    let dev = &e.dev;
-    let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
+    let e = match get(idx) { Some(e) if e.parent.is_none() && takes_parts(&e) => e, _ => return Err(BlkErr::NoDevice) };
+    let res = read_table(&e);
     if let Table::Gpt { disk_guid, .. } = res.table {
         if let Some(slot) = REG.lock().entry_mut(idx) { slot.disk_id = Some(BootDisk::Gpt(disk_guid)); }
     } else if let Table::Mbr { disk_sig } = res.table {
@@ -660,18 +687,23 @@ fn register_ref(dev: DevRef<'static>) -> Result<usize, BlkErr> {
 }
 
 /// Probe the boot-time disks: every virtio-blk device first (indices 0..n in
-/// PCI order), then their partition tables.
+/// PCI order), then the SD card, then the partition tables of the disks added.
 pub fn init() {
+    #[allow(unused_mut)]
+    let mut disks: alloc::vec::Vec<&'static dyn BlockDevice> = alloc::vec::Vec::new();
     #[cfg(feature = "drv-virtio-blk")]
-    let disks = crate::virtio_blk::probe_all();
-    #[cfg(not(feature = "drv-virtio-blk"))]
-    let disks: alloc::vec::Vec<&'static dyn BlockDevice> = alloc::vec::Vec::new();
+    disks.extend(crate::virtio_blk::probe_all().into_iter().map(|d| d as &'static dyn BlockDevice));
+    #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+    {
+        crate::sdhci::init();
+        disks.extend(crate::sdhci_blk::probe_all());
+    }
     let _g = REGISTER.lock();
     let mut added: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(disks.len());
     for d in disks {
         match add_disk(DevRef::Fixed(d)) {
             Ok(i) => added.push(i),
-            Err(_) => log("[BLK] could not register a virtio disk\n"),
+            Err(_) => log("[BLK] could not register a disk found at boot\n"),
         }
     }
     // Exactly the disks added above (a disk that failed to register leaves
@@ -898,6 +930,11 @@ fn entry_ro(idx: usize, e: &Entry) -> bool {
         || e.parent.map_or(false, |p| is_fenced(p as usize))
 }
 
+/// As [`entry_ro`], for a 4096-byte block write: a device that takes writes through a window decides itself (`window_writes`).
+fn write_ro(idx: usize, e: &Entry) -> bool {
+    entry_ro(idx, e) && !(e.parent.is_none() && e.dev.window_writes() && !is_fenced(idx))
+}
+
 /// True when entry `dev_idx` (or the disk it is a partition of) refuses
 /// writes. Every write entry point below checks it before the device sees
 /// the request.
@@ -932,7 +969,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
     let _io = e.gate(io);
-    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), BLOCK) { return false; }
+    if write_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), BLOCK) { return false; }
     match locate(&e, blk, BLOCK) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -951,7 +988,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
     let _io = e.gate(io);
-    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
+    if write_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok());
@@ -969,7 +1006,7 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     let Some(e) = get(dev_idx) else { return ZcRes::NoZc };
     // Refused before anything was submitted: the pages were never a DMA target.
     let len = pages.len() * BLOCK;
-    if write && (entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), len)) { return ZcRes::Failed; }
+    if write && (write_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), len)) { return ZcRes::Failed; }
     let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
@@ -1011,7 +1048,7 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
     let io = io_enter();
     let e = match get(dev_idx) { Some(e) => e, None => return false };
     let _io = e.gate(io);
-    if entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
+    if write_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), buf.len()) { return false; }
     match locate(&e, blk, buf.len()) {
         Some(lba) => {
             let ok = timed(dev_idx, true, buf.len(), || e.dev.write_sectors_flags(lba, buf, flags).is_ok());
@@ -1621,11 +1658,11 @@ static NO_HINT_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// `root=LABEL=<f2fs label>`: the volume carrying that label. QEMU boot
 /// images name their root this way (`leandros-root`), so extra virtio disks
 /// cannot reorder it. A tie (e.g. a USB stick written from the same root
-/// image) goes to the one whole virtio disk among them, else `Ambiguous`.
+/// image) goes to the one whole virtio disk or SD root volume among them, else `Ambiguous`.
 /// No match is `NotFound`: the disk may still be enumerating.
 fn resolve_root_label(label: &str) -> Result<usize, RootErr> {
     let mut cands: alloc::vec::Vec<usize> =
-        live_ids().into_iter().filter(|&i| f2fs_label_is(i, label)).collect();
+        live_ids().into_iter().filter(|&i| f2fs_label_is(i, label) && !get(i).map_or(true, |e| sd_no_root(&e))).collect();
     if cands.len() > 1 {
         let vd: alloc::vec::Vec<usize> = cands.iter().copied()
             .filter(|&i| get(i).map_or(false, |e| e.parent.is_none() && e.class == "vd")).collect();
@@ -1686,6 +1723,11 @@ pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
 
 /// The mounted root's range on whole disk `idx` (see [`busy_range`]), without the fences.
 fn root_busy_range(idx: usize) -> Option<(u64, u64)> {
+    // The SD card's root volume (vdb) is no partition of the whole card (mmcblk0) in here: its driver knows where it lies.
+    #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+    if get(idx).map_or(false, |e| e.class == "mmcblk" && e.parent.is_none()) {
+        return crate::sdhci::busy_range(crate::sdhci::WHOLE_IDX);
+    }
     let r = ROOT_IDX.load(Ordering::Acquire);
     let e = get(r)?;
     let base = match e.parent {
@@ -1734,23 +1776,44 @@ pub fn root_override_restore(old: (usize, u64)) {
     ROOT_FS_BYTES.store(old.1, Ordering::Release);
 }
 
-/// The root volume on the SD card of the SDHCI module: `vdb`, at whatever index (no virtio boot disk holds index 0).
+/// Parts of an SD card that are never the root: the whole card, the boot FAT, and the root volume of a card whose write
+/// protection is on.
+fn sd_no_root(e: &Entry) -> bool {
+    e.class == "mmcblk" || e.class == "vd" && e.dev.disk_name().is_some() && e.dev.read_only()
+}
+
+/// Does `PARTUUID=<id>` name the root partition of the SD card? It is no registry partition, but the device vdb.
+#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+fn sd_partuuid(id: &str) -> bool { crate::sdhci::is_root_partuuid(id) }
+#[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
+fn sd_partuuid(_id: &str) -> bool { false }
+
+/// The root volume on the SD card: `vdb`, at whatever index (no virtio boot disk holds index 0).
 fn sd_root() -> Option<usize> {
     let i = lookup_name("vdb")?;
     let e = get(i)?;
-    (e.parent.is_none() && e.dev.disk_name() == Some("vdb") && has_f2fs(i)).then_some(i)
+    (e.parent.is_none() && e.dev.disk_name() == Some("vdb") && !sd_no_root(&e) && has_f2fs(i)).then_some(i)
 }
 
 fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<usize, RootErr> {
     if let Some(spec) = cmdline.and_then(parse_root_arg) {
         match crate::blockdev::root_form(spec) {
             crate::blockdev::RootForm::Dev(name) => return match lookup_name(name) {
+                Some(i) if get(i).map_or(true, |e| sd_no_root(&e)) => Err(RootErr::NotFound),
                 Some(i) => Ok(i),
                 // The Pi firmware's own default (no cmdline.txt) is `root=/dev/mmcblk0p2`: the SD card's root volume.
-                None if name.starts_with("mmcblk0p") => sd_root().ok_or(RootErr::NotFound),
+                None if name.starts_with("mmcblk0p") => {
+                    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                    let r = sd_root().ok_or(RootErr::NotFound);
+                    if r.is_ok() && !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                        log("[BLK] root=/dev/"); log(name); log(" names no device on this board; using the SD card\n");
+                    }
+                    r
+                }
                 None => Err(RootErr::NotFound),
             },
             crate::blockdev::RootForm::PartUuid(id) => {
+                if sd_partuuid(id) { return sd_root().ok_or(RootErr::NotFound); }
                 let r = resolve_partuuid(id);
                 if r == Err(RootErr::Ambiguous) {
                     log("[BLK] root=PARTUUID=");
@@ -1775,13 +1838,13 @@ fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<u
     }
 
     if let Some(e) = get(1) {
-        if e.parent.is_none() && e.class == "vd" && has_f2fs(1) { return Ok(1); }
+        if e.parent.is_none() && e.class == "vd" && !sd_no_root(&e) && has_f2fs(1) { return Ok(1); }
     }
     if let Some(i) = sd_root() { return Ok(i); }
     // A lone whole "vd" disk.
     if device_count() == 1 {
         if let Some(e) = get(0) {
-            if e.parent.is_none() && e.class == "vd" && has_f2fs(0) { return Ok(0); }
+            if e.parent.is_none() && e.class == "vd" && !sd_no_root(&e) && has_f2fs(0) { return Ok(0); }
         }
     }
 

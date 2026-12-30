@@ -1,6 +1,4 @@
-//! Block-device types shared by every backend and by both façades
-//! (`blkdev.rs`, the runtime registry, and `blkdev_sdhci.rs`, the
-//! compile-time SD-card path on rpi5/raspi4b).
+//! Block-device types shared by every backend and the disk registry (`blkdev.rs`).
 //!
 //! Always compiled, so a driver can implement [`BlockDevice`] regardless of
 //! which façade the build selects as `drivers::blkdev`.
@@ -120,6 +118,9 @@ pub trait BlockDevice: Send + Sync {
     /// Its requests end as requests of other entries (a loop device). Those pass the suspend gate and are flushed themselves; a
     /// request that waited there while it is counted here would never let the count fall.
     fn stacked(&self) -> bool { false }
+    /// Read-only for everyone but the holder of a write window (BLKWRWIN, checked by the VFS): the registry passes 4096-byte block
+    /// writes on although `read_only` is true, and the driver itself refuses what it must not write.
+    fn window_writes(&self) -> bool { false }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass

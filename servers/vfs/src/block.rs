@@ -137,9 +137,11 @@ pub struct DiskOps {
     pub discard_info: fn(usize) -> Option<[u64; 3]>,
     /// Changes whenever a backend entry appears or goes away.
     pub registry_gen: fn() -> usize,
-    /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
+    /// Enable writes on whole disk `idx` (an NVMe disk, or an SD card of another system) until the next boot.
     pub set_rw: fn(usize) -> bool,
-    /// Make whole disk `idx` (an NVMe disk) read-only again.
+    /// May a BLKWRWIN window be opened on whole SD card `idx`, which stays read-only outside of it?
+    pub window: fn(usize) -> bool,
+    /// Make whole disk `idx` (one that `set_rw` takes) read-only again.
     pub set_ro: fn(usize) -> bool,
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
@@ -1534,11 +1536,12 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         // Implied runtime write enable, unless the boot policy (blk.rw=) forbids it.
         match ops() {
             Some(o) => {
-                if !(o.set_rw)(i as usize) { return -13; }
-                // The SD whole-card node (mmc) stays read-only by design:
-                // set_rw above is true only on the own, granted card and the window
-                // itself is the grant. Every other disk must be writable now.
-                if (o.describe)(i as usize).map_or(true, |d| d.ro && !d.mmc) { return -1; } // EPERM
+                // The SD whole-card node (mmc) stays read-only by design, the
+                // window itself is the grant, and it never unlocks another
+                // system's card (BLKROSET does). Every other disk must be writable now.
+                let mmc = (o.describe)(i as usize).map_or(false, |d| d.mmc);
+                if !(if mmc { o.window } else { o.set_rw })(i as usize) { return -13; }
+                if !mmc && (o.describe)(i as usize).map_or(true, |d| d.ro) { return -1; } // EPERM
             }
             None => return -6,
         }
@@ -2208,7 +2211,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
         }
         // Read-only-ness is the driver's (an NVMe disk without nvme.rw=1).
         // "Make it writable" succeeds only where the driver allows it;
-        // "make it read-only" works only on a whole NVMe disk (root), to undo a
+        // "make it read-only" works only on a whole NVMe disk or SD card (root), to undo a
         // runtime write enable; anything else is EINVAL rather than a lie.
         BLKROSET => {
             if arg == 0 { return -14; }
@@ -2236,7 +2239,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
                 };
             }
             if !ro { return 0; }
-            // Runtime write enable: root only, whole NVMe disk only, this boot only.
+            // Runtime write enable: root only, whole NVMe disk or SD card of another system only, this boot only.
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return -13; }
             match backing {
                 Backing::Disk(i) => match ops() {

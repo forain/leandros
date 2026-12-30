@@ -261,7 +261,6 @@ kconfig_features() {
     local arch="$1" def cfg
     if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
         def="rpi5"
-        [[ "${RPI5_USBROOT:-}" == "1" ]] && def="rpi5_usbroot"
     elif [[ "$arch" == "aarch64" && "${RASPI4B:-}" == "true" ]]; then def="raspi4b"
     elif [[ "$arch" == "x86_64" && "${INTEL:-}" == "1" ]]; then def="x86_64_laptop"
     else def="$arch"; fi
@@ -414,7 +413,6 @@ build_kernel() {
     local ktag="${LEANDROS_KERNEL_TAG:-}"
     if [[ -z "$ktag" ]]; then
         ktag="$(python3 "$ROOT_DIR/scripts/kernel-tag.py" pick "$rel/kernel" "$target_root_std/build-tag.json" "$KTAG_REV" "$KTAG_TIME")"
-        [[ "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
     fi
     echo "  build tag: $ktag"
     # Loadable modules: their sources go into the build-id, which names their directory (see kernel-tag.py).

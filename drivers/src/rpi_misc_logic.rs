@@ -939,6 +939,12 @@ pub mod sdgrant {
         }
     }
 
+    /// May root open a locked card for writing (states as in the driver: 2 = locked)? Never with `sdhci.rw=0`, never one that could not
+    /// be read, and never after a change: the card in the slot is then not the one that was looked at.
+    pub fn unlock_allowed(state: u8, reason: u8, rw: bool, changed: bool) -> bool {
+        state == 2 && rw && !changed && !matches!(reason, R_RW_OFF | R_READ_ERROR | R_CARD_CHANGED)
+    }
+
     /// Revoke the grant? Only on a CHANGE of the card-detect bit from the value
     /// recorded at grant time, or a latched insertion/removal interrupt: a
     /// stable 0 (unreliable pin) never revokes.

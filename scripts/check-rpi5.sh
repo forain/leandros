@@ -4,7 +4,7 @@
 # feature set build-all.sh --rpi5 uses: `rpi5` plus whatever the Kconfig
 # (configs/rpi5_defconfig, overridden by $ROOT/.config) turns on. Matching the
 # Kconfig features matters: code such as kernel/src/kmod is gated on them, so a
-# bare `--features rpi5` check misses breakage like a drifted blkdev_sdhci.rs.
+# bare `--features rpi5` check misses breakage in the cfg-gated Pi drivers.
 # Exits non-zero on any error (including a failed feature derivation).
 # CHECK_FEATURE=raspi4b selects the Pi 4 variant; CHECK_TAIL sets lines shown.
 set -euo pipefail
@@ -12,17 +12,14 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 source scripts/lib/deny-warnings.sh   # a compiler warning fails the check
 board="${CHECK_FEATURE:-rpi5}"
-# CHECK_PROFILE=usbroot: Pi 5 with no SD driver (configs/rpi5_usbroot_defconfig).
-profile="$board"
-if [[ "${CHECK_PROFILE:-}" == "usbroot" ]]; then board=rpi5; profile=rpi5_usbroot; fi
 arch=aarch64
-kdir="$ROOT_DIR/target/kconfig-check-$profile"
+kdir="$ROOT_DIR/target/kconfig-check-$board"
 mkdir -p "$kdir"
 if [[ -f "$ROOT_DIR/.config" ]]; then
-    cat "$ROOT_DIR/configs/${profile}_defconfig" "$ROOT_DIR/.config" > "$kdir/.config.in"
+    cat "$ROOT_DIR/configs/${board}_defconfig" "$ROOT_DIR/.config" > "$kdir/.config.in"
     python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" olddefconfig --arch "$arch" --config "$kdir/.config.in" --out "$kdir/.config" >&2
 else
-    python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" defconfig --arch "$arch" --defconfig "$ROOT_DIR/configs/${profile}_defconfig" --out "$kdir/.config" >&2
+    python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" defconfig --arch "$arch" --defconfig "$ROOT_DIR/configs/${board}_defconfig" --out "$kdir/.config" >&2
 fi
 kc="$(python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" features --arch "$arch" --config "$kdir/.config" --kmod-list "$kdir/kmod-list")"
 feats="$board"
@@ -33,7 +30,7 @@ spec="$ROOT_DIR/targets/aarch64-unknown-kernel.json"
 rc=0
 RUSTFLAGS="-C link-arg=-T$ROOT_DIR/linkers/aarch64.ld" \
 cargo check -p kernel --features "$feats" --target "$spec" \
-    --target-dir "target/check-aarch64-$profile" --release \
+    --target-dir "target/check-aarch64-$board" --release \
     -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec \
     >"$kdir/check.log" 2>&1 || rc=$?
 # the errors first, denied warnings among them: the tail may hold only the last one
