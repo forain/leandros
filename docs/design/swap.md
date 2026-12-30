@@ -1,6 +1,6 @@
 # Swap memory
 
-Design, not code. Line numbers are those of main `c33ae71c6`. "Assumed" marks what was not measured or not verified in the source.
+Design, not built: main has no swap, and `swapon` answers ENOSYS. The two prerequisites of section 15 are in main. Line numbers are those of main `c33ae71c6`. "Assumed" marks what was not measured or not verified in the source.
 
 **Goal.** Anonymous memory that nobody uses goes to a swap partition, so that a machine short of memory slows down instead of killing a program. `vm.swap=1` turns it on (default off). Partitions only; the on-disk format is Linux SWAPSPACE2, unchanged.
 
@@ -183,7 +183,7 @@ The gap between the hands is a quarter of the resident anonymous pages, halved w
 | Page | How it is known |
 |---|---|
 | Pinned: DMA, io_uring, KVM guest memory (`kernel/src/kvm/memslot.rs:119-196`) | `pageref::is_pinned` |
-| mlocked | VMA flag of the mlock work (prerequisite, section 15) |
+| mlocked | The VMA flag that `mlock` sets ([memory.md](../kernel/memory.md#locked-memory)) |
 | Shared: tmpfs, memfd, SysV and POSIX shm, vmo, MAP_SHARED | `private_anon()` false |
 | Private copies of file pages | Not `private_anon()` |
 | Device ranges | `file_cap == usize::MAX` |
@@ -284,10 +284,10 @@ All callers of `prefault_user`, `prefault_user_ro` and `prefault_current_range`.
 |---|---|
 | `servers/net/src/lib.rs`: 7473 `unix_conn_send`, 7571 `handle_send_k`, 8302 `unix_conn_recv`, 8437 `handle_recv`, 9831, 9836 `handle_recvmsg` | **Unsafe** on UNIX sockets: copies below 1024 bytes fault (`:626`, `:650`) with `UNIX_CONNS` held (`:8165`, `:8236`, `:8458`, `read_dgram` `:858`). TCP copies without the lock: safe |
 | `net` 9163 `handle_sendmsg_x`, 9363 `udp_recv_direct` | Open |
-| `kernel/src/syscall.rs`: 5774 `sys_pread64`, 10638, 10667 `read_once`, 10942 `readv_once` | f2fs ignores the copy's result (`servers/f2fs/src/lib.rs:7321,7378,7382`): prerequisite. Other file systems open; pipe and pty safe |
+| `kernel/src/syscall.rs`: 5774 `sys_pread64`, 10638, 10667 `read_once`, 10942 `readv_once` | f2fs reports a failed copy as EFAULT now. Other file systems open; pipe and pty safe |
 | 5833 `sys_pwrite64`, 6057 `rw_vectored_on`, 10337–10379 `sys_write_inner` | Open per file system and device; pipe and pty safe |
-| 26872, 26915, 26916 `do_clone`, `clone_or_fork_inner`; `sched/src/clone.rs:356` | CHILD_SETTID may be lost (`clone.rs:812`): prerequisite. With swap the page is brought into the unlisted child, or the fork fails |
-| `sched/src/lib.rs:11873` thread exit | The clear and its wake-up may be lost: prerequisite. Falls back to a store that faults, and always wakes |
+| 26872, 26915, 26916 `do_clone`, `clone_or_fork_inner`; `sched/src/clone.rs:356` | The CHILD_SETTID store is brought in like a fault now, or the clone fails with ENOMEM. With swap the page is brought into the unlisted child the same way |
+| `sched/src/lib.rs:11873` thread exit | Falls back to a store that faults, and always wakes |
 | `sched/src/signal.rs:1792`, `robust.rs:139`, `rseq.rs:351`, `syscall.rs:17558` `sys_pipe2` | Safe: no lock held, or a fallback exists |
 | `syscall.rs`: 2654, 2664 `sys_secprobe`, 5566 `sys_getrandom`, 6252 `sys_times`, 16799 `fstatat_into`, 17422 `sys_getgroups`, 18454 `sys_readlinkat`, 18524 `sys_statfs`, 18536 `sys_fstatfs` | Open |
 | `kernel/src/uring.rs:583` `at_once`; `aio.rs:496` `transfer`, `:563` `getevents` | Open |
@@ -383,7 +383,7 @@ Slots used, `swap_count` and the words must agree; a test-only file compares the
 
 Each step merges on its own, with `vm.swap` off by default and nothing to pay for it but what the last column checks. Steps 1 to 3 and 5 touch the memory core: a review of the code and a full run alone.
 
-**Prerequisites, separate work:** (a) mlock, mlock2, mlockall, munlock, MAP_LOCKED set a VMA flag and respect RLIMIT_MEMLOCK (today `syscall.rs:3173` records nothing); needed before 4b. (b) Ignored results of user copies: f2fs read, CHILD_SETTID, the store at thread exit; needed before 3.
+**Prerequisites, both done:** (a) mlock, mlock2, mlockall, munlock and MAP_LOCKED set a VMA flag and respect RLIMIT_MEMLOCK ([memory.md](../kernel/memory.md#locked-memory)). (b) Results of user copies are no longer ignored: f2fs read, CHILD_SETTID, the store at thread exit ([memory.md](../kernel/memory.md#how-the-kernel-touches-user-memory)).
 
 | # | Step | Tests | Measured |
 |---|---|---|---|
