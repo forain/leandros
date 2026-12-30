@@ -17,7 +17,7 @@
 | `/proc` | [`servers/procfs`](../../servers/procfs) on `fscore::synth` | [vfs.md](vfs.md#proc) |
 | `/sys` | [`servers/sysfs`](../../servers/sysfs) on `fscore::synth` | [vfs.md](vfs.md#synthetic-sys) |
 
-The design records, with the reasons and measurements, are in [`docs/design/`](../design/README.md): [`fscore-serve`](../design/fscore-serve.md), [`fscore-mount`](../design/fscore-mount.md), [`fscore-memfs`](../design/fscore-memfs.md), [`fscore-synth`](../design/fscore-synth.md), [`fscore-procfs`](../design/fscore-procfs.md), [`fscore-filemap`](../design/fscore-filemap.md), [`fscore-odirect`](../design/fscore-odirect.md), [`fs-range-ops`](../design/fs-range-ops.md), [`fs-module-abi`](../design/fs-module-abi.md), [`devtmpfs`](../design/devtmpfs.md), [`overlay`](../design/overlay.md), [`colddrop`](../design/colddrop.md).
+The design records, with the reasons and measurements, are in [`docs/design/`](../design/README.md): [`fscore-serve`](../design/fscore-serve.md), [`fscore-mount`](../design/fscore-mount.md), [`fscore-memfs`](../design/fscore-memfs.md), [`fscore-synth`](../design/fscore-synth.md), [`fscore-procfs`](../design/fscore-procfs.md), [`fscore-filemap`](../design/fscore-filemap.md), [`fs-range-ops`](../design/fs-range-ops.md), [`fs-module-abi`](../design/fs-module-abi.md), [`devtmpfs`](../design/devtmpfs.md), [`overlay`](../design/overlay.md). Cache shrinking is in [memory](../kernel/memory.md#shrinkers-and-drop_caches).
 
 ## How it works
 
@@ -71,8 +71,8 @@ A synthetic file system is a tree of attributes and providers declared in tables
 | `fscore.pattr=` | `1` | changes of names return the parent's new attributes, which replace the cached ones; `0` drops and re-fetches, `2` compares |
 | `fscore.onecopy=` | `0` | overwriting cached pages: `1` copies straight into the pinned page, `2` under the page-cache lock |
 | `fscore.readpin=` | `0` | large cached reads copy from pinned pages: `1` all files, `2` files in memory only |
-| `fscore.fs=` | all | `none` or `-xfs` puts xfs on its old request path; other names are ignored |
-| `vfs.fastopen=` | `1` | typed kernel open and cheaper close ([vfastopen](../development/perf/vfastopen.md)) |
+| `fscore.fs=` | | no effect: every file system runs on fscore. xfs still parses the word (and the mount option `fscore=0\|1`), f2fs logs it |
+| `vfs.fastopen=` | `1` | typed kernel open and cheaper close ([vfast](../development/perf/vfast.md#what-the-typed-paths-do)) |
 | `vfs.fast=` | `0` | `1` enables per-CPU stat and open routing memos, `2` verifies them |
 | `vfs.mnttree=` | `0` | `1`: init and everything it starts run in a mount namespace with a real mount tree ([namespaces](../kernel/namespaces.md#mount-namespaces)) |
 | `vfs.bindid=` | `0` | `1`: a bind mount without `MS_REC` names its volume instead of a path |

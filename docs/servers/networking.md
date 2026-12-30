@@ -39,6 +39,7 @@ All are kernel command-line options, read once. [../kernel/boot.md](../kernel/bo
 | `net.rxall=1` | off | Lets e1000e, r8169 and macb receive frames for other addresses, for MACVLAN links |
 | `net.nl80211=1` | off | The read-only `nl80211` netlink family |
 | `net.syndiag=1` | off | Traces SYN handling |
+| `net.bcastnet=1` | off | Wakes every socket waiter at most every 100 ms while the stack is active, as before each socket woke its own waiters. For comparisons, and as a way out if a wake is ever missed |
 | `netshape=` | off | [Link emulator](#netshape-link-emulator) |
 
 In a running system `/proc/sys/net/core/loshard` changes the shard count, and the per-namespace `/proc/sys/net` entries (`ip_forward`, `ping_group_range`, `ip_unprivileged_port_start`, `tcp_syn_retries`, `tcp_retries2`, `tcp_syncookies`, the per-interface IPv6 files, `route.mtu_expires`) are honoured.

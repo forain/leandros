@@ -288,7 +288,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 
 | Option | Default | Effect | Page |
 |---|---|---|---|
-| `fscore.fs=` | all on | `none`, `-xfs`, `-fuse`: keep that file system on its previous path | [fscore](../servers/fscore.md) |
+| `fscore.fs=` | | no effect any more: every file system runs on fscore (xfs parses the word, f2fs logs it) | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast paths | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `fscore.onecopy=`, `fscore.readpin=` | off | overwrites of cached pages with one copy; cached reads over 8 KiB with one lock hold | [fscore](../servers/fscore.md) |
@@ -326,6 +326,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `net.rxall=` | off | lets `e1000e`, `r8169` and `macb` hand over frames for other addresses (macvlan) | [networking](../servers/networking.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling | [networking](../servers/networking.md) |
+| `net.bcastnet=` | `0` | `1` brings back a wake of every socket waiter at most every 100 ms while the stack is active; for comparisons | [networking](../servers/networking.md#boot-options) |
 | `kvm.srso=` | `ibpb_exit` | `off`: no IBPB per VM exit (trusted guests only) | [kvm](kvm.md) |
 | `kvm.irqchip=`, `kvm.tsc_scaling=`, `kvm.large_pages=`, `kvm.smm=` | `off` | x86-64 guests: PIC, IOAPIC and PIT in the kernel; a guest TSC at another rate; 2 MiB nested-table entries; system management mode | [kvm](kvm.md) |
 

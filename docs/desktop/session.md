@@ -131,7 +131,7 @@ It serves what cannot run as the session user:
 - **fprintd**, the fingerprint service ([login.md](login.md#using-it)).
 - **udisks2 and the gvfs volume monitors**: a USB stick or card appears in cosmic-files and
   a click mounts it below `/run/media/<user>`
-  ([../servers/filesystems.md](../servers/filesystems.md#block-devices),
+  ([block devices](../servers/block-devices.md),
   [ports/udev](../../ports/udev/README.md)). eudev's `udevd` runs as a runit service
   (`udev=0` turns it off).
 - **PolicyKit1** (`leandros-sysbus polkit`, as root): it allows mounting removable media

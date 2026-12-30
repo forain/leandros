@@ -123,7 +123,7 @@ The driver decides as Linux does whether a controller exists (the ACPI 8042 flag
 
 ### Touchpads and multitouch
 
-The laptop's pad is an I2C-HID Precision Touchpad ([PC hardware](hardware/pc.md#touchpad-i2c-hid-precision-touchpad)). It is a node of its own on `BUS_I2C`, which libinput takes for a touchpad because it has `BTN_TOOL_FINGER` and no `INPUT_PROP_DIRECT`.
+The laptop's pad is an I2C-HID Precision Touchpad ([laptop](hardware/laptop.md#touchpad-i2c-hid-precision-touchpad)). It is a node of its own on `BUS_I2C`, which libinput takes for a touchpad because it has `BTN_TOOL_FINGER` and no `INPUT_PROP_DIRECT`.
 
 - **Protocol B.** Five slots: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X/Y`, `ABS_MT_TOOL_TYPE`, with `BTN_TOUCH`, `BTN_TOOL_FINGER` to `BTN_TOOL_QUINTTAP` and `BTN_LEFT`; `INPUT_PROP_POINTER|BUTTONPAD`. A contact without the confidence bit (a palm) is dropped.
 - **State.** evdev keeps a slot table per device, so `EVIOCGMTSLOTS` answers.
@@ -142,7 +142,7 @@ Gestures were checked with the capability probe and `uinputtest`, not yet with a
 
 ### Laptop keys and lid
 
-The brightness keys are `KEY_BRIGHTNESSDOWN` and `KEY_BRIGHTNESSUP`; mute and volume keys are mapped too. Lid and power button come from the switch device "ACPI Power Buttons" (`SW_LID`) ([PC hardware](hardware/pc.md#acpi-power-battery-backlight-and-hotkeys)). The compositor changes the brightness through login1 `SetBrightness`, which writes `/sys/class/backlight/*/brightness`. Unknown extended scancodes are logged (`kbd: unmapped sc e0 xx`).
+The brightness keys are `KEY_BRIGHTNESSDOWN` and `KEY_BRIGHTNESSUP`; mute and volume keys are mapped too. Lid and power button come from the switch device "ACPI Power Buttons" (`SW_LID`) ([laptop](hardware/laptop.md#acpi-power-battery-backlight-and-hotkeys)). The compositor changes the brightness through login1 `SetBrightness`, which writes `/sys/class/backlight/*/brightness`. Unknown extended scancodes are logged (`kbd: unmapped sc e0 xx`).
 
 ### Serial
 

@@ -21,7 +21,7 @@ These pages say how the speed of LeandrOS is measured, what the last measurement
 | `scripts/forkexec/` | Process start, case by case | [Process start](forkexec.md) |
 | `/bin/wakelat` | Wake-up latency through a pipe (rows `pipe`, `pipe_pinned`, `pipe_rtt_proc`); suite `wakelat` | `userland/wakelat` |
 | `/bin/memfdbench` | Map and first-touch cost of memory files (rows `memfd_map`, `memfd_rfault`, `memfd_fault`, `memfd_shm`) | `userland/memfdbench` |
-| `scripts/perfab/knobcheck.sh` | A check that `fscore.fs=f2fs` on the command line does not slow the xfs rows by more than 10% | script header |
+| `scripts/perfab/knobcheck.sh` | Runs the xfs rows with and without `fscore.fs=f2fs` and fails at more than 10% difference; the option has no effect any more, so the check can hardly fail | script header |
 | `scripts/lockprof/` | Lock and fault profile of a parallel build | [`README`](../../../scripts/lockprof/README.md) |
 | `pcsample`, `pcprof` | Profile of user code in the guest (it does not see kernel time) | [profiling](../profiling.md) |
 
@@ -80,7 +80,7 @@ Each of these is a word on the kernel command line. The default is what `main` d
 | `vfs.fast=` | `0` | `1` uses the routing memo, `2` also checks every hit against the general path |
 | `serve.fastw=` | `1` | `0` sends `pwrite` and `fstat` of a served file through the message path |
 | `fscore.onecopy=` | `0` | `1` or `2` let an overwrite of a cached page copy once; rows `overwrite256`, `overwrite4k`, `overwrite4k4`, `overwrite64k` |
-| `fscore.fs=` | xfs on fscore | a list with `none` or `-xfs` puts xfs back on its old request path (so does the mount option `fscore=0`); f2fs ignores the word, because its old path is gone |
+| `fscore.fs=` | | no effect: the old request paths of xfs, FUSE and f2fs are gone. xfs parses the word and the mount option `fscore=0\|1` and reads neither; f2fs logs it |
 | `f2fs.rfdcrc=` | `1` | `0` flushes the device before every `fsync` record, as before 2026-12-13 |
 
 ## Measurements still to take

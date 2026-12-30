@@ -89,7 +89,7 @@ The host loop mounts use an explicit type and a loop device of their own (`loset
 
 ### drop_caches
 
-`echo N > /proc/sys/vm/drop_caches` needs `CAP_SYS_ADMIN` in the initial user namespace and does not sync, as on Linux, so the harness syncs first. The write runs the registered shrinkers ([colddrop](../design/colddrop.md)):
+`echo N > /proc/sys/vm/drop_caches` needs `CAP_SYS_ADMIN` in the initial user namespace and does not sync, as on Linux, so the harness syncs first. The write runs the registered shrinkers ([shrinkers](../kernel/memory.md#shrinkers-and-drop_caches)):
 
 | N | Drops |
 |---|---|
@@ -113,7 +113,7 @@ The groups `fs` and `fsc` also need `fs-f2fs.img` and `fs-xfs-np.img` in the fol
 
 ## Helpers
 
-- `scripts/perfab/knobcheck.sh` runs the xfs rows on LeandrOS twice, with and without `fscore.fs=f2fs`, and fails when the second is more than 10 % slower.
+- `scripts/perfab/knobcheck.sh` runs the xfs rows on LeandrOS twice, with and without `fscore.fs=f2fs`, and fails when the second is more than 10 % slower. The option no longer changes anything ([fscore](../servers/fscore.md#kernel-command-line-knobs)), so the check can hardly fail.
 - `scripts/perfab/kvmexits.sh <qemu-pid> <secs> [vector…]` is the host's view of one guest while a workload runs: VM exits by reason (`perf kvm stat`) and the delay between an interrupt being accepted and injected. It needs root for tracepoints.
 - `ec2bench speed DIR` prints the file-system rows as `BENCH` lines for `fleet perf`; suite `fsspeed` runs it on `/tmp` and `/home`.
 

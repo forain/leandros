@@ -344,23 +344,9 @@ refused`). The full description is in [graphics/pi-kms.md](../graphics/pi-kms.md
 | `1` | **Adopt.** The firmware's mode stays; the driver owns only the display list of HDMI0 and flips by writing a new list |
 | `2` | **Modeset.** Adds EDID over DDC, the monitor's mode list, modesets, hotplug, overlay and cursor planes, and HDMI1 as a second output |
 
-| Option (with `pi.kms=2`) | Default | Meaning |
-|---|---|---|
-| `pi.kms.mode=WxH[@Hz]` | EDID preferred | Prefer one EDID mode |
-| `pi.kms.big=1` | off | List modes larger than both 7680 pixels and the boot mode |
-| `pi.kms.hpd=off` | on | No hotplug thread (also disables HDMI1) |
-| `pi.kms.hpdirq=0` | on | Poll for hotplug every 100 ms without the interrupt |
-| `pi.kms.cursor=0`, `pi.kms.overlays=0` | on | No cursor plane, no overlay planes |
-| `pi.kms.crtcb=0` | on | No second output |
-| `pi.kms.yuv=1` | off | NV12 and P030 video buffers on overlays (not tried on hardware) |
-| `pi.kms.scale=1` | off | Scaled and mirrored overlays (not tried on hardware) |
-
-HDMI0 is connector `HDMI-A-1`, HDMI1 is `HDMI-A-2`. An empty HDMI0 is reported disconnected only while
-HDMI1 has a monitor, so there is always one display. The two ports share firmware clocks, so HDMI1
-runs only modes whose pixel clock is the one HDMI0 runs now. A failed modeset returns to the previous
-mode, then to the boot mode. Test options: `pi.kms.modetest=`, `pi.kms.planetest=`, `pi.kms.hdmi1test=`;
-DRM-level checks are `drmsmoke --pikms-planes` and `drmsmoke vblrate`; the pure parts are host-tested in
-`drivers/pikms-tests`.
+The options of level 2 (`pi.kms.mode=`, `pi.kms.hpd=`, `pi.kms.crtcb=` and the others), the rules for the
+two HDMI ports, planes, hot-plug and the tests are on [graphics/pi-kms.md](../graphics/pi-kms.md). HDMI0 is
+connector `HDMI-A-1`, HDMI1 is `HDMI-A-2`.
 
 ## HEVC decoder
 
@@ -516,17 +502,12 @@ reaches it through a table of operations (`KV3dOps`), so it builds in or as a mo
 [kernel/modules.md](../kernel/modules.md)). On machines without the GPU a stub answers the same UAPI
 ([graphics/drm-kms.md](../graphics/drm-kms.md)).
 
-- **One GPU address space per DRM open.** Each open of the render node has its own page table; a job
-  start switches tables and flushes. Compute shader addresses are checked against the job's buffers
-  (`v3d.csdcheck=0` turns that off), and a TFU job with addresses outside its buffers is `EINVAL`.
-- **Buffers.** `CREATE_BO` fails with `ENOMEM`, never `EINTR` (libdrm retries `EINTR` forever). There is
-  no buffer count limit; the 4 GiB address window is the limit. `/proc/drm/fence_stats` has a `v3d_va:`
-  line.
-- **Fair queueing.** A job that waits for a fence does not hold up other clients; a fence that never
-  signals fails its job after 10 s.
-- **Lost or stuck interrupts.** An interrupt line that is asserted with an empty status register is
-  named (`core=281 stuck`) and the driver polls from then on. The tick also sweeps the status register,
-  so a lost interrupt cannot hang the queue (`v3d.sweep=0` disables the sweep).
+What Mesa and test programs see of it (one address space per DRM open, buffer and queue limits, job
+order, the 10 s fence timeout, hangs, stuck or lost interrupts) is in
+[graphics/pi-kms.md](../graphics/pi-kms.md#v3d-kernel-rules). What belongs to the board:
+
+- **Stuck interrupt line.** A line that is asserted with an empty status register is named in the log
+  (`core=281 stuck`) and the driver polls from then on.
 - **Power.** The firmware leaves the graphics power island on without the `POWOK` bit, so the driver
   accepts that state. `v3d.pwr=fw` asks the firmware instead, `v3d.pwr=nogate` skips the check,
   `v3d.pwr=rst` resets the whole block when its interrupt stays asserted (not yet tried on the board).
@@ -537,9 +518,10 @@ reaches it through a table of operations (`KV3dOps`), so it builds in or as a mo
 | `v3d.probe=1` | Run and print the bring-up steps (`ver=71 rev=10 cores=1 qpus=12 ...`) |
 | `v3d.arm=0` | Do not offer the device to userspace |
 | `v3d.selftest=` | Kernel self-tests |
-| `v3d.headless=WxH` | Headless scanout sink (above) |
-| `v3d.ctxstat=1` | One `[v3d] ctx` line per minute about page-table switches |
-| `v3d.pwr=`, `v3d.sweep=0`, `v3d.csdcheck=0` | See above |
+| `v3d.headless=WxH` | Headless scanout sink ([above](#v3d-scanout-and-the-hvs)) |
+| `v3d.sweep=0` | The tick does not check the interrupt status register (the check keeps a lost interrupt from hanging the queue) |
+| `v3d.pwr=fw\|nogate\|rst` | Power check, see above |
+| `v3d.ctxstat=1`, `v3d.csdcheck=0` | See [pi-kms.md](../graphics/pi-kms.md#kernel-command-line-options) |
 
 **`/proc/leandros_v3d`** (root only) shows where GPU time goes: the V3D clock and throttle bits, then
 counts and busy time per job kind, `gap_us` (GPU empty although a job was queued), `idle_us`,

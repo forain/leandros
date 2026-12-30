@@ -55,7 +55,7 @@ A fresh GPT with random GUIDs and four partitions, in this order:
   networks stay, and the installer says so.
 - The ESP is written last, so an interrupted install does not boot.
 - LeandrOS partitions have their own type GUIDs and GPT attribute bit 63, so Linux never
-  mounts them by itself ([../servers/filesystems.md](../servers/filesystems.md#partition-scanning)).
+  mounts them by itself ([partition scanning](../servers/block-devices.md#partition-scanning)).
 - **Secure Boot must be off** (gate `SB`, in every mode). A computer with Secure Boot on
   does not start the LeandrOS stick either.
 

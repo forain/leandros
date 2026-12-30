@@ -1,6 +1,6 @@
 # i915 display driver
 
-`drivers/src/i915/` drives the Intel Gen9.5 GPU of the laptop (see [PC hardware](../hardware/pc.md#hp-elitebook-840-g5-laptop)). It answers the i915 UAPI for Mesa's iris and ANV, and provides KMS through the [`gpu_uapi` and `gpu_kms` seams](drm-kms.md#gpu_uapi-and-gpu_kms). With `i915.kms=1` the panel works, with linear, X-tiled and Y-tiled scanout. The external outputs (HDMI and DisplayPort on DDI-B and DDI-C) are opt-in and were proven with one HDMI monitor.
+`drivers/src/i915/` drives the Intel Gen9.5 GPU of the laptop (see [Laptop](../hardware/laptop.md)). It answers the i915 UAPI for Mesa's iris and ANV, and provides KMS through the [`gpu_uapi` and `gpu_kms` seams](drm-kms.md#gpu_uapi-and-gpu_kms). With `i915.kms=1` the panel works, with linear, X-tiled and Y-tiled scanout. The external outputs (HDMI and DisplayPort on DDI-B and DDI-C) are opt-in and were proven with one HDMI monitor.
 
 `I915` in the kernel configuration is `y`, `m` or `n`; the module reaches the core through the `kapi_kms_*` exports.
 

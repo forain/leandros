@@ -1,6 +1,6 @@
 # V4L2 memory-to-memory and Pi 5 HEVC decoding
 
-LeandrOS has a Linux-compatible V4L2 memory-to-memory framework and, on the Raspberry Pi 5, a hardware HEVC decoder behind it, as a stateless node (request API) and as a stateful node. FFmpeg and Firefox use them unmodified. 8-bit HEVC is decoded by default; 10-bit is an option. The camera node (`/dev/video0`) is described in [PC hardware](../hardware/pc.md#webcam).
+LeandrOS has a Linux-compatible V4L2 memory-to-memory framework and, on the Raspberry Pi 5, a hardware HEVC decoder behind it, as a stateless node (request API) and as a stateful node. FFmpeg and Firefox use them unmodified. 8-bit HEVC is decoded by default; 10-bit is an option. The camera node (`/dev/video0`) is described in [PC hardware](../hardware/laptop.md#webcam).
 
 | Part | Place | Role |
 |---|---|---|

@@ -62,7 +62,7 @@ The hard rules the kernel depends on, each with its reason. Breaking most of the
 
 ## No file I/O under a filesystem or address-space lock
 
-**Rule.** A fault on a file-backed page reads from a filesystem, so it must never happen while a filesystem lock is held. System calls prefault every user buffer they pass to a filesystem, and the fault path reads file pages with the address space's `busy` flag released ([memory.md](memory.md#demand-paging-and-the-fault-path)). The same holds for block I/O: the f2fs request path runs under its lock without device I/O, reads a missing block with the lock dropped and runs the request again ([filesystems.md](../servers/filesystems.md#performance-on-slow-media)).
+**Rule.** A fault on a file-backed page reads from a filesystem, so it must never happen while a filesystem lock is held. System calls prefault every user buffer they pass to a filesystem, and the fault path reads file pages with the address space's `busy` flag released ([memory.md](memory.md#demand-paging-and-the-fault-path)). The same holds for block I/O: the f2fs request path runs under its lock without device I/O, reads a missing block with the lock dropped and runs the request again ([filesystems.md](../servers/f2fs.md#performance-on-slow-media)).
 
 **Why.** A fault inside a filesystem under its own lock enters the filesystem again and deadlocks. A read under `busy` stalls every sibling thread's faults and memory calls for as long as the device takes.
 
