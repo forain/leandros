@@ -50,5 +50,6 @@ transaction logs one line to stderr. `/usr/bin/pkcon` is a client
 (`leandros-sysbus pkcon search name|resolve|install|remove|get-packages|get-updates|refresh|get-details`),
 and `leandros-sysbus pk-test` is the self-test (`pktest` suite; needs network);
 `leandros-sysbus pk-auth-test` checks the password question (`pkauth` suite).
-`leandros-sysbus lockbus-test` checks the fingerprint relay and login1's unlock calls (`lockbus` suite).
+`leandros-sysbus lockbus-test` checks the fingerprint relay, login1's unlock calls and that the services keep their names (`lockbus` suite).
+A new service takes its name with the builder of `main.rs` or with `own_name`; zbus's `request_name` lets any client replace the owner.
 The Alpine appstream snapshot comes from `ports/appstream-alpine/build.sh`.

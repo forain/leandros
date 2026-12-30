@@ -99,6 +99,13 @@ pub(crate) fn log(service: &str, msg: std::fmt::Arguments<'_>) {
 /// subcommand here.
 const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim,seat-test,fprint,loginctl,lockbus-test,fprint-login-test;";
 
+/// Take `name` and keep it: zbus's own request lets any other client replace the owner. `Builder::name` needs
+/// `allow_name_replacements(false)` for the same.
+pub(crate) async fn own_name(conn: &zbus::Connection, name: &str) -> zbus::Result<()> {
+    use zbus::fdo::RequestNameFlags::{DoNotQueue, ReplaceExisting};
+    conn.request_name_with_flags(name, DoNotQueue | ReplaceExisting).await.map(|_| ())
+}
+
 fn usage() -> ExitCode {
     eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|seat-test|act-claim NAME MODE|fprint|loginctl VERB|lockbus-test|fprint-login-test|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
     eprintln!("{SERVICES}");
@@ -141,7 +148,7 @@ fn main() -> ExitCode {
         return fprint_login_test::main(std::env::args().skip(2).collect());
     }
     if which == "lockbus-test" {
-        return lockbus_test::main(std::env::args().nth(2));
+        return lockbus_test::main(std::env::args().skip(2).collect());
     }
     if which == "loginctl" {
         return loginctl::main(std::env::args().skip(2).collect());
@@ -164,7 +171,7 @@ fn main() -> ExitCode {
         }
     };
     let result = rt.block_on(async {
-        let builder = zbus::connection::Builder::address(address.as_str())?;
+        let builder = zbus::connection::Builder::address(address.as_str())?.allow_name_replacements(false);
         if which == "portal" {
             let what = std::env::args().nth(2).unwrap_or_else(|| "all".into());
             let t = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(30);

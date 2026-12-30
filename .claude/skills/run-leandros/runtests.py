@@ -88,7 +88,7 @@ Options:
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|lockscreen|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
-                             lockbus  the buses behind the lock screen: whose signals the fprint relay acts on and its limits, unlock calls refused to a sandboxed caller; a fingerprint login on the system bus (stand-in service); no GPU, seconds
+                             lockbus  the buses behind the lock screen: whose signals the fprint relay acts on and its limits, unlock calls refused to a sandboxed caller, services keep their names; a fingerprint login on the system bus (stand-in service); no GPU, seconds
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              portalloop host:portallooptest.py alone (live COSMIC session: the portal is started again and again, dump on a hang; by hand)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
@@ -1134,9 +1134,10 @@ SUITES = {
                 # a mount namespace of its own. No network, no package is changed.
                 "/usr/libexec/leandros-sysbus pk-auth-test",
                 # The fprint relay and login1's unlock calls on private buses, with a
-                # stand-in for fprintd and callers in and out of a sandbox.
+                # stand-in for fprintd and callers in and out of a sandbox. The services keep their names.
                 "/usr/libexec/leandros-sysbus lockbus-test",
-                # A login by fingerprint on the real system bus: only the service's owner sends its signals.
+                # A login by fingerprint on the real system bus: only the service's owner sends its signals,
+                # and only the bus says that it has left.
                 "/usr/libexec/leandros-sysbus fprint-login-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).

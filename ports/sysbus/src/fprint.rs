@@ -262,7 +262,7 @@ pub async fn serve(session: Connection, upstream: &str) -> zbus::Result<()> {
             &("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'",),
         )
         .await?;
-    session.request_name(NAME).await?;
+    crate::own_name(&session, NAME).await?;
     log(format_args!("relaying {NAME} to {upstream}"));
     let mut clients: HashMap<String, mpsc::Sender<Message>> = HashMap::new();
     while let Some(msg) = stream.next().await {

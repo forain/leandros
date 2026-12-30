@@ -161,10 +161,11 @@ covered, and the restarted one finds its file in `$XDG_RUNTIME_DIR` and takes th
 
 What it protects: the screen and the keyboard of an unattended session against a person in front
 of the machine. What it does not: programs already running as the session user (they can ask
-login1 to unlock, as with systemd-logind, or claim the fingerprint service's name on their own
-session bus), root, remote logins of the same user, the text consoles, and the disk, which is not
+login1 to unlock, as with systemd-logind, or take the name of one of these services on their own
+session bus while the service is not running), root, remote logins of the same user, the text consoles, and the disk, which is not
 encrypted by locking. login1 refuses to unlock for a program with a mount or user namespace of its
-own: a Flatpak app, also through its bus proxy, or a container. The `lockscreen` suite checks the
+own: a Flatpak app, also through its bus proxy, or a container; and for a caller whose process has
+ended. A `leandros-sysbus` service that runs keeps its name: no other client can replace it. The `lockscreen` suite checks the
 lock (GPU host; no finger), and `lockbus` the bus services alone.
 
 ### System services: `leandros-sysbus`

@@ -35,7 +35,7 @@
 //! org.freedesktop.DBus.Error.NotSupported and their Can* answer "na" --
 //! logind's own answer on a system that cannot do it.
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use zbus::message::Header;
@@ -168,28 +168,44 @@ fn in_our_namespaces(pid: u32) -> std::io::Result<bool> {
 /// Unlocking is for the user's own programs, as with logind, but not for those in a sandbox: Flatpak, its bus proxy and
 /// bwrap give each a mount namespace of its own. A caller that cannot be looked at is refused.
 async fn refuse_sandboxed(conn: &zbus::Connection, hdr: &Header<'_>) -> zbus::fdo::Result<()> {
-    let refused = |why: String| {
+    let refused = |why: String, answer: &str| {
         log(format_args!("unlock refused: {why}"));
-        Err(zbus::fdo::Error::AccessDenied("not from a sandbox".into()))
+        Err(zbus::fdo::Error::AccessDenied(answer.into()))
     };
-    let Some(sender) = hdr.sender() else { return refused("no sender".into()) };
-    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
-    let name: zbus::names::BusName<'_> = sender.clone().into();
+    let unknown = "the caller cannot be identified";
+    let Some(sender) = hdr.sender() else { return refused("no sender".into(), unknown) };
+    // One answer for all of it, so that it is about one process.
+    let creds = match zbus::fdo::DBusProxy::new(conn).await?.get_connection_credentials(sender.clone().into()).await {
+        Ok(c) => c,
+        Err(e) => return refused(format!("{sender}: {e}"), unknown),
+    };
     // Root is in no sandbox of the user, and its links cannot be read from here.
-    if dbus.get_connection_unix_user(name.clone()).await? == 0 {
+    if creds.unix_user_id() == Some(0) {
         return Ok(());
     }
-    let pid = dbus.get_connection_unix_process_id(name.clone()).await?;
-    match in_our_namespaces(pid) {
-        Ok(true) => {}
-        Ok(false) => return refused(format!("{sender}, process {pid}, is in a sandbox")),
-        Err(e) => return refused(format!("{sender}, process {pid}: {e}")),
+    let (Some(pid), Some(pidfd)) = (creds.process_id(), creds.process_fd()) else {
+        return refused(format!("{sender}: the bus does not say which process it is"), unknown);
+    };
+    match may_unlock(pid, pidfd.as_fd()) {
+        Ok(()) => Ok(()),
+        Err(answer) => refused(format!("{sender}, process {pid}: {answer}"), answer),
     }
-    // Still on the bus: the process looked at was the caller, not a later one with its number.
-    if !dbus.name_has_owner(name).await? {
-        return refused(format!("{sender} has left"));
+}
+
+/// Whether the process that `pid` and `pidfd` stand for may unlock; if not, the answer it gets.
+pub(crate) fn may_unlock(pid: u32, pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
+    let ours = in_our_namespaces(pid);
+    // Asked after the look at /proc: a process that still runs had its number all the time, so it was the one looked at.
+    let mut p = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    if unsafe { libc::poll(&mut p, 1, 0) } != 0 {
+        return Err("the calling process has ended");
     }
-    Ok(())
+    match ours {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("not from a sandbox"),
+        Err(_) => Err("the calling process cannot be looked at"),
+    }
 }
 
 // ── Manager ──────────────────────────────────────────────────────────────────
@@ -893,7 +909,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
     for p in [user_path.as_str(), "/org/freedesktop/login1/user/auto", "/org/freedesktop/login1/user/self"] {
         b = b.serve_at(p.to_owned(), User { s: shared.clone() })?;
     }
-    let conn = b.name(NAME)?.build().await?;
+    let conn = b.name(NAME)?.allow_name_replacements(false).build().await?;
     log(format_args!("session {SESSION_ID} user {} ({uid})", shared.user_name));
     Ok(conn)
 }
