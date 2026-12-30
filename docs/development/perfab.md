@@ -62,6 +62,7 @@ The machine's name comes from the worker's configuration (`PERFAB_MACHINE` overr
 | `fs` | The file-system rows on f2fs, xfs and tmpfs, [below](#file-system-rows) |
 | `fuse` | The hot read rows and the write and copy rows through `scripts/perfab/passfs`, a small Rust FUSE server that hands every request on to a tmpfs directory. The same static binary runs in both guests |
 | `fsc` | `copy_rw`, `copy_file_range` and `reflink_64m` on the xfs image mounted writable (L gets `xfs.rw=1 xfs.rw_data=1`). LeandrOS shares blocks on xfs only with `PERFAB_L_CMDLINE=xfs.rw_reflink=1`; without it `reflink_64m` has no score |
+| `fsx` | The write rows on the same writable xfs image: `create_unlink_t1/t4`, `write_fsync_4k`, `write_fsync_4k_t4`, appends, overwrites of 4 and 64 KiB, `dwrite_128k_t1`, `untar_sim` |
 | `fsw` | `pwrite_4k`, `fstat_hot`, `open_close_t1`, `stat_hot_t1` on an overlay mount and the xfs image; with `--no-a` and `PERFAB_L_CMDLINE="serve.fastw=0"` against the default it compares the writable fast path with the message path |
 
 ### File-system rows
@@ -77,6 +78,7 @@ The machine's name comes from the worker's configuration (`PERFAB_MACHINE` overr
 | `mmap_fault_cached/cold` | ns per 4 KiB page of a 64 MiB private file mapping |
 | `exec_small` | fork and exec of the static binary on that file system |
 | `create_unlink_t1/t4`, `write_fsync_4k` | On the writable file systems (f2fs, tmpfs) |
+| `write_fsync_4k_t4`, `dwrite_128k_t1/t4`, `dwrite_1m_t1` | Four threads that write and fsync a file each; `O_DIRECT` overwrites of blocks already on the disk (`PERFAB_L_CMDLINE=f2fs.diozc=1` sends them without a copy on f2fs) |
 | `untar_sim`, `untar_tar` | 2000 files in 100 directories created, written and removed; the same static busybox extracting `kernel/` and `servers/` of the checkout (`$PERFAB_DIR/src.tar` is kept; delete it for a new one) |
 | `copy_rw`, `copy_file_range` | 64 MiB with the final fsync |
 | `dropcheck` | The proof row for cold rows: passes when the re-read after the drop read at least 90 % of 64 MiB from the device |
@@ -109,7 +111,7 @@ rsync -a <folder>/ <pi>:<folder>/                                             # 
 PERFAB_DIR=<folder> scripts/perfab/perfab.sh --groups "micro net blk fuse" all   # on the Pi
 ```
 
-The groups `fs` and `fsc` also need `fs-f2fs.img` and `fs-xfs-np.img` in the folder; they are made at the first `up` on a machine with `mkfs.f2fs`, `mkfs.xfs` and sudo. They are the same for every architecture except for the program in `bin/nop`, so make them on the Pi for the `exec` row. This mode has not been run on a Pi yet.
+The groups `fs`, `fsc` and `fsx` also need `fs-f2fs.img` and `fs-xfs-np.img` in the folder; they are made at the first `up` on a machine with `mkfs.f2fs`, `mkfs.xfs` and sudo. They are the same for every architecture except for the program in `bin/nop`, so make them on the Pi for the `exec` row. This mode has not been run on a Pi yet.
 
 ## Helpers
 
