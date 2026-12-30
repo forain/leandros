@@ -1,0 +1,54 @@
+# x86_64 PC, the release image (scripts/release/pc-iso.sh; build-all.sh --kconfig x86_64_pc).
+# Every disk driver is a module that the initrd carries and loads first (modules/BOOT); every other driver that can be
+# a module is one too, lies in /lib/modules/<build-id>/ on the root file system and is loaded when its hardware is
+# found (docs/kernel/modules.md, "Modules on the root file system").
+CONFIG_BOARD_QEMU=y
+CONFIG_MODULES=y
+CONFIG_MODULES_ON_ROOT=y
+# Disks: initrd. (AHCI: the symbol comes with the SATA driver; until then the line has no effect.)
+CONFIG_NVME=m
+CONFIG_AHCI=m
+CONFIG_VIRTIO_BLK=m
+CONFIG_USB_STORAGE=m
+# The root file system stays built in: its module could not remount a root that was mounted read-only, has no
+# /sys/fs/f2fs, and firmware files are read from it. The other file systems are loaded by the first mount of their type.
+CONFIG_F2FS_FS=y
+CONFIG_XFS_FS=m
+CONFIG_FAT_FS=m
+CONFIG_EXT4_FS=m
+CONFIG_FUSE_FS=m
+CONFIG_OVERLAY_FS=m
+# Display, sound, camera.
+CONFIG_VIRTIO_GPU=m
+CONFIG_I915=m
+CONFIG_AMDGPU=m
+CONFIG_HDA=m
+CONFIG_VIRTIO_SND=m
+CONFIG_USB_VIDEO_CLASS=m
+# Network. The simulated Wi-Fi device (tests) needs virtio-net built in and keeps the Wi-Fi stack in the kernel.
+CONFIG_E1000E=m
+CONFIG_R8169=m
+CONFIG_ENA=m
+CONFIG_VIRTIO_NET=m
+# CONFIG_WIFI_SIM is not set
+CONFIG_WIFI_STACK=m
+CONFIG_IWLWIFI=m
+CONFIG_MT7921=m
+# CONFIG_MACB is not set
+# CONFIG_BRCMF is not set
+# Input and USB.
+CONFIG_USB_HID=m
+CONFIG_VIRTIO_KEYBOARD=m
+CONFIG_BT=m
+CONFIG_USB_DEVIO=m
+# Platform.
+CONFIG_VIRTIO_RNG=m
+CONFIG_I2C_I801=m
+CONFIG_THERMAL=m
+CONFIG_ACPI_THERMAL=m
+CONFIG_INTEL_RAPL=m
+CONFIG_INTEL_PCH_THERMAL=m
+CONFIG_SENSORS_CORETEMP=m
+CONFIG_SENSORS_K10TEMP=m
+CONFIG_KVM=m
+# NVIDIA stays n: the module links NVIDIA's libnvrm.a, which a public checkout does not have.

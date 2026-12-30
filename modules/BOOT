@@ -1,8 +1,14 @@
 # Boot-critical modules, loaded first and in this order (modules.load keeps it; no sorting).
 # One name per line. Only names built as =m are used; a name with no crate fails the build (bidcheck bootcheck).
+# A word after the name (scripts/kmod/split.py reads this file for the build and its checks):
+#   optional  the crate may be missing (a driver that another branch adds); the name counts once it is built
+#   console   needed before the root file system only where the firmware leaves no console: in a build with
+#             CONFIG_MODULES_ON_ROOT for x86_64 (the boot loader's framebuffer is the console there) the module lies
+#             on the root file system and is loaded with the other displays; everywhere else it is a name like the rest
 # virtio_blk first: positional root rule.
 virtio_blk
 nvme
+ahci optional
 usb_storage
 sdhci
-virtio_gpu
+virtio_gpu console
