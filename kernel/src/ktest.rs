@@ -3289,6 +3289,21 @@ fn kmodkapi_thermal(t: &mut T) {
     t.check(registry::release_all(owner) && registry::reg_count(owner) == 0, "thermal: failed init releases zone and chip");
     let mut b = [0u8; 16];
     t.check(zid < 0 || shim::show(KIND_ZONE, zid as u32, "type", &mut b).is_err(), "thermal: the zone is gone");
+
+    // The objects of `owner` are gone in the core, its records are left; another provider got the ids meanwhile.
+    let other = KmodId(60015);
+    let _g2 = crate::kmod::gate::create(other);
+    let add = |who: KmodId| (exports::kapi_thermal_zone_register(who, &z as *const KTzOps as *const u8, core::mem::size_of::<KTzOps>()),
+        exports::kapi_hwmon_register(who, &h as *const KHwmonOps as *const u8, core::mem::size_of::<KHwmonOps>()));
+    let old = add(owner);
+    let gone = old.0 >= 0 && old.1 >= 0 && shim::zone_unregister(owner.0 as u32, old.0 as u32) == 0 && shim::hwmon_unregister(owner.0 as u32, old.1 as u32) == 0;
+    let new = add(other);
+    t.check(gone && new == old, "thermal: another provider gets the ids of objects that are gone");
+    t.check(registry::release_all(owner) && registry::reg_count(owner) == 0, "thermal: records of objects that are gone are released");
+    let there = |kind: u32, id: i32| { let mut b = [0u8; 16]; id >= 0 && shim::show(kind, id as u32, if kind == KIND_ZONE { "type" } else { "name" }, &mut b).is_ok() };
+    t.check(there(KIND_ZONE, new.0) && there(KIND_HWMON, new.1), "thermal: the other provider's objects with these ids stay");
+    t.check(registry::release_all(other) && !there(KIND_ZONE, new.0) && !there(KIND_HWMON, new.1), "thermal: and go with their own provider");
+    crate::kmod::gate::remove(other);
     crate::kmod::gate::remove(owner);
 }
 
