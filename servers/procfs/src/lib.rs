@@ -218,10 +218,9 @@ fn link_spec(vname: &[u8], tname: Option<&[u8]>, what: vfs_server::ProcLink) -> 
     let f: LinkTry = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| vfs_server::proc_link_show(v.s(), t.as_ref().map(Nm::s), what, o).map_err(errno));
     Some(Spec::link_try(f, what.size()))
 }
-/// The link of a process directory called `name`, when it is on the tree.
+/// The link of a process directory called `name`.
 fn pid_link(name: &[u8]) -> Option<vfs_server::ProcLink> {
-    let what = match name { b"exe" => vfs_server::ProcLink::Exe, b"cwd" => vfs_server::ProcLink::Cwd, b"root" => vfs_server::ProcLink::Root, _ => return None };
-    if vfs_server::proc_links_synth(what.bit()) { Some(what) } else { None }
+    match name { b"exe" => Some(vfs_server::ProcLink::Exe), b"cwd" => Some(vfs_server::ProcLink::Cwd), b"root" => Some(vfs_server::ProcLink::Root), _ => None }
 }
 /// `/proc/<pid>[/task/<tid>]/fd`: a link per open descriptor. Who may list it may look up the names in it.
 struct FdProv { vname: Vec<u8>, tname: Option<Vec<u8>> }

@@ -4695,13 +4695,6 @@ static int proc_opt(const char *opt) {
     pt_slurp("/proc/cmdline", o, sizeof o);
     return uname(&u) || !strstr(u.release, "leandros") || strstr(o, opt);
 }
-/* Is the option `opt` of LeandrOS given ("name=0")? Never on Linux. */
-static int proc_off(const char *opt) {
-    char o[4096] = "";
-    struct utsname u;
-    pt_slurp("/proc/cmdline", o, sizeof o);
-    return !uname(&u) && strstr(u.release, "leandros") && strstr(o, opt);
-}
 /* Both lstat and readlink of `p` give the errno `e` (0: both work). */
 static int link_errno(const char *p, int e) {
     struct stat st;
@@ -5094,7 +5087,7 @@ static void ns_rights(void) {
 }
 
 /* lstat of the link `what` of this process, by every name it has: 0777, size 0, its owner, no name with something behind it. */
-static int link_free(const char *n, const char *what, const char *off) {
+static int link_free(const char *n, const char *what) {
     char p[96], d[48];
     struct stat st;
     for (int i = 0; i < 4; i++) {
@@ -5105,7 +5098,7 @@ static int link_free(const char *n, const char *what, const char *off) {
             fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
             return 0;
         }
-        if (!proc_off(off) && !link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
+        if (!link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
     }
     snprintf(p, sizeof p, "/proc/0%d/%s", (int)getpid(), what);
     if (!link_errno(p, ENOENT)) { fail(n, "a number with a zero in front"); return 0; }
@@ -5121,7 +5114,7 @@ static void exe_link(void) {
     const char *n = "exe_link";
     char a[PATH_MAX], b[4];
     struct stat st, to;
-    if (!link_free(n, "exe", "procfs.exe=0")) return;
+    if (!link_free(n, "exe")) return;
     ssize_t r = readlink("/proc/self/exe", a, sizeof a - 1), k = readlink("/proc/self/exe", b, sizeof b);
     a[r > 0 ? r : 0] = 0;
     if (r < 4 || a[0] != '/' || k != 4 || memcmp(a, b, 4)) { fail(n, "'%s', in 4 bytes %zd", a, k); return; }
@@ -5154,7 +5147,7 @@ static void cwd_link(void) {
     }
     if (chdir(here)) {}
     rmdir(d); rmdir(d2);
-    if (ok && link_free(n, "cwd", "procfs.cwd=0")) pass(n);
+    if (ok && link_free(n, "cwd")) pass(n);
 }
 
 /* The text of the link `what` of a process in another mount namespace is a path of that one, and the link leads into its tree. */
@@ -5192,7 +5185,7 @@ static void link_other_mntns(const char *n, const char *what) {
 static void root_link(void) {
     const char *n = "root_link";
     char l[PATH_MAX] = "", p[64], b = 0, top[] = "/tmp/proctest-rootXXXXXX";
-    if (!link_free(n, "root", "procfs.root=0")) return;
+    if (!link_free(n, "root")) return;
     if (geteuid() == 0) {
         int up[2], go[2];
         if (!mkdtemp(top) || pipe2(up, O_CLOEXEC) || pipe2(go, O_CLOEXEC)) { fail(n, "setup: %s", strerror(errno)); return; }

@@ -4521,17 +4521,6 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
 fn proc_moved_file(f: &[u8]) -> bool {
     proc_pid_synth(f).is_some() || proc_net_name(f) || proc_fdinfo_name(f) || f == b"fd" || f == b"ns"
 }
-/// On by default, off with `procfs.exe=0`: lstat and readlink of `/proc/<pid>/exe`.
-pub const PROC_EXE: u32 = 4;
-/// On by default, off with `procfs.cwd=0`: lstat and readlink of `/proc/<pid>/cwd`.
-pub const PROC_CWD: u32 = 8;
-/// On by default, off with `procfs.root=0`: lstat and readlink of `/proc/<pid>/root`.
-pub const PROC_ROOT: u32 = 16;
-static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(PROC_EXE | PROC_CWD | PROC_ROOT);
-pub(crate) fn set_proc_links(bit: u32, on: bool) {
-    if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
-}
-pub fn proc_links_synth(bit: u32) -> bool { bit == 0 || PROC_LINKS_SYNTH.load(atomic::Ordering::Relaxed) & bit != 0 }
 
 /// A link of a process directory. The mount claims the folders `fd` and `ns`, and tells what lstat and readlink say of the links; it does
 /// not claim these: whoever follows one needs the open file itself (a deleted file, a pipe, a file of another mount namespace), which its
@@ -4541,13 +4530,10 @@ pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize
 impl ProcLink {
     /// The size that lstat reports, on Linux too.
     pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, _ => 0 } }
-    /// The option that moves it to the synth tree; 0: it is always there.
-    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) | ProcLink::Ns(_) => 0, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD, ProcLink::Root => PROC_ROOT } }
 }
-/// The port of the mount at /proc.
+/// The port of the mount at /proc; `u32::MAX`: there is none yet.
 static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
-fn proc_link_port(what: ProcLink) -> Option<u32> {
-    if !proc_links_synth(what.bit()) { return None; }
+fn proc_link_port() -> Option<u32> {
     Some(PROC_PORT.load(atomic::Ordering::Acquire)).filter(|&p| p != u32::MAX)
 }
 /// The digits of `n`, written into `b`.
@@ -4579,9 +4565,9 @@ fn proc_link_plain<'a>(pid: u32, what: ProcLink, path: &'a [u8], num: &'a mut [u
     // The directory is that of a process: a thread number finds none there.
     (proc_family_tid(&vname, None) == Some(pid)).then_some((vname, tail))
 }
-/// lstat of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), as the synth tree has it. None: the link is not on it.
+/// lstat of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), as the synth tree has it. None: /proc is not mounted.
 pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, stat_ptr: usize) -> Option<i64> {
-    let port = proc_link_port(what)?;
+    let port = proc_link_port()?;
     if let Some((vname, tail)) = proc_link_plain(pid, what, path, &mut [0; 20]) {
         let mut mode = 0o120777;
         if let ProcLink::Fd(fd) = what {
@@ -4600,9 +4586,9 @@ pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, st
     Some(r)
 }
 /// readlink of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), by the synth tree. None: the caller answers with the
-/// check of `fd` and [`set_proc_link_text`]'s function, which is what the tree does too; the link is not on it, or the way there is plain.
+/// check of `fd` and [`set_proc_link_text`]'s function, which is what the tree does too; the way there is plain, or /proc is not mounted.
 pub fn proc_link_read(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
-    let port = proc_link_port(what)?;
+    let port = proc_link_port()?;
     if proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
     let mut m = Message::empty();
     m.tag = VFS_READLINK;

@@ -40,9 +40,6 @@ pub fn set_cmdline(cmdline: &str) {
         if let Some(v) = t.strip_prefix("fscore.fillg=") { fscore::serve::set_fillg_mode(match v { "0" | "off" => 0, _ => 1 }); }
         if let Some(v) = t.strip_prefix("vfs.fastopen=") { crate::op::set_fastopen(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("procfs.cmdline=") { crate::set_proc_cmdline(v != "0" && v != "off"); }
-        if let Some(v) = t.strip_prefix("procfs.root=") { crate::set_proc_links(crate::PROC_ROOT, v != "0" && v != "off"); }
-        if let Some(v) = t.strip_prefix("procfs.cwd=") { crate::set_proc_links(crate::PROC_CWD, v != "0" && v != "off"); }
-        if let Some(v) = t.strip_prefix("procfs.exe=") { crate::set_proc_links(crate::PROC_EXE, v != "0" && v != "off"); }
         if t == "vfs.cwdref=1" { crate::cwdref::enable(); }
         if let Some(v) = t.strip_prefix("vfs.mnttree=") { crate::mnt::want_first_tree(v != "0" && v != "off"); }
         if let Some(v) = t.strip_prefix("vfs.bindid=") { crate::set_bindid(v != "0" && v != "off"); }
