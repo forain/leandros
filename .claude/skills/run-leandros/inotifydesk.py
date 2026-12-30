@@ -3,7 +3,6 @@
 import imgclone
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -41,43 +40,6 @@ def typ(s):
             key("shift-" + ch.lower())
         else:
             key(KEYMAP.get(ch, ch))
-
-
-def ppm_size(f):
-    with open(f, "rb") as fh:
-        fh.readline()
-        line = fh.readline()
-        while line.startswith(b"#"):
-            line = fh.readline()
-        w, h = line.split()
-        return int(w), int(h)
-
-
-def shot(path):
-    ppm = path[:-4] + ".ppm" if path.endswith(".png") else path
-    drv("screenshot", ppm, t=120)
-    return ppm
-
-
-def click(x, y, w, h, button="left"):
-    s = driver._qmp_open()
-    try:
-        driver._qmp_command(s, "input-send-event", {"events": [
-            {"type": "abs", "data": {"axis": "x", "value": x * 32767 // w}},
-            {"type": "abs", "data": {"axis": "y", "value": y * 32767 // h}}]})
-        time.sleep(0.3)
-        for down in (True, False):
-            driver._qmp_command(s, "input-send-event", {"events": [
-                {"type": "btn", "data": {"down": down, "button": button}}]})
-            time.sleep(0.12)
-    finally:
-        s.close()
-
-
-def session_logs(sh):
-    """The session's log (cosmic-session relays every component's stdout and
-    stderr, busd-activated services included, into greetd.log), ANSI-stripped."""
-    return re.sub(r"\x1b\[[0-9;]*m|\\x1b\[[0-9;]*m", "", sh("cat /var/log/greetd.log", 180))
 
 
 def clone_path(arch, what="boot"):

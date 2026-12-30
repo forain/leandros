@@ -24,7 +24,7 @@ Boots the guest twice with private copies of the boot image and extra virtio dis
 After each guest stops the host re-hashes the images. Image FILES only: nothing here touches a block device or /data.
 Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwmnt.py [aarch64|x86_64]
 """
-import hashlib, os, re, shutil, subprocess, sys
+import os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -45,35 +45,6 @@ def check(name, good, detail=""):
     CHECKS.append(bool(good))
     print(f"{'PASS' if good else 'FAIL'} xfsrwmnt {name}" + ("" if good else f"  [{detail[-300:]}]"))
     return bool(good)
-
-
-def sparse_hash(path):
-    """sha256 over the allocated extents (offset, bytes) plus the size."""
-    h = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        size = os.fstat(fd).st_size
-        h.update(str(size).encode())
-        off = 0
-        while off < size:
-            try:
-                data = os.lseek(fd, off, os.SEEK_DATA)
-            except OSError:
-                break
-            hole = os.lseek(fd, data, os.SEEK_HOLE)
-            h.update(b"@%d:%d;" % (data, hole))
-            os.lseek(fd, data, os.SEEK_SET)
-            left = hole - data
-            while left:
-                b = os.read(fd, min(left, 1 << 22))
-                if not b:
-                    break
-                h.update(b)
-                left -= len(b)
-            off = hole
-    finally:
-        os.close(fd)
-    return h.hexdigest()
 
 
 def same(a, b):
