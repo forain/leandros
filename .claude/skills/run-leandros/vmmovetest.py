@@ -62,6 +62,7 @@ def move(state):
     pid = driver._qemu_pid()
     with open(f"/proc/{pid}/cmdline", "rb") as f:
         args = f.read().decode().split("\0")[:-1]
+    print("accelerator: " + ("kvm" if "kvm" in args else "none, the CPUs are emulated"), flush=True)
     qmp("stop")
     qmp("migrate", {"uri": f"exec:cat > {state}"})
     wait_for("the state is saved", migrated, 300)
@@ -93,7 +94,8 @@ def main():
     # The state is as large as the guest's used memory: next to the image, not in a small /tmp.
     tmp = tempfile.mkdtemp(prefix="vmmove-", dir=os.environ.get("TMPDIR"))
     img, state = os.path.join(tmp, "boot.img"), os.path.join(tmp, "state")
-    env = dict(os.environ, LEANDROS_DISK_IMAGE=img)
+    # QEMU cannot save virtio-sound and the 3D display device, but can save HD Audio and the plain display device.
+    env = dict(os.environ, LEANDROS_DISK_IMAGE=img, LEANDROS_SND="hda", LEANDROS_VIRGL="0")
     fails, second = [], None
 
     def check(name, ok, detail=""):
