@@ -12,6 +12,7 @@ debug serial port, the same programs as every other LeandrOS root.
 | `config.txt`, `cmdline.txt` | the firmware configuration and the kernel command line; `scripts/prepare-rpi5-sdcard.sh` writes the same `config.txt` and uses the same pins |
 | `mkimage.py` | MBR, FAT32 boot partition (mkfs.vfat and mtools) and the f2fs root, without root rights; same inputs give the same image |
 | `check-image.py` | what can be proven without a board (below) |
+| `known-test-keys.txt` | hashes of the private keys that are published test vectors in packaged libraries |
 | `image-test.sh` | tests of these tools with made-up parts (no build, no network); part of the `hostunit` suite |
 | `../THIRD-PARTY.md` | every file in the image that is not built from our sources: source, sha256, licence |
 
@@ -93,9 +94,19 @@ needs a card of that size) or a first-start step that does not exist yet.
 
 ### Build paths
 
-Rust programs carry the paths of their sources (panic locations): the folder of the checkout and of the cargo
-registry below the builder's home folder. `check-image.py --forbid` finds them, and `rpi5-image.sh` forbids the
-home folder, the checkout folder and the host name of the build machine. Today the build does not remap these paths, so this check fails on every machine (measured: the home folder 3371 times, the checkout folder 11 times); `RPI5_IMAGE_PATHS=warn` shows the counts without failing. Open: remap the paths in the build (cargo `trim-paths` or `--remap-path-prefix`), not tried yet.
+Rust programs carry the paths of their sources (panic locations): without a remedy the folder of the checkout and
+of the cargo registry below the builder's home folder. `rpi5-image.sh` builds with cargo's `trim-paths` (nightly,
+switched on through the environment, so every crate's own build script gets it), which shortens them to the
+package's name and version. `check-image.py --forbid` then searches the whole image for the home folder, the
+checkout folder and the host name of the build machine and fails on any of them. `RPI5_IMAGE_TRIM_PATHS=0` builds
+without the remedy and `RPI5_IMAGE_PATHS=warn` only shows the counts; both are for trials, not for a release.
+
+### Private keys in the scan
+
+A packaged crypto library carries published test vectors for its self-tests, among them complete private keys in
+PEM form. `known-test-keys.txt` lists them by hash with the library they are in; any other private key in the image,
+of whatever kind, fails the check. When a package update brings a new vector the check names its kind, place and
+hash: find it in the library of the signed package before adding the line.
 
 ## What the check proves without a board
 

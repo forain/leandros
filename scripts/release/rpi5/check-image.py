@@ -19,7 +19,8 @@ when one failed. What each group proves:
             DHCPv6 identifier, Bluetooth bond, Wi-Fi credentials, authorized_keys or filled log
             is in the root; the Wi-Fi/Bluetooth firmware has its licence text beside it.
             Scan of every byte of the image: each password hash is the published default of its account
-            (root/root, leandro/leandro) with the fixed salt, no PEM private key with a body, and none of
+            (root/root, leandro/leandro) with the fixed salt, no private key in PEM form except the published
+            test vectors of packaged libraries that known-test-keys.txt lists by hash, and none of
             the --forbid texts (the builder's home folder, checkout path, host name). --forbid-warn
             texts are counted and shown but do not fail.
 
@@ -52,7 +53,8 @@ PRIVATE_EXACT = {"/etc/machine-id", "/var/lib/dbus/machine-id", "/var/lib/dhcp6/
                  "/etc/leandros/wifi.conf", "/etc/wpa_supplicant/wpa_supplicant.conf"}
 PRIVATE_RE = [r"^/etc/ssh/ssh_host_", r"^/var/lib/bluetooth/.", r"/\.ssh/(authorized_keys|id_[a-z0-9_]+|known_hosts)",
               r"^/etc/NetworkManager/system-connections/.", r"^/etc/netctl/.", r"^/var/lib/netctl/.", r"^/var/lib/iwd/.",
-              r"/\.bash_history$", r"/\.claude(/|\.json$)", r"/\.netrc$", r"/\.git-credentials$"]
+              r"/\.bash_history$", r"/\.claude(/|\.json$)", r"/\.netrc$", r"/\.git-credentials$",
+              r"^/(etc|root|home|var)/.*\.key$", r"^/etc/ssl/private/."]
 DEFAULT_PASSWORDS = {"root": "root", "leandro": "leandro"}
 # Files the image builder stages when a developer's machine has them and that may not be passed on (or where that is unclear).
 NOT_REDISTRIBUTABLE_RE = [r"^/captcomm\.zip$", r"\.wad$", r"^/[^/]+\.(tar|oci)$", r"/roms/"]
@@ -284,9 +286,9 @@ def check_manifest(path):
 def scan(img, forbid, warn):
     """One pass over the raw bytes."""
     pats = {"shadow": re.compile(rb"(?:^|[\n\0])([a-z_][a-z0-9_-]{0,31}):\$(\d[a-z]?)\$(?:rounds=(\d+)\$)?([./0-9A-Za-z]{1,16})\$([./0-9A-Za-z]{22,86}):"),
-            "pem": re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----\r?\n(?:[A-Za-z0-9+/=]{40,}\r?\n)")}
+            "pem": re.compile(rb"-----BEGIN (?:([A-Z0-9]+) )?PRIVATE KEY-----\r?\n?(?=[A-Za-z0-9+/=]{40})")}
     texts = {t: t.encode() for t in list(forbid) + list(warn) if t}
-    found = {"shadow": {}, "pem": []}
+    found = {"shadow": {}, "pem": {}}
     counts = {t: 0 for t in texts}
     first = {}
     keep = 8192
@@ -306,8 +308,10 @@ def scan(img, forbid, warn):
             for m in pats["shadow"].finditer(buf):
                 found["shadow"][(m.group(1), m.group(2), m.group(3), m.group(4), m.group(5))] = base + m.start()
             for m in pats["pem"].finditer(buf):
-                if m.end() > len(tail) or not tail:
-                    found["pem"].append(base + m.start())
+                end = buf.find(b"-----END", m.end(), m.end() + keep)
+                body = b"".join(buf[m.end():end].split()) if end >= 0 else b""
+                # a key cut by the end of this buffer is seen again, whole, in the tail of the next one
+                found["pem"][base + m.start()] = ((m.group(1) or b"PKCS8").decode(), hashlib.sha256(body).hexdigest())
             for t, tb in texts.items():
                 i = buf.find(tb, max(0, len(tail) - len(tb) + 1))
                 while i >= 0:
@@ -331,8 +335,18 @@ def scan(img, forbid, warn):
             bad.append("%s (at byte %d): the hash is not the one of the published default password" % (u, at))
     check("private_password_hashes_are_the_published_defaults", not bad, "; ".join(bad[:5]))
     print("  password hashes found for: %s" % (" ".join(sorted(seen)) or "nobody"))
-    pem = sorted(set(found["pem"]))
-    check("private_no_pem_private_key", not pem, "%d at bytes %s" % (len(pem), " ".join(map(str, pem[:6]))))
+    # Packaged crypto libraries carry private keys as self-test vectors: those are known by hash, any other key fails.
+    known = {}
+    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "known-test-keys.txt")):
+        f = line.split(None, 2)
+        if len(f) == 3 and not line.startswith("#"):
+            known[f[0]] = f[2].strip()
+    pem = sorted(found["pem"].items())
+    bad = ["%s at byte %d (%s)" % (kind, at, digest) for at, (kind, digest) in pem if digest not in known]
+    check("private_no_unknown_private_key", not bad, "%d: %s" % (len(bad), "; ".join(bad[:12])))
+    where = [known[digest] for _, (_, digest) in pem if digest in known]
+    for w in sorted(set(where)):
+        print("  known test keys: %d in %s" % (where.count(w), w))
     for t in forbid:
         if t:
             check("private_text_absent[%s]" % t, counts[t] == 0, "%d times, first at byte %d: %s" % ((counts[t],) + first.get(t, (0, ""))))

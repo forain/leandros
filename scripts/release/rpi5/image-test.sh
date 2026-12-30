@@ -43,6 +43,8 @@ def root(path, extra=b""):
 root(t + "/root.img")
 root(t + "/root-pem.img", b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + b"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n")
 root(t + "/root-const.img", b"-----BEGIN OPENSSH PRIVATE KEY-----\0-----END OPENSSH PRIVATE KEY-----\0")   # a program's text, no key
+root(t + "/root-oldpem.img", b"-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPAKWV7+pZe9c5EubMNfAEKWRQtP/MvlO9HehwHmJssNoAoGCCqGSM49\n")   # an unknown key
+root(t + "/root-testkey.img", b"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH4WeqmZGZQlSY/8H85ZZimVd26h6I68gFNyBvyh3Vcy\n-----END PRIVATE KEY-----\n")   # a published test vector in gnutls, on the list
 root(t + "/root-pw.img", b"\nroot:$6$rounds=5000$lnd0rootsalt0000$" + b"A" * 86 + b":20000:0:99999:7:::\n")
 root(t + "/root-path.img", b"/home/somebody/.cargo/registry/src/x.rs")
 os.makedirs(t + "/boot/overlays"); os.makedirs(t + "/boot/licences")
@@ -93,9 +95,14 @@ expect_fail check_refuses_root_not_by_label "FAIL boot_cmdline_root_by_label" ch
 mk "$T/vm.img" "$T/root.img" "$GOOD leandros.vmimage=1" >/dev/null 2>&1
 expect_fail check_refuses_vm_mark "FAIL boot_cmdline_not_a_vm_image" chk "$T/vm.img"
 mk "$T/pem.img" "$T/root-pem.img" "$GOOD" >/dev/null 2>&1
-expect_fail check_refuses_private_key "FAIL private_no_pem_private_key" chk "$T/pem.img"
+expect_fail check_refuses_private_key "FAIL private_no_unknown_private_key: 1: OPENSSH" chk "$T/pem.img"
 mk "$T/const.img" "$T/root-const.img" "$GOOD" >/dev/null 2>&1
 expect_pass check_accepts_key_marker_without_body chk "$T/const.img"
+mk "$T/oldpem.img" "$T/root-oldpem.img" "$GOOD" >/dev/null 2>&1
+expect_fail check_refuses_old_format_key "FAIL private_no_unknown_private_key: 1: EC" chk "$T/oldpem.img"
+mk "$T/testkey.img" "$T/root-testkey.img" "$GOOD" >/dev/null 2>&1
+expect_pass check_accepts_listed_test_key chk "$T/testkey.img"
+grep -q "known test keys: 1 in gnutls" "$T/out" && ok check_names_listed_test_key || no check_names_listed_test_key
 mk "$T/pw.img" "$T/root-pw.img" "$GOOD" >/dev/null 2>&1
 expect_fail check_refuses_other_password "FAIL private_password_hashes" chk "$T/pw.img"
 mk "$T/path.img" "$T/root-path.img" "$GOOD" >/dev/null 2>&1
@@ -147,7 +154,7 @@ for line in open(os.path.join(tree, "ports/alpine/firmware.lock")):
     f = line.split()
     if f[:2] == ["file", "aarch64"]:
         want[f[3]] = f[2]
-    if f[:1] == ["lic"] and f[2] in ("LICENCE.cypress", "WHENCE"):
+    if f[:1] == ["lic"] and f[2] in ("LICENCE.cypress", "LICENCE.broadcom_bcm43xx", "WHENCE"):
         want[f[3]] = f[2]
 have = set(re.findall(r"\b[0-9a-f]{64}\b", sec))
 missing = {n for h, n in want.items() if h not in have}

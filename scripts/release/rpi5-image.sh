@@ -24,6 +24,8 @@
 # Environment: LEANDROS_BUILD_WRAP="cmd args" is put in front of the build command (a load limiter);
 #              SOURCE_DATE_EPOCH (default: the commit time) is the time stamp of the files on the boot partition;
 #              RPI5_IMAGE_XZ (default "-6") is the xz preset.
+#              RPI5_IMAGE_TRIM_PATHS=0 builds without cargo's trim-paths, RPI5_IMAGE_PATHS=warn then lets the
+#              image pass with the builder's paths in it (a trial build, not a release).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +45,7 @@ while [[ $# -gt 0 ]]; do
         --work) WORK="${2:-}"; shift 2 ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --keep-raw) KEEP_RAW=1; shift ;;
-        -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,29p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
@@ -86,6 +88,12 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
         "$HERE/inputs.sh" aarch64
     else
         say "scripts/release/inputs.sh is not there: the build takes what this machine has"
+    fi
+    # Rust programs carry the paths of their sources (panic locations): the checkout, the cargo registry and the
+    # toolchain below the builder's home folder. cargo's trim-paths replaces them (checked by check-image.py --forbid).
+    # RPI5_IMAGE_TRIM_PATHS=0 builds without it.
+    if [[ "${RPI5_IMAGE_TRIM_PATHS:-1}" != 0 ]]; then
+        export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_RELEASE_TRIM_PATHS=all
     fi
     say "build: scripts/build-all.sh --arch aarch64 --rpi5"
     # shellcheck disable=SC2086
