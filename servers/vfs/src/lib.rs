@@ -4587,10 +4587,11 @@ pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, st
 /// readlink of the link `what` of task `pid` at `path` (`path_ptr`: the same with a NUL), by the synth tree. None: the caller answers with the
 /// check of `fd` and [`set_proc_link_text`]'s function, which is what the tree does too; the way there is plain, or /proc is not mounted.
 pub fn proc_link_read(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
+    // `pid` and `what` were read from `path`, which has one spelling for them: a link right below `self` is the caller's own, and the
+    // caller is there to be found. No name to look up.
+    if path.strip_prefix(b"/proc/self/").is_some_and(|r| !r.starts_with(b"task/")) { return None; }
     let port = proc_link_port()?;
-    // The caller is there to be found under `self`: no name to look up.
-    let own = pid == sched::tgid_of(sched::current_pid()) && proc_link_parts(what, path).is_some_and(|(who, _)| who == b"self");
-    if own || proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
+    if proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
     let mut m = Message::empty();
     m.tag = VFS_READLINK;
     for (i, v) in [path_ptr, buf_ptr, len].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&(v as u64).to_le_bytes()); }
