@@ -18559,7 +18559,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     let kpath = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let path = kpath.bytes();
 
-    // The magic links of a process directory: by the synth tree with their option, else here.
+    // The magic links of a process directory: by the synth tree, or here when the way to the link is plain.
     if let Some((pid, what)) = proc_link_of(path) {
         if let Some(r) = vfs_server::proc_link_read(pid, what, path, kpath.ptr(), buf_ptr, size) { return r as isize; }
         // Who may not search the folder fd (0500) learns nothing of what is in it.

@@ -4536,11 +4536,8 @@ fn dec_text(mut n: usize, b: &mut [u8; 20]) -> &[u8] {
     let mut i = b.len();
     loop { i -= 1; b[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { return &b[i..]; } }
 }
-/// `path` when it is `/proc/<pid>/<link>` or `/proc/self/<link>`, written without any detour, for the link `what` of the live process
-/// `pid`: the name the tree keeps the process under (`num` is room for it), and the path below its directory. Such a link has one way to
-/// it, with nothing on it to ask but the gate of `fd`, so the walk through the tree would only find `pid` and `what` again. None: the tree
-/// must look.
-fn proc_link_plain<'a>(pid: u32, what: ProcLink, path: &'a [u8], num: &'a mut [u8; 20]) -> Option<(alloc::borrow::Cow<'a, [u8]>, &'a [u8])> {
+/// The name of the process and the path below its directory, when `path` is `/proc/<name>/<link>` for the link `what` and nothing else.
+fn proc_link_parts(what: ProcLink, path: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = path.strip_prefix(b"/proc/")?;
     let i = rest.iter().position(|&b| b == b'/')?;
     let (who, tail) = (&rest[..i], &rest[i..]);
@@ -4552,7 +4549,14 @@ fn proc_link_plain<'a>(pid: u32, what: ProcLink, path: &'a [u8], num: &'a mut [u
         ProcLink::Cwd => tail == b"/cwd",
         ProcLink::Root => tail == b"/root",
     };
-    if !same { return None; }
+    same.then_some((who, tail))
+}
+/// `path` when it is `/proc/<pid>/<link>` or `/proc/self/<link>`, written without any detour, for the link `what` of the live process
+/// `pid`: the name the tree keeps the process under (`num` is room for it), and the path below its directory. Such a link has one way to
+/// it, with nothing on it to ask but the gate of `fd`, so the walk through the tree would only find `pid` and `what` again. None: the tree
+/// must look.
+fn proc_link_plain<'a>(pid: u32, what: ProcLink, path: &'a [u8], num: &'a mut [u8; 20]) -> Option<(alloc::borrow::Cow<'a, [u8]>, &'a [u8])> {
+    let (who, tail) = proc_link_parts(what, path)?;
     let name = if who == b"self" {
         match sched::pidns::to_v_live(sched::pidns::cur(), pid) { 0 => return None, v => dec_text(v as usize, num) }
     } else { who };
@@ -4584,7 +4588,9 @@ pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, st
 /// check of `fd` and [`set_proc_link_text`]'s function, which is what the tree does too; the way there is plain, or /proc is not mounted.
 pub fn proc_link_read(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, buf_ptr: usize, len: usize) -> Option<i64> {
     let port = proc_link_port()?;
-    if proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
+    // The caller is there to be found under `self`: no name to look up.
+    let own = pid == sched::tgid_of(sched::current_pid()) && proc_link_parts(what, path).is_some_and(|(who, _)| who == b"self");
+    if own || proc_link_plain(pid, what, path, &mut [0; 20]).is_some() { return None; }
     let mut m = Message::empty();
     m.tag = VFS_READLINK;
     for (i, v) in [path_ptr, buf_ptr, len].into_iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&(v as u64).to_le_bytes()); }
