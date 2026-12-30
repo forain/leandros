@@ -754,6 +754,8 @@ pub struct Serve {
     /// Only `open_direct` / `close_direct` may bypass the message (a mount whose handler wraps `Serve::handle` for the other
     /// operations, e.g. to map error codes of replies).
     direct_open: core::sync::atomic::AtomicBool,
+    /// Some open directory held its listing once (`DirSink::keep`): the others need not look for one.
+    lists_held: core::sync::atomic::AtomicBool,
     /// The filesystem has nodes numbered from `INO_ALIAS` on (one was shown).
     aliases: core::sync::atomic::AtomicBool,
     /// Per-inode error state of the generic page-cache path.
@@ -1006,7 +1008,7 @@ impl Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), dir_memo: [const { Mutex::new(None) }; DIR_MEMOS], far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
+            walk_memo_ns: AtomicU64::new(0), lists_held: core::sync::atomic::AtomicBool::new(false), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), dir_memo: [const { Mutex::new(None) }; DIR_MEMOS], far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
             files: Files::new(paths, pins), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
@@ -3390,27 +3392,46 @@ impl Serve {
         let v = self.getdents_v(host, slot, buf, count);
         if v == ESTALE.neg() { None } else { Some(v) }
     }
+    /// What an open directory says from the listing it holds; `None`: it has none that is good for this read. No file-system call, and
+    /// no user memory: the entries are for [`Serve::give_held`]. The position is behind them already.
+    fn held_peek(&self, slot: usize, count: usize) -> Option<Option<Arc<crate::synth::Held>>> {
+        if !self.lists_held.load(Relaxed) { return None; }
+        let mut g = self.files.lock(slot as u64);
+        let f = g.get_mut(slot)?.as_mut()?;
+        let h = f.held.as_ref().filter(|h| h.holds())?;
+        let (recs, last) = h.recs();
+        if f.pos == last { return Some(None); }
+        if f.pos != 0 || recs.len() > count { return None; }
+        f.pos = last;
+        Some(Some(h.clone()))
+    }
+    /// Copies what [`Serve::held_peek`] found. `undo` is called when the reader has no memory there.
+    fn give_held(host: &dyn Host, buf: u64, h: Option<Arc<crate::synth::Held>>, undo: impl FnOnce(&Arc<crate::synth::Held>)) -> i64 {
+        let Some(h) = h else { return 0 };
+        let recs = h.recs().0;
+        if host.put(buf, recs) { return recs.len() as i64; }
+        undo(&h);
+        erv(Errno(14))
+    }
+    /// The entries of `h` did not reach the reader: back to the start, unless somebody moved the position or the slot is another file's.
+    fn held_undo(&self, slot: usize, h: &Arc<crate::synth::Held>) {
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) {
+            if f.pos == h.recs().1 && f.held.as_ref().map_or(false, |x| Arc::ptr_eq(x, h)) { f.pos = 0; }
+        }
+    }
 
     fn getdents_v(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> i64 {
+        if let Some(h) = self.held_peek(slot, count) { return Self::give_held(host, buf, h, |h| self.held_undo(slot, h)); }
         let mut over = None;
-        let (ino, dir, pos, relist, held) = match self.files.lock(slot as u64).get_mut(slot).and_then(|f| f.as_mut()) {
+        let (ino, dir, pos, relist) = match self.files.lock(slot as u64).get_mut(slot).and_then(|f| f.as_mut()) {
             Some(f) => {
                 if f.held.as_ref().map_or(false, |h| !h.holds()) { over = f.held.take(); }
-                (f.ino, f.dir, f.pos, f.listed && f.pos == 0, f.held.clone())
+                (f.ino, f.dir, f.pos, f.listed && f.pos == 0)
             }
             None => return erv(EBADF),
         };
         drop(over);
         if !dir { return erv(ENOTDIR); }
-        if let Some(h) = held {
-            let (recs, last) = h.recs();
-            if pos == last { return 0; }
-            if pos == 0 && recs.len() <= count {
-                if !host.put(buf, recs) { return erv(Errno(14)); }
-                if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = last; }
-                return recs.len() as i64;
-            }
-        }
         // `out` goes to the reader at the end, behind the `done` bytes that are there already.
         struct Sink<'a> { host: &'a dyn Host, buf: u64, done: usize, out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool, fault: bool, relist: bool, held: Option<crate::synth::Held> }
         impl DirSink for Sink<'_> {
@@ -3462,7 +3483,7 @@ impl Serve {
             f.pos = sink.next;
             f.listed |= pos == 0;
             // (The slot may be another file's by now.)
-            if held.is_some() && f.dir && f.ino == ino { core::mem::swap(&mut f.held, &mut held); }
+            if held.is_some() && f.dir && f.ino == ino { core::mem::swap(&mut f.held, &mut held); self.lists_held.store(true, Relaxed); }
         }
         len as i64
     }
@@ -3646,6 +3667,23 @@ pub fn has(port: u32) -> bool { SERVES.read().get(port).is_some() }
 pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let sv = find_if(port, |sv| sv.is_direct() || sv.direct_open.load(Relaxed))?;
     Some(f(&sv))
+}
+/// [`Serve::getdents_direct`] of open file `slot` of `port`. What an open directory holds is found under the registry guard, without a
+/// reference to the mount; the reader's memory is written without the guard.
+pub fn getdents_open(port: u32, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
+    let sv = {
+        let g = SERVES.read();
+        let sv = g.get(port)?;
+        if !sv.direct_open.load(Relaxed) || sv.owner_gate.load(SeqCst) != 0 { return None; }
+        match sv.held_peek(slot, count) {
+            Some(h) => {
+                drop(g);
+                return Some(Serve::give_held(host, buf, h, |h| { with_direct_open(port, |sv| sv.held_undo(slot, h)); }));
+            }
+            None => sv.clone(),
+        }
+    };
+    sv.getdents_direct(host, slot, buf, count)
 }
 /// The `Serve` of `port` if `ok`. The Arc is cloned and the registry guard dropped before any file-system call: a file system may sleep
 /// (XFS takes a sleeping mutex and waits for memory), which a spin::RwLock read guard forbids, and writers (register/unregister) must

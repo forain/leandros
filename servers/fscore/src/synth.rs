@@ -244,6 +244,9 @@ pub trait DirProvider: Send + Sync {
     /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
     /// None (default): never cached. The key must be read before the listing pass it guards.
     fn listing_key(&self) -> Option<u64> { None }
+    /// What gives [`DirProvider::listing_key`] without the provider, from atomics alone: an open directory that is listed again and again
+    /// then holds the listing while it says the same. None (default): there is no such function, and every listing asks.
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { None }
     /// Does [`DirProvider::dir_ents`] fill a batch while there are entries? Then a batch that is not full is the last one, and the
     /// provider is not asked for an empty one.
     fn full_batches(&self) -> bool { false }
@@ -271,21 +274,31 @@ enum Listed { More, End, Unknown }
 /// The last whole listing of a directory of numbers ([`DirProvider::numbers`]): the numbers, and their entries as `DirSink::blob` takes them.
 struct NumList { nums: Vec<usize>, recs: Vec<u8> }
 
-/// When a listing by numbers is over ([`DirProvider::watch`]): `gen` moves when a number comes or goes, and `key` says something else than
-/// `at` when the directory may be gone or may show another set. `key` is called under a lock: it only reads atomics.
-pub struct Watch { pub gen: Arc<core::sync::atomic::AtomicU64>, pub seen: u64, pub key: fn() -> Option<u64>, pub at: u64 }
+/// When a held listing is over: `gen`, if there is one, moves when an entry comes or goes ([`DirProvider::watch`]), and `key` says
+/// something else than `at` when the directory may be gone or may show another set. `key` is called under a lock: it only reads atomics.
+pub struct Watch { pub gen: Option<Arc<core::sync::atomic::AtomicU64>>, pub seen: u64, pub key: fn() -> Option<u64>, pub at: u64 }
 impl Watch {
-    fn holds(&self) -> bool { self.gen.load(core::sync::atomic::Ordering::Acquire) == self.seen && (self.key)() == Some(self.at) }
+    fn holds(&self) -> bool {
+        self.gen.as_ref().map_or(true, |g| g.load(core::sync::atomic::Ordering::Acquire) == self.seen) && (self.key)() == Some(self.at)
+    }
 }
-/// The whole listing of a directory by numbers, held by an open file of it. It shares the entries kept with the directory, fewer than
-/// [`NUMBERS_FULL`], so an open file holds two or three KiB at most.
-pub struct Held { list: Arc<NumList>, last: u64, epoch: u64, watch: Watch }
+/// The whole listing of a directory, held by an open file of it. It shares the entries kept with the directory: fewer than
+/// [`NUMBERS_FULL`] numbers, or [`HELD_MAX`] bytes, so an open file holds 4 KiB at most.
+pub struct Held { list: HeldList, last: u64, epoch: u64, watch: Watch }
+enum HeldList { Nums(Arc<NumList>), Names(Arc<Listing>) }
+/// A longer listing is not held: it would stay with an open file that nobody reads any more.
+const HELD_MAX: usize = 4096;
 impl Held {
     /// Would a new listing say the same?
     pub fn holds(&self) -> bool { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) == self.epoch && self.watch.holds() }
     /// The entries, as `DirSink::blob` takes them, and the cookie of the last one.
-    pub fn recs(&self) -> (&[u8], u64) { (&self.list.recs, self.last) }
+    pub fn recs(&self) -> (&[u8], u64) {
+        (match &self.list { HeldList::Nums(l) => &l.recs, HeldList::Names(l) => &l.2 }, self.last)
+    }
 }
+
+/// A complete listing: the key it is for, its entries (name, inode, kind, cursor), and them as `DirSink::blob` takes them.
+type Listing = (u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>);
 
 struct Kids {
     by_name: Map<Vec<u8>, u64>,
@@ -295,7 +308,7 @@ struct Kids {
     dyn_ids: Map<Vec<u8>, u64>,
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
-    listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
+    listing: Option<Arc<Listing>>,
     /// Given again while the provider names the same numbers. Dropped when one of the children is retired or becomes another kind of
     /// file, so what it says of them holds as long as it is here.
     nums: Option<Arc<NumList>>,
@@ -851,7 +864,7 @@ impl Synth {
         if let (true, Some(l)) = (kept, &old.0) {
             let last = DYN_COOKIE + nums[n - 1] as u64 + 1;
             if sink.blob(&l.recs, last) {
-                if let Some(watch) = watch { sink.keep(Held { list: l.clone(), last, epoch: old.1, watch }); }
+                if let Some(watch) = watch { sink.keep(Held { list: HeldList::Nums(l.clone()), last, epoch: old.1, watch }); }
                 return Ok(Listed::End);
             }
         }
@@ -1338,7 +1351,14 @@ impl InodeOps for Synth {
         if let Some(l) = lst {
             // A complete listing cached with the node: replayed with no provider call (the revalidation above already proved
             // the directory is alive and the same object).
-            if !plus && cur == 0 && sink.blob(&l.2, DYN_COOKIE + l.1.last().map_or(0, |e| e.3)) { return Ok(()); }
+            let last = DYN_COOKIE + l.1.last().map_or(0, |e| e.3);
+            if !plus && cur == 0 && sink.blob(&l.2, last) {
+                if let Some(key) = p.listing_now().filter(|_| !has_static && l.2.len() <= HELD_MAX && sink.relist()) {
+                    let watch = Watch { gen: None, seen: 0, key, at: l.0 };
+                    sink.keep(Held { list: HeldList::Names(l), last, epoch: nums.1, watch });
+                }
+                return Ok(());
+            }
             let st = self.st.lock();
             for (name, ino, kind, next) in l.1.iter().filter(|e| e.3 > cur) {
                 let c = DYN_COOKIE + *next;

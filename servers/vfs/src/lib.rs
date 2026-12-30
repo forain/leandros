@@ -4958,7 +4958,7 @@ pub fn proc_fd_watch(tid: u32) -> Option<fscore::synth::Watch> {
             if t.fds.gen.is_none() { t.fds.gen = spare.take(); }
             t.fds.gen.as_ref().map(|g| (g.clone(), g.load(core::sync::atomic::Ordering::Relaxed)))
         })?;
-        if let Some((gen, seen)) = gen { return Some(fscore::synth::Watch { gen, seen, key, at }); }
+        if let Some((gen, seen)) = gen { return Some(fscore::synth::Watch { gen: Some(gen), seen, key, at }); }
         spare = Some(fscore::room::arc(core::sync::atomic::AtomicU64::new(0)).ok()?);
     }
 }
@@ -18721,7 +18721,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         VnodeKind::MountedFile { port, file_id } => {
             let port = *port; let file_id = *file_id;
             drop(tbls);
-            if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.getdents_direct(&FSCORE_HOST, file_id as usize, buf_ptr as u64, count)) { return make_reply(v); }
+            if let Some(v) = fscore::serve::getdents_open(port, &FSCORE_HOST, file_id as usize, buf_ptr as u64, count) { return make_reply(v); }
             let mut proxy = Message::empty();
             proxy.tag = VFS_GETDENTS64;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

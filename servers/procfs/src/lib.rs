@@ -61,7 +61,8 @@ impl fscore::synth::DirProvider for TaskProv {
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_pid_ino(&self.vname, &[b"/task/", name].concat()) }
     // The names are the numbers of the threads in the namespace of `vname`, whoever reads.
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A thread directory: gone, or a reused tid (new start token), or another owner all rebuild it.
         if !vfs_server::proc_family_fresh(&self.vname, Some(name), tok, uid, gid) { return Some(false); }
@@ -115,6 +116,8 @@ impl fscore::synth::DirProvider for NetProv {
 /// `/proc/<pid>[/task/<tid>]/fdinfo`: a file per open descriptor. Going through the directory, listing it
 /// and opening a file in it ask the rule of `ptrace_may_access`, as on Linux.
 struct FdinfoProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
+/// Moves when a task or thread comes or goes.
+fn task_key() -> Option<u64> { Some(sched::task_gen() << 20) }
 /// The descriptor number a name stands for: decimal digits without a zero in front.
 fn fd_name(n: &[u8]) -> Option<usize> {
     if n.is_empty() || n.len() > 7 || (n.len() > 1 && n[0] == b'0') || !n.iter().all(|d| d.is_ascii_digit()) { return None; }
@@ -324,7 +327,8 @@ impl fscore::synth::DirProvider for NsProv {
     fn fresh(&self, _name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> { Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)) }
     fn lasting(&self) -> bool { true }
     // The names never change; the key moves when the task goes.
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn full_batches(&self) -> bool { true }
     fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
         if cursor as usize >= sched::ns::NS_NAMES.len() || self.tid().is_none() { return; }
@@ -445,7 +449,8 @@ impl fscore::synth::DirProvider for PidProv {
         let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
         Some((n.to_vec(), sp))
     }
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A synthesized file: still the same task and the owner a fresh lookup would give (the dump owner changes with setuid / exec).
         if vfs_server::proc_pid_synth(name).is_some() {

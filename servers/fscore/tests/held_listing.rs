@@ -1,4 +1,4 @@
-//! A directory of numbers (the descriptors of a process) that is held open and listed again and again: the open file gives the listing it
+//! A directory of numbers (the descriptors of a process), and one with a key for its listing, that is held open and listed again and again: the open file gives the listing it
 //! holds, without the provider, only while that is what a new one would say. One test alone in its file, as in `number_listing.rs`.
 use fscore::serve::{Host, Serve};
 use fscore::proto::*;
@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 /// The memory of the reader: its address 0 is the first byte.
-struct H { mem: Mutex<Vec<u8>>, fail: AtomicBool }
+struct H { mem: Mutex<Vec<u8>>, fail: AtomicBool, path: &'static [u8] }
 impl Host for H {
     fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
-    fn cstr<'a>(&self, _: u64) -> &'a [u8] { b"/fd" }
+    fn cstr<'a>(&self, _: u64) -> &'a [u8] { self.path }
     fn put(&self, at: u64, b: &[u8]) -> bool {
         if self.fail.load(SeqCst) { return false; }
         self.mem.lock().unwrap()[at as usize..at as usize + b.len()].copy_from_slice(b);
@@ -51,7 +51,7 @@ impl DirProvider for FdDir {
     }
     fn token(&self, name: &[u8]) -> u64 { if num(name).is_some_and(|n| self.0.dirs.lock().unwrap().contains(&n)) { self.0.tok.load(SeqCst) } else { 0 } }
     fn full_batches(&self) -> bool { true }
-    fn watch(&self) -> Option<Watch> { Some(Watch { at: key()?, seen: self.0.gen.load(SeqCst), gen: self.0.gen.clone(), key }) }
+    fn watch(&self) -> Option<Watch> { Some(Watch { at: key()?, seen: self.0.gen.load(SeqCst), gen: Some(self.0.gen.clone()), key }) }
     fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> {
         self.0.asked.fetch_add(1, SeqCst);
         let o = self.0.open.lock().unwrap();
@@ -64,6 +64,15 @@ impl DirProvider for FdDir {
             out.push(DirEnt { next: n as u64 + 1, spec: self.lookup(&name), tok: self.token(&name), name: name.into(), ino: 0 });
         }
     }
+}
+
+/// The same numbers as names: the listing is kept with the directory while [`KEY`] stands.
+struct NameDir(Arc<Fds>);
+impl DirProvider for NameDir {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { FdDir(self.0.clone()).lookup(name) }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { FdDir(self.0.clone()).entry(i) }
+    fn listing_key(&self) -> Option<u64> { self.0.asked.fetch_add(1, SeqCst); key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(key) }
 }
 
 type List = Vec<(usize, u64, u8)>;
@@ -135,7 +144,7 @@ fn a_held_listing_says_what_a_new_one_would() {
     let dir = Ino(fs.add_path("fd", Spec::dir_with(Arc::new(FdDir(f.clone())))).unwrap());
     let sv = Serve::new(fs.clone(), "/");
     sv.set_direct_open(true);
-    let h = H { mem: Mutex::new(vec![0; 8192]), fail: AtomicBool::new(false) };
+    let h = H { mem: Mutex::new(vec![0; 8192]), fail: AtomicBool::new(false), path: b"/fd" };
     let t = T { fs, dir, sv, h, f };
     let fd = t.open();
     t.settles(fd);
@@ -188,4 +197,35 @@ fn a_held_listing_says_what_a_new_one_would() {
     // More than one batch is never held.
     t.f.edit(|o| o.extend(20..200));
     for size in [100, 4096, 8192] { for _ in 0..3 { let (l, asked) = t.again(fd, size); t.check(&l); assert_ne!(asked, 0); } }
+    names(t.fs);
+}
+
+fn names(fs: Arc<Synth>) {
+    let f = Arc::new(Fds::default());
+    f.edit(|o| o.extend([0, 1, 2, 7]));
+    let dir = Ino(fs.add_path("ns", Spec::dir_with(Arc::new(NameDir(f.clone())))).unwrap());
+    let sv = Serve::new(fs.clone(), "/");
+    sv.set_direct_open(true);
+    let t = T { fs, dir, sv, h: H { mem: Mutex::new(vec![0; 8192]), fail: AtomicBool::new(false), path: b"/ns" }, f };
+    let fd = t.open();
+    t.settles(fd);
+    // Other names come with another key, also behind the end that was read already.
+    t.f.edit(|o| { o.remove(&1); o.insert(9); });
+    KEY.fetch_add(1, SeqCst);
+    t.settles(fd);
+    // Read in parts, and without memory: the next read gives all of it.
+    for size in [24, 48, 4096] { t.check(&t.again(fd, size).0); }
+    t.rewind(fd);
+    t.h.fail.store(true, SeqCst);
+    assert_eq!(t.read(fd, 4096), Err(-14));
+    t.h.fail.store(false, SeqCst);
+    t.check(&t.read(fd, 4096).unwrap());
+    // No key: the reader is asked for. A long listing is not held.
+    let k = KEY.swap(0, SeqCst);
+    for _ in 0..4 { let (l, asked) = t.again(fd, 4096); t.check(&l); assert_ne!(asked, 0); }
+    KEY.store(k + 1, SeqCst);
+    t.settles(fd);
+    t.f.edit(|o| o.extend(20..250));
+    KEY.fetch_add(1, SeqCst);
+    for _ in 0..4 { let (l, asked) = t.again(fd, 8192); t.check(&l); assert_ne!(asked, 0); }
 }
