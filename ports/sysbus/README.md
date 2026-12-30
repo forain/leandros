@@ -50,4 +50,5 @@ transaction logs one line to stderr. `/usr/bin/pkcon` is a client
 (`leandros-sysbus pkcon search name|resolve|install|remove|get-packages|get-updates|refresh|get-details`),
 and `leandros-sysbus pk-test` is the self-test (`pktest` suite; needs network);
 `leandros-sysbus pk-auth-test` checks the password question (`pkauth` suite).
+`leandros-sysbus lockbus-test` checks the fingerprint relay and login1's unlock calls (`lockbus` suite).
 The Alpine appstream snapshot comes from `ports/appstream-alpine/build.sh`.

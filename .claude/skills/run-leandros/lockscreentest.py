@@ -12,6 +12,7 @@ logs leandro in at the greeter and checks, each as its own PASS/FAIL line:
   menu_call           login1 Session.Lock, the call of the panel's Lock entry, locks
   crash_stays_locked  the lock screen is killed: a new one takes over, still locked; the password unlocks
   loginctl            `loginctl lock-session` locks
+  sandbox_refused     `loginctl unlock-session` in a sandbox (bwrap) is refused and the session stays locked; outside it unlocks
   idle                with a screen-off time of 10 s, being idle locks
   typed_not_logged    neither the wrong password nor a line typed in a terminal is in the session log
   fprint_relay        net.reactivated.Fprint answers on the session bus (fprintd of the system bus)
@@ -174,6 +175,17 @@ def main():
         step("crash_stays_locked", bool(old) and still and new and not (new & old) and lock.unlock("crash"),
              f"locker {sorted(old)} -> {sorted(new)}")
 
+    lock = Lock()
+    as_user("loginctl lock-session")
+    if lock.is_locked("sandbox"):
+        inside = as_user("bwrap --bind / / -- loginctl unlock-session", 90)
+        refused = "not from a sandbox" in inside and "USER-RC=1" in inside
+        ds.SER.pump(3 * ds.SCALE)  # time to unlock wrongly; that no signal is sent is proved by the lockbus suite
+        still = locked_file() and logged("session unlocked") == lock.unlocked
+        outside = as_user("loginctl unlock-session", 90)
+        opened = wait("loginctl-unlocked", lambda: logged("session unlocked") > lock.unlocked and not locked_file(), 60)
+        step("sandbox_refused", refused and still and "USER-RC=0" in outside and opened, inside.strip()[-200:])
+
     # Idle: the screen goes off, and cosmic-idle then runs the lock action.
     lock = Lock()
     as_user(f"mkdir -p {IDLE_CONF}; echo \"Some(10000)\" > {IDLE_CONF}/screen_off_time")
@@ -204,5 +216,5 @@ if __name__ == "__main__":
             if ds.SER:
                 ds.SER.close()  # `stop` reads the session log over the serial line
             ds.drv("stop", t=120)
-    wanted = 11
+    wanted = 12
     sys.exit(0 if len(VERDICT) == wanted and all(VERDICT.values()) else 1)

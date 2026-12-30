@@ -18,9 +18,9 @@
 //!   * cosmic-settings-daemon: Session.SetBrightness, Manager.PrepareForSleep.
 //!
 //! What is real: sessions/seat/user, idle and locked hints, Lock/Unlock
-//! signals, inhibitors (tracked until the client closes its fd, listed by
-//! ListInhibitors and folded into BlockInhibited/DelayInhibited), and
-//! SetBrightness on /sys/class/{backlight,leds}.
+//! signals (unlocking is refused to a caller in a sandbox), inhibitors
+//! (tracked until the client closes its fd, listed by ListInhibitors and
+//! folded into BlockInhibited/DelayInhibited), and SetBrightness on /sys/class/{backlight,leds}.
 //!
 //! PowerOff/Reboot/Halt: this process is not root, so it cannot call
 //! reboot(2) itself. It forwards the request to init over `/run/user/initctl`
@@ -153,6 +153,43 @@ async fn caller_creds(conn: &zbus::Connection, hdr: &Header<'_>) -> (u32, u32) {
     let uid = dbus.get_connection_unix_user(bus_name.clone()).await.unwrap_or(0);
     let pid = dbus.get_connection_unix_process_id(bus_name).await.unwrap_or(0);
     (uid, pid)
+}
+
+/// Whether process `pid` is in the user and mount namespaces of this one, the session's.
+fn in_our_namespaces(pid: u32) -> std::io::Result<bool> {
+    for ns in ["user", "mnt"] {
+        if std::fs::read_link(format!("/proc/{pid}/ns/{ns}"))? != std::fs::read_link(format!("/proc/self/ns/{ns}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Unlocking is for the user's own programs, as with logind, but not for those in a sandbox: Flatpak, its bus proxy and
+/// bwrap give each a mount namespace of its own. A caller that cannot be looked at is refused.
+async fn refuse_sandboxed(conn: &zbus::Connection, hdr: &Header<'_>) -> zbus::fdo::Result<()> {
+    let refused = |why: String| {
+        log(format_args!("unlock refused: {why}"));
+        Err(zbus::fdo::Error::AccessDenied("not from a sandbox".into()))
+    };
+    let Some(sender) = hdr.sender() else { return refused("no sender".into()) };
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name: zbus::names::BusName<'_> = sender.clone().into();
+    // Root is in no sandbox of the user, and its links cannot be read from here.
+    if dbus.get_connection_unix_user(name.clone()).await? == 0 {
+        return Ok(());
+    }
+    let pid = dbus.get_connection_unix_process_id(name.clone()).await?;
+    match in_our_namespaces(pid) {
+        Ok(true) => {}
+        Ok(false) => return refused(format!("{sender}, process {pid}, is in a sandbox")),
+        Err(e) => return refused(format!("{sender}, process {pid}: {e}")),
+    }
+    // Still on the bus: the process looked at was the caller, not a later one with its number.
+    if !dbus.name_has_owner(name).await? {
+        return refused(format!("{sender} has left"));
+    }
+    Ok(())
 }
 
 // ── Manager ──────────────────────────────────────────────────────────────────
@@ -377,16 +414,24 @@ impl Manager {
         &self,
         session_id: &str,
         #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
     ) -> zbus::fdo::Result<()> {
         self.get_session(session_id)?;
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
         Ok(())
     }
     async fn lock_sessions(&self, #[zbus(connection)] conn: &zbus::Connection) {
         emit_session_signal(conn, true).await;
     }
-    async fn unlock_sessions(&self, #[zbus(connection)] conn: &zbus::Connection) {
+    async fn unlock_sessions(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
+        Ok(())
     }
     fn activate_session(&self, session_id: &str) -> zbus::fdo::Result<()> {
         self.get_session(session_id).map(|_| ())
@@ -540,8 +585,14 @@ impl Session {
     async fn lock(&self, #[zbus(connection)] conn: &zbus::Connection) {
         emit_session_signal(conn, true).await;
     }
-    async fn unlock(&self, #[zbus(connection)] conn: &zbus::Connection) {
+    async fn unlock(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
+        Ok(())
     }
     fn activate(&self) {}
     fn terminate(&self) -> zbus::fdo::Result<()> {
