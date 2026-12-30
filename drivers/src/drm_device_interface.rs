@@ -1637,27 +1637,6 @@ fn dumb_fake_offset(b: &DumbBuf) -> Option<u64> {
     crate::drm_offset::offset_for(t, size)
 }
 
-/// Physically contiguous runs `(phys, bytes)` of the scattered buffer whose
-/// mmap token is `token`, adjacent frames merged. `sys_mmap` maps these one
-/// device VMA per run instead of one range from the token. `None` when `token`
-/// names no scattered buffer (the ordinary contiguous path then applies).
-///
-/// LOCKING: takes DUMB_SG only; called with no other lock held.
-pub fn sg_mmap_runs(token: usize) -> Option<alloc::vec::Vec<(usize, usize)>> {
-    if token == 0 { return None; }
-    let sg = DUMB_SG.lock();
-    let frames = sg.values().find(|f| f.first().map(|&(p, _)| p) == Some(token))?;
-    let mut runs: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-    for &(p, o) in frames.iter() {
-        let len = (1usize << o) * 4096;
-        match runs.last_mut() {
-            Some(r) if r.0 + r.1 == p => r.1 += len,
-            _ => runs.push((p, len)),
-        }
-    }
-    Some(runs)
-}
-
 /// Every 4 KiB frame of a scattered buffer, in buffer order, for a PRIME
 /// export (the dma-buf VMO takes a page list, so scattered pages export as
 /// they are). `None` for an object with no scatter backing.
@@ -4370,11 +4349,6 @@ static NEXT_BLOB_ID: AtomicU32 = AtomicU32::new(0x1000);
 /// True once a client has taken DRM_CLIENT_CAP_ATOMIC. The legacy handlers stay
 /// live either way; this only records which contract the client is using.
 static ATOMIC_CLIENT: AtomicBool = AtomicBool::new(false);
-
-/// Whether the compositor is driving us through the atomic path.
-pub fn atomic_client() -> bool {
-    ATOMIC_CLIENT.load(Ordering::Relaxed)
-}
 
 /// Framebuffer id whose pixels are currently loaded into the host cursor
 /// resource. A commit naming this same id needs no upload.

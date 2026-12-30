@@ -213,8 +213,3 @@ pub fn resv_export(obj: u32, flags: u32) -> Fence {
     f
 }
 
-/// Is the dmabuf of `obj` free of fences a user of kind `flags` must wait
-/// for (dma-buf poll semantics)?
-pub fn resv_idle(obj: u32, flags: u32) -> bool {
-    resv_export(obj, flags) == Fence::Signaled
-}
