@@ -300,3 +300,94 @@ fn an_open_during_the_end_of_the_mount() {
         });
     }
 }
+
+/// A copy of a hold, for a second description of the same FIFO, counts for itself.
+#[test]
+fn a_copied_hold_counts_for_itself() {
+    let t = T::new();
+    let a = t.sv.hold_open().unwrap();
+    assert!(!t.sv.shut_unless(|| false));
+    let b = a.clone();
+    assert_eq!(t.sv.open_files(), 2);
+    drop(a);
+    assert_eq!(t.sv.open_files(), 1);
+    drop(b);
+    assert_eq!(t.sv.open_files(), 0);
+}
+
+/// The last open that ends its wait tells whoever finishes a detached mount, with the port, as the close of a file does; also when the
+/// port leads nowhere any more.
+#[test]
+fn the_end_of_the_last_wait_is_told() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const PORT: u32 = 77_001;
+    static TOLD: AtomicUsize = AtomicUsize::new(0);
+    fscore::serve::set_release_hook(|p| if p == PORT { TOLD.fetch_add(1, SeqCst); });
+    let t = T::new();
+    fscore::serve::register(PORT, t.sv.clone());
+    let (a, b) = (t.sv.hold_open().unwrap(), t.sv.hold_open_now().unwrap());
+    drop(a);
+    assert_eq!(TOLD.load(SeqCst), 0, "one still waits");
+    fscore::serve::unregister(PORT);
+    drop(b);
+    assert_eq!((TOLD.load(SeqCst), t.sv.open_files()), (1, 0));
+}
+
+/// An open that waits for an answer has no file yet, and still the mount is in use; it is told when the mount ends or has ended.
+#[test]
+fn an_open_that_waits_holds_the_mount() {
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    let p = t.sv.hold_open().unwrap();
+    assert!(p.is_some());
+    assert_eq!(t.sv.open_files(), 1);
+    assert!(!t.sv.shut_unless(|| false));
+    let f = t.open("/f", 0);
+    assert!(f >= 0, "the mount goes on");
+    drop(p);
+    assert_eq!(t.sv.open_files(), 1, "the file");
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    let mut during = None;
+    assert!(t.sv.shut_unless(|| { during = Some(t.sv.hold_open().map(|_| ())); false }));
+    let again = Err(fscore::serve::VFS_ESHUT as i32);
+    assert_eq!((during, t.sv.hold_open().map(|_| ())), (Some(again), again));
+    assert_eq!(t.sv.open_files(), 0);
+    // Against threads: whoever was first, no mount is shut with somebody in it, and one of the two always gets through.
+    for _ in 0..200 {
+        let t = T::new();
+        std::thread::scope(|s| {
+            let o = s.spawn(|| t.sv.hold_open());
+            let shut = t.sv.shut_unless(|| false);
+            let p = o.join().unwrap();
+            assert_ne!(shut, p.is_ok());
+            assert_eq!(t.sv.open_files(), p.is_ok() as usize);
+        });
+        assert_eq!(t.sv.open_files(), 0);
+    }
+}
+
+/// A pin made while a file is open, which is closed then: an unmount in between finds one of them, whatever it had begun. Ended by
+/// force, there is no pin.
+#[test]
+fn a_pin_beside_an_open_file_during_an_unmount() {
+    let t = T::new();
+    let mut f = t.open("/f", CREAT);
+    for _ in 0..2000 {
+        let go = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let end = s.spawn(|| { go.wait(); t.sv.shut_unless(|| false) });
+            go.wait();
+            let pin = t.sv.hold_used();
+            assert!(pin.is_some());
+            assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+            assert!(!end.join().unwrap(), "the mount ended with a pin");
+        });
+        f = t.open("/f", 0);
+        assert!(f >= 0);
+    }
+    assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+    assert!(t.sv.shut_unless(|| false));
+    t.sv.shutdown();
+    assert!(t.sv.hold_used().is_none());
+}

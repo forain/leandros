@@ -10,9 +10,9 @@ is checked with `leandros-sysbus upower` under dbus-run-session.
   unpriv      uid 1000 cannot write the fake knobs or send SIGUSR2 to init
   garbage     capacity 255 (and 0 right after boot): nothing arms
   charging    1 % but CHARGING: nothing arms (also with the charger online)
-  dbus_levels WarningLevel over D-Bus: 21 % none (1), 20 % low (3), 5 % critical (4)
+  dbus_levels WarningLevel over D-Bus: 21 % none (1), 20 % low (3), 10 and 6 % critical (4)
   cancel      1 % discharging arms init's grace period; the charger returning cancels it, the VM stays up
-  poweroff    a file written just before, then 21 -> 1 %: grace period, orderly shutdown (sync, unmount, power-off), QEMU exits
+  poweroff    a file written just before, then 21 -> 5 %: grace period from 5 % on, not before, orderly shutdown (sync, unmount, power-off), QEMU exits
   boot2       same images: the file is there, the root was a clean unmount (no recovery)
   backstop    init does nothing at 1 % and the kernel's own shutdown hangs before its sync (knobs thermal.test_noinit=1,
               stop.test_hang=sync): the power still goes off, within 60 + 3 + 30 s of the critical reading
@@ -172,12 +172,12 @@ def run(arch, scale, drv, login):
         f"WL() {{ dbus-send --session --print-reply --dest=org.freedesktop.UPower /org/freedesktop/UPower/devices/DisplayDevice "
         f"org.freedesktop.DBus.Properties.Get string:org.freedesktop.UPower.Device string:WarningLevel 2>&1 | tail -1; }}; "
         f"/usr/libexec/leandros-sysbus upower & P=$!; sleep 4; "
-        f"for p in 21 20 5; do echo $p > {BAT}/capacity; sleep 24; echo \"LVL $p $(WL)\"; done; "
+        f"for p in 21 20 10 6; do echo $p > {BAT}/capacity; sleep 24; echo \"LVL $p $(WL)\"; done; "
         f"echo 100 > {BAT}/capacity; kill $P"
     )
     out = sh(f"/bin/sh /usr/bin/dbus-run-session -- /bin/sh -c '{script}'", 200)
     lv = dict(re.findall(r"LVL (\d+) .*?uint32 (\d+)", out))
-    step("dbus_levels", lv.get("21") == "1" and lv.get("20") == "3" and lv.get("5") == "4", f"levels {lv}")
+    step("dbus_levels", lv.get("21") == "1" and lv.get("20") == "3" and lv.get("10") == "4" and lv.get("6") == "4", f"levels {lv}")
 
     # arm, then cancel with the charger
     mark = log_size()
@@ -195,14 +195,14 @@ def run(arch, scale, drv, login):
     sh("echo battlow-marker-$$ > /root/battlow-marker; cat /root/battlow-marker > /root/battlow-marker.copy", 30)
     marker = sh("cat /root/battlow-marker", 30).strip().splitlines()[-1:]
     mark = log_size()
-    loop = " ".join(str(p) for p in (21, 20, 12, 6, 5, 3, 2, 1))
+    loop = " ".join(str(p) for p in (21, 20, 12, 10, 6, 5))
     t0 = time.time()
     try:
-        # foreground: 8 values, 5 s each; the power-off lands ~20 s after the last one, the shell dies with the system
+        # foreground: 6 values, 5 s each; the power-off lands ~20 s after the last one, the shell dies with the system
         sh(f"for p in {loop}; do echo $p > {BAT}/capacity; sleep 5; done; sleep 40", 120)
     except Exception:  # noqa: BLE001
         pass
-    armed = bool(re.search(armed_pat, log_since(mark)))
+    armed = re.findall(r"\[init\] battery at (\d+)% and discharging", log_since(mark)) == ["5"]
     t_armed = time.time()
     while time.time() - t0 < 200 * scale and driver._qemu_pid() is not None:
         time.sleep(1)

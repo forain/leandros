@@ -976,7 +976,7 @@ fn load_and_spawn_elf(elf_data: &[u8]) -> u32 {
         false,
     );
     if !ok { panic!("failed to map userspace stack"); }
-    as_.stack_top = stack_top;
+    as_.set_main_stack(stack_top);
     let _ = as_.prefault_range(stack_top - 4096, 4096); // anonymous stack: never stops at a file page
 
     // ── Initialize userspace stack with zeros ───────────────────────────────

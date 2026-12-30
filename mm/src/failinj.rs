@@ -62,10 +62,12 @@ pub const F2FS_WBPAGE: usize = 26;
 /// Nothing fails: fork's copy of a large address space is begun anew, up to three times, as if somebody had used the address space
 /// between two parts of it (`sched::clone`).
 pub const FORK_REDO: usize = 27;
-pub const NSITES: usize = 28;
+/// The store of a child's number into its own copy of the memory (CLONE_CHILD_SETTID) finds no memory for the page.
+pub const CHILD_TID: usize = 28;
+pub const NSITES: usize = 29;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
                                 b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess", b"pgbusy", b"defer", b"unmaplist",
-                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum", b"f2fswbio", b"mkwstall", b"f2fswbpage", b"forkredo"];
+                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum", b"f2fswbio", b"mkwstall", b"f2fswbpage", b"forkredo", b"childtid"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

@@ -12,7 +12,7 @@ use ipc::{port, Message};
 use spin::Mutex;
 
 use alloc::borrow::Cow;
-use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth};
+use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth, num_text};
 use fscore::text::Text;
 use fscore::errno::{EINVAL, EIO};
 
@@ -120,6 +120,8 @@ fn fd_name(n: &[u8]) -> Option<usize> {
     if n.is_empty() || n.len() > 7 || (n.len() > 1 && n[0] == b'0') || !n.iter().all(|d| d.is_ascii_digit()) { return None; }
     Some(n.iter().fold(0, |a, &d| a * 10 + (d - b'0') as usize))
 }
+/// `proc_fd_nums` and `proc_fd_links` find at least this many descriptors when there are more after them.
+const FDS_FULL: usize = fscore::synth::NUMBERS_FULL;
 fn may_look(v: Nm, t: Option<Nm>) -> Gate {
     Arc::new(move |_a, cx: &fscore::types::Cx| vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno))
 }
@@ -158,12 +160,45 @@ impl fscore::synth::DirProvider for FdinfoProv {
         let (u, g) = vfs_server::proc_tid_owner(tid);
         let (mut from, mut fds) = (cursor as usize, [0usize; 64]);
         while out.len() < max {
-            let n = vfs_server::proc_fdinfo_fds(&self.vname, tn, from, &mut fds);
+            let n = vfs_server::proc_fd_nums(tid, from, &mut fds);
             if n == 0 { break; }
             for &fd in fds[..n].iter().take(max - out.len()) {
                 let Some(sp) = self.file(fd, u, g) else { return };
                 out.push((fd as u64 + 1, alloc::format!("{}", fd).into_bytes(), sp));
             }
+            from = fds[n - 1] + 1;
+        }
+    }
+    // What a file is made of: its number, and whose it is.
+    fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
+        let tn = self.tname.as_deref();
+        Some(fd_name(name).map_or(false, |fd| vfs_server::proc_fdinfo_has(&self.vname, tn, fd)) && vfs_server::proc_family_fresh(&self.vname, tn, 0, uid, gid))
+    }
+    fn full_batches(&self) -> bool { true }
+    fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> {
+        Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out)))
+    }
+    // A listing shows name, number and kind only, and every descriptor is a file: a child the tree has is not built again. Whoever
+    // looks at it asks for it anew (`lookup`, `fresh`).
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let tn = self.tname.as_deref();
+        let Some(tid) = vfs_server::proc_family_tid(&self.vname, tn) else { return };
+        let (mut from, mut fds) = (cursor as usize, [0usize; 64]);
+        let mut own = None;
+        while out.len() < max {
+            let n = vfs_server::proc_fd_nums(tid, from, &mut fds);
+            for &fd in fds[..n].iter().take(max - out.len()) {
+                let mut b = [0u8; 20];
+                let name = num_text(fd, &mut b);
+                let (spec, ino) = if known(name).is_some() { (None, 0) } else {
+                    let (u, g) = *own.get_or_insert_with(|| vfs_server::proc_tid_owner(tid));
+                    let Some(sp) = self.file(fd, u, g) else { return };
+                    (Some(sp), self.ino_of(name))
+                };
+                out.push(DirEnt { next: fd as u64 + 1, name: Cow::Owned(name.to_vec()), spec, tok: 0, ino });
+            }
+            // Fewer than one look can give: there are no more.
+            if n < FDS_FULL { break; }
             from = fds[n - 1] + 1;
         }
     }
@@ -229,6 +264,32 @@ impl fscore::synth::DirProvider for FdProv {
             from = fds[n - 1].0 + 1;
         }
     }
+    // No `fresh`: the mode of a link is that of the descriptor, which may be another one the next moment.
+    fn full_batches(&self) -> bool { true }
+    fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> { Some(self.tid().map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out))) }
+    // A listing shows name, number and kind only, and every descriptor is a link: a child the tree has is not built again. Whoever
+    // looks at it asks for it anew (`lookup`, `fresh`).
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        let Some(tid) = self.tid() else { return };
+        let (mut from, mut fds) = (cursor as usize, [(0usize, 0u32); 64]);
+        let mut own = None;
+        while out.len() < max {
+            let n = vfs_server::proc_fd_links(tid, from, &mut fds);
+            for &(fd, mode) in fds[..n].iter().take(max - out.len()) {
+                let mut b = [0u8; 20];
+                let name = num_text(fd, &mut b);
+                let (spec, ino) = if known(name).is_some() { (None, 0) } else {
+                    let (u, g) = *own.get_or_insert_with(|| vfs_server::proc_tid_owner(tid));
+                    let Some(sp) = self.link(fd, mode, (u, g)) else { return };
+                    (Some(sp), self.ino_of(name))
+                };
+                out.push(DirEnt { next: fd as u64 + 1, name: Cow::Owned(name.to_vec()), spec, tok: 0, ino });
+            }
+            // Fewer than one look can give: there are no more.
+            if n < FDS_FULL { break; }
+            from = fds[n - 1].0 + 1;
+        }
+    }
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = Vec::with_capacity(40);
         if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
@@ -250,8 +311,9 @@ impl NsProv {
         });
         Some(Spec::dir_with(Arc::new(NsProv { vname: vname.to_vec(), tname: tname.map(<[u8]>::to_vec) })).with_mode(0o511).owned(u, g).gated(gate).gate_decides())
     }
+    fn tid(&self) -> Option<u32> { vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()) }
     fn link(&self, k: usize) -> Option<Spec> {
-        let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
+        let (u, g) = vfs_server::proc_tid_owner(self.tid()?);
         Some(link_spec(&self.vname, self.tname.as_deref(), vfs_server::ProcLink::Ns(k))?.owned(u, g))
     }
 }
@@ -259,6 +321,20 @@ impl fscore::synth::DirProvider for NsProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> { self.link(sched::ns::NS_NAMES.iter().position(|n| *n == name)?) }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { Some((sched::ns::NS_NAMES.get(idx)?.to_vec(), self.link(idx)?)) }
     fn fresh(&self, _name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> { Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)) }
+    fn lasting(&self) -> bool { true }
+    // The names never change; the key moves when the task goes.
+    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn full_batches(&self) -> bool { true }
+    fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
+        if cursor as usize >= sched::ns::NS_NAMES.len() || self.tid().is_none() { return; }
+        for (k, &n) in sched::ns::NS_NAMES.iter().enumerate().skip(cursor as usize).take(max) {
+            let (spec, ino) = if known(n).is_some() { (None, 0) } else {
+                let Some(sp) = self.link(k) else { return };
+                (Some(sp), self.ino_of(n))
+            };
+            out.push(DirEnt { next: k as u64 + 1, name: Cow::Borrowed(n), spec, tok: 0, ino });
+        }
+    }
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = Vec::with_capacity(48);
         if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }

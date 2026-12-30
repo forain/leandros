@@ -1,7 +1,7 @@
 //! Critical-battery policy: when to warn and when to power the machine off.
 //!
-//! What upower does with its default config (PercentageLow 20, PercentageCritical 5,
-//! PercentageAction 2): the level follows the charge, but only while the machine
+//! What upower does with PercentageLow 20, PercentageCritical 10 and PercentageAction 5
+//! (its defaults are 20, 5 and 2; here the machine powers off at 5 %): the level follows the charge, but only while the machine
 //! discharges with no charger online. The action level is not acted on at once: a
 //! grace period must pass with the level unchanged, and a charger (or a charge above
 //! the action level) cancels it.
@@ -23,8 +23,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub const PCT_LOW: u32 = 20;
-pub const PCT_CRITICAL: u32 = 5;
-pub const PCT_ACTION: u32 = 2;
+pub const PCT_CRITICAL: u32 = 10;
+pub const PCT_ACTION: u32 = 5;
 /// Readings in a row that confirm a worse level.
 pub const CONFIRM: u8 = 2;
 /// Grace between reaching the action level and the power-off.
@@ -224,8 +224,8 @@ mod tests {
 
     #[test]
     fn thresholds() {
-        for (p, l) in [(100, Level::None), (21, Level::None), (20, Level::Low), (6, Level::Low), (5, Level::Critical),
-                       (3, Level::Critical), (2, Level::Action), (1, Level::Action)] {
+        for (p, l) in [(100, Level::None), (21, Level::None), (20, Level::Low), (11, Level::Low), (10, Level::Critical),
+                       (6, Level::Critical), (5, Level::Action), (1, Level::Action)] {
             assert_eq!(classify(&smp(&[bat(Status::Discharging, p)], false, UP)), Some(l), "{p}");
         }
     }
@@ -386,11 +386,11 @@ mod tests {
         // plugged in at 1 % and the status text lags: never
         let mut p = Policy::new(GRACE_MS);
         for i in 0..100 { assert_eq!(p.step(i * 2_000, &smp(&[bat(Status::Discharging, 1)], true, UP)), Event::None); }
-        // online, but the battery drains from 4 % to 2 % on it: power off
+        // online, but the battery drains from 7 % to 5 % on it: power off
         let mut p = Policy::new(GRACE_MS);
         let mut ev = std::vec::Vec::new();
         for i in 0..100u64 {
-            let pct = if i < 10 { 4 } else if i < 20 { 3 } else { 2 };
+            let pct = if i < 10 { 7 } else if i < 20 { 6 } else { 5 };
             let e = p.step(i * 2_000, &smp(&[bat(Status::Discharging, pct)], true, UP));
             if e != Event::None { ev.push(e); }
         }

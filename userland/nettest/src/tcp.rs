@@ -259,8 +259,9 @@ fn small_write_packets(dns: &str, ifn: &str, nodelay: c_int) -> i64 {
     s.seti(IPPROTO_TCP, TCP_NODELAY, nodelay);
     sleep_ms(100);
     let tx0 = dev_tx_packets(ifn);
-    s.send(b"\x04\x00", 0);
-    for _ in 0..40 { s.send(b"x", 0); sleep_ms(2); }
+    // The server may close the connection at any time: an error then, no SIGPIPE.
+    if s.send(b"\x04\x00", libc::MSG_NOSIGNAL) != 2 { return -1; }
+    for _ in 0..40 { if s.send(b"x", libc::MSG_NOSIGNAL) != 1 { return -1; } sleep_ms(2); }
     sleep_ms(200);
     tx0.map_or(-1, |t| dev_tx_packets(ifn).unwrap_or(-1) - t)
 }

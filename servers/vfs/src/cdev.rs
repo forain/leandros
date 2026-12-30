@@ -8,7 +8,7 @@
 //!
 //! [`dev_open`] reaches a driver by `(type, major, minor)` from ANY node (a /dev name, a node
 //! made by mknod on f2fs or a tmpfs): the device cgroup check, the one-shot autoload of a
-//! `Pending` number, and the open bodies live here, not in `handle_open`.
+//! `Pending` number, and the open bodies live here, not in `handle_open_m`.
 
 use super::*;
 use alloc::collections::BTreeMap;

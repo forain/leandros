@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod acl;
+#[cfg(feature = "kernel")]
 pub mod detach;
 pub mod dio;
 pub mod errno;

@@ -106,16 +106,27 @@ impl fscore::detach::Detached for F2fsDetached {
         fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
     }
     fn finalize(self: Arc<Self>) {
-        // Pages that could not be written back keep the volume: a later reap retries. Not after a forced umount.
-        let clean = crate::f2fsfs::flush_to_unmount(self.port);
-        if (clean || self.force) && crate::f2fsfs::unmount(self.key, self.port) {
-            fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
-            if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
-        } else {
-            // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
-            // checkpoint still belong to it. Re-register so a later reap retries.
-            crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(self.key); crate::serial_print_str("\n");
-            fscore::detach::register(self);
+        use fscore::detach::End;
+        let (port, range, force, key) = (self.port, self.range, self.force, self.key);
+        // Not killed while opens wait for it.
+        let _run = sched::ksync::MustFinish::new();
+        // Pages that could not be written back keep the volume, not after a forced umount.
+        let dirty = || !force && range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0);
+        let flush = || crate::f2fsfs::flush_to_unmount(port) || force;
+        let sv = fscore::serve::get(port);
+        match fscore::detach::end(self, sv.as_deref(), || crate::syscall::mmap_files_on_port(port), flush, dirty, || crate::f2fsfs::unmount(key, port)) {
+            End::Gone => {
+                fscore::fast::detach(port); // the registry entry left earlier with its fast table kept
+                if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
+            }
+            // Its last close finishes it, also one that came before the volume was registered again.
+            End::InUse => kick_reap(),
+            End::Later => retry_reap(),
+            // A failed write, or an alias or nested mount appeared: the device fence and the checkpoint still belong to the entry. A
+            // later reap tries again.
+            End::Refused => {
+                crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(key); crate::serial_print_str("\n");
+            }
         }
     }
 }

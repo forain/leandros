@@ -327,8 +327,9 @@ pub fn sys_rseq(addr: usize, len: usize, flags: usize, sig: usize) -> isize {
         if cur.sig != sig { return -1; }                         // EPERM
         // Linux resets the CPU fields so a stale value is never mistaken
         // for a live one.
-        let _ = crate::uaccess::write_user::<[u32; 2]>(addr + OFF_CPU_ID_START, [0, RSEQ_CPU_ID_UNINITIALIZED]);
-        let _ = crate::uaccess::write_user::<[u32; 2]>(addr + OFF_NODE_ID, [0, 0]);
+        // Not possible: EFAULT, and it stays registered.
+        if !crate::uaccess::write_user::<[u32; 2]>(addr + OFF_CPU_ID_START, [0, RSEQ_CPU_ID_UNINITIALIZED])
+            || !crate::uaccess::write_user::<[u32; 2]>(addr + OFF_NODE_ID, [0, 0]) { return -14; }
         let mut rq = crate::RUN_QUEUE.lock();
         if let Some(t) = rq.find_pid_mut(pid) { t.rseq = RseqReg::NONE; crate::slot::publish(t); }
         forget_current();

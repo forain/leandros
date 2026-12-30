@@ -799,6 +799,8 @@ struct BlockCache {
     /// A device read failed since the request began (cleared by the request
     /// that reports it as EIO). The block is NOT cached.
     read_failed: bool,
+    /// The caller's buffer of a direct read could not be stored to (set and cleared like `read_failed`): EFAULT.
+    copy_fault: bool,
     /// What a change to a block reads/writes once the request is doomed:
     /// zeroed at every hand-out, never read back as a real block.
     scratch_w: Box<[u8; BLOCK_SIZE]>,
@@ -928,6 +930,7 @@ impl BlockCache {
             dirtied: 0,
             scratch_r,
             read_failed: false,
+            copy_fault: false,
             scratch_w,
             undo: alloc::vec::Vec::new(),
             undo_data: alloc::vec::Vec::new(),
@@ -3091,15 +3094,17 @@ fn dio_quiesce(ms: &mut MountState, ino: u32) -> bool {
     true
 }
 
-/// Zero `len` bytes of user memory at `dst`.
-fn zero_user(dst: *mut u8, len: usize) {
+/// Zero `len` bytes of user memory at `dst`. False: not all of it can be stored to.
+#[must_use]
+fn zero_user(dst: *mut u8, len: usize) -> bool {
     static ZEROS: [u8; 4096] = [0; 4096];
     let mut o = 0;
     while o < len {
         let n = (len - o).min(ZEROS.len());
-        if unsafe { sched::uaccess::copy_raw(dst.add(o), ZEROS.as_ptr(), n) } != 0 { break; }
+        if unsafe { sched::uaccess::copy_raw(dst.add(o), ZEROS.as_ptr(), n) } != 0 { return false; }
         o += n;
     }
+    true
 }
 
 /// The data (or block map) of `ino` changed: redo any lock-free read in
@@ -7318,8 +7323,13 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
                 let n = c.min((have - o) as usize);
                 tmp[..n].copy_from_slice(&iblk_copy[st + o as usize..st + o as usize + n]);
             }
-            unsafe { sched::uaccess::copy_raw(buf.add(done), tmp.as_ptr(), c); }
-            done += c;
+            let left = unsafe { sched::uaccess::copy_raw(buf.add(done), tmp.as_ptr(), c) };
+            done += c - left;
+            if left != 0 {
+                // Linux reads inline data through the page cache, also for O_DIRECT: what fitted counts.
+                ms.cache.copy_fault = done == 0;
+                break;
+            }
         }
         return done;
     }
@@ -7360,7 +7370,7 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
                 // No device I/O with the lock held (lane nostall): the run is
                 // this request's miss, fetched into the cache unlocked.
                 ms.cache.note_miss(phys as u64, run);
-                zero_user(unsafe { buf.add(done) }, run * BLOCK_SIZE);
+                if !zero_user(unsafe { buf.add(done) }, run * BLOCK_SIZE) { ms.cache.copy_fault = true; break; }
                 done += run * BLOCK_SIZE;
                 continue;
             }
@@ -7375,13 +7385,15 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
         }
         if phys == 0 {
             // Sparse block — return zeros
-            { let z = [0u8; 512]; let mut o = 0; while o < chunk { let c = (chunk - o).min(512); unsafe { sched::uaccess::copy_raw(buf.add(done + o), z.as_ptr(), c); } o += c; } }
+            if !zero_user(unsafe { buf.add(done) }, chunk) { ms.cache.copy_fault = true; break; }
         } else {
             ms.cache.rd_kind = RD_DATA;
             let dblk = ms.cache.read(ms.dev, phys as u64);
-            unsafe { sched::uaccess::copy_raw(buf.add(done), dblk[blk_off..].as_ptr(), chunk); } // PAN: buf may be a user address
+            let left = unsafe { sched::uaccess::copy_raw(buf.add(done), dblk[blk_off..].as_ptr(), chunk) }; // PAN: buf may be a user address
             ms.cache.rd_kind = RD_META;
             if ms.cache.read_failed { break; }
+            // A direct read fails as a whole when a part of its buffer cannot be stored to, as on Linux.
+            if left != 0 { ms.cache.copy_fault = true; break; }
         }
         done += chunk;
     }
@@ -7427,6 +7439,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
             let (ino, pos) = match resolve(ms) { Ok(r) => r, Err(e) => return Plan::Done(e) };
             let gen = gen_slot(port, ino).load(atomic::Ordering::Acquire);
             ms.cache.read_failed = false;
+            ms.cache.copy_fault = false;
             let n = read_file_data_planned(ms, ino, pos, dst, len, Some(&mut runs));
             if ms.cache.read_failed {
                 // A metadata block (the inode, a node) could not be read: what
@@ -7434,6 +7447,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                 ms.cache.read_failed = false;
                 if n == 0 { return Plan::Done(read_errno(ms)); }
             }
+            if ms.cache.copy_fault { return Plan::Done(-14); }
             if runs.is_empty() {
                 if let Some(f) = finish { f(ms, ino, pos, n); }
                 return Plan::Done(n as isize);
@@ -7499,12 +7513,14 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
         act_code(ms, VFS_READ);
         let (ino, pos) = match resolve(ms) { Ok(r) => r, Err(e) => return e };
         ms.cache.read_failed = false;
+        ms.cache.copy_fault = false;
         let n = read_file_data(ms, ino, pos, dst, len);
         if ms.cache.read_failed && n == 0 {
             ms.cache.read_failed = false;
             return read_errno(ms);
         }
         ms.cache.read_failed = false;
+        if ms.cache.copy_fault { return -14; }
         if let Some(f) = finish { f(ms, ino, pos, n); }
         n as isize
     }).unwrap_or(-9)
@@ -7596,6 +7612,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
     // these very pages, or change, or be gone by now, and then the pages
     // would differ from the file until they leave the cache.
     if !ms.cache.poisoned() {
+        let stale = core::cell::Cell::new(false);
         pc_write_through(ms.port, ino, pos, done, old_size, new_size, |off, d, n| {
             let s = unsafe { src.add(off) };
             // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
@@ -7607,9 +7624,14 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
                 // SAFETY: the bytes are of one page, so of one block; `d` is a pinned frame.
                 Some(i) => unsafe { core::ptr::copy_nonoverlapping(ms.cache.data(i)[(p % BLOCK_SIZE as u64) as usize..][..n].as_ptr(), d, n) },
                 // Evicted (the backstop) and unreadable now.
-                None => { let _ = unsafe { sched::uaccess::copy_raw(d, s, n) }; }
+                None => if unsafe { sched::uaccess::copy_raw(d, s, n) } != 0 { stale.set(true); },
             }
         });
+        if stale.get() {
+            // The source is gone too: pages without these bytes must not stay as the file's. A dirty one is newer.
+            let last = (pos + done as u64 - 1) / BLOCK_SIZE as u64;
+            mm::pagecache::invalidate_clean_range(page_cache_key(ms.port, ino), first, last);
+        }
     }
     (done, err)
 }
@@ -9112,7 +9134,7 @@ fn fiemap(ms: &mut MountState, ino: u32, arg: usize) -> Message {
     if length == 0 { return err_reply(-22); }
     if fm_flags & !FLAGS_ALL != 0 {
         // Linux hands the supported subset back before failing.
-        let _ = sched::uaccess::write_user::<u32>(arg + 16, fm_flags & FLAGS_ALL);
+        if !sched::uaccess::write_user::<u32>(arg + 16, fm_flags & FLAGS_ALL) { return err_reply(-14); }
         return err_reply(-53); // EBADR
     }
     if fm_flags & FLAG_SYNC != 0 { let _ = handle_fsync(ms); }

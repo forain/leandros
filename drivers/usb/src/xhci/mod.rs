@@ -1608,7 +1608,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
                     // match the `usb * * e0 01 01` alias now (the generic hook below is never
                     // reached on this early return). The module registers its class driver
                     // from init and `adopt` then offers it the function.
-                    if cfg!(feature = "bt-module") { let _ = crate::class::wants_or_load(&cfg, vendor, product); }
+                    if cfg!(feature = "bt-module") { let _ = crate::class::wants_or_load(&cfg, vendor, product, (&**hc as *const _ as usize, slot)); }
                     info.class = 0xE0;
                     let f = isoch::UsbFunction { hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: copy(&cfg)? };
                     return Ok(Enumerated { info, bulk: None, hid, hub: None, audio: Some(f) });
@@ -1617,11 +1617,13 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
             }
         }
         let mut audio = None;
-        let video = crate::class::wants_or_load(&cfg, vendor, product);
-        if hid.is_empty() && (video.is_some() || isoch::has_audio_streaming(&cfg)) {
+        // `asked`: a module is being loaded for it; the function is made now and kept until that is done.
+        let (video, asked) = crate::class::wants_or_load(&cfg, vendor, product, (&**hc as *const _ as usize, slot));
+        let streams = isoch::has_audio_streaming(&cfg);
+        if hid.is_empty() && (video.is_some() || asked || streams) {
             match control_on(hc, slot, serial, 0x00, 9, ci.value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS) {
                 Ok(_) => {
-                    info.class = video.unwrap_or(0x01);
+                    if let Some(c) = video { info.class = c; } else if streams { info.class = 0x01; }
                     audio = Some(isoch::UsbFunction {
                         hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: copy(&cfg)?,
                     });
@@ -1808,6 +1810,9 @@ pub fn root_port_take_csc(hc: &Hc, port: u8) -> bool {
 pub fn mark_slot_gone(hc: &Hc, slot: u8) {
     if let Some(s) = hc.lock().slot_mut(slot) { s.gone = true; }
 }
+
+/// Whether the device `serial` still has `slot` and is connected.
+pub(crate) fn device_there(hc: &Hc, slot: u8, serial: u32) -> bool { hc.lock().alive(slot, serial) }
 
 /// Disable and free one device slot (after [`mark_slot_gone`] and once no
 /// class driver issues transfers on it). False when it was not allocated.

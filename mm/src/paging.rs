@@ -258,6 +258,13 @@ pub fn leaf_pte(root: usize, va: usize) -> u64 {
     unsafe { arch_leaf_pte(root, va) }
 }
 
+/// Does the page table let a store to the present page of `va` through?
+pub fn user_writable(root: usize, va: usize) -> bool {
+    let e = leaf_pte(root, va);
+    // x86_64: R/W. AArch64: AP[2], set = read-only.
+    if cfg!(target_arch = "x86_64") { e & 2 != 0 } else { e & (1 << 7) == 0 }
+}
+
 /// Invalidate after a KERNEL mapping change: reaches every online CPU (x86_64's
 /// `tlb_shootdown_all` skips CPUs on the kernel root).
 pub fn tlb_shootdown_kernel() { unsafe { arch_tlb_shootdown_kernel(); } }

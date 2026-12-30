@@ -33,6 +33,7 @@
 use spin::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use alloc::{boxed::Box, vec::Vec};
+use fscore::serve::Pin;
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
 /// table only has to cover the live ones. It grows on demand (`BLOCK` slots
@@ -61,11 +62,10 @@ const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 /// file has its own description table (`tmpofd`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 /// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
-/// (a node made by mknod; boxed twice to keep the slot small).
-#[derive(Clone)]
-struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>>, /** [`alloc_file`] */ wport: u32 }
+/// (a node made by mknod; boxed twice to keep the slot small). `pin`: of a FIFO, its file system, which has no open file of it.
+struct Slot { refs: u32, gen: u16, watched: bool, mfl: u8, pos: u64, mnt: u32, mns: u16, dev: DevAt, name: Option<Box<Box<[u8]>>>, /** [`alloc_file`] */ wport: u32, pin: Option<Pin> }
 
-const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None, wport: 0 };
+const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, mfl: 0, pos: 0, mnt: 0, mns: 0, dev: DevAt::NONE, name: None, wport: 0, pin: None };
 
 /// The inode `ino` (generation `gen`) of the mount served at `port`. `ino` 0: none.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,7 +379,7 @@ fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<
                     let next = if l + 1 >= n { 0 } else { l + 1 };
                     let i = global(sh, l);
                     if let Some(e) = t.at(l).filter(|e| e.refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0)) {
-                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take(), wport };
+                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl, dev, name: name.take(), wport, pin: None };
                         let id = (e.gen as u32) << IDX_BITS | i as u32;
                         pos_refs(i, 1);
                         t.cursor = next;
@@ -396,7 +396,7 @@ fn alloc_in(sh: usize, mnt: u32, mfl: u8, dev: DevAt, name: &mut Option<Box<Box<
         let first = global(sh, have * BLOCK);
         let mut v: Vec<Slot> = Vec::new();
         if v.try_reserve_exact(BLOCK).is_err() || !pos_ensure(first..first + BLOCK) { return None; }
-        v.resize(BLOCK, FREE);
+        v.resize_with(BLOCK, || FREE);
         // Index 0 is id 0 ("none") and is never handed out: it stays busy.
         if first == 0 { v[0].refs = u32::MAX; }
         let new = v.into_boxed_slice();
@@ -445,10 +445,13 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     let m = if e.mns == u16::MAX && e.mnt != 0 { Some(e.mnt) } else { None };
     e.mnt = 0; e.mns = 0;
     let name = e.name.take();
+    let pin = e.pin.take();
     t.live -= 1;
     drop(t);
     drop(name);
-    if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
+    let unref = || if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); };
+    // The file system and the mount count it no longer, both at once.
+    match pin { Some(p) => crate::waitpin::counted(|| { drop(p); unref(); }), None => unref() }
     (true, w)
 }
 
@@ -522,6 +525,11 @@ pub fn set_mnt(id: u32, ns: u16, mnt: u32, mfl: u8) {
     if ns == u16::MAX { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
     if let Some(o) = old { crate::mnt::ns0::mnt_unref(o); }
 }
+
+/// The description, which is the caller's alone, keeps the file system of its FIFO in use from now on.
+pub fn set_pin(id: u32, pin: Pin) { let _old = with_slot(id, |e| e.pin.replace(pin)); }
+/// Another pin of the file system that the description `id` keeps in use.
+pub fn pin_of(id: u32) -> Option<Pin> { with_slot(id, |e| e.pin.clone()).flatten() }
 
 /// The (namespace, mount id) set by `set_mnt`, if any.
 pub fn mnt_of(id: u32) -> Option<(u16, u32)> {

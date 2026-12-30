@@ -81,7 +81,7 @@ pub(crate) fn maps_next(pid: u32, kind: MapsKind, c: &mut SeqCur, out: &mut Vec<
             let mark = out.len();
             let mut t = W { grow: mark == 0, out: &mut *out, full: false, oom: false };
             maps_line(&mut t, v, &mut name)?;
-            if smaps { smaps_rows(&mut t, v); }
+            if smaps { smaps_rows(&mut t, v, if v.locked { v.pss_bytes } else { 0 }); }
             if t.oom { return Err(ENOMEM); }
             if t.full { out.truncate(mark); break 'piece true; }
             c.pos = v.end as u64;
@@ -149,7 +149,8 @@ fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     Ok(())
 }
 
-fn smaps_rows(w: &mut W, v: &VmaStat) {
+/// `locked`: how much of the memory is locked, in bytes.
+fn smaps_rows(w: &mut W, v: &VmaStat, locked: usize) {
     let pg = 4096usize;
     w.kb(b"Size:           ", v.end - v.start);
     w.kb(b"KernelPageSize: ", pg);
@@ -164,18 +165,19 @@ fn smaps_rows(w: &mut W, v: &VmaStat) {
     w.kb(b"Anonymous:      ", v.anon * pg);
     w.kb(b"Swap:           ", 0);
     w.kb(b"SwapPss:        ", 0);
-    w.kb(b"Locked:         ", 0);
+    w.kb(b"Locked:         ", locked);
 }
 
 /// The totals over all mappings; empty when the process has no address space.
 fn rollup(pid: u32, out: &mut Vec<u8>) -> Result<(), i32> {
-    let mut tot = VmaStat::default();
+    let (mut tot, mut locked) = (VmaStat::default(), 0);
     let (mut lo, mut hi) = (usize::MAX, 0usize);
     let (mut cur, mut ahead) = (CensusCursor::default(), VmaAhead::new(2048).ok_or(ENOMEM)?);
     let r = sched::proc_vma_census(pid, true, &mut cur, &mut ahead, &mut |v| {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;
         tot.pss_bytes += v.pss_bytes;
+        if v.locked { locked += v.pss_bytes; }
         tot.end += v.end - v.start;
         true
     });
@@ -184,7 +186,7 @@ fn rollup(pid: u32, out: &mut Vec<u8>) -> Result<(), i32> {
     let mut w = W { out, grow: true, full: false, oom: false };
     w.hex(lo, 8); w.s(b"-"); w.hex(hi, 8);
     w.s(b" ---p 00000000 00:00 0                          [rollup]\n");
-    smaps_rows(&mut w, &tot);
+    smaps_rows(&mut w, &tot, locked);
     if w.oom { Err(ENOMEM) } else { Ok(()) }
 }
 

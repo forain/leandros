@@ -111,6 +111,9 @@ pub struct UsbFunction {
 }
 
 impl UsbFunction {
+    /// Whether this function is on the device that `l` reports.
+    pub fn is_on(&self, l: &crate::binding::Left) -> bool { l.is(&*self.hc as *const Hc as usize, self.slot, self.serial) }
+
     /// `Err` when the device left, also when its slot id is in use again.
     pub(super) fn check(&self) -> Result<(), &'static str> {
         if self.hc.lock().alive(self.slot, self.serial) { Ok(()) } else { Err("device gone") }

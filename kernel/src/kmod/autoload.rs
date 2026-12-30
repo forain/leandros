@@ -1,11 +1,11 @@
 //! Boot-time module policy: `kmod=0`, `modules.load=`, `modules.blacklist=`, and the
 //! initrd lookup `lib/modules/<build-id>/<name>.kmod`.
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 use super::helper::{self, Answer};
 use super::load::{load_image, KmodErr, Source};
 use alloc::vec::Vec;
-use kmod_abi::{KmodId, BUS_USB};
+use kmod_abi::{helper::{Join, UsbKind, UsbRequests}, KmodId, BUS_USB};
 
 pub(super) fn log(s: &str) { drivers::pci::serial_debug(s); }
 
@@ -199,19 +199,89 @@ fn autoload_aliases() {
     }
 }
 
-/// USB alias autoload, called by the xhci enumerator for each interface nobody wants yet (task
-/// context, before the device is configured). Loads the first module whose `usb` alias matches;
-/// the module registers its class driver from `init`, so the enumerator's next `wants` succeeds.
-pub fn usb_hook(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) {
+/// USB alias autoload, called by the xhci enumerator for a device with an interface that no specific driver wants yet
+/// (task context, before the device is configured). `ifs`: class, subclass, protocol of each interface.
+/// Without the modprobe helper the modules are loaded here: they register their class drivers from `init`, so the
+/// enumerator's next `wants` succeeds (false is returned). With it, the enumerator does not wait: a thread of its own asks
+/// modprobe and then reports `ticket` done, and the kept functions are bound by then or at that point (true). A device of a kind
+/// that is being asked for joins that request.
+pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
-    if super::disabled() || opt("kmod") == Some("0") { return; }
-    if let Answer::Asked(_) = helper::usb(vid, pid, class, sub, proto) { return; }
+    if super::disabled() || opt("kmod") == Some("0") { return false; }
+    if !helper::on() {
+        for &i in ifs { usb_direct(vid, pid, i); }
+        return false;
+    }
+    let say = |what: &str| log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: {}\n", vid, pid, what));
+    let Some(kind) = UsbKind::new(vid, pid, ifs).map(Arc::new) else { say("no memory"); return false };
+    let joined = USB_ASKED.lock().join(&kind, ticket);
+    match joined {
+        Join::New => {}
+        Join::Joined => return true,
+        Join::Over => { say("an earlier request still runs"); return false; }
+        Join::NoMemory => { say("no memory"); return false; }
+    }
+    let k = kind.clone();
+    if sched::kthread::spawn("usb-modprobe", move || usb_ask(&k)).is_some() { return true; }
+    say("no thread");
+    let t = USB_ASKED.lock().end(&kind);
+    usb_report(t);
+    false
+}
+
+static USB_ASKED: spin::Mutex<UsbRequests> = spin::Mutex::new(UsbRequests::new());
+/// So long the functions of a device are kept for its modules (udev gives its programs the same time).
+const USB_LIMIT_NS: u64 = 180_000_000_000;
+
+fn usb_report(tickets: Vec<u32>) { for t in tickets { usb::class::request_done(t); } }
+
+/// Ask modprobe for the modules of a kind of device, and stay until its helpers have ended: while one runs, no other is started
+/// for such a device.
+fn usb_ask(k: &UsbKind) {
+    // A helper may run longer than the usual wait. The functions are kept until all of them have ended: given back earlier they
+    // would be dropped, and the module that comes at last would find nothing. An `install` line that never ends must not keep
+    // them from the catch-all drivers for ever, though.
+    let limit = sched::ksync::deadline_after(USB_LIMIT_NS);
+    let over = || {
+        let Some(t) = USB_ASKED.lock().over(k) else { return };
+        log(&alloc::format!("[kmod] usb {:04x}:{:04x}: modprobe takes too long, any driver may have the device now\n", k.vid, k.pid));
+        usb_report(t);
+    };
+    let mut late = Vec::new();
+    for &i in &k.ifs { // bounded: interfaces of a device
+        if let Some(r) = usb_interface(k.vid, k.pid, i) { late.push((i, r)); }
+        if sched::monotonic_ns() >= limit { over(); }
+    }
+    for (i, r) in late {
+        let a = match r.answer_by(limit) { Ok(a) => a, Err(r) => { over(); r.answer() } };
+        if let Answer::Direct = a { usb_direct(k.vid, k.pid, i); }
+    }
+    let t = USB_ASKED.lock().end(k);
+    usb_report(t);
+}
+
+/// Load what an interface needs. Some: modprobe was asked and has not answered yet.
+fn usb_interface(vid: u16, pid: u16, i: (u8, u8, u8)) -> Option<helper::Request> {
+    match helper::usb(vid, pid, i.0, i.1, i.2) {
+        Ok(Answer::Asked(_)) => None,
+        Ok(Answer::Direct) => { usb_direct(vid, pid, i); None }
+        Err(late) => Some(late),
+    }
+}
+
+/// Load the module for an interface without modprobe.
+fn usb_direct(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
     let intf = (class as u32) << 16 | (sub as u32) << 8 | proto as u32;
     // Every matching alias in order, specific ones first; a module that is blacklisted or fails to load
     // hands the interface to the next one (the catch-all usbfs comes last).
-    let names: Vec<String> = with_aliases(|al| al.iter().filter(|al| al.id.bus == BUS_USB
-        && (al.id.a == 0xffff || al.id.a == vid) && (al.id.b == 0xffff || al.id.b == pid)
-        && (intf & al.id.class_mask) == (al.id.class & al.id.class_mask)).map(|al| al.name.clone()).collect()).unwrap_or_default();
+    let names: Vec<String> = with_aliases(|al| {
+        let mut hit: Vec<_> = al.iter().filter(|al| al.id.bus == BUS_USB
+            && (al.id.a == 0xffff || al.id.a == vid) && (al.id.b == 0xffff || al.id.b == pid)
+            && (intf & al.id.class_mask) == (al.id.class & al.id.class_mask)).collect();
+        // The file is sorted by text, which can put the line that takes anything first.
+        hit.sort_by_key(|al| al.id.a == 0xffff && al.id.b == 0xffff && al.id.class_mask == 0);
+        hit.iter().map(|al| al.name.clone()).collect()
+    }).unwrap_or_default();
     let what = alloc::format!("usb {:04x}:{:04x} {:02x}{:02x}{:02x}", vid, pid, class, sub, proto);
     for name in names {
         if load_logged(&what, &name) { break; }
@@ -221,6 +291,7 @@ pub fn usb_hook(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) {
 /// Platform-registry hook: an announced device with this `compatible` found no built-in driver.
 pub fn of_hook(compat: &str) {
     if super::disabled() || opt("kmod") == Some("0") { return; }
+    if let Answer::Asked(_) = helper::of(compat) { return; }
     let Some(Some(name)) = with_aliases(|al| match_of(al, compat).map(String::from)) else { return };
     load_logged(&alloc::format!("of {}", compat), &name);
 }
@@ -232,7 +303,7 @@ fn usb_selftest() {
     let bt = opt("usb.alias_selftest") == Some("bt");
     if opt("usb.alias_selftest") != Some("1") && !bt { return; }
     let cfg: [u8; 9] = if bt { [9, 4, 0, 0, 3, 0xE0, 0x01, 0x01, 0] } else { [9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0] };
-    let r = usb::class::wants_or_load(&cfg, 0x1234, 0x5678);
+    let r = usb::class::wants_or_load(&cfg, 0x1234, 0x5678, (0, 0)).0;
     log(&alloc::format!("[kmod] usb alias selftest: class driver wants the interface: {:?}\n", r));
 }
 

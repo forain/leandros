@@ -112,6 +112,7 @@ Options:
                              a64root0 fork, exec, ptrace, futex, memory and wakeup tests with a64.zeroroot=0 (aarch64: a return to user space writes the user root if its frame names another; 1 is the default)
                              a64asid  the same with a64.asid=1 (aarch64: user pages not global, dispatch flushes one ASID)
                              userroot host:userroottest.py 0, 1 and asid, a64root0, a64asid, /bin/killmt 5 exec_root (ktest=userroot, aarch64: which user root a CPU holds)
+                             kmodload host:kmodloadtest.py alone (ktest=kmodload: the module loader: sections, W^X, threads, refused images, failed init; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -694,6 +695,7 @@ ALONENEW = [
                 "host:cadtest.py",
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
+                "host:kmodloadtest.py",
                 "host:kstackracetest.py",
                 "host:vmatabletest.py",
                 "host:tlbparktest.py",
@@ -1636,6 +1638,9 @@ SUITES = {
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
     "usbunplug": [*PARTS["host:usbunplugtest.py"]],
+    # kmod.helper=1 with usb_storage as a module (fleet run --kcfg usbfsmod or usbfsy): modprobe.d counts for a stick plugged in,
+    # the hot-plug scan does not wait for modprobe, and what happens without one.
+    "usbhelper": ["host:usbhelpertest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1680,6 +1685,7 @@ SUITES = {
     "stackoverflow": ["host:stackoverflowtest.py"],
     "vheap": ["host:vheaptest.py"],  # lane memfrag: ktest=vheap, heap blocks made of scattered pages (mm::vheap). Opt-in.
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
+    "kmodload": ["host:kmodloadtest.py"],  # ktest=kmodload, the module loader. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
     "gpulock": ["host:gpulocktest.py"],  # ktest=gpulock, a console print under the virtio-gpu lock, also from another module. Opt-in.
@@ -1866,7 +1872,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 # Guest commands that take longer than the base limit on a slow host: command text -> seconds before the factor of the machine.
 # fpostest: 70 s on a desktop, 270 to 290 s on a Pi that shares its 4 cores with two more guests, base limit 300 s.
-GUEST_TIMEOUTS = {"/bin/fpostest": 900}
+GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900}  # umountbusy: waits of up to 60 s on a loaded machine
 
 
 def guest_timeout(c, timeout, scale):
@@ -1885,6 +1891,7 @@ HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
@@ -3204,7 +3211,7 @@ KCFG = {
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
     "kvmgen": "kvmmod",
     "nfs": "nfs",
-    "usbfs": "usbfsmod",
+    "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
 _SPEED = "a speed test without a verdict: run it with `fleet perf`"

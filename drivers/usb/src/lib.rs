@@ -240,12 +240,16 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
         },
         None => None,
     };
-    if let Some(f) = audio {
-        usb_log!("[USB] bus {} slot {}: audio function, {} isochronous endpoint(s)\n",
-                 bus, f.slot, f.isoch_endpoints().len());
-        xhci::isoch::register_audio(f);
-    }
+    if let Some(f) = audio { builtin_audio(bus, f); }
     bulk
+}
+
+/// A function that no class driver wants goes to the built-in audio driver, if it streams.
+fn builtin_audio(bus: u8, f: xhci::isoch::UsbFunction) {
+    if !xhci::isoch::has_audio_streaming(&f.cfg) { return; }
+    usb_log!("[USB] bus {} slot {}: audio function, {} isochronous endpoint(s)\n",
+             bus, f.slot, f.isoch_endpoints().len());
+    xhci::isoch::register_audio(f);
 }
 
 /// A change seen by [`hotplug_scan`].
@@ -423,6 +427,8 @@ pub fn hotplug_scan() -> Vec<HotEvent> {
     // The caller has worked through the events of the last scan: the removals in it are finished.
     for x in REMOVALS.lock().iter_mut().filter(|x| x.is_some_and(|r| r.detached)) { *x = None; }
     if PM_ACTIVE.load(core::sync::atomic::Ordering::Acquire) { return Vec::new(); }
+    // Functions whose modules have been loaded since the last scan.
+    for (bus, f) in class::settle() { builtin_audio(bus, f); }
     let ctrls: Vec<Controller> = CONTROLLERS.lock().clone();
     let mut ev = Vec::new();
     scan_removals(&ctrls, &mut ev);

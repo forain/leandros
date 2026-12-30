@@ -2179,6 +2179,40 @@ fn case_failinj() -> u32 {
         println!("failinj: mremap fired={m_fired}");
         if m_fired == 0 { return (total, 9334); }
         total += m_fired;
+        // The tid words of a clone. A store that fails once for want of memory is done again; one that never works fails the clone.
+        #[cfg(target_arch = "x86_64")]
+        const CLONE: i64 = 56;
+        #[cfg(target_arch = "aarch64")]
+        const CLONE: i64 = 220;
+        const CHILD_SETTID: i64 = 0x0100_0000;
+        const PARENT_SETTID: i64 = 0x0010_0000;
+        let site = |s: &str| std::fs::write(P, s).is_ok();
+        let words = unsafe { mmap(std::ptr::null_mut(), PG, 3, 0x22, -1, 0) } as *mut u32;
+        if words as isize == -1 { return (total, 9340); }
+        // (site, flag, does the clone work)
+        for (s, flag, works) in [("1 childtid\n", CHILD_SETTID, true), ("1+ childtid\n", CHILD_SETTID, false),
+                                 ("1 uaccess\n", PARENT_SETTID, true), ("1+ uaccess\n", PARENT_SETTID, false)] {
+            unsafe { words.write_volatile(0x5a5a); }
+            let f0 = fired();
+            if !site(s) { return (total, 9341); }
+            // Argument order: x86_64 has the child's word fourth, aarch64 fifth.
+            let p = unsafe { syscall(CLONE, flag | 17, 0usize, words, words, words) } as i32;
+            if p == 0 { unsafe {
+                let me = syscall(if cfg!(target_arch = "x86_64") { 39 } else { 172 }) as u32;
+                _exit(if flag != CHILD_SETTID || words.read_volatile() == me { 0 } else { 3 });
+            } }
+            let e = errno();
+            site("0\n");
+            let d = fired() - f0;
+            total += d;
+            let code = if p > 0 { reap(p) } else { -1 };
+            let stored = p > 0 && unsafe { words.read_volatile() } == p as u32;
+            let good = d > 0 && if works { p > 0 && code == 0 && (flag != PARENT_SETTID || stored) } else { p < 0 && e == ENOMEM };
+            if !good {
+                println!("failinj: tid word, {}: clone {p} errno {e} child {code:#x} stored {stored} fired {d}", s.trim());
+                return (total, 9342);
+            }
+        }
         (total, 0)
     });
     let _ = std::fs::write(P, "0\n");

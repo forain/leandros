@@ -163,9 +163,31 @@ fn word(s: &str) -> (&str, &str) {
     match s.find(|c: char| c.is_ascii_whitespace()) { Some(i) => (&s[..i], s[i..].trim()), None => (s, "") }
 }
 
+/// Does a `usb` line of modules.alias (vendor, product, class, subclass, protocol; hex or `*`) take this interface?
+pub fn usb_match(line: &[String], dev: [Option<u32>; 2], intf: [u32; 3]) -> bool {
+    line.len() >= 5 && line.iter().zip(dev.into_iter().chain(intf.map(Some)))
+        .all(|(want, have)| want == "*" || have.is_some() && u32::from_str_radix(want, 16).ok() == have)
+}
+
+/// A `usb` line that takes everything (usbfs).
+pub fn usb_any(line: &[String]) -> bool { line.iter().take(5).all(|f| f == "*") }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_lines_have_wildcards_in_every_field() {
+        let l = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let m = |s: &str, i| usb_match(&l(s), [Some(0x46f4), Some(1)], i);
+        assert!(m("* * * * *", [0xdc, 0, 0xff]) && m("* * * * *", [0, 0, 0]));
+        assert!(m("* * 08 06 50", [8, 6, 0x50]) && !m("* * 08 06 50", [8, 6, 0x62]));
+        assert!(m("* * 0e 02 *", [0xe, 2, 1]) && !m("* * 0e 02 *", [0xe, 1, 1]));
+        assert!(m("* * e0 * *", [0xe0, 1, 1]) && !m("* * 00 00 *", [0xdc, 0, 0]));
+        assert!(m("46f4 0001 * * *", [3, 1, 2]) && !m("46f4 0002 * * *", [3, 1, 2]) && !m("* * zz * *", [3, 1, 2]));
+        assert!(!usb_match(&l("46f4 * * * *"), [None, None], [3, 1, 2]) && !m("* * *", [3, 1, 2]));
+        assert!(usb_any(&l("* * * * *")) && !usb_any(&l("* * 03 * *")));
+    }
 
     #[test]
     fn glob_matches_like_fnmatch() {

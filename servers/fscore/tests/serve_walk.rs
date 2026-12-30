@@ -145,6 +145,31 @@ fn gated_dir_checked_on_cached_lookup() {
     assert!(walk(1).is_ok());
 }
 
+/// The gate is asked once for each walk through its directory, its error is the walk's, and a changed answer counts at once.
+#[test]
+fn a_gate_is_asked_once_per_walk() {
+    use fscore::synth::{Gate, Spec, Synth};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+    let (asked, answer) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicI32::new(0)));
+    let (a2, n2) = (asked.clone(), answer.clone());
+    let g: Gate = Arc::new(move |_a, _cx| { a2.fetch_add(1, SeqCst); if n2.load(SeqCst) == 0 { Ok(0) } else { Err(ENOENT) } });
+    let fs = Synth::new("proc");
+    let d = fs.add(fscore::synth::ROOT, b"fd", Spec::dir(0o555).gated(g)).unwrap();
+    let e = fs.add(d, b"sub", Spec::dir(0o555)).unwrap();
+    fs.add(e, b"0", Spec::text("x")).unwrap();
+    let sv = Serve::new(fs, "/");
+    let h = FakeHost::new("");
+    let walk = || sv.walk(&h, b"/fd/sub/0", b"/fd/sub/0", true, &xattr::Cred::ROOT, &Cx::root()).map(|n| n.ino);
+    for i in 1..5 {
+        assert!(walk().is_ok());
+        assert_eq!(asked.load(SeqCst), i);
+    }
+    answer.store(1, SeqCst);
+    assert!(matches!(walk(), Err(Wr::E(e)) if e == ENOENT));
+    answer.store(0, SeqCst);
+    assert!(walk().is_ok());
+}
+
 /// The links of `/proc/<pid>/fd`: the gate of the folder lets in whom the mode keeps out and keeps out whom the mode lets in; the
 /// links have a mode and a size of their own, and a text that may be refused.
 #[test]
@@ -733,5 +758,31 @@ fn sticky_directories_guard_links_and_creating_opens() {
         assert_eq!(go(1000, "/s/ul", 0), 0);
         assert_eq!(go(1000, "/s/uf", O_CREAT), 0);
         assert_eq!(go(0, "/s/ul", 0), EACCES.0);
+    }
+}
+
+/// What was found behind a gate is not remembered: the gate may refuse the same caller the next time.
+#[test]
+fn a_walk_through_a_gate_is_not_remembered() {
+    use fscore::synth::{Gate, Spec, Synth, ROOT};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let s = Synth::new("proc");
+    let may = Arc::new(AtomicBool::new(true));
+    let m = may.clone();
+    let gate: Gate = Arc::new(move |_, _| if m.load(SeqCst) { Ok(1) } else { Err(EACCES) });
+    let d = s.add(ROOT, b"d", Spec::dir(0o555).gated(gate)).unwrap();
+    s.add(d, b"f", Spec::text("x")).unwrap();
+    let sv = Serve::new(s, "/proc");
+    sv.canon.store(true, SeqCst);
+    sv.walk_memo_ns.store(1 << 40, SeqCst);
+    let h = FakeHost::new("");
+    let go = || match sv.walk_inner(&h, b"/d/f", b"/proc/d/f", true, &xattr::Cred::ROOT, &Cx { pid: 1, ..Cx::root() }, None, Some(&mut Vec::new())) {
+        Ok(_) => 0, Err(Wr::E(e)) => e.0, Err(_) => -1,
+    };
+    for _ in 0..2 {
+        may.store(true, SeqCst);
+        for _ in 0..3 { assert_eq!(go(), 0); }
+        may.store(false, SeqCst);
+        assert_eq!(go(), EACCES.0);
     }
 }

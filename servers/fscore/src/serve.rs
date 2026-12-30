@@ -28,7 +28,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use ipc::Message;
 use spin::Mutex;
 
@@ -406,7 +406,26 @@ struct FShard(Mutex<FileTab>);
 pub enum EndErr { Used, Flush }
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
     /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
-    afterwards: either that one sees the file, or the opener the change. */ AtomicU32);
+    afterwards: either that one sees the file, or the opener the change. */ AtomicU32,
+    /** The opens that wait and have no file yet (`Pin`). */ Arc<Pins>);
+/// The count of the [`Pin`]s of a mount, which may outlive its `Serve`. `turn` is held to add one, and to change the state from `TAKES`:
+/// of an open and an unmount that come together exactly one is told to give way.
+#[derive(Default)]
+struct Pins { n: AtomicUsize, turn: Mutex<()>, /** For the release hook; 0: not mounted yet. */ port: AtomicU32 }
+/// An open in progress ([`Serve::hold_open`]) or an open FIFO, which the mount has no file of: the mount is in use, as with a file open. Dropped under any lock, by any task.
+pub struct Pin(Arc<Pins>);
+impl Clone for Pin {
+    /// One more of a mount that this one keeps in use: allowed whatever becomes of the mount.
+    fn clone(&self) -> Pin { self.0.n.fetch_add(1, SeqCst); Pin(self.0.clone()) }
+}
+impl Drop for Pin {
+    /// The last one tells the release hook, as the close of a file does: the call that ends finishes a detached mount.
+    fn drop(&mut self) {
+        // (Read before: the mount may end with the count.)
+        let port = self.0.port.load(Relaxed);
+        if self.0.n.fetch_sub(1, SeqCst) == 1 { if port != 0 { release_hook(port); } else { crate::detach::kick(); } }
+    }
+}
 const TAKES: u32 = 0;
 /// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
 const ENDING: u32 = 1;
@@ -445,7 +464,7 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES)) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>, pins: Arc<Pins>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES), pins) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
@@ -498,11 +517,34 @@ impl Files {
     fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock_keyed(&FT).iter().flatten().any(|o| f(o))) }
     /// No file goes in any more, if none is in.
     fn end(&self) -> bool {
-        if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
+        if self.leave(ENDING).is_err() { return false; }
         // An insert that saw `TAKES` had its shard locked: its file is seen here.
-        let none = !self.any(|_| true);
+        // The pins last: one may be made while a file that is closed then keeps the mount (`pin_used`).
+        let none = !self.any(|_| true) && self.3.n.load(SeqCst) == 0;
         if !none { self.take_again(); }
         none
+    }
+    /// The state from `TAKES` to `to`. Err: the state it has. Who has a pin by then is in the count.
+    fn leave(&self, to: u32) -> Result<u32, u32> {
+        let _t = self.3.turn.lock();
+        self.2.compare_exchange(TAKES, to, SeqCst, SeqCst)
+    }
+    /// EAGAIN: an unmount is being tried.
+    fn pin(&self) -> Result<Option<Pin>, Errno> {
+        let _t = self.3.turn.lock();
+        match self.2.load(SeqCst) {
+            TAKES => { self.3.n.fetch_add(1, SeqCst); Ok(Some(Pin(self.3.clone()))) }
+            GONE => Ok(None),
+            SHUT | DOWN => Err(Errno(-VFS_ESHUT)),
+            _ => Err(EAGAIN),
+        }
+    }
+    /// While the caller has a file of the mount open: no unmount that is being tried can succeed. None: it was ended by force.
+    fn pin_used(&self) -> Option<Pin> {
+        let _t = self.3.turn.lock();
+        if matches!(self.2.load(SeqCst), GONE | DOWN) { return None; }
+        self.3.n.fetch_add(1, SeqCst);
+        Some(Pin(self.3.clone()))
     }
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
@@ -544,13 +586,13 @@ impl NameLock {
 type FarNames = Mutex<Vec<(u64, u32, u64)>>;
 /// Wait a moment for another thread; false: the caller was killed.
 #[cfg(feature = "kstore")]
-fn moment() -> bool {
+pub fn moment() -> bool {
     if sched::signal::fatal_signal_pending() { return false; }
     sched::kthread::msleep(1);
     true
 }
 #[cfg(not(feature = "kstore"))]
-fn moment() -> bool { core::hint::spin_loop(); true }
+pub fn moment() -> bool { core::hint::spin_loop(); true }
 /// The locks of up to two directories, see [`Serve::hold_names`].
 struct NameHold<'a> { near: [Option<&'a NameLock>; 2], far: Option<(&'a FarNames, u32)> }
 impl Drop for NameHold<'_> {
@@ -730,6 +772,8 @@ pub struct LazyCred<'a> {
     linked: core::cell::Cell<bool>,
     /// The open asks [`Host::may_open`].
     ask: core::cell::Cell<bool>,
+    /// The short walk went through a gate: its result is for this moment.
+    gated: core::cell::Cell<bool>,
 }
 /// Which inode of a mount a device was opened through. `ino` 0: not known.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -750,10 +794,10 @@ impl DevNode {
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default(), gated: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default(), linked: Default::default(), ask: Default::default(), gated: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -905,6 +949,7 @@ pub struct Room {
     pgen: Gens,
     made: Gens,
     paths: Box<[AtomicU32; NPATHS]>,
+    pins: Arc<Pins>,
     nocap: NoCap,
     lc: LcTab,
     dc: DTab,
@@ -923,6 +968,7 @@ impl Room {
             pgen: Split::new(|| AtomicU64::new(1))?,
             made: Split::new(|| AtomicU64::new(0))?,
             paths: block(&|| AtomicU32::new(0))?,
+            pins: crate::room::arc(Pins::default()).ok()?,
             nocap: NoCap::new()?,
             lc: Split::new(|| LcPart { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_PN]) })?,
             dc: Split::new(|| Mutex::new(Bucket::new()))?,
@@ -938,7 +984,7 @@ impl Serve {
     }
     /// The `Serve` of a mount of `fs` at `prefix`.
     pub fn in_room(room: Room, fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
-        let Room { mut me, ngen, igen, pgen, made, paths, nocap, lc, dc, ic } = room;
+        let Room { mut me, ngen, igen, pgen, made, paths, pins, nocap, lc, dc, ic } = room;
         let info = fs.info();
         let root = fs.root().0;
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -949,7 +995,7 @@ impl Serve {
             door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: Apart([const { NameLock::new() }; NAME_LOCKS]), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: Apart(AtomicU64::new(0)), cgen: Apart(AtomicU64::new(1)),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
-            files: Files::new(paths), stats: Stats::default(),
+            files: Files::new(paths, pins), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false), aliases: core::sync::atomic::AtomicBool::new(false),
@@ -1682,11 +1728,21 @@ impl Serve {
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
            
-            if cur.v.attr.attributes & ATTR_GATE_ALL != 0 { return None; }
-            if !self.mayl(lc, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
+            let gated = cur.v.attr.attributes & (ATTR_GATE_ALL | ATTR_GATED) != 0;
+            // The gate of a remote file system is a request to the server: it is asked in the general walk, and once.
+            if gated && (self.noperm || crate::fast::remote(self.port.load(Relaxed))) { return None; }
+            if cur.v.attr.attributes & ATTR_GATE_ALL == 0 && !self.mayl(lc, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
             if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
-            // A gated directory is searched through the general walk (it asks the filesystem's gate).
-            if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
+            // The gate's answer is for this caller and this moment: nothing found behind it is kept.
+            if cur.v.attr.attributes & ATTR_GATED != 0 {
+                clean = false;
+                lc.gated.set(true);
+                match self.fs.gate(Ino(cur.ino), Access::Search, lc.cx()) {
+                    Ok(_) => {}
+                    Err(e) if e == ESTALE => return None,
+                    Err(e) => return Some(Err(Wr::E(e))),
+                }
+            }
            
             let was_clean = clean;
             // `lookup_child_l` builds the credential for the filesystem call even when a cached dentry answers; what
@@ -1841,8 +1897,10 @@ impl Serve {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
             let at0 = (self.cgen.load(SeqCst), self.epoch());
-            if let Some(r) = self.walk_fast(host, rel, follow, &LazyCred::built(host, cx.pid, c, cx), canon.as_deref_mut()) {
-                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
+            let lc = LazyCred::built(host, cx.pid, c, cx);
+            if let Some(r) = self.walk_fast(host, rel, follow, &lc, canon.as_deref_mut()) {
+                // A gate may answer the same caller differently the next time, and nothing here would show it.
+                if memo && !lc.gated.get() { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
                 return r;
             }
         }
@@ -2227,12 +2285,30 @@ impl Serve {
     fn text_key_of(&self, ino: u64, gen: u32) -> crate::textbusy::Key {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
-    pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// The open files, and the opens in progress and open FIFOs, which have a [`Pin`].
+    pub fn open_files(&self) -> usize {
+        // The pins last, as in `Files::end`.
+        let files = self.files.sum(|t| t.iter().filter(|f| f.is_some()).count());
+        files + self.files.3.n.load(SeqCst)
+    }
+    /// For an open that is going to wait for somebody's answer: until this is dropped the mount is busy, and one that is detached
+    /// lives on. None: it goes with files open, no use to hold it. `VFS_ESHUT`: it ends, look the path up again. EINTR: killed
+    /// while it waited for an unmount to end. No lock may be held.
+    pub fn hold_open(&self) -> Result<Option<Pin>, i32> {
+        loop {
+            match self.hold_open_now() { Err(e) if e == -EAGAIN.0 => if !moment() { return Err(-4); }, r => return r }
+        }
+    }
+    /// [`Serve::hold_open`] that never waits, for a caller with a lock: -EAGAIN while an unmount is being tried ([`moment`], then again).
+    pub fn hold_open_now(&self) -> Result<Option<Pin>, i32> { self.files.pin().map_err(|e| -e.0) }
+    /// [`Serve::hold_open_now`] for a caller that has a file of this mount open until it returns: also while an unmount is being tried,
+    /// which that file makes fail. None: the mount was ended by force, no use to hold it.
+    pub fn hold_used(&self) -> Option<Pin> { self.files.pin_used() }
     /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
     /// open, or `used` finds another user.
     #[must_use]
     pub fn shut_unless(&self, used: impl FnOnce() -> bool) -> bool {
-        if self.files.2.compare_exchange(TAKES, SHUT, SeqCst, SeqCst) == Err(ENDING) { return false; }
+        if self.files.leave(SHUT) == Err(ENDING) { return false; }
         let free = self.open_files() == 0 && !used();
         if !free { let _ = self.files.2.compare_exchange(SHUT, TAKES, SeqCst, SeqCst); }
         free
@@ -3252,13 +3328,19 @@ impl Serve {
             Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
         };
         if !dir { return erv(ENOTDIR); }
-        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool }
-        impl DirSink for Sink {
+        // `out` goes to the reader at the end, behind the `done` bytes that are there already.
+        struct Sink<'a> { host: &'a dyn Host, buf: u64, done: usize, out: Vec<u8>, cap: usize, next: u64, refused: bool, nomem: bool, bad: bool, fault: bool }
+        impl DirSink for Sink<'_> {
             // the smallest record (1-byte name) is 24 bytes
-            fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
+            fn room(&self) -> usize { self.cap.saturating_sub(self.done + self.out.len()) / 24 }
             // (ready records come from the kernel's own file systems, whose names need no check)
             fn blob(&mut self, recs: &[u8], last: u64) -> bool {
-                if self.out.len() + recs.len() > self.cap { return false; }
+                if self.done + self.out.len() + recs.len() > self.cap { return false; }
+                // With nothing before them they need no copy of their own. (The file systems call this without a lock.)
+                if self.out.is_empty() {
+                    if self.host.put(self.buf + self.done as u64, recs) { self.done += recs.len(); self.next = last; } else { self.fault = true; }
+                    return true;
+                }
                 if self.out.try_reserve_exact(recs.len()).is_err() { self.nomem = true; return false; }
                 self.out.extend_from_slice(recs); self.next = last; true
             }
@@ -3266,7 +3348,7 @@ impl Serve {
                 // Linux verify_dirent_name: what the medium calls a name is not one. The list ends before it.
                 if name.is_empty() || name.contains(&b'/') { self.bad = true; return false; }
                 let reclen = (19 + name.len() + 1 + 7) & !7;
-                if self.out.len() + reclen > self.cap { self.refused = true; return false; }
+                if self.done + self.out.len() + reclen > self.cap { self.refused = true; return false; }
                 // The first page at once; past it the listing ends early without memory and the reader comes back for the rest.
                 let more = if self.out.capacity() == 0 { self.cap.min(4096) } else { reclen };
                 if self.out.try_reserve(more).is_err() { self.nomem = true; return false; }
@@ -3281,14 +3363,16 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false };
+        let mut sink = Sink { host, buf, done: 0, out: Vec::new(), cap: count, next: pos, refused: false, nomem: false, bad: false, fault: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
-        if sink.out.is_empty() && sink.nomem { return erv(ENOMEM); }
-        if sink.out.is_empty() && sink.bad { return erv(EIO); }
-        if sink.out.is_empty() && sink.refused { return erv(EINVAL); }
-        if !host.put(buf, &sink.out) { return erv(Errno(14)); }
+        let len = sink.done + sink.out.len();
+        if sink.fault { return erv(Errno(14)); }
+        if len == 0 && sink.nomem { return erv(ENOMEM); }
+        if len == 0 && sink.bad { return erv(EIO); }
+        if len == 0 && sink.refused { return erv(EINVAL); }
+        if !sink.out.is_empty() && !host.put(buf + sink.done as u64, &sink.out) { return erv(Errno(14)); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
-        sink.out.len() as i64
+        len as i64
     }
 
     fn xattr_read(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
@@ -3431,6 +3515,7 @@ pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.write();
     // The replaced entry leaves the registry first; its Arc lives until the memo is purged.
     s.port.store(port, Relaxed);
+    s.files.3.port.store(port, Relaxed);
     let old = g.insert(port, s);
     drop(g);
     crate::vfast::bump();

@@ -6059,6 +6059,10 @@ impl TaskKept {
     pub fn forget(self) { core::mem::forget(self) }
 }
 impl Drop for TaskKept { fn drop(&mut self) { (self.undo)(self.a, self.b) } }
+/// The running thread's note about the open it is in: an address on its stack, 0 when there is none. Takes no lock.
+pub fn open_note() -> usize { with_current_slot(|s| s.open_note.load(Ordering::Relaxed)).unwrap_or(0) }
+/// Another note; the one before comes back, to be put there again. (A thread that is killed takes its note with it.)
+pub fn open_note_swap(p: usize) -> usize { with_current_slot(|s| s.open_note.swap(p, Ordering::Relaxed)).unwrap_or(0) }
 /// Put `k` into the running thread's scheduler slot; what was there comes back. Takes no lock.
 pub fn task_kept_swap(k: Option<TaskKept>) -> Option<TaskKept> {
     let fl = ksync::irq_save();
@@ -9044,10 +9048,13 @@ pub fn prefault_user_page(addr: usize) -> bool {
 /// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
 pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
     loop {
-        if !page_fault(addr, write, true) { return false; }
-        // `None`: the address space is going away.
-        match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
-        if signal::fatal_signal_pending() { return false; }
+        // Looked at before the first fault: a mapping whose pages were all put in when it was made (a private one of a file
+        // that is not read page by page) takes no fault at all. `None`: the address space is going away.
+        match with_current_address_space_mut(|a| a.user_prefix(addr, 1, write) == 1 && a.page_ready(addr, write)) {
+            Some(false) => {}
+            r => return r.is_some(),
+        }
+        if signal::fatal_signal_pending() || !page_fault(addr, write, true) { return false; }
     }
 }
 
@@ -11869,10 +11876,10 @@ pub fn exit(code: i32) -> ! {
         }).unwrap_or(false);
         // Not at once: the page is absent, or a clean page of a file that its filesystem prepares first. Both sleep, so
         // they are done with the address space unlocked.
-        let written = clear() || { uaccess::prefault(clear_addr, 4, false); clear() };
-        if written {
-            futex_wake(clear_addr, 1);
-        }
+        // Still not there (no memory, or gone again): a store that faults and waits like the thread's own. What fails then is
+        // an address that cannot be stored to; as on Linux that is ignored and a waiter is woken all the same.
+        let _ = clear() || { uaccess::prefault(clear_addr, 4, false); clear() } || uaccess::write_user::<u32>(clear_addr, 0);
+        futex_wake(clear_addr, 1);
     }
 
     // Last use of user memory is above: release the address space now, before
@@ -11893,6 +11900,8 @@ pub fn exit(code: i32) -> ! {
     // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
     let end_comm = last.then(|| { let mut b = [0u8; 15]; let n = comm_of(tgid, &mut b) as u8; (b, n) });
 
+    // Exit code and signal of the process, for the kernel's helpers.
+    let mut ends = None;
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         // The process can have been ended as a whole since the look above.
@@ -11912,6 +11921,7 @@ pub fn exit(code: i32) -> ! {
             None => (0, false),
         };
         if had_vfork { rq.unblock_port(VFORK_WAIT_CHANNEL); }
+        if last && helper::any() { ends = Some(rq.find_pid(tgid).map_or((code, 0), |l| (l.exit_code, l.term_signal as u32))); }
         // Lane proclife: the process is reported when its last thread is
         // done — this one (`mm_released`, set above for the group's last
         // thread), or a sibling's CPU removing the last other member (the
@@ -11962,6 +11972,7 @@ pub fn exit(code: i32) -> ! {
     // Hand this process's children to init. `exit_group` already did this
     // with the whole group live; a second pass finds nothing and is harmless.
     if last { reparent_children(tgid); }
+    if let Some((code, signal)) = ends { helper::note_end(tgid, code, signal); }
     // A process leaving can orphan a stopped job: POSIX says that job gets
     // SIGHUP + SIGCONT rather than staying stopped with no shell left to
     // continue it. Must run after the zombie marking above so the scan does

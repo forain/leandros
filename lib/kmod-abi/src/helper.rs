@@ -8,9 +8,75 @@ use alloc::{string::String, vec::Vec};
 pub fn fs_alias(fstype: &str) -> String { alloc::format!("fs-{fstype}") }
 /// An open of a character device number that nothing claims.
 pub fn char_alias(major: u32, minor: u32) -> String { alloc::format!("char-major-{major}-{minor}") }
+/// A device-tree device that nothing claims. The kernel knows neither its node's name nor its type here.
+pub fn of_alias(compat: &str) -> String { alloc::format!("of:N*T*C{compat}") }
 /// An interface without a driver. The enumerator knows neither the device's release and class nor the interface number: 0.
 pub fn usb_alias(vid: u16, pid: u16, class: u8, sub: u8, proto: u8) -> String {
     alloc::format!("usb:v{vid:04X}p{pid:04X}d0000dc00dsc00dp00ic{class:02X}isc{sub:02X}ip{proto:02X}in00")
+}
+
+/// What a USB interface is asked by: class, subclass, protocol.
+pub type UsbIf = (u8, u8, u8);
+
+/// The kind of a USB device: devices of the same kind need the same modules.
+#[derive(PartialEq, Eq, Debug)]
+pub struct UsbKind { pub vid: u16, pub pid: u16, pub ifs: Vec<UsbIf> }
+
+impl UsbKind {
+    /// Each interface once, in the order of the device. None: no memory.
+    pub fn new(vid: u16, pid: u16, all: &[UsbIf]) -> Option<UsbKind> {
+        let mut ifs = Vec::new();
+        ifs.try_reserve_exact(all.len()).ok()?;
+        for i in all { if !ifs.contains(i) { ifs.push(*i); } } // bounded: interfaces of one device
+        Some(UsbKind { vid, pid, ifs })
+    }
+}
+
+/// The answer to a device that needs modules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Join {
+    /// The caller asks for them, then calls [`UsbRequests::end`].
+    New,
+    /// They are being asked for; the ticket is reported with the others.
+    Joined,
+    /// They are being asked for, for longer than anybody waits.
+    Over,
+    NoMemory,
+}
+
+struct UsbRequest { kind: alloc::sync::Arc<UsbKind>, tickets: Vec<u32>, over: bool }
+
+/// The USB devices that modprobe is being asked for: one request for each kind, however often such a device is plugged in.
+pub struct UsbRequests(Vec<UsbRequest>);
+
+impl UsbRequests {
+    pub const fn new() -> Self { UsbRequests(Vec::new()) }
+
+    pub fn join(&mut self, kind: &alloc::sync::Arc<UsbKind>, ticket: u32) -> Join {
+        if let Some(r) = self.0.iter_mut().find(|r| r.kind == *kind) {
+            if r.over { return Join::Over; }
+            if r.tickets.try_reserve(1).is_err() { return Join::NoMemory; }
+            r.tickets.push(ticket);
+            return Join::Joined;
+        }
+        let mut tickets = Vec::new();
+        if self.0.try_reserve(1).is_err() || tickets.try_reserve(1).is_err() { return Join::NoMemory; }
+        tickets.push(ticket);
+        self.0.push(UsbRequest { kind: kind.clone(), tickets, over: false });
+        Join::New
+    }
+
+    /// Nobody waits for the request any longer, but it still runs. Some, the first time: the tickets to report.
+    pub fn over(&mut self, kind: &UsbKind) -> Option<Vec<u32>> {
+        let r = self.0.iter_mut().find(|r| *r.kind == *kind && !r.over)?;
+        r.over = true;
+        Some(core::mem::take(&mut r.tickets))
+    }
+
+    /// The request has ended: the tickets to report.
+    pub fn end(&mut self, kind: &UsbKind) -> Vec<u32> {
+        match self.0.iter().position(|r| *r.kind == *kind) { Some(i) => self.0.swap_remove(i).tickets, None => Vec::new() }
+    }
 }
 
 /// The processor the starter is for.
@@ -23,7 +89,8 @@ const PAGE: usize = 4096;
 const CODE: usize = 64 + 56;
 const DATA: usize = CODE + 128;
 
-/// A static ELF program of one read-only page that does `execve(argv[0], argv, envp)` and, when that fails, exits with 127.
+/// A static ELF program of one read-only page that does `execve(argv[0], argv, envp)` and, when that fails, exits with the
+/// errno.
 /// None: too long for the page, or a string with a NUL.
 pub fn starter(arch: Arch, argv: &[&str], envp: &[&str]) -> Option<Vec<u8>> {
     if argv.is_empty() || argv.iter().chain(envp).any(|s| s.as_bytes().contains(&0)) { return None; }
@@ -72,7 +139,7 @@ fn code_x86(args: [u64; 3]) -> Vec<u8> {
     // mov edi/esi/edx, imm32 (every address is below 4 GiB)
     for (op, a) in [0xbfu8, 0xbe, 0xba].into_iter().zip(args) { c.push(op); c.extend_from_slice(&(a as u32).to_le_bytes()); }
     c.extend_from_slice(&[0xb8, 59, 0, 0, 0, 0x0f, 0x05]); // execve
-    c.extend_from_slice(&[0xbf, 127, 0, 0, 0, 0xb8, 231, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]); // exit_group(127); ud2
+    c.extend_from_slice(&[0xf7, 0xd8, 0x89, 0xc7, 0xb8, 231, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]); // exit_group(-eax); ud2
     c
 }
 
@@ -83,7 +150,8 @@ fn code_arm(args: [u64; 3]) -> Vec<u8> {
         c.push(movz(r as u32, a as u32));
         c.push(0xf2a0_0000 | (a as u32 >> 16) << 5 | r as u32); // movk, lsl 16
     }
-    c.extend_from_slice(&[movz(8, 221), 0xd400_0001, movz(0, 127), movz(8, 94), 0xd400_0001, 0xd420_0000]); // execve, exit_group, brk
+    // execve; neg x0, x0; exit_group; brk
+    c.extend_from_slice(&[movz(8, 221), 0xd400_0001, 0xcb00_03e0, movz(8, 94), 0xd400_0001, 0xd420_0000]);
     c.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
@@ -94,7 +162,28 @@ mod tests {
     #[test] fn aliases_as_linux_writes_them() {
         assert_eq!(fs_alias("vfat"), "fs-vfat");
         assert_eq!(char_alias(10, 230), "char-major-10-230");
+        assert_eq!(of_alias("brcm,bcm4329-fmac"), "of:N*T*Cbrcm,bcm4329-fmac");
         assert_eq!(usb_alias(0x46d, 0x82d, 0xe, 2, 0), "usb:v046Dp082Dd0000dc00dsc00dp00ic0Eisc02ip00in00");
+    }
+
+    #[test] fn one_usb_request_for_each_kind() {
+        let kind = |pid, ifs: &[UsbIf]| alloc::sync::Arc::new(UsbKind::new(1, pid, ifs).unwrap());
+        let (a, b) = (kind(2, &[(8, 6, 80), (3, 0, 0), (8, 6, 80)]), kind(3, &[(8, 6, 80)]));
+        assert_eq!(a.ifs, [(8, 6, 80), (3, 0, 0)]);
+        let mut r = UsbRequests::new();
+        assert_eq!(r.join(&a, 1), Join::New);
+        // Plugged in again while the first request runs.
+        assert_eq!(r.join(&kind(2, &a.ifs), 2), Join::Joined);
+        assert_eq!(r.join(&b, 3), Join::New);
+        assert_eq!(r.join(&kind(3, &[(8, 6, 98)]), 4), Join::New);
+        assert_eq!(r.end(&b), [3]);
+        assert_eq!(r.join(&b, 5), Join::New);
+        // It takes too long: all are reported once, later ones do not wait and start nothing.
+        assert_eq!(r.over(&a), Some(alloc::vec![1, 2]));
+        assert_eq!(r.over(&a), None);
+        for t in 6..100 { assert_eq!(r.join(&a, t), Join::Over); }
+        assert!(r.end(&a).is_empty());
+        assert_eq!(r.join(&a, 100), Join::New);
     }
 
     fn at(b: &[u8], va: u64) -> &[u8] { &b[(va - STARTER_BASE) as usize..] }
@@ -150,6 +239,6 @@ mod tests {
             (o.status.code(), String::from_utf8(o.stdout).unwrap())
         };
         assert_eq!(run("ok", &["/bin/sh", "-c", "echo $A.$LEAK.$1", "x", "y z"]), (Some(0), "b..y z\n".into()));
-        assert_eq!(run("no", &["/nonexistent/x"]), (Some(127), String::new()));
+        assert_eq!(run("no", &["/nonexistent/x"]), (Some(2), String::new()));
     }
 }

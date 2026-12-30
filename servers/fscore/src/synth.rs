@@ -172,6 +172,15 @@ pub fn uevent_action(d: &[u8]) -> Option<(&str, &str)> {
     ok.then_some((a, u))
 }
 
+/// See [`DirProvider::numbers`].
+pub const NUMBERS_FULL: usize = 61;
+
+/// `n` in decimal, written into `b`.
+pub fn num_text(mut n: usize, b: &mut [u8; 20]) -> &[u8] {
+    let mut i = b.len();
+    loop { i -= 1; b[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { return &b[i..]; } }
+}
+
 /// Children of a directory that a registry owns. Callbacks must not re-enter the `Synth`.
 pub trait DirProvider: Send + Sync {
     /// The child called `name`, or None.
@@ -213,10 +222,21 @@ pub trait DirProvider: Send + Sync {
     /// Liveness, token and owner of the child directory `name` in one call: true when the interned node (token `tok`, owner
     /// `uid:gid`) is exactly what `lookup` would build again, so a revalidation may skip `lookup`. None (default): unknown.
     fn fresh(&self, _name: &[u8], _tok: u64, _uid: u32, _gid: u32) -> Option<bool> { None }
+    /// Do the children that are no directories go only with this directory, and have its owner as theirs? Then one that is known needs no
+    /// check of its own while the directory is known to be current. Default: no.
+    fn lasting(&self) -> bool { false }
+    /// For a directory whose children are called by numbers (the descriptors of a process): the numbers from `cursor` on, ascending, and
+    /// how many were written; fewer than [`NUMBERS_FULL`] = there are no more. The cursor after a child is its number plus one, as in
+    /// [`DirProvider::dir_ents`], and [`DirProvider::key`] is not used. A listing without attributes asks this first: children the tree
+    /// has need no more than their number. None (default): not such a directory.
+    fn numbers(&self, _cursor: u64, _out: &mut [usize; 64]) -> Option<usize> { None }
     /// A key naming the state of the listing as seen by the current reader (the same key = the same names, order and cursors):
     /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
     /// None (default): never cached. The key must be read before the listing pass it guards.
     fn listing_key(&self) -> Option<u64> { None }
+    /// Does [`DirProvider::dir_ents`] fill a batch while there are entries? Then a batch that is not full is the last one, and the
+    /// provider is not asked for an empty one.
+    fn full_batches(&self) -> bool { false }
     /// Batched listing: up to `max` entries from `cursor` with their token and wanted inode number, so a registry computes
     /// per-member facts once per batch (one task-table snapshot) instead of once per entry. `known(name)` is the token of the
     /// live interned child `name` (None: not interned or retired): a provider may answer `spec: None` for a child whose token
@@ -235,6 +255,12 @@ pub trait DirProvider: Send + Sync {
     }
 }
 
+/// What [`Synth::list_numbers`] did: gave a batch and there may be more, gave the last one (or the reader is full), or nothing.
+enum Listed { More, End, Unknown }
+
+/// The last whole listing of a directory of numbers ([`DirProvider::numbers`]): the numbers, and their entries as `DirSink::blob` takes them.
+struct NumList { nums: Vec<usize>, recs: Vec<u8> }
+
 struct Kids {
     by_name: Map<Vec<u8>, u64>,
     by_seq: Map<u64, u64>,
@@ -244,9 +270,12 @@ struct Kids {
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
     listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
+    /// Given again while the provider names the same numbers. Dropped when one of the children is retired or becomes another kind of
+    /// file, so what it says of them holds as long as it is here.
+    nums: Option<Arc<NumList>>,
 }
 impl Kids {
-    fn new() -> Kids { Kids { by_name: map(), by_seq: map(), next_seq: 1, ndirs: 0, dyn_ids: map(), listing: None } }
+    fn new() -> Kids { Kids { by_name: map(), by_seq: map(), next_seq: 1, ndirs: 0, dyn_ids: map(), listing: None, nums: None } }
 }
 
 struct Node {
@@ -296,7 +325,14 @@ fn born_now() -> i64 { CLOCK.get().map_or(0, |c| (c.now)()) }
 /// Writers (publish and reset) hold the tree lock and store with Release; the hit path does one Acquire load of the table
 /// slot and one of `v` and trusts nothing else, so there is no multi-word state to tear. A stamp is leaked (nodes are never
 /// freed either), so a reader's pointer never dangles.
-struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::AtomicU64 }
+/// `g` is the same for a directory with a gate: it only says that the node is current, the gate is asked at every open and walk. One of
+/// the two is 0 always.
+struct Stamp { ino: core::sync::atomic::AtomicU64, v: core::sync::atomic::AtomicU64, g: core::sync::atomic::AtomicU64 }
+impl Stamp {
+    fn clear(&self) { self.v.store(0, core::sync::atomic::Ordering::Release); self.g.store(0, core::sync::atomic::Ordering::Release); }
+    /// Current at key `k`, with a gate or without.
+    fn at(&self, k: u64) -> bool { let o = core::sync::atomic::Ordering::Acquire; self.v.load(o) == k || self.g.load(o) == k }
+}
 const MEMO_SLOTS: usize = 64;
 const RTOMBS_MAX: usize = 512;
 /// Longest directory whose complete listing is remembered with its node (a longer one would need one large block of memory).
@@ -305,7 +341,7 @@ struct MemoTab { slot: [core::sync::atomic::AtomicPtr<Stamp>; MEMO_SLOTS] }
 #[inline] fn memo_idx(ino: u64) -> usize { ((ino ^ (ino >> 17) ^ (ino >> 31)) as usize) & (MEMO_SLOTS - 1) }
 /// Bumped whenever a provider node is retired (any synth mount): a handle opened at the current value knows its node was not retired since.
 static RETIRE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-#[inline] fn stamp_reset(n: &Node) { if let Some(s) = n.stamp { s.v.store(0, core::sync::atomic::Ordering::Release); } }
+#[inline] fn stamp_reset(n: &Node) { if let Some(s) = n.stamp { s.clear(); } }
 
 /// The shared empty snapshot of a handle that has not read yet (one allocation, ever).
 fn empty_snap() -> Arc<Snap> {
@@ -681,19 +717,21 @@ impl Synth {
     /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
     /// The entries of a complete listing in the form `ReadDirSink::blob` takes. None: no memory.
     fn listing_blob(acc: &[(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)]) -> Option<Vec<u8>> {
-        let rl = |name: &[u8]| (19 + name.len() + 1 + 7) & !7;
         let mut blob = Vec::new();
-        blob.try_reserve_exact(acc.iter().map(|e| rl(&e.0)).sum()).ok()?;
-        for (name, ino, kind, next) in acc {
-            let end = blob.len() + rl(name);
-            blob.extend_from_slice(&ino.to_le_bytes());
-            blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes());
-            blob.extend_from_slice(&(rl(name) as u16).to_le_bytes());
-            blob.push(*kind as u8);
-            blob.extend_from_slice(name);
-            blob.resize(end, 0);
-        }
+        blob.try_reserve_exact(acc.iter().map(|e| Self::rec_len(&e.0)).sum()).ok()?;
+        for (name, ino, kind, next) in acc { Self::rec_put(&mut blob, name, *ino, *kind, *next); }
         Some(blob)
+    }
+    fn rec_len(name: &[u8]) -> usize { (19 + name.len() + 1 + 7) & !7 }
+    /// One entry at the end of `blob`, which has room for it.
+    fn rec_put(blob: &mut Vec<u8>, name: &[u8], ino: u64, kind: DirKind, next: u64) {
+        let (len, end) = (Self::rec_len(name), blob.len() + Self::rec_len(name));
+        blob.extend_from_slice(&ino.to_le_bytes());
+        blob.extend_from_slice(&(DYN_COOKIE + next).to_le_bytes());
+        blob.extend_from_slice(&(len as u16).to_le_bytes());
+        blob.push(kind as u8);
+        blob.extend_from_slice(name);
+        blob.resize(end, 0);
     }
     fn dirkind_of(st: &St, ino: u64) -> R<DirKind> {
         let n = st.nodes.get(&ino).ok_or(ESTALE)?;
@@ -747,6 +785,10 @@ impl Synth {
                 n.dead = false;
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
                 n.spec = spec;
+                if !same {
+                    RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                    if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.nums = None; }
+                }
                 return Ok(ino);
             }
         }
@@ -762,50 +804,125 @@ impl Synth {
         Ok(ino)
     }
 
+    /// The next children of `dir` when they are called by numbers and the tree has them all: one lock for the batch, and nothing is built.
+    /// `old` is the listing kept from before and the [`RETIRE_EPOCH`], both read under one lock: with the same numbers now and no node retired
+    /// since, its entries are the ones that would be made here.
+    #[inline(never)]
+    fn list_numbers(&self, dir: u64, p: &dyn DirProvider, cur: &mut u64, old: &(Option<Arc<NumList>>, u64), sink: &mut dyn DirSink) -> R<Listed> {
+        let mut nums = [0usize; 64];
+        let Some(n) = p.numbers(*cur, &mut nums) else { return Ok(Listed::Unknown) };
+        if n == 0 { return Ok(Listed::End); }
+        let epoch = || RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire);
+        let whole = *cur == 0 && n < NUMBERS_FULL;
+        let kept = whole && old.0.as_ref().map_or(false, |l| l.nums[..] == nums[..n]) && old.1 == epoch();
+        if let (true, Some(l)) = (kept, &old.0) {
+            if sink.blob(&l.recs, DYN_COOKIE + nums[n - 1] as u64 + 1) { return Ok(Listed::End); }
+        }
+        let seen;
+        let mut kids = [(0u64, DirKind::Unknown); 64];
+        {
+            let st = self.st.lock();
+            let k = st.nodes.get(&dir).ok_or(ESTALE)?.kids.as_ref().ok_or(ENOTDIR)?;
+            for (&x, kid) in nums[..n].iter().zip(kids.iter_mut()) {
+                let Some(&i) = k.dyn_ids.get(num_text(x, &mut [0u8; 20])) else { return Ok(Listed::Unknown) };
+                if st.nodes.get(&i).map_or(true, |c| c.dead) { return Ok(Listed::Unknown); }
+                *kid = (i, Self::dirkind_of(&st, i)?);
+            }
+            seen = epoch();
+        }
+        for (&x, &(i, kind)) in nums[..n].iter().zip(&kids) {
+            *cur = x as u64 + 1;
+            if !sink.push(num_text(x, &mut [0u8; 20]), Ino(i), kind, DYN_COOKIE + *cur, None) { return Ok(Listed::End); }
+        }
+        if whole && !kept { self.keep_numbers(dir, &nums[..n], &kids[..n], seen); }
+        Ok(if n < NUMBERS_FULL { Listed::End } else { Listed::More })
+    }
+
+    /// Keeps the whole listing `nums` of `dir`, whose nodes `kids` were read at [`RETIRE_EPOCH`] `seen`, for the next reader. Only a shortcut:
+    /// without memory, or when a node was retired meanwhile, there is none.
+    fn keep_numbers(&self, dir: u64, nums: &[usize], kids: &[(u64, DirKind)], seen: u64) {
+        let (mut l, mut b) = (NumList { nums: Vec::new(), recs: Vec::new() }, [0u8; 20]);
+        let len = nums.iter().map(|&x| Self::rec_len(num_text(x, &mut b))).sum();
+        if l.nums.try_reserve_exact(nums.len()).is_err() || l.recs.try_reserve_exact(len).is_err() { return; }
+        l.nums.extend_from_slice(nums);
+        for (&x, &(i, kind)) in nums.iter().zip(kids) { Self::rec_put(&mut l.recs, num_text(x, &mut b), i, kind, x as u64 + 1); }
+        let Ok(mut l) = room::arc(l).map(Some) else { return };
+        let mut st = self.st.lock();
+        if RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) == seen {
+            if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { core::mem::swap(&mut k.nums, &mut l); }
+        }
+        // The one that was there goes after the lock.
+        drop(st);
+        drop(l);
+    }
+
+    /// Is `n`, a child of `dir` that is no directory, as current at key `k` as `dir` is? (Then `DirProvider::lasting` decides.)
+    fn by_parent(dir: &Node, n: &Node, k: u64) -> bool {
+        !dir.dead && dir.spec.uid == n.spec.uid && dir.spec.gid == n.spec.gid && dir.stamp.map_or(false, |s| s.at(k))
+    }
+
+    /// The answer for `ino` without any lock: Some when it is stamped current at key `k` (see [`Stamp`]), true when it has no gate.
+    fn stamped(&self, ino: u64, k: u64) -> Option<bool> {
+        let o = core::sync::atomic::Ordering::Acquire;
+        let sp = self.memo.slot[memo_idx(ino)].load(o);
+        if sp.is_null() { return None; }
+        // SAFETY: a published stamp is leaked and immutable apart from its atomics.
+        let s = unsafe { &*sp };
+        // A reaped node's stamp is recycled (`St::stamp_pool`): `ino` is read again after `v` and `g`, so a stamp that changed owner in
+        // between (its `ino` store happens before the new number) never answers for the old node.
+        if s.ino.load(o) != ino { return None; }
+        let (v, g) = (s.v.load(o), s.g.load(o));
+        if (v == k || g == k) && s.ino.load(o) == ino { Some(v == k) } else { None }
+    }
+
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
     fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false).map(|_| ()) }
 
     /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
     /// Ok(true): the node was found current without a rebuild and is a directory with no gate (an open of it needs nothing else).
-    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> {
+    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<bool> { self.revalidate_to(ino, None) }
+
+    /// [`Synth::revalidate_ev`]; a link that no provider made (`self`), which is always current, leaves its target in `link`: one lock for both.
+    fn revalidate_to(&self, ino: u64, link: Option<&mut Option<LinkTarget>>) -> R<bool> {
         // Names are short: copied to the stack for the common cheap check, to the heap only when the spec must be rebuilt.
         // Hit without any lock: stamped current at the key now in force (see `Stamp`).
         let key = match self.memo_key.get() { Some(f) => f(), None => None };
-        if let Some(k) = key {
-            let sp = self.memo.slot[memo_idx(ino)].load(core::sync::atomic::Ordering::Acquire);
-            // SAFETY: a published stamp is leaked and immutable apart from its atomic.
-            // A reaped node's stamp is recycled (`St::stamp_pool`): `ino` is read again after `v`, so a stamp that changed owner in
-            // between (its `ino` store happens before the new `v`) never answers for the old node.
-            if !sp.is_null() { let s = unsafe { &*sp }; let o = core::sync::atomic::Ordering::Acquire;
-                if s.ino.load(o) == ino && s.v.load(o) == k && s.ino.load(o) == ino { return Ok(true); } }
-        }
+        if let Some(k) = key { if let Some(open) = self.stamped(ino, k) { return Ok(open); } }
         let mut nb = [0u8; 32];
-        let (parent, name, p, otok, plain, is_dir, ouid, ogid) = {
+        let (parent, name, p, otok, plain, is_dir, ouid, ogid, gated, pgated) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
-            if !n.dynamic { return Ok(false); }
-            let plain = n.spec.gate.is_none() && !n.dead && n.name.len() <= nb.len();
+            if !n.dynamic {
+                if let (Some(l), Kind::Link(t)) = (link, &n.spec.kind) { *l = Some(t.clone()); }
+                return Ok(false);
+            }
+            let plain = !n.dead && n.name.len() <= nb.len();
+            let gated = n.spec.gate.is_some();
             let is_dir = matches!(n.spec.kind, Kind::Dir(_));
             // A file is as fresh as its directory: the directory's stamp (valid at the current key) says the task is alive and its
             // owner is what the directory shows, so a file owned by the same ids needs no task lookup of its own.
-            let pfresh = match key { Some(k) if plain && !is_dir => st.nodes.get(&n.parent).map_or(false, |pn| !pn.dead && pn.spec.uid == n.spec.uid && pn.spec.gid == n.spec.gid
+            let pfresh = match key { Some(k) if plain && !is_dir && !gated => st.nodes.get(&n.parent).map_or(false, |pn| !pn.dead && pn.spec.uid == n.spec.uid && pn.spec.gid == n.spec.gid
                 && pn.stamp.map_or(false, |s| s.v.load(core::sync::atomic::Ordering::Acquire) == k)), _ => false };
             if pfresh { return Ok(false); }
+            // The same below a directory with a gate, where the provider says so.
+            let pgated = match key { Some(k) if plain && !is_dir && !gated && !n.spec.per_caller => st.nodes.get(&n.parent).map_or(false, |pn| Self::by_parent(pn, n, k)), _ => false };
             if plain { nb[..n.name.len()].copy_from_slice(&n.name); }
-            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, is_dir, n.spec.uid, n.spec.gid)
+            (n.parent, if plain { Vec::new() } else { n.name.clone() }, Self::provider(&st, n.parent), n.tok, if plain { n.name.len() } else { 0 }, is_dir, n.spec.uid, n.spec.gid, gated, pgated)
         };
-                let p = p.ok_or(ESTALE)?;
+        let p = p.ok_or(ESTALE)?;
+        if pgated && p.lasting() { return Ok(false); }
         let name = if plain != 0 {
             if is_dir { if p.fresh(&nb[..plain], otok, ouid, ogid) == Some(true) {
                 // The key was read before the check: whatever changed after that moves the key and the stamp stops matching.
-                if let Some(k) = key { self.publish_stamp(ino, k, otok, ouid, ogid); }
-                return Ok(true);
+                if let Some(k) = key { self.publish_stamp(&mut self.st.lock(), ino, k, otok, ouid, ogid); }
+                // `true` lets the open skip the gate: never for a gated directory.
+                return Ok(!gated);
             } }
             else {
                 match p.fresh(&nb[..plain], otok, ouid, ogid) {
                     Some(true) => return Ok(false),
                     Some(false) => {}
-                    None => if p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); },
+                    None => if !gated && p.alive(&nb[..plain]) == Some(true) && p.token(&nb[..plain]) == otok { return Ok(false); },
                 }
             }
             nb[..plain].to_vec()
@@ -823,20 +940,20 @@ impl Synth {
 
     /// Stamp `ino` as fresh at key `k`, only if the node is still exactly what the check above looked at (the tree lock orders
     /// this against every writer of the node, which resets the stamp).
-    fn publish_stamp(&self, ino: u64, k: u64, tok: u64, uid: u32, gid: u32) {
-        let mut st = self.st.lock();
-        let st = &mut *st;
+    fn publish_stamp(&self, st: &mut St, ino: u64, k: u64, tok: u64, uid: u32, gid: u32) {
+        let same = |n: &Node| n.dynamic && !n.dead && n.tok == tok && n.spec.uid == uid && n.spec.gid == gid && matches!(n.spec.kind, Kind::Dir(_));
+        if !st.nodes.get(&ino).map_or(false, same) { return; }
         let pool = if st.nodes.get(&ino).map_or(false, |n| n.stamp.is_none()) { st.stamp_pool.pop() } else { None };
-        let Some(n) = st.nodes.get_mut(&ino) else { if let Some(s) = pool { let _ = room::push(&mut st.stamp_pool, s); } return };
-        if !n.dynamic || n.dead || n.tok != tok || n.spec.uid != uid || n.spec.gid != gid || n.spec.gate.is_some() { return; }
+        let Some(n) = st.nodes.get_mut(&ino) else { return };
         let s: &'static Stamp = match n.stamp { Some(s) => s, None => {
             let s: &'static Stamp = match pool {
-                Some(s) => { s.v.store(0, core::sync::atomic::Ordering::Release); s.ino.store(ino, core::sync::atomic::Ordering::Release); s }
+                Some(s) => { s.clear(); s.ino.store(ino, core::sync::atomic::Ordering::Release); s }
                 // Without a stamp the next check asks the provider again.
-                None => match try_box(Stamp { ino: core::sync::atomic::AtomicU64::new(ino), v: core::sync::atomic::AtomicU64::new(0) }) { Some(b) => alloc::boxed::Box::leak(b), None => return },
+                None => match try_box(Stamp { ino: core::sync::atomic::AtomicU64::new(ino), v: core::sync::atomic::AtomicU64::new(0), g: core::sync::atomic::AtomicU64::new(0) }) { Some(b) => alloc::boxed::Box::leak(b), None => return },
             };
             n.stamp = Some(s); s } };
-        s.v.store(k, core::sync::atomic::Ordering::Release);
+        // (`stamp_reset` ran when the node got its gate or lost it, so the other number is 0.)
+        if n.spec.gate.is_some() { &s.g } else { &s.v }.store(k, core::sync::atomic::Ordering::Release);
         self.memo.slot[memo_idx(ino)].store(s as *const Stamp as *mut Stamp, core::sync::atomic::Ordering::Release);
     }
 
@@ -844,6 +961,8 @@ impl Synth {
     /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
     fn retire_dyn(st: &mut St, ino: u64) {
         RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let parent = st.nodes.get(&ino).map_or(0, |n| n.parent);
+        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { k.nums = None; }
         let mut todo = 0;
         st.chain(&mut todo, ino);
         while todo != 0 {
@@ -852,7 +971,7 @@ impl Synth {
                 todo = n.next.get();
                 stamp_reset(n);
                 if !n.dead { n.gen += 1; n.dead = true; n.opens = st.handles.slots.iter().filter(|e| e.1.as_ref().map_or(false, |h| h.ino == i)).count() as u32; }
-                if let Some(k) = n.kids.as_mut() { k.listing = None; }
+                if let Some(k) = n.kids.as_mut() { k.listing = None; k.nums = None; }
             }
             if let Some(k) = st.nodes.get(&i).and_then(|n| n.kids.as_ref()) { for &c in k.dyn_ids.values() { st.chain(&mut todo, c); } }
         }
@@ -1042,18 +1161,50 @@ impl SuperOps for Synth {
 
 impl InodeOps for Synth {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
-        let prov = {
+        // Read first: what is stamped with it was current then.
+        let now = match self.memo_key.get() { Some(f) => f(), None => None };
+        let (prov, quick) = {
             let st = self.st.lock();
             let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
             // A directory handle on a retired node (the process is gone, or its pid went to another one) finds nothing.
             if d.dead { return Err(ENOENT); }
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
             if let Some(&i) = k.by_name.get(name) { return self.entry_of(&st, i); }
-            Self::provider(&st, dir.0)
+            // A child known to be current at this key; `true`: only if the provider says that it lasts as long as the directory.
+            let quick = now.and_then(|k| {
+                let i = *d.kids.as_ref()?.dyn_ids.get(name)?;
+                let n = st.nodes.get(&i).filter(|n| !n.dead)?;
+                let own = n.stamp.map_or(false, |s| s.at(k));
+                if !own && (matches!(n.spec.kind, Kind::Dir(_)) || n.spec.gate.is_some() || n.spec.per_caller || !Self::by_parent(d, n, k)) { return None; }
+                Some((self.entry_of(&st, i).ok()?, !own))
+            });
+            (Self::provider(&st, dir.0), quick)
         };
         let p = prov.ok_or(ENOENT)?;
+        let key = p.key(name);
+        // (Found under its name, so not for a child that is kept under another key.)
+        if let (Some((e, by_dir)), None) = (quick, &key) { if !by_dir || p.lasting() { return Ok(e); } }
+        let key = key.as_deref().unwrap_or(name);
+        // A child that is what the provider would build again is not built again.
+        let have = |st: &St| -> Option<(u64, u64, u32, u32)> {
+            let d = st.nodes.get(&dir.0).filter(|d| !d.dead)?;
+            let i = *d.kids.as_ref()?.dyn_ids.get(key)?;
+            let n = st.nodes.get(&i).filter(|n| !n.dead)?;
+            Some((i, n.tok, n.spec.uid, n.spec.gid))
+        };
+        let seen = have(&self.st.lock());
+        if let Some((i, tok, uid, gid)) = seen {
+            if p.fresh(key, tok, uid, gid) == Some(true) {
+                // Asked without the lock: the answer is for the node as it was.
+                let mut st = self.st.lock();
+                if have(&st) == seen {
+                    if let Some(k) = now { self.publish_stamp(&mut st, i, k, tok, uid, gid); }
+                    return self.entry_of(&st, i);
+                }
+            }
+        }
         match p.lookup(name) {
-            Some(spec) => { let key = p.key(name); let key = key.as_deref().unwrap_or(name); let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock();
+            Some(spec) => { let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock();
                 // The provider was asked without the lock: the directory may have been retired since, and then it has no names.
                 if st.nodes.get(&dir.0).map_or(true, |d| d.dead) { return Err(ENOENT); }
                 let i = Self::intern(&mut st, dir.0, key, spec, tok, want)?; self.entry_of(&st, i) }
@@ -1094,13 +1245,17 @@ impl InodeOps for Synth {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
         // One lock for the provider, the cached listing and whether the node has static children.
-        let (prov, lst, has_static) = {
+        let (prov, lst, nums, has_static) = {
             let st = self.st.lock();
             let n = st.nodes.get(&dir.0);
-            (Self::provider(&st, dir.0), n.and_then(|n| n.kids.as_ref()).and_then(|k| k.listing.clone()), n.and_then(|n| n.kids.as_ref()).map_or(false, |k| !k.by_seq.is_empty()))
+            let p = match n.map(|n| &n.spec.kind) { Some(Kind::Dir(Some(p))) => Some(p.clone()), _ => None };
+            let k = n.and_then(|n| n.kids.as_ref());
+            let nums = k.filter(|_| cookie <= DYN_COOKIE).and_then(|k| k.nums.clone());
+            (p, k.and_then(|k| k.listing.clone()), (nums, RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire)), k.map_or(false, |k| !k.by_seq.is_empty()))
         };
         let lkey = prov.as_ref().and_then(|p| p.listing_key());
-        let lst = lst.filter(|l| Some(l.0) == lkey);
+        // A listing with attributes shows those of now, so it is not replayed where the provider gives them with the names.
+        let lst = lst.filter(|l| Some(l.0) == lkey && !(plus && prov.as_ref().map_or(false, |p| p.full_batches())));
         // At the end of a cached complete listing (its key names the task table generation, so the directory is still alive and
         // the same object): nothing more to list, no revalidation needed.
         if cookie > DYN_COOKIE {
@@ -1140,21 +1295,29 @@ impl InodeOps for Synth {
         }
         let mut acc: Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)> = Vec::new();
         let mut record = lkey.is_some() && cur == 0;
+        const BATCH: usize = 64;
         let mut batch: Vec<DirEnt> = Vec::new();
         loop {
+            // (A pass that is remembered for the next reader takes the way below.)
+            if !plus && !record {
+                match self.list_numbers(dir.0, &*p, &mut cur, &nums, sink)? { Listed::More => continue, Listed::End => return Ok(()), Listed::Unknown => {} }
+            }
             batch.clear();
             {
                 // The provider allocates, so the lock is taken for each name only.
                 let known = |name: &[u8]| -> Option<u64> {
+                    // A listing with attributes shows those of now.
+                    if plus && p.full_batches() { return None; }
                     let key = p.key(name);
                     let st = self.st.lock();
                     let ino = *st.nodes.get(&dir.0)?.kids.as_ref()?.dyn_ids.get(key.as_deref().unwrap_or(name))?;
                     let n = st.nodes.get(&ino)?;
                     if n.dead { None } else { Some(n.tok) }
                 };
-                p.dir_ents(cur, 64, &known, &mut batch);
+                p.dir_ents(cur, BATCH, &known, &mut batch);
             }
             if batch.is_empty() { break; }
+            let last = batch.len() < BATCH && p.full_batches();
             for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
                 let key = p.key(&name);
@@ -1163,7 +1326,19 @@ impl InodeOps for Synth {
                 if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
                 let ino = match spec {
                     Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want)?,
-                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
+                    None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() {
+                        Some(i) => i,
+                        // Dropped since the provider asked for it: looked up again, for the name may be there still.
+                        None => {
+                            drop(st);
+                            record = false;
+                            let Some(spec) = p.lookup_key(key) else { continue };
+                            let (tok, want) = (p.token(key), p.ino_of(key));
+                            st = self.st.lock();
+                            if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
+                            Self::intern(&mut st, dir.0, key, spec, tok, want)?
+                        }
+                    },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
                 let e = if plus { Some(self.entry_of(&st, ino)?) } else { None };
@@ -1172,6 +1347,7 @@ impl InodeOps for Synth {
                 if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
                 if record { acc.push((name, ino, kind, cur)); }
             }
+            if last { break; }
         }
         if record && !acc.is_empty() {
             // Only a shortcut for the next reader: without memory for it, there is none. Made without the lock.
@@ -1190,8 +1366,12 @@ impl InodeOps for Synth {
         match g { Some(g) => g(a, cx).map(|_| ()), None => Ok(()) }
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        self.revalidate(ino.0)?;
-        let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
+        let mut link = None;
+        self.revalidate_to(ino.0, Some(&mut link))?;
+        let t = match link {
+            Some(t) => t,
+            None => { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } }
+        };
         match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_pid_cx()),
             LinkTarget::Try(f, _) => return f(out, &self.caller_pid_cx()) }
         Ok(())
@@ -1204,7 +1384,8 @@ impl InodeOps for Synth {
 
 impl FileOps for Synth {
     fn open_dir_fast(&self, ino: Ino) -> Option<(Fh, OpenFlags)> {
-        match self.revalidate_ev(ino.0, false) { Ok(true) => Some((Fh(0), OpenFlags::default())), _ => None }
+        // Answered from the stamp or not at all: `open` does the rest, and would do it again.
+        if self.stamped(ino.0, match self.memo_key.get() { Some(f) => f()?, None => return None })? { Some((Fh(0), OpenFlags::default())) } else { None }
     }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         // A provider directory found current by the revalidation (no gate) needs nothing else: one lock fewer per directory open.
@@ -1219,8 +1400,11 @@ impl FileOps for Synth {
             let n = stm.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
             if !gated {
                 if let Some(g) = n.spec.gate.clone() {
-                    // The gate runs outside the lock.
-                    drop(st); tok = g(Access::Open(flags), cx)?; st = self.st.lock(); gated = true;
+                    let dir = matches!(n.spec.kind, Kind::Dir(_));
+                    // The gate runs outside the lock. (A directory has no handle to make after it.)
+                    drop(st); tok = g(Access::Open(flags), cx)?;
+                    if dir { return Ok((Fh(0), OpenFlags::default())); }
+                    st = self.st.lock(); gated = true;
                     continue;
                 }
             }

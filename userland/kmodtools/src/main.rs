@@ -149,18 +149,21 @@ fn dir_hint() -> String {
     if id.is_empty() { "/lib/modules/<build-id> (/proc/kmod_buildid unreadable)".to_string() } else { format!("/lib/modules/{}", id) }
 }
 
-struct Loaded { name: String, size: u64, refs: String, deps: String }
+struct Loaded { name: String, size: u64, refs: String, deps: String, failed: bool }
 fn loaded() -> Vec<Loaded> {
     let mut v = Vec::new();
     for l in read_text("/proc/modules").unwrap_or_default().lines() {
         let f: Vec<&str> = l.split_ascii_whitespace().collect();
         if f.len() < 3 { continue; }
         v.push(Loaded { name: f[0].to_string(), size: f[1].parse().unwrap_or(0), refs: f[2].to_string(),
-                        deps: f.get(3).map(|s| s.to_string()).unwrap_or_else(|| "-".into()) });
+                        deps: f.get(3).map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+                        failed: f.get(4) == Some(&"Failed") });
     }
     v
 }
-fn is_loaded(name: &str) -> bool { loaded().iter().any(|m| m.name == name) }
+/// The kernel lists `name`, also as a module whose start failed.
+fn is_listed(name: &str) -> bool { loaded().iter().any(|m| m.name == name) }
+fn is_loaded(name: &str) -> bool { loaded().iter().any(|m| m.name == name && !m.failed) }
 
 fn read_in_dirs(file: &str) -> Option<String> {
     for d in moddirs() { if let Some(t) = read_text(&format!("{}/{}", d, file)) { return Some(t); } }
@@ -224,14 +227,12 @@ fn resolve_alias(s: &str) -> Vec<String> {
     } else if let Some(b) = s.strip_prefix("usb:") {
         let f = fields(b, &[("dsc", 2), ("isc", 2), ("dc", 2), ("dp", 2), ("ic", 2), ("ip", 2), ("in", 2), ("v", 4), ("p", 4), ("d", 4)]);
         let (v, p) = (field(&f, "v"), field(&f, "p"));
-        let intf = match (field(&f, "ic"), field(&f, "isc"), field(&f, "ip")) { (Some(a), Some(b), Some(c)) => Some(a << 16 | b << 8 | c), _ => None };
-        for a in als.iter().filter(|a| a.kind == "usb" && a.f.len() >= 5) {
-            let (av, ap) = (hexany(&a.f[0]), hexany(&a.f[1]));
-            let (cc, ss, pp) = (hexany(&a.f[2]).unwrap_or(0), hexany(&a.f[3]).unwrap_or(0), hexany(&a.f[4]));
-            let mask = if pp.is_some() { 0xffffff } else { 0xffff00 };
-            let ok = eq_any(av, v, 0xffff) && eq_any(ap, p, 0xffff)
-                && intf.map_or(false, |i| (i & mask) == ((cc << 16 | ss << 8 | pp.unwrap_or(0)) & mask));
-            if ok { add(&a.module); }
+        let intf = match (field(&f, "ic"), field(&f, "isc"), field(&f, "ip")) { (Some(a), Some(b), Some(c)) => Some([a, b, c]), _ => None };
+        if let Some(intf) = intf {
+            // The line that takes anything (usbfs) comes last.
+            for any in [false, true] {
+                for a in als.iter().filter(|a| a.kind == "usb" && modconf::usb_any(&a.f) == any && modconf::usb_match(&a.f, [v, p], intf)) { add(&a.module); }
+            }
         }
     } else if let Some(b) = s.strip_prefix("of:") {
         let compat = b.find('C').map(|i| &b[i + 1..]).unwrap_or(b);
@@ -402,7 +403,7 @@ fn insert(o: &Opts, name: &str, path: &str, args: &str, depth: usize, there: boo
     if o.dry { return Ok(()); }
     match finit(path, opts) {
         Ok(()) => Ok(()),
-        Err(EEXIST) => Ok(()),
+        Err(EEXIST) if is_loaded(name) || !is_listed(name) => Ok(()),
         Err(e) => {
             if !o.quiet || e != ENOENT { err(&format!("modprobe: ERROR: could not insert '{}': {}\n", name, strerror(e))); }
             Err(e)
@@ -412,7 +413,7 @@ fn insert(o: &Opts, name: &str, path: &str, args: &str, depth: usize, there: boo
 
 /// Remove `name`, then the soft dependencies nobody needs any more (those are left alone, silently, when they are in use).
 fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
-    if !o.dry && !is_loaded(name) {
+    if !o.dry && !is_listed(name) {
         if !o.first_time || depth > 0 { return Ok(()); }
         err(&format!("modprobe: FATAL: Module {} is not in kernel.\n", name));
         return Err(ENOENT);
@@ -528,7 +529,7 @@ fn modprobe(args: &[String], env: *const *const u8) -> i32 {
         let mut mods = o.conf.alias(t);
         let mut by_alias = true;
         if mods.is_empty() {
-            if find_module(&n).is_some() || (o.remove && is_loaded(&n)) || o.conf.install_of(&n).is_some() || o.conf.remove_of(&n).is_some() {
+            if find_module(&n).is_some() || (o.remove && is_listed(&n)) || o.conf.install_of(&n).is_some() || o.conf.remove_of(&n).is_some() {
                 mods.push(n.clone());
                 by_alias = false;
             } else { mods = resolve_alias(t); }

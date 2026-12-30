@@ -151,8 +151,17 @@ pub fn registrations(owner: KmodId, f: &mut dyn FnMut(RegKind, u64)) {
     for (k, h) in snap { f(k, h); }
 }
 
+/// A thread's body runs inside the Lower gate: tell it to stop and wait until it has left the module's code. A thread
+/// that has not started yet finds the gate closed. After an unload the gate is closed and empty already.
+/// False = the thread did not stop in time (or there is no gate to tell).
+fn release_kthreads(owner: KmodId) -> bool {
+    let Some(g) = super::gate::get(owner) else { return false };
+    g.stopping.store(true, core::sync::atomic::Ordering::SeqCst);
+    g.close_and_drain(super::gate::Class::Lower, 5000)
+}
+
 /// Release one registration whose callback can be taken back. False = the kind has no unregister
-/// path (irq, netdev, hwrng, kthread, usb class): the slot must then stay mapped.
+/// path (the permanent tables), or a kernel thread is still in the module's code: the slot must then stay mapped.
 fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
     match kind {
         RegKind::TICK => {
@@ -166,6 +175,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::DMAQ => { super::exports::dma_quiesce_unregister_owner(owner); true }
         RegKind::V4L2 => { crate::syscall::v4l2::unregister_camera(handle as usize); true }
         RegKind::IRQ => super::lower::release_irq(owner, handle),
+        RegKind::KTHREAD => release_kthreads(owner),
         RegKind::HRTIMER => super::lower::release_hrtimer(handle),
         RegKind::HWRNG => super::exports::hwrng_release(handle),
         RegKind::USB_CLASS => true, // torn down by `pre_exit`; the record is leaked (a snapshot may still point at it)

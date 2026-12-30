@@ -39,7 +39,7 @@ NOT_HERE = {
     "sched": "does not link on the host; sched/wedge-tests and sched/exepath-tests run the tests of wedge.rs and exepath.rs",
     "servers/xfs": "needs an XFS image; tests/xfs/xfsnames-test.sh makes it and runs the tests",
     "userland/login": "built without std; userland/session-tests runs the tests of acct.rs",
-    "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs and memguard.rs",
+    "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs, memguard.rs and session.rs",
     "servers/net": "does not link on the host; servers/net/host-tests includes its files",
     "lib": "batpolicy.rs and shadowhash.rs: ports/sysbus and userland/shadowfix include them and run their tests",
     "servers/net/vendor/smoltcp": "vendored", "userland/espctl/vendor/fatfs": "vendored",

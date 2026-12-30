@@ -72,7 +72,10 @@ fn call_seen(pid: u32, tag: u64, a: &[u64], seen: &fscore::SetAttr) -> Result<i6
     let _g = super::enter(pid);
     // What Landlock checked is the way to the overlay's file, not the one in the layer.
     let _free = sched::landlock::pause();
-    let r = reply_val(&crate::handle_as(&m, pid));
+    let re = crate::handle_as(&m, pid);
+    let r = reply_val(&re);
+    // A FIFO of a layer (the name was another file's a moment ago): it has no descriptor yet, and nothing here waits for one.
+    if tag == VFS_OPEN && r >= 0 { if let Some(w) = crate::fifo_wait_decode(&re) { crate::fifo_wait_abort(w); return Err(6); } } // ENXIO
     if r < 0 { Err((-r) as i32) } else { Ok(r) }
 }
 
