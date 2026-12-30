@@ -4519,17 +4519,15 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
 fn proc_moved_file(f: &[u8]) -> bool {
-    proc_pid_synth(f).is_some() || proc_net_name(f) || proc_fdinfo_name(f) || f == b"fd" || (f == b"ns" && proc_links_synth(PROC_NS))
+    proc_pid_synth(f).is_some() || proc_net_name(f) || proc_fdinfo_name(f) || f == b"fd" || f == b"ns"
 }
-/// On by default, off with `procfs.ns=0`: the same for `/proc/<pid>/ns`.
-pub const PROC_NS: u32 = 2;
 /// On by default, off with `procfs.exe=0`: lstat and readlink of `/proc/<pid>/exe`.
 pub const PROC_EXE: u32 = 4;
 /// On by default, off with `procfs.cwd=0`: lstat and readlink of `/proc/<pid>/cwd`.
 pub const PROC_CWD: u32 = 8;
 /// On by default, off with `procfs.root=0`: lstat and readlink of `/proc/<pid>/root`.
 pub const PROC_ROOT: u32 = 16;
-static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(PROC_NS | PROC_EXE | PROC_CWD | PROC_ROOT);
+static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(PROC_EXE | PROC_CWD | PROC_ROOT);
 pub(crate) fn set_proc_links(bit: u32, on: bool) {
     if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
 }
@@ -4544,7 +4542,7 @@ impl ProcLink {
     /// The size that lstat reports, on Linux too.
     pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, _ => 0 } }
     /// The option that moves it to the synth tree; 0: it is always there.
-    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) => 0, ProcLink::Ns(_) => PROC_NS, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD, ProcLink::Root => PROC_ROOT } }
+    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) | ProcLink::Ns(_) => 0, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD, ProcLink::Root => PROC_ROOT } }
 }
 /// The port of the mount at /proc.
 static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
@@ -14177,20 +14175,6 @@ fn proc_ns_dir(path: &[u8], caller: u32) -> Option<u32> {
     proc_parse_num(who).or_else(|| proc_thread_num(who, caller))
 }
 
-/// Open of the directory `/proc/<pid>/ns`: an ephemeral pool directory whose
-/// path is `/proc/<pid>/ns`, listed by `handle_getdents64` from `NS_NAMES`.
-fn gen_proc_ns_dir(pid: u32) -> Option<VnodeKind> {
-    let mut path = [0u8; 24];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut n = 6;
-    let mut d = [0u8; 10]; let mut k = 0; let mut v = pv(pid);
-    loop { d[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
-    while k > 0 { k -= 1; path[n] = d[k]; n += 1; }
-    path[n..n + 3].copy_from_slice(b"/ns");
-    n += 3;
-    proc_snapshot(&path[..n], b"", true)
-}
-
 fn proc_parse_num(s: &[u8]) -> Option<u32> {
     if !proc_name_syntax(s) { return None; }
     let mut v = 0u32;
@@ -15578,15 +15562,6 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             match proc_ns_grab(pid, tpid, k) {
                 Ok(id) => VnodeKind::NsFd { kind: k as u8, id },
                 Err(e) => return err_reply(e),
-            }
-        } else if let Some(tpid) = proc_ns_dir(lookup_path, pid) {
-            // /proc/<pid>/ns: the directory of namespace links.
-            if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            if flags & 0o3 != 0 { return err_reply(-21); } // EISDIR for write opens
-            if flags as u32 & O_PATH == 0 && !proc_ns_list_allowed(pid, tpid) { return err_reply(-13); }
-            match gen_proc_ns_dir(tpid) {
-                Some(v) => v,
-                None    => return err_reply(-23), // ENFILE: pool full
             }
         } else if let Some(t) = proc_task_parse(lookup_path, pid) {
             // /proc/<pid>/task[/<tid>[/<file>]], /proc/thread-self[/<file>]
@@ -18819,20 +18794,6 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     if pos == 1 {
         if let Some(r) = write_dirent(buf, off, count, 1, b"..", 4) { off += r; pos += 1; }
         else { set_dir_pos(ent, pos); return val_reply(off as u64); }
-    }
-
-    // `/proc/<pid>/ns` (see `gen_proc_ns_dir`): one symlink per namespace kind.
-    if dir_is_tmp && proc_ns_dir(dir_path, pid).is_some() {
-        let mut i = pos - 2;
-        while i < sched::ns::NS_NAMES.len() {
-            match write_dirent(buf, off, count, 0x6400_0000 + i as u64, sched::ns::NS_NAMES[i], 10) {
-                Some(r) => { off += r; i += 1; }
-                None => break,
-            }
-        }
-        if off == 0 && i < sched::ns::NS_NAMES.len() { return err_reply(-22); }
-        set_dir_pos(ent, i + 2);
-        return val_reply(off as u64);
     }
 
     // A `/proc/<pid>` directory snapshot holds exactly

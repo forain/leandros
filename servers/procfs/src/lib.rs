@@ -299,7 +299,7 @@ impl fscore::synth::DirProvider for FdProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
-/// `/proc/<pid>[/task/<tid>]/ns` with `procfs.ns=1`: a link per kind of namespace. The names are the same for every process, so whoever
+/// `/proc/<pid>[/task/<tid>]/ns`: a link per kind of namespace. The names are the same for every process, so whoever
 /// knows them finds them; the text needs the right to look into the process.
 struct NsProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 impl NsProv {
@@ -364,7 +364,7 @@ impl fscore::synth::DirProvider for PidProv {
         }
         if name == b"fdinfo" { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"fd" { return FdProv::dir(&self.vname, self.tname.as_deref()); }
-        if name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS) { return NsProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"ns" { return NsProv::dir(&self.vname, self.tname.as_deref()); }
         if let Some(what) = pid_link(name) {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(link_spec(&self.vname, self.tname.as_deref(), what)?.owned(u, g));
@@ -453,7 +453,7 @@ impl fscore::synth::DirProvider for PidProv {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
         if name == b"net" || name == b"fdinfo" || name == b"fd"
-            || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+            || name == b"ns" || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

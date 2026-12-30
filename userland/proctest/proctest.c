@@ -5032,7 +5032,7 @@ static void ns_links(void) {
         if (stat(p, &to)) { fail(n, "stat %s: %s", p, strerror(errno)); return; }
         snprintf(want, sizeof want, "%s:[%lu]", i % 8 == 7 ? "pid" : nm, (unsigned long)to.st_ino);
         if (strcmp(l, want)) { fail(n, "%s: '%s' want '%s'", p, l, want); return; }
-        if (!proc_off("procfs.ns=0") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
+        if (!link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
     }
     if (!link_errno("/proc/self/ns/none", ENOENT) || !link_errno("/proc/self/ns/ne", ENOENT) || !link_errno("/proc/self/ns/net0", ENOENT)) { fail(n, "a name that is none"); return; }
     int r = link_ended("ns/net");
