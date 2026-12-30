@@ -206,8 +206,8 @@ impl<'a, F: Read + Seek> Vol<'a, F> {
             v @ 1..=0x80 => v as u64,
             v => 1u64.checked_shl(256 - v as u32).unwrap_or(0), // 0xF4.. = 2^(256 - v) sectors
         };
-        let cluster = ss * spc;
-        if !(512..=4096).contains(&ss) || !ss.is_power_of_two() || !spc.is_power_of_two() || cluster > 2 << 20 {
+        let cluster = ss.checked_mul(spc).unwrap_or(0);
+        if !(512..=4096).contains(&ss) || !ss.is_power_of_two() || !cluster.is_power_of_two() || cluster > 2 << 20 {
             return Err("unsupported NTFS geometry".into());
         }
         let bytes = u64_at(&bs, 0x28)?.checked_mul(ss).filter(|&b| b <= len).ok_or("the NTFS volume is larger than its partition")?;
@@ -704,6 +704,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cluster_size_that_wraps_is_refused() {
+        // 2^55 sectors of 512 bytes are 2^64 bytes.
+        let mut d = build(&Spec::default());
+        d[0x0D] = (256 - 55) as u8;
+        assert!(state(&mut Cursor::new(d), 0, LEN).unwrap_err().contains("geometry"));
     }
 
     #[test]

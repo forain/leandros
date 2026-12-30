@@ -205,7 +205,7 @@ fn check_header(h: &[u8], my_lba: u64) -> Result<(u64, usize, usize, u32), Strin
     if le64(h, 24) != my_lba { return Err("my_lba mismatch".into()); }
     let n = le32(h, 80) as usize;
     let es = le32(h, 84) as usize;
-    if es < 128 || es % 8 != 0 || n == 0 || n > 4096 { return Err("bad entry geometry".into()); }
+    if es < 128 || es > 4096 || es % 8 != 0 || n == 0 || n > 4096 { return Err("bad entry geometry".into()); }
     Ok((le64(h, 72), n, es, le32(h, 88)))
 }
 
@@ -283,6 +283,30 @@ impl Gpt {
     /// All used entries with their 0-based slot index.
     pub fn used(&self) -> Vec<(usize, Entry)> {
         (0..self.nent).filter_map(|i| self.entry(i).map(|e| (i, e))).collect()
+    }
+
+    /// A table of a disk that is not ours can hold anything, with a good checksum: every partition
+    /// lies inside the usable space, that space inside the disk, and no partition over another.
+    /// The free space and the write window are computed from these numbers.
+    pub fn check_ranges(&self) -> Result<(), String> {
+        let array = (self.nent as u64 * self.esize as u64).div_ceil(self.ss);
+        let (lo, hi) = (self.first_usable, self.last_usable);
+        if lo < 2 + array || lo > hi || hi.saturating_add(array + 2) > self.total {
+            return Err(format!("the GPT's usable space {lo}..{hi} does not fit a disk of {} sectors", self.total));
+        }
+        let mut used: Vec<(u64, u64, usize)> = self.used().iter().map(|(i, e)| (e.first, e.last, i + 1)).collect();
+        used.sort();
+        let mut taken: Option<u64> = None;
+        for (first, last, p) in used {
+            if first < lo || last > hi || first > last {
+                return Err(format!("p{p} ({first}..{last}) lies outside the usable space of the disk"));
+            }
+            if taken.is_some_and(|t| first <= t) {
+                return Err(format!("p{p} overlaps another partition"));
+            }
+            taken = Some(last);
+        }
+        Ok(())
     }
 
     fn align_sectors(&self) -> u64 { ALIGN_BYTES / self.ss }
@@ -399,6 +423,36 @@ mod tests {
         let c = u32::from_le_bytes(h[16..20].try_into().unwrap());
         h[16..20].fill(0);
         assert_eq!(crc32(&h[0..92]), c);
+    }
+
+    #[test]
+    fn ranges_of_a_foreign_table() {
+        let total = 8192u64;
+        let p = |first, last| PartSpec { ptype: LINUX_TYPE, guid: [1; 16], first, last, name: "x", attrs: 0 };
+        let check = |parts: &[PartSpec]| {
+            let t = build(total, &[7; 16], parts);
+            let mut d = vec![0u8; total as usize * 512];
+            d[512..1024].copy_from_slice(&t.primary_hdr);
+            d[1024..1024 + t.entries.len()].copy_from_slice(&t.entries);
+            Gpt::read(&mut std::io::Cursor::new(d), 512, total).unwrap().check_ranges()
+        };
+        assert_eq!(check(&[p(34, 2047), p(2048, total - 34)]), Ok(()));
+        for (parts, want) in [
+            (vec![p(2, 2047)], "outside"),
+            (vec![p(2048, total - 33)], "outside"),
+            (vec![p(2048, u64::MAX)], "outside"),
+            (vec![p(4096, 2048)], "outside"),
+            (vec![p(2048, 4095), p(4095, 5000)], "overlaps"),
+        ] {
+            assert!(check(&parts).unwrap_err().contains(want), "{want}");
+        }
+        // Entries of an impossible size are refused before anything that large is allocated.
+        let mut t = build(total, &[7; 16], &[]);
+        t.primary_hdr[84..88].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        t.primary_hdr[16..20].fill(0);
+        let c = crc32(&t.primary_hdr[..92]);
+        t.primary_hdr[16..20].copy_from_slice(&c.to_le_bytes());
+        assert!(check_header(&t.primary_hdr, 1).unwrap_err().contains("geometry"));
     }
 
     #[derive(Clone)]

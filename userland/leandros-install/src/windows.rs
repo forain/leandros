@@ -32,6 +32,12 @@ pub struct Check {
 
 fn size_text(b: u64) -> String { if b >= 1 << 30 { format!("{} GiB", b >> 30) } else { format!("{} MiB", b >> 20) } }
 
+/// First byte and length of a partition that lies on its disk. The table may be anybody's.
+fn bounds(g: &Gpt, e: &gpt::Entry) -> Option<(u64, u64)> {
+    if e.first > e.last || e.last >= g.total { return None; }
+    Some((e.first.checked_mul(g.ss)?, (e.last - e.first + 1).checked_mul(g.ss)?))
+}
+
 pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
     let mut c = Check::default();
     for (i, e) in g.used() {
@@ -41,7 +47,10 @@ pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
         } else if e.ptype == SPACES_TYPE {
             c.problems.push(format!("{p} belongs to Windows Storage Spaces (not supported)"));
         } else if e.ptype == BASIC_DATA_TYPE {
-            let (base, len) = (e.first * g.ss, (e.last - e.first + 1) * g.ss);
+            let Some((base, len)) = bounds(g, &e) else {
+                c.problems.push(format!("{p} reaches outside the disk (damaged partition table)"));
+                continue;
+            };
             let (label, r) = volume(disk, base, len);
             let p = if label.is_empty() { format!("{p} ({})", size_text(len)) } else { format!("{p} \"{label}\" ({})", size_text(len)) };
             match r {
@@ -217,7 +226,7 @@ const WINDOWS_KEEPS: u64 = 20 << 30;
 pub fn shrink_advice<F: Read + Seek>(disk: &mut F, g: &Gpt, need: u64) -> Option<String> {
     let mut best: Option<(u64, usize, String, u64)> = None;
     for (i, e) in g.used().into_iter().filter(|(_, e)| e.ptype == BASIC_DATA_TYPE) {
-        let (base, len) = (e.first * g.ss, (e.last - e.first + 1) * g.ss);
+        let Some((base, len)) = bounds(g, &e) else { continue };
         let (label, Ok(Some(_))) = volume(disk, base, len) else { continue };
         let Ok(free) = ntfs::free(disk, base, len) else { continue };
         if best.as_ref().is_none_or(|b| free > b.0) {
@@ -316,6 +325,19 @@ mod tests {
             assert!(i >= 3 || c.problems[i].contains("\"Disk C\" (1 MiB)"), "{i}: {}", c.problems[i]);
             assert!(c.problems[i].starts_with(&format!("p{}", i + 1)) && c.problems[i].contains(want), "{i}: {}", c.problems[i]);
         }
+    }
+
+    #[test]
+    fn a_partition_beyond_the_disk_is_refused() {
+        let (mut d, _) = disk(&[(BASIC_DATA_TYPE, build(&Spec::default()))]);
+        // The same table read as of a smaller disk, with its own backup gone.
+        let total = d.get_ref().len() as u64 / 512;
+        let g = Gpt::read(&mut d, 512, total).unwrap();
+        let mut short = g.clone();
+        short.total = 2048;
+        let c = check(&mut d, &short);
+        assert_eq!((c.clean, c.problems.len()), (0, 1), "{c:?}");
+        assert!(c.problems[0].contains("outside the disk"), "{c:?}");
     }
 
     #[test]

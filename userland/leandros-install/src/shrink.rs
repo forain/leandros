@@ -315,20 +315,6 @@ pub fn read_sb_path(dev: &str) -> Result<Sb, String> {
     parse_sb(&b[..1024])
 }
 
-/// Hibernated swap anywhere on the disk (S1SUSPEND, S2SUSPEND, ULSUSPEND).
-fn hibernated(p: &mut Part) -> Vec<usize> {
-    let mut v = vec![];
-    for (i, e) in p.g.used() {
-        let mut b = [0u8; 10];
-        if p.disk.seek(SeekFrom::Start(e.first * p.ss + 4086)).is_ok() && p.disk.read_exact(&mut b).is_ok() {
-            if b.starts_with(b"S1SUSPEND") || b.starts_with(b"S2SUSPEND") || b.starts_with(b"ULSUSPEND") {
-                v.push(i + 1);
-            }
-        }
-    }
-    v
-}
-
 fn mounted(dev: &str) -> bool {
     crate::plan::read_to_string("/proc/mounts").lines().any(|l| l.split(' ').next() == Some(dev))
 }
@@ -783,8 +769,12 @@ pub fn shrink(o: &Opts) -> Result<(), String> {
             None => g(id, name, true, "ok"),
         }
     }
-    let h = hibernated(&mut p);
-    g("S7", "swap", h.is_empty(), &if h.is_empty() { "no hibernated swap".to_string() } else { format!("partition(s) {:?} hold a hibernation image (resume or discard it in Linux)", h) });
+    let (ok, m) = match crate::contents::hibernated(&mut p.disk, &p.g) {
+        Ok(h) if h.is_empty() => (true, "no hibernated swap".to_string()),
+        Ok(h) => (false, format!("partition(s) {:?} hold a hibernation image (resume or discard it in Linux)", h)),
+        Err(e) => (false, format!("cannot tell whether a system is hibernated ({e})")),
+    };
+    g("S7", "swap", ok, &m);
     g("S0", "mounted", !mounted(&dev), "the partition is not mounted");
     g("S0b", "power", !on_battery(), "mains power");
     // Size.

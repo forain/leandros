@@ -40,6 +40,33 @@ pub fn kind(h: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Where a system that was put to sleep on disk marks its swap partition: the last bytes of the
+/// first page, for the page sizes a Linux has.
+const SLEEPING: [&[u8]; 4] = [b"S1SUSPEND", b"S2SUSPEND", b"ULSUSPEND", b"LINHIB0001"];
+const PAGES: [u64; 3] = [4096, 16384, 65536];
+
+/// Partition numbers of the swap areas that hold a hibernation image. Such a system comes back with
+/// what it had read of the disk, the EFI partition included, and writes from that. A partition that
+/// cannot be read is an error. A swap file, or swap inside LVM or LUKS, is not seen.
+pub fn hibernated<F: Read + Seek>(f: &mut F, g: &Gpt) -> Result<Vec<usize>, String> {
+    let mut v = Vec::new();
+    for (i, e) in g.used() {
+        let base = e.first.checked_mul(g.ss);
+        let len = e.last.checked_sub(e.first).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_mul(g.ss));
+        let (Some(base), Some(len)) = (base, len) else { return Err(format!("p{} has impossible bounds", i + 1)) };
+        for page in PAGES.into_iter().filter(|&p| p <= len) {
+            let mut b = [0u8; 10];
+            let at = base.checked_add(page - 10).ok_or_else(|| format!("p{} has impossible bounds", i + 1))?;
+            f.seek(SeekFrom::Start(at)).and_then(|_| f.read_exact(&mut b)).map_err(|e| format!("p{} cannot be read: {e}", i + 1))?;
+            if SLEEPING.iter().any(|s| b.starts_with(s)) {
+                v.push(i + 1);
+                break;
+            }
+        }
+    }
+    Ok(v)
+}
+
 /// The four entries of an MBR: (number, type, first sector, sectors), empty ones left out.
 pub fn mbr_entries(s0: &[u8]) -> Vec<(usize, u8, u32, u32)> {
     let le = |o: usize| u32::from_le_bytes(s0[o..o + 4].try_into().unwrap());
@@ -109,6 +136,30 @@ mod tests {
         let d = vec![0u8; 1 << 20];
         assert!(describe(&mut Cursor::new(&d), 512, 1 << 20).contains("no known file system"));
         assert!(describe(&mut Cursor::new(&d[..100]), 512, 1 << 20).contains("cannot be read"));
+    }
+
+    #[test]
+    fn hibernation_marks_in_swap() {
+        let total = 4096u64;
+        let p = |first, last| crate::gpt::PartSpec { ptype: crate::gpt::LINUX_TYPE, guid: [1; 16], first, last, name: "x", attrs: 0 };
+        let t = crate::gpt::build(total, &[7; 16], &[p(1024, 2047), p(2048, 2055)]);
+        let mut d = vec![0u8; total as usize * 512];
+        put(&mut d, 512, &t.primary_hdr);
+        put(&mut d, 1024, &t.entries);
+        let g = Gpt::read(&mut Cursor::new(&d), 512, total).unwrap();
+        assert_eq!(hibernated(&mut Cursor::new(&d), &g), Ok(vec![]));
+        put(&mut d, 1024 * 512 + 4086, b"SWAPSPACE2");
+        assert_eq!(hibernated(&mut Cursor::new(&d), &g), Ok(vec![]));
+        for (page, mark) in [(4096, &b"S1SUSPEND"[..]), (4096, b"S2SUSPEND"), (16384, b"ULSUSPEND"), (65536, b"LINHIB0001")] {
+            let mut h = d.clone();
+            put(&mut h, 1024 * 512 + page - 10, mark);
+            assert_eq!(hibernated(&mut Cursor::new(&h), &g), Ok(vec![1]), "{page}");
+        }
+        // The second partition is one page long: nothing behind it is taken for its mark.
+        let mut h = d.clone();
+        put(&mut h, 2048 * 512 + 16374, b"S1SUSPEND");
+        assert_eq!(hibernated(&mut Cursor::new(&h), &g), Ok(vec![]));
+        assert!(hibernated(&mut Cursor::new(&d[..1200 * 512]), &g).unwrap_err().contains("p2 cannot be read"));
     }
 
     #[test]
