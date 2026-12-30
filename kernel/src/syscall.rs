@@ -25416,8 +25416,8 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
-    // The fallback at the end of this function (the ways before it make a file without a name)
-    // backs a memfd with a named tmpfs node "/tmp/memfd:<name>", so a reused name
+    // The loop at the end of this function, for the trace of `mm::gap2` only (the ways before it make a file
+    // without a name), backs a memfd with a named tmpfs node "/tmp/memfd:<name>", so a reused name
     // would otherwise reopen the SAME inode: smithay-client-toolkit creates every
     // wl_shm SlotPool with the one fixed name "smithay-client-toolkit", and once
     // the first pool sealed its inode (F_SEAL_SHRINK|F_SEAL_SEAL), the next
@@ -25469,12 +25469,13 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
         crate::stat_line(&line);
     };
-    // The pool, without a name from the start. The path below is for the trace, and for the errno when this cannot be done.
+    // The pool, without a name from the start. An error is final: the open of a path below would leave
+    // its file in /tmp when no descriptor is free. That path is for the trace, which wants a name.
     if !mm::gap2::ON {
-        if let Some(fd) = vfs::memfd_new_pool(pid, mode as u32, &Some(name.clone()), seals, flags & 1 != 0) {
-            fell_back();
-            return fd as isize;
-        }
+        return match vfs::memfd_new_pool(pid, mode as u32, &Some(name.clone()), seals, flags & 1 != 0) {
+            Ok(fd) => { fell_back(); fd as isize }
+            Err(e) => e as isize,
+        };
     }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {

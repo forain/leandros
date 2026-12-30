@@ -98,7 +98,7 @@ A descriptor of a file on a mount is `MountedFile { port, file_id }`; reads, wri
 
 ### memfd
 
-`memfd_create` makes a nameless tmpfs file that dies with its last descriptor; `readlink` shows `/memfd:<name> (deleted)`. Seals are honoured (`F_SEAL_SHRINK`, `GROW`, `WRITE`, `SEAL`, `EXEC`; `MFD_NOEXEC_SEAL`): `F_SEAL_WRITE` waits for writable mappings to go, and `F_SEAL_EXEC` makes a change of the execute bits `EPERM`. Wayland's `wl_shm` pools are shared memfd mappings passed over `SCM_RIGHTS` (`scmtest` `test_shared_memfd_pixels`). PRIME-exported dmabufs are nameless pool files as well.
+`memfd_create` makes a nameless tmpfs file that dies with its last descriptor (`vfs::memfd_new_pool`; the rights and watches of `/tmp` have no say, and a refused call leaves nothing behind); `readlink` shows `/memfd:<name> (deleted)`. Seals are honoured (`F_SEAL_SHRINK`, `GROW`, `WRITE`, `SEAL`, `EXEC`; `MFD_NOEXEC_SEAL`): `F_SEAL_WRITE` waits for writable mappings to go, and `F_SEAL_EXEC` makes a change of the execute bits `EPERM`. Wayland's `wl_shm` pools are shared memfd mappings passed over `SCM_RIGHTS` (`scmtest` `test_shared_memfd_pixels`). PRIME-exported dmabufs are nameless pool files as well.
 
 ## Pipes and other descriptor objects
 
