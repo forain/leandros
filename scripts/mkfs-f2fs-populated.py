@@ -12,6 +12,7 @@ import os
 import subprocess
 import stepcache
 stepcache.trace()   # build-all.sh skips the packer when nothing it read or looked for has changed
+import imageprofile
 import imgmanifest
 import soundfont
 import cosmicapk_check
@@ -3068,6 +3069,31 @@ def main():
         m4_share_dirs.update(("/usr/share", "/usr/share/soundfonts"))
         m4_share_files.extend(soundfont.packaged_files())
 
+    # LEANDROS_IMAGE_PROFILE=text: the root without the graphical system (scripts/imageprofile.py). Everything above
+    # looked at the whole system, so a text image comes from the same checked build; from here on the lists hold only
+    # what the image gets. The apk records of what stays out go too: on that system the desktop is not installed.
+    _text = imageprofile.active() == "text"
+    if _text:
+        _before = (len(_ap_stanzas), sum(e["size"] for e in _ap_entries if e["kind"] == "file"))
+        _ap_keep, _names, _left_out = imageprofile.apply_text(
+            alpinepkgs, apkdb, arch, _ap_entries, _ap_stanzas, _ap_pkgs, _ap_gen, alpine_files,
+            [("/bin", bin_files), ("/lib", lib_files), ("/usr/lib", usr_lib_files), ("/usr/lib/gbm", gbm_files),
+             ("/", root_files), ("/etc", etc_files)],
+            [m4_share_files, m5_exec_files], m4_share_dirs, _ap_dirmode)
+        _ap_world = _ap_world[:2] + _names
+        m4_share_files[:] = [t if t[:2] != ("/etc/apk", "world") else ("/etc/apk", "world", ("\n".join(_ap_world) + "\n").encode())
+                             for t in m4_share_files]
+        _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
+        _win_owners &= _ap_keep
+        # /bin/login asks for a new password when somebody logs in with the published one.
+        m4_share_dirs.add("/etc/leandros")
+        m4_share_files.append(("/etc/leandros", "ask-new-password", b""))
+        print(f"  text profile: {len(_ap_stanzas)} of {_before[0]} packages, "
+              f"{sum(e['size'] for e in _ap_entries if e['kind'] == 'file') >> 20} of {_before[1] >> 20} MiB, "
+              f"{len(_left_out)} files of no package left out")
+        with open(out_file + ".left-out", "w") as _f:
+            _f.writelines(f"{_p}\t{_r}\n" for _p, _r in sorted(_left_out.items()))
+
     # LEANDROS_IMAGE_REMOVE=<file>: files a release image leaves out (scripts/release/iso/trim.txt). One shell pattern
     # per line (fnmatch on the whole path, `*` also crosses `/`), `#` comments; a pattern that matches nothing stops
     # the build, so the list cannot go stale (`?pattern` may match nothing). Before the sizing, so the image is sized
@@ -3422,6 +3448,11 @@ def main():
                 if _l.startswith("p:"):
                     _lock_names.update(x.split("=")[0] for x in _l[2:].split())
         _provs += [p for p in apkdb.closure_provides(_p_dirs) if p.split("=")[0] not in _lock_names]
+        # In a text image leandros-base stands in only for what a package of the image asks for: the name of a desktop
+        # package here would make a later `apk add` take the missing package as installed.
+        _asked = {alpinepkgs.lk.parse_dep(d)[1] for d_ in apkdb.parse_db(b"\n\n".join(x[1] for x in _ap_stanzas)) for d in d_["D"]}
+        if _text:
+            _provs = [p for p in _provs if p.split("=")[0] in _asked or p in apkdb.STATIC_PROVIDES]
         _libs = [(n, h) for n, h, _m in lib_files + usr_lib_files]
         _libs += [(n, h) for d, n, h in m4_share_files + m5_exec_files if d in ("/lib", "/usr/lib")]
         # The libc soname belongs to the real musl package (lock entry): the
@@ -3432,6 +3463,8 @@ def main():
         _provs += _sop
         _held_explicit = set(alpinepkgs.lk.read_list(os.path.join(alpinepkgs.lk.ADIR, "held")))
         for _h in alpinepkgs.lk._held_provides(arch):
+            if _text and _h.split("=")[0] not in _asked:
+                continue
             if _h.startswith("so:") and _h.split("=")[0] in _held_explicit:
                 if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop) and _h.split("=")[0] not in _lock_names:
                     sys.exit(f"apk: held dependency {_h.split('=')[0]} is provided by no base library")

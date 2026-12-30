@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a Raspberry Pi 5 release image without a board: structure, boot files, root file system, private data.
 
-  check-image.py IMG [--lock boot-files.lock] [--kernel F] [--initrd F] [--root F] [--manifest F.files]
+  check-image.py IMG --variant usb|sd-text|sd-desktop [--lock boot-files.lock] [--kernel F] [--initrd F] [--root F] [--manifest F.files]
                      [--forbid TEXT ...] [--forbid-warn TEXT ...] [--no-fsck] [--no-scan]
 
 IMG is the raw image (not the .xz). Prints one `PASS name` or `FAIL name: why` line per check and exits 1
@@ -10,7 +10,7 @@ when one failed. What each group proves:
   table     MBR: p1 FAT32 (0x0c, active) at 1 MiB, p2 Linux (0x83) directly behind it, both inside the file,
             no third partition
   boot      p1 is FAT32 labelled RPI5BOOT; the files the firmware reads are there and say what the kernel
-            expects (flat kernel at 0x200000, initrd at 0x10000000, root by f2fs label); the pinned files have
+            expects (flat kernel at 0x200000, initrd at 0x10000000, root by f2fs label on a card, by partition on a stick); the pinned files have
             the sha256 of --lock; kernel.img/initrd.cpio equal --kernel/--initrd; nothing else is on p1
             (no key, no GPU firmware blob, no file that is not on the list)
   root      p2 holds f2fs, labelled leandros-root (the kernel writes only to a card whose root has that
@@ -23,6 +23,11 @@ when one failed. What each group proves:
             test vectors of packaged libraries that known-test-keys.txt lists by hash, and none of
             the --forbid texts (the builder's home folder, checkout path, host name). --forbid-warn
             texts are counted and shown but do not fail.
+
+  variant   with --manifest. sd-text: no graphical program, library or data is in the root, the programs of a text
+            system are. sd-desktop: the desktop is there. usb: the desktop, the installer and live-setup are there
+            and no account has a password. An installed system (sd-*) has no live-setup, and its command line
+            has no leandros.live.
 
 The scan reads the raw blocks, so it finds a text only where the file system stored it in one piece and
 uncompressed; that is how the image builder writes every file.
@@ -59,6 +64,21 @@ DEFAULT_PASSWORDS = {"root": "root", "leandro": "leandro"}
 # Files the image builder stages when a developer's machine has them and that may not be passed on (or where that is unclear).
 NOT_REDISTRIBUTABLE_RE = [r"^/captcomm\.zip$", r"\.wad$", r"^/[^/]+\.(tar|oci)$", r"/roms/"]
 FIRMWARE_LICENCES = {"/lib/firmware/brcm/": "/lib/firmware/LICENCE.cypress"}
+
+VARIANTS = ("usb", "sd-text", "sd-desktop")
+LIVE_SETUP = "/usr/lib/leandros/live-setup"
+BINDIRS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/")
+# A name without / is a program in one of BINDIRS.
+INSTALLER = ["leandros-install", "leandros-installer", "/usr/share/applications/com.leandros.Installer.desktop"]
+DESKTOP = ["cosmic-comp", "cosmic-session", "cosmic-greeter", "greetd", "firefox"]
+# What a text system must have.
+TEXT_NEEDS = ["sh", "login", "sshd", "apk", "sudo", "passwd", "netctl", "podman", "tailscale", "aplay",
+              "/etc/leandros/ask-new-password", "/etc/fstab", "/etc/passwd", "/etc/apk/world"]
+# What it must not have. The list is written apart from scripts/release/text-profile.txt: it checks that one's result.
+GRAPHICAL_RE = [r"/lib(wayland|EGL|GL|GLES|gbm|vulkan|xkbcommon|gtk|gdk|X11|xcb|cairo|pango|seat|input|gallium|LLVM|Qt)[^/]*\.so",
+                r"/bin/(cosmic|greetd|firefox|mame|doom|mpv|gst-|Xwayland)", r"^/usr/lib/(dri|gbm|firefox|gstreamer)",
+                r"^/usr/share/(applications|icons|fonts|wayland-sessions|xdg-desktop-portal|vulkan|cosmic|backgrounds)/.",
+                r"^/etc/(greetd|cosmic|firefox|fonts)/", r"^/etc/xdg/autostart/.", r"\.desktop$"]
 
 results = []
 
@@ -196,7 +216,17 @@ def check_boot(img, off, a):
     bad = [l for l in live if re.match(r"(device_tree|os_prefix|cmdline|include|start_file|fixup_file)\b", l)]
     check("boot_config_names_no_other_file", not bad, "; ".join(bad))
     cmd = (data.get("cmdline.txt") or b"").decode(errors="replace").strip()
-    check("boot_cmdline_root_by_label", "\n" not in cmd and "root=LABEL=" + ROOT_LABEL in cmd.split(), repr(cmd[:120]))
+    roots = [t for t in cmd.split() if t.startswith("root=")]
+    if a.variant == "usb":
+        # A LeandrOS card in the slot has the same f2fs label: the stick names its own partition.
+        with open(img, "rb") as f:
+            f.seek(440)
+            want = "root=PARTUUID=%08x-02" % struct.unpack("<I", f.read(4))[0]
+        check("boot_cmdline_root_is_this_stick", "\n" not in cmd and roots == [want], "%r, want %s" % (cmd[:120], want))
+        check("boot_cmdline_live_session", "leandros.live=1" in cmd.split(), repr(cmd[:120]))
+    else:
+        check("boot_cmdline_root_by_label", "\n" not in cmd and roots == ["root=LABEL=" + ROOT_LABEL], repr(cmd[:120]))
+        check("boot_cmdline_no_live_session", "leandros.live" not in cmd, repr(cmd[:120]))
     check("boot_cmdline_not_a_vm_image", not any(t.startswith("leandros.vmimage=") for t in cmd.split()))
     secret = [t for t in cmd.split() if re.match(r"(wifi|psk|ssid|password|pass|key|token|leandros\.remote)[^=]*=", t, re.I)]
     check("boot_cmdline_no_credentials", not secret, "has " + " ".join(t.split("=")[0] for t in secret))
@@ -259,7 +289,24 @@ def check_root(img, off, length, a):
         check("root_fsck", r.returncode == 0 and not bad, "exit %d; %s" % (r.returncode, "; ".join(bad[:4]) or out.strip()[-300:]))
 
 
-def check_manifest(path):
+def check_variant(paths, variant):
+    """What the root of this variant has and lacks."""
+    has = lambda w: w in paths if w[0] == "/" else any(d + w in paths for d in BINDIRS)
+    lacks = lambda want: [w for w in want if not has(w)]
+    if variant == "sd-text":
+        hits = sorted(p for p in paths if any(re.search(r, p) for r in GRAPHICAL_RE))
+        check("variant_text_nothing_graphical", not hits, "%d: %s" % (len(hits), " ".join(hits[:12])))
+        check("variant_text_programs", not lacks(TEXT_NEEDS), "missing " + " ".join(lacks(TEXT_NEEDS)))
+    else:
+        check("variant_desktop_programs", not lacks(DESKTOP), "missing " + " ".join(lacks(DESKTOP)))
+    if variant == "usb":
+        check("variant_live_setup", LIVE_SETUP in paths, LIVE_SETUP + " is not in the root")
+        check("variant_installer", not lacks(INSTALLER), "missing " + " ".join(lacks(INSTALLER)))
+    else:
+        check("variant_no_live_setup", LIVE_SETUP not in paths, LIVE_SETUP + " is in an installed system")
+
+
+def check_manifest(path, variant):
     paths = {}
     for line in open(path, errors="replace"):
         f = line.rstrip("\n").split(None, 5)
@@ -267,6 +314,7 @@ def check_manifest(path):
             paths[f[5]] = int(f[4]) if f[4].isdigit() else 0
     if not check("private_manifest_read", len(paths) > 100, "%d paths in %s" % (len(paths), path)):
         return
+    check_variant(paths, variant)
     hits = sorted(p for p in paths if p in PRIVATE_EXACT or any(re.search(r, p) for r in PRIVATE_RE))
     check("private_no_identity_or_credentials_file", not hits, " ".join(hits[:12]))
     nonfree = sorted(p for p in paths if any(re.search(r, p, re.I) for r in NOT_REDISTRIBUTABLE_RE))
@@ -283,7 +331,7 @@ def check_manifest(path):
             check("licence_text_for_" + prefix.strip("/").replace("/", "_"), lic in paths, lic + " is not in the root")
 
 
-def scan(img, forbid, warn):
+def scan(img, forbid, warn, variant):
     """One pass over the raw bytes."""
     pats = {"shadow": re.compile(rb"(?:^|[\n\0])([a-z_][a-z0-9_-]{0,31}):\$(\d[a-z]?)\$(?:rounds=(\d+)\$)?([./0-9A-Za-z]{1,16})\$([./0-9A-Za-z]{22,86}):"),
             "pem": re.compile(rb"-----BEGIN (?:([A-Z0-9]+) )?PRIVATE KEY-----\r?\n?(?=[A-Za-z0-9+/=]{40})")}
@@ -334,6 +382,8 @@ def scan(img, forbid, warn):
         elif sha512_crypt(pw, salt.decode(), int(rounds or 5000)) != digest.decode():
             bad.append("%s (at byte %d): the hash is not the one of the published default password" % (u, at))
     check("private_password_hashes_are_the_published_defaults", not bad, "; ".join(bad[:5]))
+    if variant == "usb":
+        check("private_live_accounts_have_no_password", not seen, "hash of " + " ".join(sorted(seen)))
     print("  password hashes found for: %s" % (" ".join(sorted(seen)) or "nobody"))
     # Packaged crypto libraries carry private keys as self-test vectors: those are known by hash, any other key fails.
     known = {}
@@ -358,6 +408,7 @@ def scan(img, forbid, warn):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
+    ap.add_argument("--variant", required=True, choices=VARIANTS)
     ap.add_argument("--lock")
     ap.add_argument("--kernel")
     ap.add_argument("--initrd")
@@ -378,9 +429,9 @@ def main():
         check_boot(a.image, boot_off, a)
         check_root(a.image, root_off, root_len, a)
     if a.manifest:
-        check_manifest(a.manifest)
+        check_manifest(a.manifest, a.variant)
     if not a.no_scan:
-        scan(a.image, a.forbid, a.forbid_warn)
+        scan(a.image, a.forbid, a.forbid_warn, a.variant)
     bad = results.count(False)
     print("check-image: %d checks, %d failed" % (len(results), bad))
     sys.exit(1 if bad else 0)

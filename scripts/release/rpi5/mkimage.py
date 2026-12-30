@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble the Raspberry Pi 5 release image from finished parts. No root rights, no loop device.
 
-  mkimage.py --out IMG --version V --kernel kernel-direct.bin --initrd initrd.cpio --root f2fs-root.img
+  mkimage.py --out IMG --version V --variant NAME --kernel kernel-direct.bin --initrd initrd.cpio --root f2fs-root.img
              --boot-dir DIR --cmdline TEXT [--epoch SECONDS] [--boot-mib 512]
 
 Layout (the one scripts/prepare-rpi5-sdcard.sh writes to a card, which is the layout proven on the board):
@@ -16,9 +16,12 @@ The image is as long as its content: a card or stick of any larger size takes it
 stays unused (the root file system does not grow, see scripts/release/rpi5/README.md).
 
 The output is the same for the same inputs: the FAT volume id and the MBR disk signature come from
---version, file times from --epoch (default $SOURCE_DATE_EPOCH, else 0). Nothing in the image identifies
-the machine that built it. The system finds its root by the f2fs label (root=LABEL=leandros-root), not by
-the disk signature, so two cards written from one image do not get in each other's way.
+--version and --variant, file times from --epoch (default $SOURCE_DATE_EPOCH, else 0). Nothing in the image
+identifies the machine that built it.
+
+@PARTUUID@ in --cmdline becomes the name of p2, <disk signature>-02. An SD image finds its root by the f2fs
+label; the USB image has to use the partition's name, because a LeandrOS card in the slot has the same label.
+The variant is part of the signature, so the card and the stick of one release have different ones.
 
 Needs mkfs.vfat (dosfstools 4.2 or newer, for --invariant) and mcopy/mmd (mtools 4.0.36 or newer).
 """
@@ -99,6 +102,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", required=True)
+    ap.add_argument("--variant", required=True)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--initrd", required=True)
     ap.add_argument("--root", required=True)
@@ -136,9 +140,13 @@ def main():
         if own in names:
             die("%s below %s: this script writes that file itself" % (own, a.boot_dir))
 
-    seed = hashlib.sha256(("leandros-rpi5-" + a.version).encode()).digest()
+    seed = hashlib.sha256(("leandros-rpi5-%s-%s" % (a.variant, a.version)).encode()).digest()
     volid = "%08x" % (struct.unpack("<I", seed[:4])[0] or 1)
     sig = struct.unpack("<I", seed[4:8])[0] or 1
+
+    cmdline_text = a.cmdline.strip().replace("@PARTUUID@", "%08x-02" % sig)
+    if "@" in cmdline_text:
+        die("--cmdline has an unknown @NAME@")
 
     boot_start = MIB // SECTOR
     boot_len = a.boot_mib * MIB // SECTOR
@@ -151,7 +159,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.out))) as td:
         cmdline = os.path.join(td, "cmdline.txt")
         with open(cmdline, "w") as f:
-            f.write(a.cmdline.strip() + "\n")
+            f.write(cmdline_text + "\n")
         files = sorted(tree + [("kernel.img", a.kernel), ("initrd.cpio", a.initrd), ("cmdline.txt", cmdline)])
         fat = os.path.join(td, "boot.fat")
         make_fat(fat, boot_len * SECTOR, files, volid, a.epoch)
@@ -173,6 +181,7 @@ def main():
     print("  p1 FAT32 RPI5BOOT  sector %d, %d MiB, volume id %s, %d files" % (boot_start, a.boot_mib, volid, len(files)))
     print("  p2 f2fs root       sector %d, %d MiB" % (root_start, root_len * SECTOR // MIB))
     print("  disk signature %08x" % sig)
+    print("  kernel command line: %s" % cmdline_text)
 
 
 main()
