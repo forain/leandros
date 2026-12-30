@@ -10443,7 +10443,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
                 return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
             }
             // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
-            let got = vfs::fd_pos_lock(pid, fd, false);
+            let got = vfs::fd_pos_lock(pid, fd);
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             if !g.is_pipe() { prefault(); }
             let _append = append_lock_for(g).map(|m| m.lock());
@@ -10720,7 +10720,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         _ => {
             if !is_kernel && count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
             let pid = current_pid();
-            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let got = vfs::fd_pos_lock(pid, fd); // borrowed, not moved out: see sys_write_inner
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             let file = &**g;
             let mut count = count;
@@ -10993,7 +10993,7 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 }
             }
             // One position lock for the whole vector: a readv is one piece of the file.
-            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
             let mut total: isize = 0;
             for i in 0..iovcnt {
                 let iov_addr = iov_ptr + i * 16;
@@ -17996,9 +17996,8 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
     if buf_ptr == 0 || !validate_user_buf(buf_ptr, count) { return -14; }
     let n = count.min(BOUNCE_MAX);
     let pid = current_pid();
-    let (file, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
-    // What the open directory already holds needs no buffer: it is copied from there with no lock but the one of the position.
-    if let Some(r) = vfs::getdents_held(&file, buf_ptr, n) { return r; }
+    // What the open directory already holds needs no buffer: it is copied from there.
+    let file = match vfs::getdents_enter(pid, fd, buf_ptr, n) { vfs::DirRead::Done(r) => return r, vfs::DirRead::Locked(g) => g };
     let mut kbuf: Vec<u8> = Vec::new();
     if kbuf.try_reserve_exact(n).is_err() { return -12; }
     kbuf.resize(n, 0);
@@ -26187,7 +26186,7 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
-    let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let (file, nonblock) = match vfs::fd_pos_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
     let _append = append_lock_for(&file).map(|m| m.lock()); // O_APPEND was set after the check in sys_splice
     let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64, file.append_arg()]);
     let r = block_until_ready(nonblock,

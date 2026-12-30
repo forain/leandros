@@ -2551,24 +2551,59 @@ fn append_kind_key(k: &VnodeKind) -> Option<u32> {
 ///   - only regular files and directories have one: a pipe, socket, terminal, device or FUSE stream may block for ever;
 ///   - it is not taken while no other task can reach the description (one descriptor, in a table one task uses): only
 ///     that task itself could change this, and it is busy here. pidfd_getfd(2) is the exception; for a directory
-///     (`dir`) the lock is therefore always taken.
+///     ([`getdents_enter`]) the lock is therefore always taken, or the whole step is done under the table lock.
 /// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting. Err(-9): `fd` is
 /// not open (or is no number of this table, a socket's): what is opened there after this lookup is not the call's file.
-pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
+pub fn fd_pos_lock(pid: u32, fd: usize) -> Result<(PosGuard, bool), isize> {
     const O_NONBLOCK: u32 = 0o4000;
     let mut tbls = TblSlot::new();
     if let Some(t) = find_tbl(sched::tgid_of(pid), &mut tbls) {
         if t.fds.used(fd) {
-            let multi = t.multi;
-            let e = &t.fds[fd];
-            let nb = e.flags & O_NONBLOCK != 0;
-            if multi || is_file(&e.kind) { return pos_enter(&mut tbls, sched::tgid_of(pid), fd, dir).map(|g| (g, nb)); }
-            let mut g = PosGuard::none();
-            g.pipe = matches!(e.kind, VnodeKind::Pipe { .. });
-            return Ok((g, nb));
+            let nb = t.fds[fd].flags & O_NONBLOCK != 0;
+            return pos_enter_any(&mut tbls, sched::tgid_of(pid), fd, false).map(|g| (g, nb));
         }
     }
     Err(-9)
+}
+
+/// [`pos_enter`] of a descriptor of any kind.
+#[inline(always)]
+fn pos_enter_any(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosGuard, isize> {
+    let t = tbls.get();
+    let e = &t.fds[fd];
+    if t.multi || is_file(&e.kind) { return pos_enter(tbls, tgid, fd, dir); }
+    let mut g = PosGuard::none();
+    g.pipe = matches!(e.kind, VnodeKind::Pipe { .. });
+    Ok(g)
+}
+
+/// What [`getdents_enter`] did: the whole call, or its position lock only.
+pub enum DirRead { Done(isize), Locked(PosGuard) }
+
+/// Enter getdents64 of `fd`. A directory that holds its listing answers here, straight to the caller's memory `buf`, which was checked
+/// to be user memory of `count` bytes; a fault there gives EFAULT and leaves the position where it was. For any other: the lock of
+/// the position ([`fd_pos_lock`]), and [`handle_held`] has to do it.
+pub fn getdents_enter(pid: u32, fd: usize, buf: usize, count: usize) -> DirRead {
+    let tgid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let e = match find_tbl(tgid, &mut tbls) { Some(t) if t.fds.used(fd) => t.fds[fd], _ => return DirRead::Done(-9) };
+    let held = match e.kind {
+        VnodeKind::MountedFile { port, file_id } if count >= 64 && e.flags & O_PATH == 0 && !inotify::armed() => Some((port, file_id as usize)),
+        _ => None,
+    };
+    let give = |r| DirRead::Done(fscore::serve::held_give(&FSCORE_HOST, buf as u64, r) as isize);
+    // Nobody else at it: the position moves in one step under the table lock, which pidfd_getfd(2) needs for a reference of its own.
+    // (Who gets one before the copy below fails may see the end of the directory once.)
+    let alone = !tbls.get().multi && !ofd::pos_shared(e.ofd);
+    if let (true, Some((port, slot))) = (alone, held) {
+        if let Some(r) = fscore::serve::held_take(port, slot, count) { tbls.release(); return give(r); }
+    }
+    let g = match pos_enter_any(&mut tbls, tgid, fd, true) { Ok(g) => g, Err(e) => return DirRead::Done(e) };
+    tbls.release();
+    if let (false, Some((port, slot))) = (alone, held) {
+        if let Some(r) = fscore::serve::held_take(port, slot, count) { return give(r); }
+    }
+    DirRead::Locked(g)
 }
 
 /// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks before it waits.
@@ -2614,7 +2649,7 @@ impl PosGuard {
 
 /// [`fd_pos_lock`] for a call that already has its file `r`; what to work on then: [`PosGuard::on`].
 pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isize> {
-    if !r.held { return fd_pos_lock(pid, fd, false).map(|g| g.0); }
+    if !r.held { return fd_pos_lock(pid, fd).map(|g| g.0); }
     let mut g = PosGuard::none();
     if let Some(e) = &r.e {
         g.append = append_key_of(e);
@@ -7095,6 +7130,8 @@ impl ProcFdTable {
 //   (a pipe ring's, TMP_*, ofd, ...) exactly as they nested under the old global
 //   lock. The map is a leaf with respect to tables: no table lock is ever
 //   taken while it is held (the IRQ-context census only try-locks).
+// - A table lock → the registry of mounts (read) → an open file of a mount
+//   (`fscore::serve::held_take`). Nothing under those two takes a table lock.
 // - At most one table lock at a time. Fork does not need two: the child's
 //   table is built from a copy of the parent's and inserted whole.
 //
@@ -9222,15 +9259,6 @@ pub fn handle_held(msg: &Message, caller_pid: u32, r: &FileRef) -> Message {
     let pid = sched::tgid_of(caller_pid);
     if inotify::armed() { return inotify_hooks(msg, pid, Some(r)); }
     dispatch_inner(msg, pid, Some(r))
-}
-
-/// getdents64 of an open directory that holds its listing, straight to the caller's memory; `None`: [`handle_held`] has to do it.
-/// `buf` was checked to be user memory of `count` bytes. A fault there gives EFAULT and leaves the position where it was.
-pub fn getdents_held(r: &FileRef, buf: usize, count: usize) -> Option<isize> {
-    let ent = r.e.as_ref()?;
-    let VnodeKind::MountedFile { port, file_id } = ent.kind else { return None };
-    if count < 64 || ent.flags & O_PATH != 0 || inotify::armed() { return None; }
-    fscore::serve::getdents_held(port, &FSCORE_HOST, file_id as usize, buf as u64, count).map(|n| n as isize)
 }
 
 /// Close every descriptor of `pid` (used to tear down an overlay pseudo-pid).

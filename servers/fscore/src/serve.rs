@@ -3668,16 +3668,19 @@ pub fn with_direct_open<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> 
     let sv = find_if(port, |sv| sv.is_direct() || sv.direct_open.load(Relaxed))?;
     Some(f(&sv))
 }
+/// The answer to a getdents that [`held_take`] found, for [`held_give`].
+pub struct HeldRead { port: u32, slot: usize, what: Option<Arc<crate::synth::Held>> }
 /// getdents of open file `slot` of `port` from the listing it holds; `None`: it holds none that is good for this read. It is found under
-/// the registry guard, without a reference to the mount; the reader's memory is written without the guard.
-pub fn getdents_held(port: u32, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Option<i64> {
-    let h = {
-        let g = SERVES.read();
-        let sv = g.get(port)?;
-        if !sv.direct_open.load(Relaxed) || sv.owner_gate.load(SeqCst) != 0 { return None; }
-        sv.held_peek(slot, count)?
-    };
-    Some(Serve::give_held(host, buf, h, |h| { with_direct_open(port, |sv| sv.held_undo(slot, h)); }))
+/// the registry guard, without a reference to the mount. It only reads memory and moves the position: the caller may hold a lock of its own.
+pub fn held_take(port: u32, slot: usize, count: usize) -> Option<HeldRead> {
+    let g = SERVES.read();
+    let sv = g.get(port)?;
+    if !sv.direct_open.load(Relaxed) || sv.owner_gate.load(SeqCst) != 0 { return None; }
+    Some(HeldRead { port, slot, what: sv.held_peek(slot, count)? })
+}
+/// Writes `r` to the reader's memory `buf`, with no lock held; the position goes back when there is none.
+pub fn held_give(host: &dyn Host, buf: u64, r: HeldRead) -> i64 {
+    Serve::give_held(host, buf, r.what, |h| { with_direct_open(r.port, |sv| sv.held_undo(r.slot, h)); })
 }
 /// [`Serve::seek_fid`] of open file `fid` of `port`, for every mount whose files are opened without a message; under the registry guard,
 /// without a reference to the mount. `None`: the message has to do it.
