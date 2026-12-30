@@ -1513,8 +1513,9 @@ static int route6_nic_cases(void)
     }
     if (ni) if_freenameindex(ni);
     if (!ifi) { printf("route6_nic: SKIP (no wired NIC)\n"); return 0; }
-    int raw = socket(AF_PACKET, SOCK_RAW, htons(0x86dd));
-    struct sockaddr_ll l = { .sll_family = AF_PACKET, .sll_ifindex = ifi, .sll_protocol = htons(0x86dd) };
+    /* Only a socket for every protocol gets the frames that go out. */
+    int raw = socket(AF_PACKET, SOCK_RAW, htons(0x0003));
+    struct sockaddr_ll l = { .sll_family = AF_PACKET, .sll_ifindex = ifi, .sll_protocol = htons(0x0003) };
     CHECK("route6_nic_setup", raw >= 0 && bind(raw, (struct sockaddr *)&l, sizeof l) == 0 && addr6_add(s, name, "fd00:1a::1", 64) == 0);
     CHECK("route6_nic_add", route6(s, RTM_NEWROUTE, "fd00:1b::", 64, ifi) == 0);
     struct sockaddr_in6 to = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
@@ -1525,7 +1526,7 @@ static int route6_nic_cases(void)
     for (int k = 0; k < 10 && !got; k++) {
         sendto(u, "r6", 2, 0, (struct sockaddr *)&to, sizeof to);
         for (int i = 0, n; i < 32 && !got && (n = rd_timeout(raw, b, sizeof b, 500)) > 0; i++)
-            got = n >= 14 + 40 + 24 && b[14 + 6] == 58 && b[14 + 40] == 135 && !memcmp(b + 14 + 48, &to.sin6_addr, 16);
+            got = n >= 14 + 40 + 24 && b[12] == 0x86 && b[13] == 0xdd && b[14 + 6] == 58 && b[14 + 40] == 135 && !memcmp(b + 14 + 48, &to.sin6_addr, 16);
     }
     CHECK("route6_nic_solicits", got);
     CHECK("route6_nic_del", route6(s, RTM_DELROUTE, "fd00:1b::", 64, ifi) == 0);
