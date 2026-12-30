@@ -5,9 +5,14 @@
 //! is `sudo -S id` as uid 1000 with nothing on its input, so only the finger can let it through. The signals of another
 //! connection come from a process of uid 65534 (this program again, `fprint-login-test send`).
 //!
+//! The logins of sudo and su also run with every variable that names a bus set to sockets of this test: a program that gets
+//! rights from its file must not follow its caller there.
+//!
 //! One PASS/FAIL line per check, `FPRINT_LOGIN_TEST pass=N fail=M` last. The PAM slot is put back at the end.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -176,10 +181,10 @@ impl Drop for Proc {
 }
 
 impl Proc {
-    fn start(argv: &[&str], user: &std::ffi::CStr, id: u32) -> Res<Proc> {
+    fn start(argv: &[&str], env: &[(&str, String)], user: &std::ffi::CStr, id: u32) -> Res<Proc> {
         let user = user.to_owned();
         let mut cmd = Command::new(argv[0]);
-        cmd.args(&argv[1..]).env_clear().env("PATH", "/usr/bin:/bin").current_dir("/");
+        cmd.args(&argv[1..]).env_clear().env("PATH", "/usr/bin:/bin").envs(env.iter().map(|(k, v)| (k, v))).current_dir("/");
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // SAFETY: before exec in the forked child of a single-threaded process, on data prepared before the fork.
         unsafe {
@@ -227,14 +232,100 @@ async fn other_sends(dest: &str, rounds: u32) -> Res<()> {
 async fn other(verb: &str, dest: &str, rounds: u32) -> Res<()> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let me = me.to_str().ok_or("own path")?;
-    let (code, out) = Proc::start(&[me, "fprint-login-test", verb, dest, &rounds.to_string()], c"nobody", 65534)?.end().await?;
+    let (code, out) = Proc::start(&[me, "fprint-login-test", verb, dest, &rounds.to_string()], &[], c"nobody", 65534)?.end().await?;
     if code == Some(0) { Ok(()) } else { Err(format!("{verb} as another user: {code:?} {out}")) }
 }
 
+/// Sockets that take the place of a bus, and the variables by which a program would find them. Nobody answers there.
+struct Trap {
+    dir: String,
+    sockets: Vec<(&'static str, UnixListener)>,
+}
+
+impl Drop for Trap {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Trap {
+    /// (variable, socket). `bus` in XDG_RUNTIME_DIR is where a session's bus is looked for.
+    const SOCKETS: [(&'static str, &'static str); 4] = [
+        ("DBUS_SYSTEM_BUS_ADDRESS", "system"),
+        ("DBUS_STARTER_ADDRESS", "starter"),
+        ("DBUS_SESSION_BUS_ADDRESS", "session"),
+        ("XDG_RUNTIME_DIR", "bus"),
+    ];
+
+    fn new() -> std::io::Result<Trap> {
+        let dir = format!("/tmp/fprint-login-test-{}", std::process::id());
+        std::fs::create_dir(&dir)?;
+        let mut trap = Trap { dir, sockets: Vec::new() };
+        std::fs::set_permissions(&trap.dir, PermissionsExt::from_mode(0o755))?;
+        for (var, file) in Self::SOCKETS {
+            let path = format!("{}/{file}", trap.dir);
+            let socket = UnixListener::bind(&path)?;
+            socket.set_nonblocking(true)?;
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o666))?;
+            trap.sockets.push((var, socket));
+        }
+        Ok(trap)
+    }
+
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let mut env = vec![("DBUS_STARTER_BUS_TYPE", "system".to_string())];
+        env.extend(Self::SOCKETS.map(|(var, file)| match var {
+            "XDG_RUNTIME_DIR" => (var, self.dir.clone()),
+            _ => (var, format!("unix:path={}/{file}", self.dir)),
+        }));
+        env
+    }
+
+    /// The variables that somebody has followed since the last call. The connections end here.
+    fn followed(&self) -> Vec<&'static str> {
+        self.sockets.iter().filter(|(_, s)| s.accept().is_ok()).map(|(var, _)| *var).collect()
+    }
+}
+
+/// `fprint-login-test insecure DIR 0`: become a login of su that asks for the finger only, as root. Its file gives root
+/// nothing new, so it is no secure execution.
+fn insecure(dir: &str) -> Res<()> {
+    let stack = format!("{dir}/su");
+    std::fs::write(&stack, "auth required pam_fprintd.so max-tries=1 timeout=10\n").map_err(|e| e.to_string())?;
+    crate::pk_auth_test::own_mounts()?;
+    crate::pk_auth_test::bind(&stack, "/etc/pam.d/su")?;
+    Err(Command::new("/bin/su").args(["-c", "id", "leandro"]).exec().to_string())
+}
+
+/// Which variables the module follows when it may.
+async fn module_follows(trap: &Trap) -> Res<Vec<&'static str>> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let me = me.to_str().ok_or("own path")?;
+    let mut p = Proc::start(&[me, "fprint-login-test", "insecure", &trap.dir, "0"], &trap.env(), c"root", 0)?;
+    let t0 = Instant::now();
+    loop {
+        let ended = p.ended();
+        let followed = trap.followed();
+        if !followed.is_empty() {
+            return Ok(followed);
+        }
+        if ended {
+            return Err(format!("{:?}", p.end().await?));
+        }
+        if t0.elapsed() > WAIT {
+            return Err("nothing came".into());
+        }
+        tokio::time::sleep(TICK / 5).await;
+    }
+}
+
+const SUDO: &[&str] = &["/bin/sudo", "-k", "-S", "id"];
+const SU: &[&str] = &["/bin/su", "-c", "id"];
+
 /// A login of uid 1000 that waits for the finger, and its name on the bus.
-async fn login(state: &State) -> Res<(Proc, String)> {
+async fn login(state: &State, argv: &[&str], env: &[(&str, String)]) -> Res<(Proc, String)> {
     *state.lock().unwrap() = Login::default();
-    let mut p = Proc::start(&["/bin/sudo", "-k", "-S", "id"], c"leandro", 1000)?;
+    let mut p = Proc::start(argv, env, c"leandro", 1000)?;
     let t0 = Instant::now();
     loop {
         let claimant = {
@@ -320,11 +411,11 @@ async fn checks(t: &mut Tally) -> Res<()> {
     t.check("bus: the service's signals arrive", own == 4, &format!("{own} of 4"));
     t.check("bus: only the service's owner sends its signals", foreign == 0, &format!("{foreign} of another connection arrived"));
 
-    let (mut p, claimant) = login(&state).await?;
+    let (mut p, claimant) = login(&state, SUDO, &[]).await?;
     let (ok, out) = service_lets_in(&service, &claimant, &mut p).await?;
     t.check("login: the service's match lets the user in", ok, &out);
 
-    let (mut p, claimant) = login(&state).await?;
+    let (mut p, claimant) = login(&state, SUDO, &[]).await?;
     other_sends(&claimant, ROUNDS).await?;
     // Still in the same try: neither let in nor timed out, so the signals came while it listened.
     if p.ended() || !state.lock().unwrap().verifying {
@@ -340,13 +431,30 @@ async fn checks(t: &mut Tally) -> Res<()> {
     t.check("bus: its own signals reach a client", heard.is_ok(), &format!("{heard:?}"));
     let heard = hears().await;
     t.check("bus: its own signals reach root", heard.is_ok(), &format!("{heard:?}"));
-    let (mut p, claimant) = login(&state).await?;
+    let (mut p, claimant) = login(&state, SUDO, &[]).await?;
     other("owner", &claimant, ROUNDS).await?;
     let waiting = !p.ended() && state.lock().unwrap().verifying;
     t.check("login: only the bus says that the service has left", waiting, "the login no longer waits for the finger");
     if waiting {
         let (ok, out) = service_lets_in(&service, &claimant, &mut p).await?;
         t.check("login: it still takes the service's match after that", ok, &out);
+    }
+
+    let trap = Trap::new().map_err(|e| format!("sockets: {e}"))?;
+    let follows = module_follows(&trap).await;
+    t.check("bus address: the module follows the variable where it may", follows == Ok(vec!["DBUS_SYSTEM_BUS_ADDRESS"]), &format!("{follows:?}"));
+    for (name, argv) in [("sudo", SUDO), ("su", SU)] {
+        let started = login(&state, argv, &trap.env()).await;
+        let followed = trap.followed();
+        let what = format!("bus address: {name} does not take it from its caller");
+        match started {
+            Ok((mut p, claimant)) => {
+                t.check(&what, followed.is_empty(), &format!("{followed:?}"));
+                let (ok, out) = service_lets_in(&service, &claimant, &mut p).await?;
+                t.check(&format!("bus address: {name} takes the match of the system's service"), ok, &out);
+            }
+            Err(e) => t.check(&what, false, &format!("{followed:?} {e}")),
+        }
     }
     Ok(())
 }
@@ -370,6 +478,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
             "send" => rt.block_on(send(dest, rounds)),
             "owner" => rt.block_on(send_owner(dest, rounds)),
             "hears" => rt.block_on(hears()),
+            "insecure" => insecure(dest),
             _ => Err(format!("{verb}?")),
         };
         return match r {

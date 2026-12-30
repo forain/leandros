@@ -337,7 +337,7 @@ async fn user_stage(t: &mut Count) -> zbus::Result<()> {
 
 // ---------------------------------------------------------------- root's part
 
-fn bind(from: &str, to: &str) -> Result<(), String> {
+pub(crate) fn bind(from: &str, to: &str) -> Result<(), String> {
     let (f, t) = (CString::new(from).unwrap(), CString::new(to).unwrap());
     // SAFETY: valid C strings.
     match unsafe { libc::mount(f.as_ptr(), t.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } {
@@ -346,8 +346,8 @@ fn bind(from: &str, to: &str) -> Result<(), String> {
     }
 }
 
-fn prepare() -> Result<(), String> {
-    let io = |what: &str| { let what = what.to_string(); move |e: std::io::Error| format!("{what}: {e}") };
+/// From here on, what this process mounts is seen by it and its children alone.
+pub(crate) fn own_mounts() -> Result<(), String> {
     // SAFETY: plain calls with constant strings.
     unsafe {
         if libc::unshare(libc::CLONE_NEWNS) != 0
@@ -356,6 +356,12 @@ fn prepare() -> Result<(), String> {
             return Err(format!("mount namespace: {}", std::io::Error::last_os_error()));
         }
     }
+    Ok(())
+}
+
+fn prepare() -> Result<(), String> {
+    let io = |what: &str| { let what = what.to_string(); move |e: std::io::Error| format!("{what}: {e}") };
+    own_mounts()?;
     let _ = std::fs::remove_dir_all(DIR);
     std::fs::create_dir(DIR).map_err(io(DIR))?;
     std::fs::set_permissions(DIR, PermissionsExt::from_mode(0o755)).map_err(io(DIR))?;
