@@ -78,8 +78,18 @@ fn prefix_match(a: &[u8; 16], p: &[u8; 16], len: u8) -> bool {
 /// Route steps 4-5 of D7 for a non-link-local destination: longest on-link
 /// prefix (ties to the lower metric), else the lowest-metric default router,
 /// on stacks with carrier. `None` is ENETUNREACH.
-pub(crate) fn route(dst: Ipv6Address) -> Option<Sid> {
+fn route(dst: Ipv6Address) -> Option<Sid> {
     best(&dst.0, None).filter(|b| b.2 >= 2).map(|b| (b.2 - 1) as Sid)
+}
+
+/// The stack of the initial namespace that leads to `dst`, a NIC's or a virtual link's.
+pub(crate) fn route_any(dst: Ipv6Address) -> Option<Sid> { over_link(&dst.0).map(|r| r.sid).or_else(|| route(dst)) }
+
+/// The route to `dst` over a virtual link of the initial namespace, unless a NIC has a better one: a longer prefix, then a
+/// lower metric.
+fn over_link(dst: &[u8; 16]) -> Option<crate::tunbe::Via6> {
+    let l = crate::tunbe::best6(0, *dst, None)?;
+    best(dst, None).map_or(true, |n| l.plen > n.0 || (l.plen == n.0 && l.metric <= n.1)).then_some(l)
 }
 
 /// Is there a route to `dst` over NIC stack `sid`, whatever the others have?
@@ -109,7 +119,7 @@ fn best(dst: &[u8; 16], only: Option<Sid>) -> Option<(u8, u32, u32, Option<[u8; 
 pub(crate) fn can_route(sid: Sid, dst: Ipv6Address) -> bool {
     if sid < 1 || sid >= FIRST_DYN { return false; }
     if is_link_local(&dst.0) { return ll_of(sid - 1).is_some(); }
-    route(dst) == Some(sid)
+    route_any(dst) == Some(sid)
 }
 
 /// Replace the IPv4 address of `i` (`None` removes it), keeping every IPv6 one.
@@ -501,7 +511,7 @@ fn withdraw(id: usize, s: &mut crate::NetStack) {
             for c in keep { let _ = v.push(c); }
         });
     }
-    if st.router.is_some() { s.interface.routes_mut().remove_default_ipv6_route(); }
+    if st.router.is_some() { set_routes(id, s); }
     PREFIXES.lock().retain(|e| e.0 != sid);
     ROUTERS.lock().retain(|e| e.0 != sid);
     if st.addrs.iter().any(|a| a.is_some()) || st.router.is_some() { iface::notify(id as u8); }
@@ -607,10 +617,7 @@ fn use_router(id: usize, s: &mut crate::NetStack, now: u64) -> bool {
     SLAAC.lock()[id].renew.uses(used, now, crate::igmp3::rnd(256) as u8);
     if new != cur {
         SLAAC.lock()[id].router = new;
-        match new {
-            Some(a) => { let _ = s.interface.routes_mut().add_default_ipv6_route(Ipv6Address(a)); }
-            None => { s.interface.routes_mut().remove_default_ipv6_route(); }
-        }
+        set_routes(id, s);
     }
     // The table lists every router, the one in use first (`best` takes the first of equal ones).
     let list = || new.into_iter().chain(all.iter().map(|r| r.addr).filter(|a| Some(*a) != new)).map(|a| (sid, a, 1024));
@@ -857,7 +864,7 @@ pub(crate) fn lookup6(dst: [u8; 16]) -> Option<(u32, Option<[u8; 16]>)> {
     if is_link_local(&dst) {
         return netdev::iter().find(|n| ll_of(n.id).is_some()).map(|n| (n.id as u32 + 2, None));
     }
-    best(&dst, None).map(|b| (b.2, b.3))
+    over_link(&dst).map(|l| (l.ifindex, l.gw)).or_else(|| best(&dst, None).map(|b| (b.2, b.3)))
 }
 
 fn nic_name(id: usize) -> alloc::string::String { netdev::get(id).map(|n| alloc::string::String::from(n.name())).unwrap_or_default() }
@@ -931,8 +938,6 @@ pub(crate) fn apply(ns: u16, op: RtOp) -> i32 {
                 match gw.and_then(|g| best(&g, None)) { Some(b) => oif = b.2, None => return 22 }
             }
             if oif != 1 && nic_of(oif).is_none() { return 19; }
-            // A default route without a gateway is not made: the stack's default route is the advertised router's.
-            if gw.is_none() && plen == 0 { return 95; }
             {
                 let mut t = STATIC_R.lock();
                 if let Some(i) = t.iter().position(|r| r.dst == dst && r.plen == plen && r.oif == oif && r.metric == metric) {
@@ -959,24 +964,37 @@ pub(crate) fn apply(ns: u16, op: RtOp) -> i32 {
     }
 }
 
-/// Mirror the gateway routes of NIC `oif` into its smoltcp interface.
+/// Mirror the static routes of NIC `oif` into its smoltcp interface.
 fn sync_static_routes(oif: u32) {
     let Some(nif) = nic_of(oif) else { return };
-    let mine: Vec<R6> = STATIC_R.lock().iter().filter(|r| r.oif == oif).cloned().collect();
-    if let Some(ref mut s) = *crate::stack_for(iface::sid_of(nif.id)) {
-        s.interface.routes_mut().update(|t| {
-            t.retain(|r| !(matches!(r.cidr.address(), IpAddress::Ipv6(_)) && r.cidr.prefix_len() != 0));
-            for r in &mine {
-                let _ = t.push(smoltcp::iface::Route {
-                    cidr: IpCidr::new(IpAddress::Ipv6(Ipv6Address(r.dst)), r.plen),
-                    // Without a gateway the destinations are neighbours themselves.
-                    via_router: r.gw.map_or(smoltcp::iface::Route::ON_LINK, |g| IpAddress::Ipv6(Ipv6Address(g))),
-                    preferred_until: None, expires_at: None,
-                });
-            }
-        });
-    }
+    if let Some(ref mut s) = *crate::stack_for(iface::sid_of(nif.id)) { set_routes(nif.id as usize, s); }
     iface::notify(nif.id);
+}
+
+/// Rebuild the IPv6 routes of netif `id`'s stack: the router in use and the static routes (stack lock held by the caller).
+fn set_routes(id: usize, s: &mut crate::NetStack) {
+    let oif = id as u32 + 2;
+    // Before the static routes: `best` takes the router of two default routes with one metric last, too.
+    let mut all: Vec<Stack6> = STATIC_R.lock().iter().filter(|r| r.oif == oif).map(|r| (r.dst, r.plen, r.gw, r.metric)).collect();
+    if let Some(a) = SLAAC.lock()[id].router { all.push(([0; 16], 0, Some(a), 1024)); }
+    s.interface.routes_mut().update(|t| {
+        t.retain(|r| !matches!(r.cidr.address(), IpAddress::Ipv6(_)));
+        for r in stack_routes(&all) { let _ = t.push(r); }
+    });
+}
+
+/// An IPv6 route for a stack: `(prefix, length, gateway, metric)`.
+pub(crate) type Stack6 = ([u8; 16], u8, Option<[u8; 16]>, u32);
+
+/// What a stack's table gets of `routes`. It knows no metric: of those with one prefix the lowest, of equal ones the first.
+pub(crate) fn stack_routes(routes: &[Stack6]) -> Vec<smoltcp::iface::Route> {
+    let better = |i: usize, r: &Stack6| routes.iter().enumerate().any(|(j, o)| o.0 == r.0 && o.1 == r.1 && (o.3, j) < (r.3, i));
+    routes.iter().enumerate().filter(|&(i, r)| !better(i, r)).map(|(_, r)| smoltcp::iface::Route {
+        cidr: IpCidr::new(IpAddress::Ipv6(Ipv6Address(r.0)), r.1),
+        // Without a gateway the destinations are neighbours themselves.
+        via_router: r.2.map_or(smoltcp::iface::Route::ON_LINK, |g| IpAddress::Ipv6(Ipv6Address(g))),
+        preferred_until: None, expires_at: None,
+    }).collect()
 }
 
 /// The NIC's global v6 address (SLAAC, else a static one with scope global).
@@ -990,7 +1008,8 @@ pub(crate) fn nic_global(id: u8) -> Option<[u8; 16]> {
 
 /// Egress for a forwarded v6 packet: `(nic id, next hop, source address)`. Only NICs (never a dynamic link).
 pub(crate) fn nic_route6(dst: [u8; 16]) -> Option<(u8, [u8; 16], [u8; 16])> {
-    let (oif, gw) = lookup6(dst)?;
+    if lo_static(&Ipv6Address(dst)) { return None; }
+    let (_, _, oif, gw) = best(&dst, None)?;
     if oif < 2 { return None; }
     let id = (oif - 2) as u8;
     if (id as usize) >= netdev::count() { return None; }

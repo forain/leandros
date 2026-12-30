@@ -169,7 +169,7 @@ pub(crate) fn route_from(ns: u16, src: [u8; 4], dst: IpAddress) -> Option<Sid> {
     if is_loopback(dst) { return Some(LO); }
     if let IpAddress::Ipv6(a) = dst {
         if crate::ip6::is_link_local(&a.0) { return None; }
-        return crate::tunbe::route6_in_ns(0, a.0).or_else(|| crate::ip6::route(a));
+        return crate::ip6::route_any(a);
     }
     main_sid(v4(dst)?)
 }

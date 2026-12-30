@@ -911,32 +911,30 @@ pub(crate) fn routes6(ns: u16) -> Vec<rtnetlink::R6> {
     out
 }
 
-/// The vif of `ns` a v6 destination leaves through: the longest on-link prefix.
+/// The vif of `ns` a v6 destination leaves through.
 pub(crate) fn route6_in_ns(ns: u16, dst: [u8; 16]) -> Option<Sid> { route6_via(ns, dst, None) }
 
 /// `route6_in_ns` among the routes over `only`, when one is given.
-pub(crate) fn route6_via(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Sid> {
-    let sids: Vec<Sid> = sids_of(ns).into_iter().filter(|&s| only.map_or(true, |o| o == s)).collect();
-    let mut best: Option<(u8, Sid)> = None;
-    for &s in &sids {
-        for (a, p) in addrs6_of(s) {
-            if a[0] == 0xfe && a[1] == 0x80 { continue; }
-            let full = (p / 8) as usize;
-            let ok = dst[..full] == a[..full] && (p % 8 == 0 || (dst[full] ^ a[full]) >> (8 - p % 8) == 0);
-            if ok && best.map_or(true, |b| p > b.0) { best = Some((p, s)); }
-        }
-    }
-    if best.is_none() {
-        // No on-link prefix: the longest static gateway route (a default route included).
+pub(crate) fn route6_via(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Sid> { best6(ns, dst, only).map(|r| r.sid) }
+
+/// An IPv6 route over a vif.
+pub(crate) struct Via6 { pub plen: u8, pub metric: u32, pub sid: Sid, pub ifindex: u32, pub gw: Option<[u8; 16]> }
+
+/// The route to `dst` over the vifs of `ns`, or over `only`, that are up: the longest prefix, on-link or static, then the lowest metric.
+pub(crate) fn best6(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Via6> {
+    let mut best: Option<Via6> = None;
+    for sid in sids_of(ns).into_iter().filter(|&s| only.map_or(true, |o| o == s)) {
+        let on_link = addrs6_of(sid);
         let v = VIFS.lock();
-        for s in sids {
-            let Some(x) = v[s as usize].as_ref() else { continue };
-            for &(d, p, _, _) in &x.routes6 {
-                if pfx_match(&d, &dst, p) && best.map_or(true, |b| p > b.0) { best = Some((p, s)); }
+        let Some(x) = v[sid as usize].as_ref().filter(|x| x.admin_up) else { continue };
+        let on_link = on_link.iter().filter(|(a, _)| !crate::ip6::is_link_local(a)).map(|&(a, p)| (a, p, [0; 16], 256));
+        for (d, plen, g, metric) in on_link.chain(x.routes6.iter().copied()) {
+            if pfx_match(&d, &dst, plen) && best.as_ref().map_or(true, |b| plen > b.plen || (plen == b.plen && metric < b.metric)) {
+                best = Some(Via6 { plen, metric, sid, ifindex: x.ifindex, gw: (g != [0; 16]).then_some(g) });
             }
         }
     }
-    best.map(|b| b.1)
+    best
 }
 
 fn sids_of(ns: u16) -> Vec<Sid> { NETNS.lock().get(&ns).map_or(Vec::new(), |st| st.sids.iter().copied().collect()) }
@@ -978,7 +976,6 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
                     g
                 }
                 None => {
-                    if plen == 0 { return Some(95); }
                     // Connected routes come from the addresses; pasta/ip re-add them when duplicating a host's table.
                     if crate::ip6::is_link_local(&dst) || dst[0] == 0xff
                         || x.addrs6.iter().any(|&(a, p)| p == plen && pfx_match(&a, &dst, p)) { return Some(0); }
@@ -999,6 +996,13 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
     resync_routes(ns, sid);
     drivers::netdev::kick();
     Some(0)
+}
+
+/// Is a route write in the initial namespace one over a virtual link, named or found by its gateway, and not over a NIC?
+fn over_vif6(op: &RtOp) -> bool {
+    let (RtOp::AddRoute6 { gw, oif, .. } | RtOp::DelRoute6 { gw, oif, .. }) = op else { return false };
+    if *oif != 0 { return sid_by_ifindex(0, *oif).is_some(); }
+    gw.is_some_and(|g| !crate::ip6::is_link_local(&g) && crate::ip6::route_any(smoltcp::wire::Ipv6Address(g)).is_some_and(|s| s >= FIRST_DYN))
 }
 
 fn resync_routes(ns: u16, sid: Sid) {
@@ -1058,14 +1062,8 @@ fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
                     cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix), via_router, preferred_until: None, expires_at: None,
                 });
             }
-            for (d, p, g, _) in v6 {
-                // `::` for a gateway is a route without one (`Route::ON_LINK`).
-                let _ = t.push(smoltcp::iface::Route {
-                    cidr: IpCidr::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(d)), p),
-                    via_router: IpAddress::Ipv6(smoltcp::wire::Ipv6Address(g)),
-                    preferred_until: None, expires_at: None,
-                });
-            }
+            let v6: Vec<_> = v6.into_iter().map(|(d, p, g, m)| (d, p, (g != [0; 16]).then_some(g), m)).collect();
+            for r in crate::ip6::stack_routes(&v6) { let _ = t.push(r); }
         });
     }
 }
@@ -1084,7 +1082,7 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), CAP_NET_ADMIN) { return 1; }
     match op {
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } if sid_by_ifindex(ns, match &op { RtOp::AddAddr6 { index, .. } | RtOp::DelAddr6 { index, .. } => *index, _ => 0 }).is_some() => rtnl_addr6(ns, op).unwrap_or(19),
-        RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } if ns != 0 => rtnl_route6(ns, op).unwrap_or(19),
+        RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } if ns != 0 || over_vif6(&op) => rtnl_route6(ns, op).unwrap_or(19),
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } | RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } => crate::ip6::apply(ns, op),
         RtOp::SetLink { index, up, mtu, mac, name, master, ns: nsel } => {
             let sid;
