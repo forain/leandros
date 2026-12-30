@@ -53,4 +53,5 @@ Erasing a whole disk (the default mode) checks one thing about other disks: an E
 | `scripts/dualboot-free-test.sh <arch>`, `scripts/dualboot-reinstall-test.sh` | free-space and reinstall dual boot against a generated fixture disk (`scripts/make-dualboot-fixture.sh`; found without `FX_DIR` through `scripts/lib/fxdir.sh`) `DBREINST_SETUP=1` also covers keep-home with the same user |
 | `scripts/dualboot-gui-test.sh`, `ports/leandros-installer/test/guiwalk.py` | the GUI walked through its steps |
 | suites `instsetup` (setup end to end on NVMe) and `guiwalk` | opt-in in `runtests` |
+| suite `instgui`: `leandros-installer --self-test-setup` | the setup pages' logic and the exact arguments for the backend, without a display; also part of the everyday run |
 | suite `rawwrite` | block write throughput floors (virtio and NVMe) and a SHA check; raw block writes are sent as one multi-block request, which took the virtio install test from about two hours to about 96 s |
