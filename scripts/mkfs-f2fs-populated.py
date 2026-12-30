@@ -136,10 +136,12 @@ def _greetd_stage_dir(arch):
     (another lane may have built different sources there). Missing -> run
     ports/greetd/build.sh for this arch (cached per hash). Returns None when
     the cache is absent and GREETD_NO_AUTOBUILD is set (image ships no greetd,
-    as before when nothing was staged)."""
+    as before when nothing was staged). A build with cargo's trim-paths (a
+    release image) has its own folder, greetd-lane-trimmed, as in build.sh."""
     import subprocess
+    lane = "greetd-lane-trimmed" if os.environ.get("CARGO_PROFILE_RELEASE_TRIM_PATHS") else "greetd-lane"
     d = os.path.expanduser(
-        f"~/code/leandros-artifacts/greetd-lane/{arch}/{_greetd_src_hash()}")
+        f"~/code/leandros-artifacts/{lane}/{arch}/{_greetd_src_hash()}")
     if os.path.exists(os.path.join(d, "greetd")):
         return d
     if os.environ.get("GREETD_NO_AUTOBUILD"):

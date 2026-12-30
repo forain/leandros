@@ -146,12 +146,13 @@ python3 "$R5/mkimage.py" --out "$RAW" --version "$VERSION" --kernel "$KERNEL" --
     --boot-dir "$BOOT" --cmdline "$CMDLINE" --epoch "$SOURCE_DATE_EPOCH"
 T2=$(date +%s)
 say "check:"
-# The builder's own folders and names must not be in the image. On a build machine that compiles below a
-# home folder the Rust programs still carry such paths (panic locations): see README.md, "Build paths".
+# The builder's own folders and names must not be in the image (rpi5/README.md, "Build paths").
 # RPI5_IMAGE_PATHS=warn shows them without failing, for a trial build on a developer's machine.
 FORBID=()
+OPT=--forbid
+if [[ "${RPI5_IMAGE_PATHS:-fail}" == warn ]]; then OPT=--forbid-warn; fi
 for t in "$HOME" "$ROOT" "$(hostname 2>/dev/null || true)"; do
-    [[ ${#t} -ge 4 ]] && FORBID+=("--forbid$([[ "${RPI5_IMAGE_PATHS:-fail}" == warn ]] && echo -warn)" "$t")
+    if [[ ${#t} -ge 4 ]]; then FORBID+=("$OPT" "$t"); fi
 done
 python3 "$R5/check-image.py" "$RAW" --lock "$R5/boot-files.lock" --kernel "$KERNEL" --initrd "$INITRD" --root "$ROOTIMG" \
     --manifest "$MANIFEST" "${FORBID[@]}" | sed 's/^/    /'

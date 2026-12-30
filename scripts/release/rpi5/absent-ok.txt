@@ -1,6 +1,14 @@
 # Inputs the Raspberry Pi 5 release image is built without, on purpose (LEANDROS_IMAGE_ABSENT_OK, format of
-# scripts/image-absent-ok.txt). Every other absent input still stops the build.
+# scripts/image-absent-ok.txt). They are left out also when the machine has them. Every other absent input
+# still stops the build.
 # <*|x86_64|aarch64> <path pattern> -- <reason>
 aarch64 $SIB/doomgeneric/doom1.wad -- game data of another publisher: not passed on in a release
 aarch64 $SIB/mame/roms/* -- arcade ROMs: may not be passed on
 aarch64 $SIB/disks-rs/crates/provisioning/tests/use_whole_disk.kdl -- data of the test program disktester, which a release does not need
+# Test and measurement programs that a developer's machine has prebuilt: not made by a public checkout, no part of
+# the system uses them, and they carry the paths of the machine they were built on.
+aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vkrender -- Vulkan test program
+aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vkwl -- Vulkan on Wayland test program
+aarch64 $ART/m9-wlglobals/out/wl-globals-aarch64 -- lists the Wayland globals, for measurement only
+aarch64 $ART/m14-wlinput/out/wlinput-aarch64 -- counts Wayland input events, for measurement only
+aarch64 $ART/greetd-lane*/aarch64/*/fakegreet -- test stand-in for greetd, started only by hand (greeter-fake)

@@ -45,6 +45,12 @@ with tempfile.TemporaryDirectory() as d:
     rec = im.Recorder("x86_64", d + "/out2.img")
     del os.environ["LEANDROS_IMAGE_ABSENT_OK"]
     assert ("*/left-out/*", "may not be passed on") in rec.accept and len(rec.accept) == len(im.load_accept("x86_64")) + 1
+    # ... and one that is there is left out all the same, but only for the packer's own checks
+    os.mkdir(d + "/left-out")
+    open(d + "/left-out/prog", "w").write("x")
+    assert not ns["probe"](d + "/left-out/prog") and ns["probe"](d + "/here") and os.access(d + "/left-out/prog", os.R_OK)
+    assert rec.missing() == []
+    os.path.exists, os.path.isfile, os.path.isdir = real
     assert len(im.Recorder("x86_64", d + "/out3.img").accept) == len(im.load_accept("x86_64"))
     os.path.exists, os.path.isfile, os.path.isdir = real
 

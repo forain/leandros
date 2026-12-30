@@ -15,7 +15,8 @@ Compare the lists of two machines:  scripts/imgmanifest.py diff A.files B.files
 (exit 0: identical; 3: only contents differ; 1: files or their modes differ).
 
 LEANDROS_IMAGE_ABSENT_OK=<file> names a second list like scripts/image-absent-ok.txt (a release image: the
-inputs it leaves out on purpose).
+inputs it leaves out on purpose). An input on this list counts as absent also when the machine has it, so the
+image of a developer's machine has the same files as the one of a public checkout.
 
 Without LEANDROS_IMAGE_STRICT nothing here runs.
 """
@@ -75,8 +76,8 @@ class Recorder:
         self.accept = load_accept(arch) if accept is None else accept
         # A release leaves inputs out on purpose (what may not be passed on): its own list, same format.
         extra = os.environ.get("LEANDROS_IMAGE_ABSENT_OK")
-        if accept is None and extra:
-            self.accept = self.accept + load_accept(arch, extra)
+        self.leave_out = load_accept(arch, extra) if accept is None and extra else []
+        self.accept = self.accept + self.leave_out
         self.absent = {}
         self._exists = os.path.exists
         for name in ("exists", "isfile", "isdir"):
@@ -85,15 +86,22 @@ class Recorder:
     def _wrap(self, real):
         def check(p):
             found = real(p)
-            if not found and isinstance(p, (str, os.PathLike)):
+            if (not found or self.leave_out) and isinstance(p, (str, os.PathLike)):
                 fr = sys._getframe(1)
                 code = fr.f_code
                 src = os.path.basename(code.co_filename)
-                if (os.path.dirname(os.path.abspath(code.co_filename)) == HERE and src not in NOT_INPUTS
-                        and code.co_name not in SEARCHES):
-                    self.absent.setdefault(os.path.abspath(p), f"{src}:{fr.f_lineno}")
+                if os.path.dirname(os.path.abspath(code.co_filename)) == HERE and src not in NOT_INPUTS:
+                    if found and self._listed(p, self.leave_out):
+                        found = False
+                    if not found and code.co_name not in SEARCHES:
+                        self.absent.setdefault(os.path.abspath(p), f"{src}:{fr.f_lineno}")
             return found
         return check
+
+    @staticmethod
+    def _listed(p, entries):
+        t = tokens(os.path.abspath(p))
+        return any(fnmatch.fnmatchcase(t, pat) for pat, _why in entries)
 
     def missing(self):
         """[(path, where)] absent now, not accepted."""
@@ -101,8 +109,7 @@ class Recorder:
         for p, where in self.absent.items():
             if p.startswith(self.out) or self._exists(p):
                 continue
-            t = tokens(p)
-            if not any(fnmatch.fnmatchcase(t, pat) for pat, _why in self.accept):
+            if not self._listed(p, self.accept):
                 out.append((p, where))
         return out
 

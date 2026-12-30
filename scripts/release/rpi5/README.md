@@ -13,6 +13,7 @@ debug serial port, the same programs as every other LeandrOS root.
 | `mkimage.py` | MBR, FAT32 boot partition (mkfs.vfat and mtools) and the f2fs root, without root rights; same inputs give the same image |
 | `check-image.py` | what can be proven without a board (below) |
 | `known-test-keys.txt` | hashes of the private keys that are published test vectors in packaged libraries |
+| `absent-ok.txt` | the inputs left out of this image on purpose, each with its reason |
 | `image-test.sh` | tests of these tools with made-up parts (no build, no network); part of the `hostunit` suite |
 | `../THIRD-PARTY.md` | every file in the image that is not built from our sources: source, sha256, licence |
 
@@ -71,6 +72,12 @@ None of these is small: 1, 2 and 5 are kernel work (the SD driver in the runtime
 `pcie1`), 3 and 4 are a Pi mode of the installer. Until then the card is the system: the live session writes
 to the card's root, and what is saved there stays.
 
+## Size of the image
+
+Measured with version `0.0.0-w9`: 4,895,801,344 bytes raw (4669 MiB: 512 MiB boot partition, the rest the root, about
+half of it free), 604,790,840 bytes as `.img.xz` (576 MiB; a release asset may have 2048 MiB). The script prints both
+numbers for each build and fails above the limit.
+
 ## Size of the root: fixed, it does not grow
 
 Nothing in the tree grows an f2fs file system or makes a home partition on the first start. The root file
@@ -100,6 +107,10 @@ switched on through the environment, so every crate's own build script gets it),
 package's name and version. `check-image.py --forbid` then searches the whole image for the home folder, the
 checkout folder and the host name of the build machine and fails on any of them. `RPI5_IMAGE_TRIM_PATHS=0` builds
 without the remedy and `RPI5_IMAGE_PATHS=warn` only shows the counts; both are for trials, not for a release.
+
+greetd is taken from a cache keyed by its sources; a trimmed build has its own (`greetd-lane-trimmed`). Test programs
+that only a developer's machine has prebuilt carry paths too. `absent-ok.txt` names them with the inputs that may
+not be passed on (game data): what it names is left out of the image also when the machine has it.
 
 ### Private keys in the scan
 
