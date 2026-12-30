@@ -4523,11 +4523,11 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
 fn proc_moved_file(f: &[u8]) -> bool {
     proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) || (f == b"fd" && proc_links_synth(PROC_FD)) || (f == b"ns" && proc_links_synth(PROC_NS))
 }
-/// `procfs.fd=1`: the list `/proc/<pid>/fd`, and what lstat and readlink say of the links in it, come from the synth tree. Off by default:
-/// a listing takes twice as long there. The mount claims only the list: whoever follows a link needs the open file itself (a deleted file, a pipe,
+/// On by default, off with `procfs.fd=0`: the list `/proc/<pid>/fd`, and what lstat and readlink say of the links in it, come from the synth
+/// tree. The mount claims only the list: whoever follows a link needs the open file itself (a deleted file, a pipe,
 /// a file of another mount namespace), which its text does not name, so that stays with the code that has the descriptor table.
 pub const PROC_FD: u32 = 1;
-/// `procfs.ns=1`: the same for `/proc/<pid>/ns`.
+/// On by default, off with `procfs.ns=0`: the same for `/proc/<pid>/ns`.
 pub const PROC_NS: u32 = 2;
 /// On by default, off with `procfs.exe=0`: lstat and readlink of `/proc/<pid>/exe`.
 pub const PROC_EXE: u32 = 4;
@@ -4535,7 +4535,7 @@ pub const PROC_EXE: u32 = 4;
 pub const PROC_CWD: u32 = 8;
 /// On by default, off with `procfs.root=0`: lstat and readlink of `/proc/<pid>/root`.
 pub const PROC_ROOT: u32 = 16;
-static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(PROC_EXE | PROC_CWD | PROC_ROOT);
+static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(PROC_FD | PROC_NS | PROC_EXE | PROC_CWD | PROC_ROOT);
 pub(crate) fn set_proc_links(bit: u32, on: bool) {
     if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
 }
@@ -4627,8 +4627,8 @@ pub fn proc_link_show(vname: &[u8], tname: Option<&[u8]>, what: ProcLink, out: &
     out.extend_from_slice(&s);
     Ok(())
 }
-/// `procfs.fdinfo=1`: `fdinfo` and what is in it are on the synth tree too. Off by default until its speed is measured.
-static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// `fdinfo` and what is in it are on the synth tree too; `procfs.fdinfo=0` takes them off.
+static PROC_FDINFO_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(true);
 pub(crate) fn set_proc_fdinfo(on: bool) { PROC_FDINFO_SYNTH.store(on, atomic::Ordering::Relaxed); }
 pub fn proc_fdinfo_synth() -> bool { PROC_FDINFO_SYNTH.load(atomic::Ordering::Relaxed) }
 /// `fdinfo` and everything below it.

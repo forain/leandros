@@ -4245,13 +4245,13 @@ static pid_t en_run(const char *path) {
     return c;
 }
 /* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. LeandrOS
- * with procfs.fdinfo=1, else the open keeps the text. */
+ * with procfs.fdinfo=0: the open keeps the text. */
 static void fdinfo_now(void) {
     const char *n = "fdinfo_now";
     char o[4096] = "", p[96], b[256];
     pt_slurp("/proc/cmdline", o, sizeof o);
     struct utsname u;
-    if (uname(&u) == 0 && strstr(u.release, "leandros") && !strstr(o, "procfs.fdinfo=1")) { skip(n, "needs procfs.fdinfo=1"); return; }
+    if (uname(&u) == 0 && strstr(u.release, "leandros") && strstr(o, "procfs.fdinfo=0")) { skip(n, "not with procfs.fdinfo=0"); return; }
     char f[] = "/tmp/fdinfoXXXXXX";
     int low = mkstemp(f), at = 0, i = -1, fd = fcntl(low, F_DUPFD_CLOEXEC, 200);   /* a number the folder itself does not get */
     if (low >= 0) close(low);
@@ -4762,7 +4762,7 @@ static void fd_links(void) {
         if (strcmp(l, w)) { fail(n, "%s: '%s' want '%s'", p, l, w); goto out; }
         if (readlink(p, l, 3) != 3 || strncmp(l, w, 3)) { fail(n, "%s: short buffer", p); goto out; }
         if (access(p, F_OK)) { fail(n, "access %s (%s): %s", p, w, strerror(errno)); goto out; }
-        if (proc_opt("procfs.fd=1") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
+        if (!proc_off("procfs.fd=0") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
     }
     /* No other names than the numbers of what is open. */
     static const char *const no[] = { "/proc/self/fd/0%d", "/proc/self/fd/+%d", "/proc/self/fd/%dx", "/proc/self/fd/ %d", "/proc/self/fd/-%d", "/proc/thread-self/fd/00%d" };
@@ -4862,7 +4862,7 @@ static void fd_list_changes(void) {
     kill(c, SIGKILL);
     waitpid(c, NULL, 0);
     if (e < 0 || k <= 0) { fail(n, "list %s: %s", p, strerror(errno)); if (e >= 0) close(e); goto out; }
-    if (proc_opt("procfs.fd=1")) {
+    if (!proc_off("procfs.fd=0")) {
         k = syscall(SYS_getdents64, e, buf, sizeof buf);
         if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
     }
@@ -4930,7 +4930,7 @@ static void ns_links(void) {
         if (stat(p, &to)) { fail(n, "stat %s: %s", p, strerror(errno)); return; }
         snprintf(want, sizeof want, "%s:[%lu]", i % 8 == 7 ? "pid" : nm, (unsigned long)to.st_ino);
         if (strcmp(l, want)) { fail(n, "%s: '%s' want '%s'", p, l, want); return; }
-        if (proc_opt("procfs.ns=1") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
+        if (!proc_off("procfs.ns=0") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
     }
     if (!link_errno("/proc/self/ns/none", ENOENT) || !link_errno("/proc/self/ns/ne", ENOENT) || !link_errno("/proc/self/ns/net0", ENOENT)) { fail(n, "a name that is none"); return; }
     int r = link_ended("ns/net");
