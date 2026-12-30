@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>video check</title>
+<style>body{margin:0;background:#000;color:#fff;font:20px monospace}video{width:100%;max-height:92vh}</style>
+<!-- play.html#NAME.mp4 plays NAME.mp4 from the same directory in a loop. -->
+<video muted autoplay loop controls></video>
+<div id="s">no clip: add #file.mp4 to the address</div>
+<script>
+const v = document.querySelector('video'), s = document.getElementById('s');
+const name = decodeURIComponent(location.hash.slice(1));
+if (name) {
+  v.src = name;
+  setInterval(() => {
+    const q = v.getVideoPlaybackQuality();
+    s.textContent = v.error ? `${name}: cannot play (error ${v.error.code})`
+      : `${name} ${v.videoWidth}x${v.videoHeight}: ${q.totalVideoFrames} frames, ${q.droppedVideoFrames} dropped`;
+  }, 1000);
+}
+window.onhashchange = () => location.reload();
+</script>
