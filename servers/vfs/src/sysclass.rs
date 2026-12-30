@@ -333,16 +333,6 @@ fn blkdir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> 
     Some((w.p, false))
 }
 
-/// Is entry `idx` of overlay directory `(dev, level)` a symlink (DT_LNK)?
-pub fn dirent_link(dev: u16, level: u8, idx: usize) -> bool {
-    if dev == CHAR_DEV || dev == BLK_DEV { return true; }
-    match (dev >> 8) & 0xF {
-        c if c == super::sysinput::SI_CLS => super::sysinput::dirent_link(level, idx),
-        c if c == super::sysdrm::SD_CLS => super::sysdrm::dirent_link(level, idx),
-        _ => false,
-    }
-}
-
 /// Target of the generated symlink at `path` (readlink body); `None` when it is not one.
 pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if let Some((maj, min)) = blk_entry(path) {
@@ -434,20 +424,6 @@ fn normalize(p: &[u8]) -> alloc::vec::Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Path of an overlay directory from its `(dev, level)` id: what an O_PATH fd
-// of a synthesized directory answers to /proc/self/fd/N readlink, openat and
-// bind-mount source resolution. Generic on purpose: it walks the overlay from
-// its roots through `dir`/`dirent`, so every directory any overlay module can
-// resolve names its own path with no per-module inverse to keep in sync.
-
-const ROOTS: [&[u8]; 14] = [
-    b"/sys/class/power_supply", b"/sys/class/backlight", b"/sys/class/leds", b"/sys/class/rtc", b"/sys/power",
-    b"/sys/devices/cpu", b"/sys/firmware/acpi/tables",
-    b"/sys/class/drm", b"/sys/class/input", b"/sys/dev/char", b"/sys/dev/char/226:0", b"/sys/dev/block",
-    b"/sys/class/video4linux", b"/sys/class/media",
-];
-
-// ---------------------------------------------------------------------------
 // Registered node ids (kernfs-like): every overlay node has an id that decodes
 // with no table. A directory is `DIR_ID_BASE + dev<<8 | level`; a file or
 // symlink is `NODE_ID_BASE + (dev<<8 | level)<<8 | index` (its position in the
@@ -470,37 +446,6 @@ pub fn node_id(path: &[u8]) -> Option<u64> {
     for idx in 0..256usize {
         let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
         if &name[..n] == leaf { return Some(NODE_ID_BASE + (((d as u64) << 8 | l as u64) << 8) + idx as u64); }
-    }
-    None
-}
-
-/// First (breadth-first) path whose overlay directory id is `(dev, level)`.
-pub fn dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
-    use alloc::vec::Vec;
-    let mut q: Vec<Vec<u8>> = ROOTS.iter().map(|r| r.to_vec()).collect();
-    // The DRM card directory sits under the card's real /sys/devices path.
-    if let Some(t) = super::sys_readlink(b"/sys/class/drm/card0") {
-        let mut p = b"/sys/class/drm/".to_vec();
-        p.extend_from_slice(&t);
-        q.push(normalize(&p));
-    }
-    let mut i = 0;
-    while i < q.len() && i < 600 {
-        let p = q[i].clone();
-        i += 1;
-        let Some((d, l)) = (if is_path(&p) || is_tables_path(&p) { dir_or_tables(&p) } else { None }) else { continue };
-        if d == dev && l == level { return Some(p); }
-        let mut name = [0u8; NAME_LEN];
-        for idx in 0..256 {
-            let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
-            // Symlinks (class/drm/card0, dev/char/226:0) are not directories of
-            // their own: the canonical path goes through the real tree.
-            if dirent_link(d, l, idx) { continue; }
-            let mut c = p.clone();
-            c.push(b'/');
-            c.extend_from_slice(&name[..n]);
-            q.push(c);
-        }
     }
     None
 }
