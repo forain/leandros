@@ -1920,6 +1920,17 @@ SUITES = {
 GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900}  # umountbusy: waits of up to 60 s on a loaded machine
 
 
+# What a hang leaves behind, read once the ^C has given the console back. The second part says what a thread that uses no
+# processor time waits for: the place in the kernel, the system call with its arguments, and the connections of its
+# process with their states and queues (the inode in the socket's name is the one in /proc/net/tcp).
+STALL_DUMPS = (
+    ("processes", "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done"),
+    ("waits and connections",
+     "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; for p in /proc/[0-9]*; do echo STALLWAIT $p; "
+     "grep . $p/task/*/wchan $p/task/*/syscall /dev/null 2>/dev/null; ls -l $p/fd 2>/dev/null | grep socket:; done"),
+)
+
+
 def guest_timeout(c, timeout, scale):
     """The limit of a guest command: the base limit, or more where GUEST_TIMEOUTS says so."""
     return max([timeout] + [t * scale for k, t in GUEST_TIMEOUTS.items() if k in c])
@@ -3699,13 +3710,12 @@ def main(argv, _claimed=False):
                                 # nmflake): record every process left behind after
                                 # the ^C with its threads' states from /proc. Only
                                 # appended to the output; the verdict is unchanged.
-                                try:
-                                    d = driver.serial_run(
-                                        "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
-                                        timeout=120, arch=arch)
-                                    r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                for what, dump in STALL_DUMPS:
+                                    try:
+                                        d = driver.serial_run(dump, timeout=120, arch=arch)
+                                        r["output"] += f"\n--- {what} after the timeout ---\n" + d["output"]
+                                    except Exception:  # noqa: BLE001
+                                        pass
                     except Exception as e:  # noqa: BLE001
                         r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
                     after = c
