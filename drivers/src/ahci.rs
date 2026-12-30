@@ -698,10 +698,12 @@ impl Port {
     /// Recover the port after an error or a timeout. False: somebody else does it (or the lock was
     /// not to be had on the panic path); the caller keeps waiting.
     fn recover(&self, timeout: bool, quiet: bool, cx: Ctx) -> bool {
+        let was_ncq;
         {
             let mut st = if cx.nowait { match self.st.try_lock() { Some(s) => s, None => return false } } else { self.st.lock() };
             if st.resetting || self.dead.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) || st.out == 0 { return false; }
             st.resetting = true;
+            was_ncq = st.out_ncq;
         }
         let (tfd, serr, is, ci, sact) = (self.r(PX_TFD), self.r(PX_SERR), self.is_acc.load(Ordering::SeqCst), self.r(PX_CI), self.r(PX_SACT));
         let n = self.resets.fetch_add(1, Ordering::Relaxed) + 1;
@@ -710,8 +712,20 @@ impl Port {
                 self.hba.index, self.num, if timeout { "command TIMED OUT" } else { "device or interface error" }, is, tfd, serr, ci, sact, n);
         }
         let t = now();
-        let ok = self.restart(timeout, cx);
-        let mut st = self.st.lock();
+        // After a failed queued command a drive takes nothing but the read of its error log, or a reset:
+        // it gets the reset.
+        let ok = self.restart(timeout || was_ncq, cx);
+        let mut st = if cx.nowait {
+            match self.st.try_lock() {
+                Some(s) => s,
+                None => {
+                    // Panic path, and the lock's holder will not run again: give the port up.
+                    for l in self.lanes.iter() { l.state.store(L_ABORTED, Ordering::Release); }
+                    self.dead.store(true, Ordering::Release);
+                    return true;
+                }
+            }
+        } else { self.st.lock() };
         for (i, l) in self.lanes.iter().enumerate() {
             if st.out & (1 << i) != 0 { l.state.store(L_ABORTED, Ordering::Release); }
         }
