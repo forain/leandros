@@ -1030,7 +1030,8 @@ fn rtnl_addr6(ns: u16, op: RtOp) -> Option<i32> {
     Some(0)
 }
 
-/// Rebuild the stack's gateway routes from the namespace's route list.
+/// Rebuild the stack's routes from the namespace's route list. The stack holds few (`iface-max-route-count`): those without a
+/// gateway come last, because the subnets of the interface's own addresses need none.
 fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
     if sid < FIRST_DYN { return; } // a NIC: its configuration sets them
     if let Some(s) = stack_for(sid).as_mut() {
@@ -1038,14 +1039,13 @@ fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
             t.clear();
             // Those of the main table first; one that is in two tables counts once (`vifsel::clash`: they have one gateway).
             let main = |r: &&vifsel::Route| r.table == crate::rules::TABLE_MAIN;
+            let route4 = |r: &vifsel::Route, via_router| smoltcp::iface::Route {
+                cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix), via_router, preferred_until: None, expires_at: None,
+            };
             let on = || routes.iter().filter(|r| r.oif == sid);
             for r in on().filter(main).chain(on().filter(|r| !main(r) && !on().any(|q| main(&q) && (q.dst, q.prefix, q.gw) == (r.dst, r.prefix, r.gw)))) {
                 let Some(g) = r.gw else { continue };
-                let _ = t.push(smoltcp::iface::Route {
-                    cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix),
-                    via_router: IpAddress::v4(g[0], g[1], g[2], g[3]),
-                    preferred_until: None, expires_at: None,
-                });
+                let _ = t.push(route4(r, IpAddress::v4(g[0], g[1], g[2], g[3])));
             }
             let r6: Vec<_> = VIFS.lock()[sid as usize].as_ref().map_or(Vec::new(), |x| x.routes6.clone());
             for (d, p, g, _) in r6 {
@@ -1054,6 +1054,11 @@ fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
                     via_router: IpAddress::Ipv6(smoltcp::wire::Ipv6Address(g)),
                     preferred_until: None, expires_at: None,
                 });
+            }
+            for r in on().filter(|r| r.gw.is_none()) {
+                // One that is in two tables counts once.
+                let r = route4(r, smoltcp::iface::Route::ON_LINK);
+                if !t.iter().any(|q| q.cidr == r.cidr) { let _ = t.push(r); }
             }
         });
     }

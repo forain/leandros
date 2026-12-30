@@ -40,6 +40,10 @@ const IPV6_DEFAULT: IpCidr =
     IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 0), 0));
 
 impl Route {
+    /// LEANDROS: the `via_router` of a route without a router: its destinations are neighbours themselves.
+    #[cfg(feature = "proto-ipv4")]
+    pub const ON_LINK: IpAddress = IpAddress::Ipv4(Ipv4Address::BROADCAST);
+
     /// Returns a route to 0.0.0.0/0 via the `gateway`, with no expiry.
     #[cfg(feature = "proto-ipv4")]
     pub fn new_ipv4_gateway(gateway: Ipv4Address) -> Route {
@@ -164,7 +168,12 @@ impl Routes {
             })
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
-            .map(|route| route.via_router)
+            .map(|route| match route.via_router {
+                // LEANDROS: a route without a router leads to the destination itself.
+                #[cfg(feature = "proto-ipv4")]
+                Route::ON_LINK => *addr,
+                router => router,
+            })
             // LEANDROS: a router that is no unicast address is no route.
             .filter(|router| router.is_unicast())
     }
@@ -327,5 +336,27 @@ mod test {
             routes.lookup(&ADDR_2B.into(), Instant::from_millis(10)),
             Some(ADDR_2A.into())
         );
+    }
+
+    /// LEANDROS: the longest prefix decides, whether it names a router or is on the link.
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn test_on_link() {
+        let v4 = |a, b, c, d| IpAddress::v4(a, b, c, d);
+        let mut routes = Routes::new();
+        routes.update(|t| {
+            for (cidr, via_router) in [
+                (IpCidr::new(v4(0, 0, 0, 0), 0), v4(192, 0, 2, 1)),
+                (IpCidr::new(v4(198, 51, 100, 0), 24), Route::ON_LINK),
+                (IpCidr::new(v4(198, 51, 100, 21), 32), v4(192, 0, 2, 13)),
+            ] {
+                t.push(Route { cidr, via_router, preferred_until: None, expires_at: None }).unwrap();
+            }
+        });
+        let to = |a| routes.lookup(&a, Instant::from_millis(0));
+        assert_eq!(to(v4(198, 51, 100, 7)), Some(v4(198, 51, 100, 7)));
+        assert_eq!(to(v4(198, 51, 100, 21)), Some(v4(192, 0, 2, 13)));
+        assert_eq!(to(v4(203, 0, 113, 9)), Some(v4(192, 0, 2, 1)));
+        assert_eq!(to(v4(255, 255, 255, 255)), None);
     }
 }
