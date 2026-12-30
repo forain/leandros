@@ -786,8 +786,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
 
     // 1. Mount the F2FS root. `/dev/root` is resolved by the kernel (root= on
     // the command line, else QEMU's vdb, else the one removable f2fs volume).
-    write_str("Mounting F2FS root /dev/root to /mnt...\n");
-    if !mount_root() {
+    // `leandros.live=1` (the release ISO): the medium is never written, see mount_live_root.
+    let live = cmdline_has(b"leandros.live=1");
+    write_str(if live { "Mounting the live root: /dev/root read-only, changes in memory...\n" }
+              else { "Mounting F2FS root /dev/root to /mnt...\n" });
+    if !(if live { mount_live_root() } else { mount_root(b"/mnt\0", 0) }) {
         write_str("ERROR: Failed to mount the root filesystem to /mnt!\n");
         root_failed(false);
         // Park without burning a CPU (there is nothing to run without a root).
@@ -811,6 +814,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
         loop { sched_yield(); }
     }
     write_str("pivot_root successful! Root is now F2FS.\n");
+
+    // 4a. The live session's own settings, before /etc/fstab is read and before any login.
+    if live { live_hook(); }
 
     // 4b. Mount anything else listed in /etc/fstab (the "/" entry was just
     // handled above by the hardcoded bootstrap mount — fstab can't drive
@@ -2696,9 +2702,9 @@ unsafe fn stage_modules() {
 }
 
 /// Raw mount(2): the negative errno, or 0.
-unsafe fn mount_raw(src: &[u8], dst: &[u8], fstype: &[u8]) -> isize {
+unsafe fn mount_raw(src: &[u8], dst: &[u8], fstype: &[u8], flags: usize) -> isize {
     syscall5(nr::MOUNT, src.as_ptr() as usize, dst.as_ptr() as usize,
-             fstype.as_ptr() as usize, 0, 0)
+             fstype.as_ptr() as usize, flags, 0)
 }
 
 /// The kernel command line (empty when /proc/cmdline is unreadable, which is
@@ -2753,7 +2759,76 @@ unsafe fn root_failed(mounted: bool) {
     write_str("\n");
 }
 
-/// Mount `/dev/root` on /mnt.
+/// The live root (`leandros.live=1`, the release ISO): `/dev/root` read-only on /run/live/ro, a tmpfs on /run/live/rw,
+/// and on /mnt an overlay of the two. The medium may be one that cannot be written (an optical disc), and one that
+/// can (a USB stick) stays as it was made: the installer copies the root from it block by block. Everything the
+/// session writes is in memory and gone at power off. /run is the VFS tmpfs that survives the pivot, so both layers
+/// stay where they are mounted.
+unsafe fn mount_live_root() -> bool {
+    const MS_RDONLY: usize = 1;
+    for d in [&b"/run/live\0"[..], b"/run/live/ro\0", b"/run/live/rw\0"] { mkdir(d.as_ptr(), 0o755); }
+    if !mount_root(b"/run/live/ro\0", MS_RDONLY) { return false; }
+    if mount(b"tmpfs\0".as_ptr(), b"/run/live/rw\0".as_ptr(), b"tmpfs\0".as_ptr(), 0, b"mode=0755\0".as_ptr()) < 0 {
+        write_str("live root: mounting the tmpfs for changes failed\n");
+        return false;
+    }
+    mkdir(b"/run/live/rw/upper\0".as_ptr(), 0o755);
+    mkdir(b"/run/live/rw/work\0".as_ptr(), 0o755);
+    let r = mount(b"overlay\0".as_ptr(), b"/mnt\0".as_ptr(), b"overlay\0".as_ptr(), 0,
+                  b"lowerdir=/run/live/ro,upperdir=/run/live/rw/upper,workdir=/run/live/rw/work\0".as_ptr());
+    if r < 0 {
+        write_str("live root: mounting the overlay failed\n");
+        return false;
+    }
+    true
+}
+
+/// `/usr/lib/leandros/live-setup` of a release image: what only the live session has (the account without a
+/// password, the automatic login, no mount of a home volume of the machine). It writes into the overlay, so an
+/// installed system has none of it. Waited for, at most 30 s.
+unsafe fn live_hook() {
+    const PATH: &[u8] = b"/usr/lib/leandros/live-setup\0";
+    if !exists(PATH) {
+        write_str("live root: no /usr/lib/leandros/live-setup in this image\n");
+        return;
+    }
+    let pid = fork();
+    if pid == 0 {
+        let null = open(b"/dev/null\0".as_ptr(), O_RDONLY, 0);
+        if null >= 0 {
+            dup3(null, 0, 0);
+            if null > 2 { close(null); }
+        }
+        let argv: [*const u8; 2] = [PATH.as_ptr(), core::ptr::null()];
+        let path = b"PATH=/usr/sbin:/usr/bin:/sbin:/bin\0";
+        let envp: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];
+        execve(PATH.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        exit(127);
+    }
+    if pid < 0 { return; }
+    let start = monotonic_ms();
+    loop {
+        let mut status = 0i32;
+        let r = wait4(pid, &mut status, 1, core::ptr::null_mut());
+        if r == pid || r < 0 {
+            if r == pid && status != 0 {
+                write_str("live-setup exited with status ");
+                write_u32(status as u32);
+                write_str("\n");
+            }
+            return;
+        }
+        if monotonic_ms().saturating_sub(start) > 30_000 {
+            syscall2(nr::KILL, pid as usize, 9);
+            wait4(pid, &mut status, 0, core::ptr::null_mut());
+            write_str("live-setup timed out; killed\n");
+            return;
+        }
+        usleep(20_000);
+    }
+}
+
+/// Mount `/dev/root` on `dst` (/mnt).
 ///
 /// ENODEV means "no root device yet": a USB stick can finish enumerating
 /// well after init starts, so retry every 100 ms for `rootwait=<seconds>`
@@ -2764,7 +2839,7 @@ unsafe fn root_failed(mounted: bool) {
 /// printing the wanted id; it never falls back to another disk. Without
 /// `root=` a missing root or a kernel that does not know `/dev/root`
 /// (EINVAL) falls back to the historical `/dev/vdb`, QEMU's root disk.
-unsafe fn mount_root() -> bool {
+unsafe fn mount_root(dst: &[u8], flags: usize) -> bool {
     const ENODEV: isize = 19;
     const EINVAL: isize = 22;
     const ENOTUNIQ: isize = 76;
@@ -2777,7 +2852,7 @@ unsafe fn mount_root() -> bool {
     let mut waited_ms: u32 = 0;
     let mut transient_retries = 0u32;
     loop {
-        let r = mount_raw(b"/dev/root\0", b"/mnt\0", b"f2fs\0");
+        let r = mount_raw(b"/dev/root\0", dst, b"f2fs\0", flags);
         if r == 0 { return true; }
         // A named root that answers EINVAL/EIO may be a stick still settling:
         // retry 3 times, 500 ms apart, before giving up.
@@ -2814,7 +2889,7 @@ unsafe fn mount_root() -> bool {
         }
         if r == -ENODEV || r == -EINVAL {
             write_str(", falling back to /dev/vdb\n");
-            return mount_raw(b"/dev/vdb\0", b"/mnt\0", b"f2fs\0") == 0;
+            return mount_raw(b"/dev/vdb\0", dst, b"f2fs\0", flags) == 0;
         }
         write_str("\n");
         if r == -ENOTUNIQ {
