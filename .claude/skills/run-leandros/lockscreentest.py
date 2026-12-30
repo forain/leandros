@@ -121,8 +121,8 @@ def main():
     ds.key("ret")
     up = wait("desktop", ds.have("cosmic-panel"), 180)
     # The lock screen takes its sleep inhibitor when it has reached login1; then it listens.
-    listening = up and wait("locker", lambda: "COSMIC Greeter" in as_user(
-        "busctl --user call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ListInhibitors"), 120, every=4)
+    # login1 logs the request. (The image's busctl prints no contents of a reply, so ListInhibitors cannot be read.)
+    listening = up and wait("locker", lambda: logged('what=sleep who=.COSMIC Greeter.') > 0, 120, every=4)
     step("no_lock_at_login", listening and locker_pids() and not locked_file()
          and logged("session locked") == 0 and logged("locking immediately") == 0)
     if not listening:
@@ -177,7 +177,7 @@ def main():
     step("idle", ok and lock.unlock("idle"))
 
     out = as_user("busctl --user call net.reactivated.Fprint /net/reactivated/Fprint/Manager net.reactivated.Fprint.Manager GetDevices", 90)
-    step("fprint_relay", re.search(r"^ao \d+", out, re.M) and "USER-RC=0" in out, out.strip()[-200:])
+    step("fprint_relay", re.search(r"^ao\b", out, re.M) and "USER-RC=0" in out, out.strip()[-200:])
 
 
 if __name__ == "__main__":
@@ -185,7 +185,7 @@ if __name__ == "__main__":
         main()
     finally:
         try:
-            open(f"{ds.OUT}/session.log", "w").write(ds.sh(f"tail -c 60000 {LOG}", 120))
+            open(f"{ds.OUT}/session.log", "w").write(ds.sh(f"grep -a greeter {LOG} | tail -c 20000; echo ----; tail -c 25000 {LOG}", 120))
             json.dump({"verdict": VERDICT, "steps": ds.STEPS}, open(f"{ds.OUT}/analysis.json", "w"), indent=1)
         finally:
             ds.drv("stop", t=120)
