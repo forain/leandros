@@ -299,14 +299,14 @@ fn memory_writes_make_new_pages_in_runs() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
-/// `fscore.readpin` is one switch for all tests of this file: shared by those that turn it on, alone for the one that needs it off.
+/// `set_readpin` is one switch for all tests of this file: shared by those that turn it on, alone for the one that needs it off.
 static READPIN_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// Long cached reads of files in memory pin their pages (`fscore.readpin=2`), at least until the guard is dropped.
+/// Long cached reads pin their pages, at least until the guard is dropped.
 #[must_use]
 fn pinned_reads(e: &Env) -> std::sync::RwLockReadGuard<'static, ()> {
     let g = READPIN_USE.read().unwrap_or_else(|p| p.into_inner());
-    set_readpin(2);
+    set_readpin(true);
     e.st.cheap_pins.store(true, Relaxed);
     g
 }
@@ -315,7 +315,7 @@ fn pinned_reads(e: &Env) -> std::sync::RwLockReadGuard<'static, ()> {
 #[test]
 fn a_cached_read_takes_no_look_at_the_size() {
     let _alone = READPIN_USE.write().unwrap_or_else(|p| p.into_inner());
-    set_readpin(0);
+    set_readpin(false);
     for policy in [WritePolicy::Memory, WritePolicy::Back] {
         let e = env(4096);
         let fm = e.fm(policy);
@@ -358,6 +358,36 @@ fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {
             assert_eq!(e.st.frames_in_use(), 0, "no pin is left");
         }
     }
+}
+
+/// An absent page of the reader costs a pinned read one copy through the buffer, not the rest of the read. A reader whose pages are
+/// all absent gets most of the read through the buffer, with few pins for nothing.
+#[test]
+fn a_pinned_read_pins_again_behind_an_absent_page() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let _pinned = pinned_reads(&e);
+    let d = pattern(300 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    for at in [0, 1, 20, 63, 64, 100, 299] {
+        for pos in [0usize, 100, P] {
+            let mut b = vec![0u8; 300 * P - pos];
+            let first = b.as_ptr() as usize;
+            e.st.absent_page.store((first + at * P).max(first).min(first + b.len() - P), Relaxed);
+            e.st.bounced.store(0, Relaxed);
+            assert_eq!(read(&fm, INO, d.len() as u64, pos as u64, b.as_mut_ptr(), b.len()), b.len() as isize);
+            assert!(b == d[pos..], "page {at} absent, from {pos}");
+            assert_eq!(e.st.absent_page.load(Relaxed), 0, "the page was brought in");
+            // (the end of a read, up to 8 KiB, takes the buffer by itself)
+            assert!(e.st.bounced.load(Relaxed) <= 4 * P, "page {at} absent, from {pos}: {} bytes", e.st.bounced.load(Relaxed));
+        }
+    }
+    e.st.absent_dst.store(true, Relaxed);
+    e.st.bounced.store(0, Relaxed);
+    assert!(rd(&fm, d.len() as u64, 0, d.len()) == d);
+    println!("all absent: {} of {} bytes through the buffer", e.st.bounced.load(Relaxed), d.len());
+    truncate(&fm, INO, 0);
+    assert_eq!(e.st.frames_in_use(), 0, "no pin is left");
 }
 
 #[test]

@@ -6,6 +6,7 @@ A dated timeline of LeandrOS's milestones, with the commits that mark them. **It
 
 | Date | Milestone | Commits |
 |---|---|---|
+| 2026-12-31 | **A page fault on a cached file maps a whole run at once**, the window grows while a file is read in order, and the first store to a private page takes one fault instead of two; the options `mm.farun` and `mm.faadapt` are gone | [mmapfault](../development/perf/mmapfault.md#runs-and-the-growing-window) |
 | 2026-12-31 | **Release images are built by one command and by GitHub Actions**: an installer USB stick for PCs and one for the Raspberry Pi 5, and two Pi 5 SD-card images (text only, full desktop); the PC image loads its disk drivers from the initrd and all others from the root file system, after the hardware it finds; SATA disks work (`ahci`) | `b0900c2e` |
 | 2026-12-31 | **All of `/proc` is on one synthetic tree**: the links, `fd`, `fdinfo`, `ns`, `cmdline` and `auxv` of a process, its listings and `/proc/<pid>/pagemap`; the old code and its options are deleted | `c08867e2` |
 | 2026-12-31 | **The screen can be locked**; the session and system buses check who sends a message and who may own a service's name; the session's output goes to a log of limited size | `8c8713d6`, `dca0a26d`, `f23ce6bb` |

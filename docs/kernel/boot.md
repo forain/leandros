@@ -257,7 +257,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `pcache=`, `pcache.max_mb=N` | `1`, half of RAM | `pcache=0`: no page cache for `read(2)`; the cache's cap | [memory](memory.md) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md) |
-| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, `0`, `0`, `0` | fault-around window in pages, its alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md) |
+| `mm.fawin=`, `mm.faalign=` | `16`, `0` | fault-around window in pages, its alignment | [memory](memory.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand instead of a copy made at mmap time | [memory](memory.md) |
 | `mm.copytrack=` | on | `0`: writes to a private copy of a tmpfs file are not noted, so `smaps` shows them as file pages; saves the fault of each page's first write | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
@@ -290,7 +290,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `fscore.fs=` | | no effect any more: every file system runs on fscore (xfs parses the word, f2fs logs it) | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast paths | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
-| `fscore.onecopy=`, `fscore.readpin=` | off | overwrites of cached pages with one copy; cached reads over 8 KiB with one lock hold | [fscore](../servers/fscore.md) |
+| `fscore.onecopy=` | off | overwrites of cached pages with one copy | [fscore](../servers/fscore.md) |
 | `fs.sharedmnt=1` | off | further mounts of one xfs, vfat, exfat or ext4/3/2 volume are handled as those of f2fs | [fscore mounts](../design/fscore-mount.md) |
 | `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
