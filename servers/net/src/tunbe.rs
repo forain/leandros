@@ -1099,9 +1099,14 @@ fn sid_of_index(st: &NetNsState, v: &vifsel::VifTable, index: u32) -> Option<Sid
     st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| is_tun_kind(x.kind) && x.ifindex == index))
 }
 
+/// One rtnetlink write at a time, as on Linux: the room in a stack's route table is looked up and used in separate steps.
+static RTNL: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// Apply a parsed rtnetlink write to a tun/tap of `ns`. 0 or a positive errno.
 pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), CAP_NET_ADMIN) { return 1; }
+    let _f = sched::ksync::MustFinish::new();
+    let _one = RTNL.lock();
     match op {
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } if sid_by_ifindex(ns, match &op { RtOp::AddAddr6 { index, .. } | RtOp::DelAddr6 { index, .. } => *index, _ => 0 }).is_some() => rtnl_addr6(ns, op).unwrap_or(19),
         RtOp::DelRoute6 { oif: 0, .. } if del_route6(ns, &op) => 0,
