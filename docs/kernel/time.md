@@ -124,6 +124,8 @@ The data page holds a seqlock, the `(epoch, mult, shift)` of the monotonic clock
 
 The boot CPU compares all pvclock records once a second (`pvclock::watch`). When the host drops the stable flag, or the TSCs are more than 10 µs apart in three checks in a row, the clock falls back to the clamp and the vDSO to the syscall; 30 good checks undo that. The TSCs are not aligned again, and a changed TSC rate (live migration) is only logged.
 
+Measured on EC2 (25 December 2026, ns per `clock_gettime(CLOCK_MONOTONIC)`, vDSO against syscall): t3a.micro 40 and 288, c6id.large 23 and 145, t4g.micro 33 and 285, c7gd.large 25 and 239.
+
 ## Design decisions
 
 - **A tick counter is not a clock.** `monotonic_ns()` reads the counter; the tick stays on an absolute grid. A clock that counted ticks, with a tick reloaded from "now", ran 5 to 36 % slow under emulation.
@@ -137,6 +139,7 @@ The boot CPU compares all pvclock records once a second (`pvclock::watch`). When
 - Wake latency is the one-shot's granularity plus contention on `RUN_QUEUE`: tens of microseconds on KVM, more under emulation.
 - After a host changed the TSC rate of a guest the clock keeps the rate of start-up.
 - The alarm clocks do not wake a sleeping machine.
+- A move of a running VM between two hosts is untested. Suite `vmmove` saves the VM's state and starts it in a second QEMU on the same host while `vdsotest watch` checks that no reading goes back. QEMU can save neither virtio-sound nor the virgl display, and does not load our virtio input devices: boot with `LEANDROS_SND=hda LEANDROS_VIRGL=0 LEANDROS_USB_INPUT=1`, as the suite does.
 
 ## Code and tests
 
