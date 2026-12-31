@@ -92,6 +92,7 @@ sched/src/lib.rs dump_tasks walk=1 diagnosis: an absent page ends the trace
 sched/src/lib.rs exit walk=1 prefault and a second try if the first fails
 sched/src/lib.rs read walk=1 only a page that is present; the others are planned and faulted in
 sched/src/lib.rs read_proc_args walk=2 another task's memory for /proc
+sched/src/lib.rs read_proc_auxv walk=1 another task's memory for /proc; the address is the one execve set
 sched/src/lib.rs u32_at walk=1 diagnosis under RUN_QUEUE or in an interrupt, where nothing may wait
 sched/src/lib.rs word_at walk=1 diagnosis under RUN_QUEUE or in an interrupt, where nothing may wait
 sched/src/signal.rs write_frame walk=1 prefault_current_range just before

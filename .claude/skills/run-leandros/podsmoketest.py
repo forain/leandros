@@ -31,10 +31,13 @@ def main():
     try:
         rc, _ = run(f"podman image exists {IMG}")
         if rc != 0:
-            rc, _ = run("podman load -i /alpine-oci*.tar >/dev/null 2>&1 && podman image exists " + IMG)
-        if rc != 0:
-            print("podsmoke: SKIP no alpine image in this build")
-            return 0
+            if run("ls /alpine-oci*.tar")[0] != 0:
+                print("podsmoke: SKIP no alpine image in this build")
+                return 0
+            rc, out = run(f"podman load -i /alpine-oci*.tar 2>&1 && podman image exists {IMG}")
+            if rc != 0:
+                print(f"podman_run_smoke: FAIL load rc={rc} " + out.strip()[-600:].replace("\n", " | "), flush=True)
+                return 1
         run("podman rm -af >/dev/null 2>&1")
         rc, out = run(f"podman run --rm {IMG} echo hi 2>&1")
         ok = rc == 0 and re.search(r"^hi\s*$", out, re.M) is not None and "ERRO" not in out and "Rolling back" not in out

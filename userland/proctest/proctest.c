@@ -27,6 +27,8 @@
  *                        census rows of our own thread group grow as we act
  *   lstat_magic          lstat of /proc/self/{exe,cwd,root,fd/0} is a symlink
  *   exec_proc_self_exe   execv("/proc/self/exe") runs this binary again
+ *   proc_auxv            auxv has what getauxval says, mode 0400, not for another
+ *                        user; every file listed in /proc/self can be found
  *   fd_rename_follow     /proc/self/fd/N of a file and of a directory follow
  *                        a rename; openat on the renamed directory fd works
  *   fd_deleted           readlink of an unlinked file's / removed directory's
@@ -3791,10 +3793,187 @@ static void maps_other_uid(void) {
         if (fd >= 0 || errno != EACCES) _exit(12);
         fd = open("/proc/1/smaps", O_RDONLY);
         if (fd >= 0 || errno != EACCES) _exit(13);
+        fd = open("/proc/1/pagemap", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(14);
         _exit(0);
     }
     int st = 0; waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+/* /proc/<pid>/auxv (proc_pid_auxv(5)): the vector the kernel gave the program at exec. */
+static void proc_auxv(void) {
+    const char *n = "proc_auxv";
+    char own[64];
+    snprintf(own, sizeof own, "/proc/%d/auxv", (int)getpid());
+    const char *paths[] = { "/proc/self/auxv", "/proc/thread-self/auxv", own };
+    for (int p = 0; p < 3; p++) {
+        unsigned long v[128], x;
+        int fd = open(paths[p], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { fail(n, "open %s: %s", paths[p], strerror(errno)); return; }
+        struct stat st;
+        int sr = fstat(fd, &st);
+        ssize_t r = read(fd, v, sizeof v);
+        ssize_t end = r > 0 ? read(fd, &x, sizeof x) : -1;
+        close(fd);
+        if (sr || !S_ISREG(st.st_mode) || (st.st_mode & 07777) != 0400) {
+            fail(n, "%s: fstat=%d mode=%o", paths[p], sr, sr ? 0 : (unsigned)st.st_mode); return;
+        }
+        if (r <= 0 || r % (ssize_t)(2 * sizeof v[0]) || end != 0) {
+            fail(n, "%s: read %zd, then %zd", paths[p], r, end); return;
+        }
+        int pairs = (int)(r / (ssize_t)(2 * sizeof v[0])), seen = 0;
+        for (int i = 0; i < pairs; i++) {
+            unsigned long tag = v[2 * i], val = v[2 * i + 1];
+            if ((tag == AT_NULL) != (i == pairs - 1)) {
+                fail(n, "%s: pair %d of %d has tag %lu", paths[p], i, pairs, tag); return;
+            }
+            if (tag == AT_NULL || tag == AT_IGNORE) continue;
+            int skip = 0;
+#if defined(__GLIBC__) && defined(__x86_64__)
+            skip = tag == AT_HWCAP;  /* glibc puts its own mask there */
+#endif
+            if (!skip && getauxval(tag) != val) {
+                fail(n, "%s: tag %lu is %#lx, getauxval %#lx", paths[p], tag, val, getauxval(tag)); return;
+            }
+            if (tag == AT_PAGESZ) seen |= 1;
+            if (tag == AT_HWCAP) seen |= 2;
+            if (tag == AT_RANDOM) seen |= 4;
+            if (tag == AT_ENTRY) seen |= 8;
+        }
+        if (seen != 15) { fail(n, "%s: tags seen %#x, want 0xf", paths[p], seen); return; }
+    }
+
+    /* Every regular file the directory lists can be found. */
+    DIR *d = opendir("/proc/self");
+    if (!d) { fail(n, "opendir: %s", strerror(errno)); return; }
+    int listed = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, "auxv")) listed = 1;
+        if (e->d_type != DT_REG) continue;
+        int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) close(fd);
+        else if (errno == ENOENT) {
+            fail(n, "/proc/self/%s is listed but open gives ENOENT", e->d_name);
+            closedir(d); return;
+        }
+    }
+    closedir(d);
+    if (!listed) { fail(n, "auxv is not listed in /proc/self"); return; }
+
+    if (geteuid() == 0) {
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(1000) || setuid(1000)) _exit(2);
+            int fd = open("/proc/1/auxv", O_RDONLY | O_CLOEXEC);
+            _exit(fd >= 0 ? 1 : errno == EACCES ? 0 : 3);
+        }
+        int ws = -1;
+        if (c < 0 || waitpid(c, &ws, 0) != c || !WIFEXITED(ws) || WEXITSTATUS(ws)) {
+            fail(n, "another user opening /proc/1/auxv: wait status %#x, want EACCES", ws); return;
+        }
+    }
+    pass(n);
+}
+
+/* /proc/<pid>/pagemap: one 64-bit word for each page (Linux admin-guide/mm/pagemap.rst). */
+#define PM_PRESENT (1ull << 63)
+#define PM_FILE (1ull << 61)
+#define PM_EXCL (1ull << 56)
+#define PM_SOFT (1ull << 55) /* Linux sets it for untouched pages of a new mapping too */
+#define PM_PFN ((1ull << 55) - 1)
+static uint64_t pm_word(int fd, const void *p) {
+    uint64_t w = ~0ull;
+    off_t at = (off_t)((uintptr_t)p / (uintptr_t)getpagesize() * 8);
+    return pread(fd, &w, 8, at) == 8 ? w : ~0ull;
+}
+static void pagemap(void) {
+    const char *n = "pagemap";
+    size_t pg = (size_t)getpagesize();
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) { fail(n, "open: %s", strerror(errno)); return; }
+    struct stat sb;
+    if (fstat(fd, &sb) || (sb.st_mode & 07777) != 0400 || sb.st_size != 0) { fail(n, "mode %o size %lld", (unsigned)sb.st_mode, (long long)sb.st_size); close(fd); return; }
+    volatile char *a = mmap(NULL, 8 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int self = open("/proc/self/exe", O_RDONLY);
+    volatile char *f = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, self, 0);
+    volatile char *s = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (self < 0 || a == MAP_FAILED || f == MAP_FAILED || s == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); close(fd); return; }
+    madvise((void *)a, 8 * pg, MADV_NOHUGEPAGE);
+    /* A fault may bring in neighbours of the page that was touched, so the pages that must be absent allow no access. */
+    if (mprotect((void *)a, 2 * pg, PROT_NONE) || mprotect((void *)(a + 4 * pg), 4 * pg, PROT_NONE)) { fail(n, "mprotect: %s", strerror(errno)); close(fd); return; }
+    a[2 * pg] = 1; a[3 * pg] = 1; s[0] = 1; (void)f[0];
+    uint64_t w[8];
+    off_t at = (off_t)((uintptr_t)a / pg * 8);
+    int root = geteuid() == 0;
+    /* A window over pages with and without memory. */
+    if (pread(fd, w, sizeof w, at) != (ssize_t)sizeof w) { fail(n, "pread: %s", strerror(errno)); return; }
+    for (int i = 0; i < 8; i++) {
+        int on = i == 2 || i == 3;
+        if (!!(w[i] & PM_PRESENT) != on || (!on && (w[i] & ~PM_SOFT))) { fail(n, "page %d word %#llx", i, (unsigned long long)w[i]); return; }
+        if (on && ((w[i] & PM_FILE) || !(w[i] & PM_EXCL))) { fail(n, "own page %d word %#llx", i, (unsigned long long)w[i]); return; }
+        if (on && root && !(w[i] & PM_PFN)) { fail(n, "no frame number for root"); return; }
+    }
+    if (root && (w[2] & PM_PFN) == (w[3] & PM_PFN)) { fail(n, "two pages in one frame"); return; }
+    /* lseek + read says the same as pread. */
+    uint64_t one = 0;
+    if (lseek(fd, at + 16, SEEK_SET) != at + 16 || read(fd, &one, 8) != 8 || one != w[2]) { fail(n, "read after lseek %#llx", (unsigned long long)one); return; }
+    uint64_t wf = pm_word(fd, (void *)f), ws = pm_word(fd, (void *)s);
+    if (wf == ~0ull || (wf & (PM_PRESENT | PM_FILE)) != (PM_PRESENT | PM_FILE)) { fail(n, "file page %#llx", (unsigned long long)wf); return; }
+    if (ws == ~0ull || (ws & (PM_PRESENT | PM_FILE | PM_EXCL)) != (PM_PRESENT | PM_FILE | PM_EXCL)) { fail(n, "shared page %#llx", (unsigned long long)ws); return; }
+    /* Whole words only. */
+    errno = 0; if (pread(fd, w, 12, at) != -1 || errno != EINVAL) { fail(n, "12 bytes: %s", strerror(errno)); return; }
+    errno = 0; if (pread(fd, w, 8, at + 4) != -1 || errno != EINVAL) { fail(n, "offset + 4: %s", strerror(errno)); return; }
+    /* The end is the end of the address space. */
+    if (pread(fd, w, 8, (off_t)1 << 50) != 0) { fail(n, "read past the end"); return; }
+    /* A child shares the page until one of the two writes it, and has no frame numbers without the capability. */
+    int up[2], dn[2];
+    if (pipe(up) || pipe(dn)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 0;
+        int cf = open("/proc/self/pagemap", O_RDONLY);
+        uint64_t x = pm_word(cf, (void *)(a + 2 * pg));
+        if (x == ~0ull || !(x & PM_PRESENT) || (x & PM_EXCL)) _exit(1);
+        a[2 * pg] = 2;
+        x = pm_word(cf, (void *)(a + 2 * pg));
+        if (x == ~0ull || !(x & PM_EXCL)) _exit(2);
+        close(cf);
+        if (write(up[1], &b, 1) != 1 || read(dn[0], &b, 1) != 1) _exit(3);
+        if (root) {
+            if (setgid(1000) || setuid(1000)) _exit(4);
+            prctl(PR_SET_DUMPABLE, 1);
+            cf = open("/proc/self/pagemap", O_RDONLY);
+            if (cf < 0) _exit(5);
+            x = pm_word(cf, (void *)(a + 2 * pg));
+            if (x == ~0ull || !(x & PM_PRESENT) || (x & PM_PFN)) _exit(6);
+        }
+        _exit(0);
+    }
+    char b = 0, p[64];
+    int bad = 0;
+    close(up[1]);
+    if (read(up[0], &b, 1) == 1) {
+        /* The file of another process, and through its task directory. */
+        for (int k = 0; k < 2 && !bad; k++) {
+            if (k) snprintf(p, sizeof p, "/proc/%d/task/%d/pagemap", c, c); else snprintf(p, sizeof p, "/proc/%d/pagemap", c);
+            int o = open(p, O_RDONLY);
+            uint64_t x = o < 0 ? ~0ull : pm_word(o, (void *)(a + 2 * pg));
+            if (x == ~0ull || !(x & PM_PRESENT) || (root && (x & PM_PFN) == (w[2] & PM_PFN))) { fail(n, "%s: word %#llx", p, (unsigned long long)x); bad = 1; }
+            if (o >= 0) close(o);
+        }
+    }
+    if (write(dn[1], &b, 1) != 1 && !bad) { fail(n, "child gone"); bad = 1; }
+    int st = 0; waitpid(c, &st, 0);
+    close(up[0]); close(dn[0]); close(dn[1]);
+    if (bad) return;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    /* What is unmapped reads 0. */
+    munmap((void *)(a + 2 * pg), pg);
+    if (pm_word(fd, (void *)(a + 2 * pg)) != 0) { fail(n, "unmapped page is there"); return; }
+    munmap((void *)a, 8 * pg); munmap((void *)f, pg); munmap((void *)s, pg);
+    close(self); close(fd);
     pass(n);
 }
 
@@ -4053,7 +4232,7 @@ static void pid_reuse_dirfd(void) {
 static void pid_dir_names(void) {
     const char *n = "pid_dir_names";
     static const char *want[] = { "fd", "fdinfo", "ns", "environ", "status", "cmdline", "comm", "stat", "statm", "maps",
-                                  "smaps", "mountinfo", "cgroup", "exe", "cwd", "root", "task", NULL };
+                                  "smaps", "pagemap", "mountinfo", "cgroup", "exe", "cwd", "root", "task", NULL };
     char path[64]; snprintf(path, sizeof path, "/proc/%d", (int)getpid());
     DIR *d = opendir(path);
     if (!d) { fail(n, "opendir %s: %s", path, strerror(errno)); return; }
@@ -4092,6 +4271,7 @@ static void bench_one(const char *name, int kind, const char *path, int iters) {
             else if (kind == 4) { int f = open(path, O_RDONLY | O_DIRECTORY); if (f >= 0) close(f); }
             else if (kind == 6) { pid_t c = fork(); if (c == 0) _exit(0); if (c > 0) waitpid(c, NULL, 0); }
             else if (kind == 5) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); if (syscall(SYS_getdents64, hold, buf, sizeof buf) < 0) {} } }
+            else if (kind == 8) { if (hold < 0) hold = open(path, O_RDONLY | O_DIRECTORY); if (hold >= 0) { lseek(hold, 0, SEEK_SET); while (syscall(SYS_getdents64, hold, buf, sizeof buf) > 0) {} } }
             else { if (readlink(path, buf, sizeof buf) < 0) {} }
         }
         r[run] = (now_ns() - t0) / iters;
@@ -4116,6 +4296,11 @@ static void bench(int iters) {
     bench_one("getdents /proc/<pid>", 1, p, iters);
     bench_one("  open+close /proc/<pid>", 4, p, iters);
     bench_one("  lseek+getdents held /proc/<pid>", 5, p, iters);
+    bench_one("held list /proc/self/fd", 8, "/proc/self/fd", iters);
+    bench_one("held list /proc/self/fdinfo", 8, "/proc/self/fdinfo", iters);
+    bench_one("held list /proc/self/ns", 8, "/proc/self/ns", iters);
+    snprintf(p, sizeof p, "/proc/%d/task", (int)getpid());
+    bench_one("held list /proc/<pid>/task", 8, p, iters);
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self/fd/0", 2, "/proc/self/fd/0", iters);
     bench_one("lstat /proc/self/fd/0", 7, "/proc/self/fd/0", iters);
@@ -4125,7 +4310,10 @@ static void bench(int iters) {
     bench_one("lstat /proc/self/ns/net", 7, "/proc/self/ns/net", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
-    bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
+    int of = open("/proc/self/exe", O_RDONLY);
+    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", of);
+    bench_one("open+read /proc/self/fdinfo/N", 0, p, iters);
+    close(of);
     bench_one("getdents /proc/self/fdinfo", 1, "/proc/self/fdinfo", iters);
     bench_one("readlink /proc/self/cwd", 3, "/proc/self/cwd", iters);
     bench_one("lstat /proc/self/cwd", 7, "/proc/self/cwd", iters);
@@ -4244,14 +4432,10 @@ static pid_t en_run(const char *path) {
     if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
     return c;
 }
-/* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. LeandrOS
- * with procfs.fdinfo=1, else the open keeps the text. */
+/* /proc/<pid>/fdinfo: the names are the open descriptors, and an open file of it tells the state at the time of the read. */
 static void fdinfo_now(void) {
     const char *n = "fdinfo_now";
-    char o[4096] = "", p[96], b[256];
-    pt_slurp("/proc/cmdline", o, sizeof o);
-    struct utsname u;
-    if (uname(&u) == 0 && strstr(u.release, "leandros") && !strstr(o, "procfs.fdinfo=1")) { skip(n, "needs procfs.fdinfo=1"); return; }
+    char p[96], b[256];
     char f[] = "/tmp/fdinfoXXXXXX";
     int low = mkstemp(f), at = 0, i = -1, fd = fcntl(low, F_DUPFD_CLOEXEC, 200);   /* a number the folder itself does not get */
     if (low >= 0) close(low);
@@ -4295,16 +4479,12 @@ bad:
 #undef FI
 }
 
-/* An open cmdline is of the image the process runs at the read, also after an exec. LeandrOS: with procfs.cmdline=1, else the open keeps the text. */
+/* An open cmdline is of the image the process runs at the read, also after an exec. */
 static void cmdline_after_exec(void) {
     const char *n = "cmdline_after_exec";
     char b[4096], p[64];
-    int d = open("/proc/cmdline", O_RDONLY), go[2], up[2];
-    ssize_t k = d >= 0 ? read(d, b, sizeof b - 1) : 0;
-    if (d >= 0) close(d);
-    b[k > 0 ? k : 0] = 0;
-    struct utsname u;
-    if (uname(&u) == 0 && strstr(u.release, "leandros") && !strstr(b, "procfs.cmdline=1")) { skip(n, "needs procfs.cmdline=1"); return; }
+    int d, go[2], up[2];
+    ssize_t k;
     if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) { fail(n, "pipe2: %s", strerror(errno)); return; }
     pid_t c = fork();
     if (c == 0) {
@@ -4755,7 +4935,7 @@ static void fd_links(void) {
         if (strcmp(l, w)) { fail(n, "%s: '%s' want '%s'", p, l, w); goto out; }
         if (readlink(p, l, 3) != 3 || strncmp(l, w, 3)) { fail(n, "%s: short buffer", p); goto out; }
         if (access(p, F_OK)) { fail(n, "access %s (%s): %s", p, w, strerror(errno)); goto out; }
-        if (proc_opt("procfs.fd=1") && !link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
+        if (!link_dirent(dirs[i / 12], num)) { fail(n, "%s: not listed as a link with its inode", p); goto out; }
     }
     /* No other names than the numbers of what is open. */
     static const char *const no[] = { "/proc/self/fd/0%d", "/proc/self/fd/+%d", "/proc/self/fd/%dx", "/proc/self/fd/ %d", "/proc/self/fd/-%d", "/proc/thread-self/fd/00%d" };
@@ -4855,10 +5035,8 @@ static void fd_list_changes(void) {
     kill(c, SIGKILL);
     waitpid(c, NULL, 0);
     if (e < 0 || k <= 0) { fail(n, "list %s: %s", p, strerror(errno)); if (e >= 0) close(e); goto out; }
-    if (proc_opt("procfs.fd=1")) {
-        k = syscall(SYS_getdents64, e, buf, sizeof buf);
-        if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
-    }
+    k = syscall(SYS_getdents64, e, buf, sizeof buf);
+    if (k > 0 || (k < 0 && errno != ENOENT)) { fail(n, "the list of an ended process: %ld, %s", k, strerror(errno)); close(e); goto out; }
     close(e);
     pass(n);
 out:
@@ -4923,7 +5101,7 @@ static void ns_links(void) {
         if (stat(p, &to)) { fail(n, "stat %s: %s", p, strerror(errno)); return; }
         snprintf(want, sizeof want, "%s:[%lu]", i % 8 == 7 ? "pid" : nm, (unsigned long)to.st_ino);
         if (strcmp(l, want)) { fail(n, "%s: '%s' want '%s'", p, l, want); return; }
-        if (proc_opt("procfs.ns=1") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
+        if (!link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
     }
     if (!link_errno("/proc/self/ns/none", ENOENT) || !link_errno("/proc/self/ns/ne", ENOENT) || !link_errno("/proc/self/ns/net0", ENOENT)) { fail(n, "a name that is none"); return; }
     int r = link_ended("ns/net");
@@ -4985,7 +5163,7 @@ static void ns_rights(void) {
 }
 
 /* lstat of the link `what` of this process, by every name it has: 0777, size 0, its owner, no name with something behind it. */
-static int link_free(const char *n, const char *what, const char *opt) {
+static int link_free(const char *n, const char *what) {
     char p[96], d[48];
     struct stat st;
     for (int i = 0; i < 4; i++) {
@@ -4996,7 +5174,7 @@ static int link_free(const char *n, const char *what, const char *opt) {
             fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
             return 0;
         }
-        if (proc_opt(opt) && !link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
+        if (!link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
     }
     snprintf(p, sizeof p, "/proc/0%d/%s", (int)getpid(), what);
     if (!link_errno(p, ENOENT)) { fail(n, "a number with a zero in front"); return 0; }
@@ -5012,7 +5190,7 @@ static void exe_link(void) {
     const char *n = "exe_link";
     char a[PATH_MAX], b[4];
     struct stat st, to;
-    if (!link_free(n, "exe", "procfs.exe=1")) return;
+    if (!link_free(n, "exe")) return;
     ssize_t r = readlink("/proc/self/exe", a, sizeof a - 1), k = readlink("/proc/self/exe", b, sizeof b);
     a[r > 0 ? r : 0] = 0;
     if (r < 4 || a[0] != '/' || k != 4 || memcmp(a, b, 4)) { fail(n, "'%s', in 4 bytes %zd", a, k); return; }
@@ -5045,7 +5223,7 @@ static void cwd_link(void) {
     }
     if (chdir(here)) {}
     rmdir(d); rmdir(d2);
-    if (ok && link_free(n, "cwd", "procfs.cwd=1")) pass(n);
+    if (ok && link_free(n, "cwd")) pass(n);
 }
 
 /* The text of the link `what` of a process in another mount namespace is a path of that one, and the link leads into its tree. */
@@ -5083,7 +5261,7 @@ static void link_other_mntns(const char *n, const char *what) {
 static void root_link(void) {
     const char *n = "root_link";
     char l[PATH_MAX] = "", p[64], b = 0, top[] = "/tmp/proctest-rootXXXXXX";
-    if (!link_free(n, "root", "procfs.root=1")) return;
+    if (!link_free(n, "root")) return;
     if (geteuid() == 0) {
         int up[2], go[2];
         if (!mkdtemp(top) || pipe2(up, O_CLOEXEC) || pipe2(go, O_CLOEXEC)) { fail(n, "setup: %s", strerror(errno)); return; }
@@ -5254,6 +5432,8 @@ int main(int argc, char **argv) {
     sysctl_files();
     sys_listings();
     maps_other_uid();
+    proc_auxv();
+    pagemap();
     stat_split();
     maps_vdso();
     syscall_wchan_gate();

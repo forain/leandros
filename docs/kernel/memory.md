@@ -35,6 +35,7 @@ The `mm` crate owns physical memory (buddy allocator, slab heap, a pool for inte
 | `mm.faadapt=1` | off | The window grows with sequential faults |
 | `mm.farun=1` | off | Cached neighbours of a file fault are mapped as one run |
 | `mm.tmplazy=1` | off | Every private mapping of a tmpfs file is copy-on-write and demand-paged (otherwise only those above 256 MiB) |
+| `mm.copytrack=0` | on | Writes to a private copy of a tmpfs file are not noted ([below](#shared-tmpfs-and-memfd-mappings-vmos)) |
 | `memfd.memfs=1` | off | Memfds are files of memfs and use the page cache ([servers/vfs.md](../servers/vfs.md)) |
 | `mm.shmmax_mb=N` | 0, no limit | Limit for shared anonymous memory, System V segments, memfds and built-in tmpfs together |
 | `mm.kshrink=1` | off | File systems give back names and metadata when memory stays short |
@@ -269,6 +270,7 @@ A tmpfs file or memfd keeps its bytes in a per-inode frame store (`TmpVmo`, [ser
 - **Past the end of the file** an access is `SIGBUS`, allocates nothing, and works once the file has grown.
 - **Without memory** a fault calls the OOM killer; it does not raise `SIGBUS`.
 - **Private mappings** are a copy made at `mmap` up to 256 MiB. Larger ones, and all with `mm.tmplazy=1`, are copy-on-write aliases of the file's frames: later writes to the file show in pages the mapping has not stored to.
+- **Written pages of a private copy** count as anonymous in `smaps` and `RssAnon`, the others as file pages, as on Linux. The copy is therefore mapped read-only; the first write to a page faults, `VmaRegion::promote` makes it writable in place and sets its bit in `written`, which fork, split, `mremap` and `mprotect` keep. `mm.copytrack=0` saves that fault and shows no page as anonymous. The dirty bit of the page tables does not serve: not every aarch64 CPU sets it, and a remap loses it.
 - **Seals** (`F_ADD_SEALS`, `F_GET_SEALS`) live in the object. `F_SEAL_WRITE` waits for writable mappings to go.
 - Dmabufs and borrowed objects are mapped eagerly.
 - Lock order: pin frames under the VFS locks first, then take `busy`. Never the VFS lock inside `busy`.

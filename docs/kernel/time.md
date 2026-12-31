@@ -110,7 +110,7 @@ On a KVM guest whose vCPU the host stops between the two writes that switch the 
 
 ## vDSO fast path
 
-Every executed program gets a vDSO (`AT_SYSINFO_EHDR`, [kernel/src/vdso.rs](../../kernel/src/vdso.rs)) at `0x7fff_fe00_1000` with a read-only data page one page below. It exports `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres` and their unprefixed aliases on x86-64, and `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres` on AArch64. The image is made at boot, without a build step.
+Every executed program gets a vDSO (`AT_SYSINFO_EHDR`, [kernel/src/vdso.rs](../../kernel/src/vdso.rs)) at `0x7fff_fe00_1000` with a read-only data page one page below. It exports `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres`, `__vdso_getcpu` and their unprefixed aliases on x86-64 (`rustix` panics on a vDSO without `getcpu`, which is always the syscall), and `__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres` on AArch64. The image is made at boot, without a build step.
 
 The data page holds a seqlock, the `(epoch, mult, shift)` of the monotonic clock, the epoch and `mult` of the raw clock, and the wall-clock offset. The kernel computes with the same numbers, so a vDSO reading and a syscall reading of one counter value are equal. `MONOTONIC`, `MONOTONIC_COARSE`, `BOOTTIME`, `REALTIME` and `MONOTONIC_RAW` are answered in user mode; CPU-time clocks and unknown ids go to the syscall. The counter is read with `lfence; rdtsc` or `isb; mrs cntvct_el0`. On a KVM x86-64 guest a `clock_gettime(MONOTONIC)` costs 17 ns through the vDSO and 150 ns as a syscall.
 

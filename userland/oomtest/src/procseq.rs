@@ -453,7 +453,9 @@ fn inject(dir: &str, bad: &mut Bad) {
             knob(kf, cmd);
             let r = drain_into(fd, 1 << 20, &mut b);
             knob(kf, "0\n");
-            if page && r != Err(ENOMEM) { bad.push(format!("{p}: without a page: {r:?}, want ENOMEM")); }
+            // environ is short: it may fit the kept buffer of a closed handle, and then it needs no page. Its text must be right.
+            let fits = p.ends_with("/environ") && r == Ok(all.len()) && b[..all.len()] == all[..];
+            if page && r != Err(ENOMEM) && !fits { bad.push(format!("{p}: without a page: {r:?}, want ENOMEM")); }
             if !page && (r != Ok(all.len()) || b[..all.len()] != all[..]) { bad.push(format!("{p} ({}): {r:?}, want {} bytes", cmd.trim(), all.len())); }
             // and it works again on the same descriptor
             unsafe { lseek(fd, 0, 0); }

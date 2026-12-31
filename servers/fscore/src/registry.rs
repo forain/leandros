@@ -276,12 +276,16 @@ impl Registry {
     pub fn generation(&self) -> usize { self.epoch.load(SeqCst) }
     /// The port of the plain served mount at `prefix` when it is the only routing candidate for every path below
     /// it (no whole-mount claim predicate, no other mount below `prefix/` except those `ignore` names).
-    pub fn sole_port_at(&self, prefix: &[u8], ignore: impl Fn(&[u8]) -> bool) -> Option<u32> {
+    pub fn sole_port_at(&self, prefix: &[u8], ignore: impl Fn(&[u8]) -> bool) -> Option<u32> { self.sole_at(prefix, false, ignore) }
+    /// The port of the only served mount at `prefix` with none below it, also when it claims only some of the paths there. An
+    /// unserved mount (port 0) that is older, so asked after it, does not count: /proc has one, for its line and its numbers.
+    pub fn sole_claim_at(&self, prefix: &[u8]) -> Option<u32> { self.sole_at(prefix, true, |_| false) }
+    fn sole_at(&self, prefix: &[u8], claims: bool, ignore: impl Fn(&[u8]) -> bool) -> Option<u32> {
         self.read(|s| {
             let mut port = None;
             for m in s.iter().filter(|m| !m.door) {
                 if m.prefix == prefix {
-                    if m.claim.is_some() { return None; }
+                    if m.claim.is_some() && !claims || claims && (m.port != 0) == port.is_some() { return None; }
                     if port.is_none() && m.port != 0 { port = Some(m.port); }
                 } else if m.prefix.len() > prefix.len() && m.prefix.starts_with(prefix) && m.prefix[prefix.len()] == b'/' && !ignore(&m.prefix) { return None; }
             }
@@ -579,6 +583,29 @@ mod tests {
         for (a, b) in [(0, 1), (8, 17), (0, 300), (259, 70000), (4095, 0xfffff)] {
             assert_eq!(dev_major_minor(makedev(a, b)), (a, b));
         }
+    }
+
+    #[test]
+    fn sole_claim() {
+        let r = Registry::new();
+        r.add(b"/", 1, "x", None, 0);
+        r.add(b"/proc", 0, "proc", None, 0);
+        assert_eq!(r.sole_claim_at(b"/proc"), None);
+        r.add_claim(b"/proc", 5, "proc", 0, |_| true);
+        assert_eq!(r.sole_claim_at(b"/proc"), Some(5)); // the older unserved one is below it
+        assert_eq!(r.sole_port_at(b"/proc", |_| false), None);
+        r.add(b"/process", 7, "x", None, 0);
+        assert_eq!(r.sole_claim_at(b"/proc"), Some(5));
+        r.add(b"/proc/sys", 0, "x", None, 0);
+        assert_eq!(r.sole_claim_at(b"/proc"), None);
+        let r = Registry::new();
+        r.add_claim(b"/proc", 5, "proc", 0, |_| true);
+        r.add(b"/proc", 0, "x", None, 0); // newer: asked first
+        assert_eq!(r.sole_claim_at(b"/proc"), None);
+        let r = Registry::new();
+        r.add(b"/proc", 6, "x", None, 0);
+        r.add_claim(b"/proc", 5, "proc", 0, |_| true);
+        assert_eq!(r.sole_claim_at(b"/proc"), None);
     }
 
     #[test]

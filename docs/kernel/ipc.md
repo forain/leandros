@@ -56,7 +56,7 @@ So the servers are port endpoints by design, each with its own state and reached
 
 The start-up code of `leandros-libc` ([userland/libc/src/start.rs](../../userland/libc/src/start.rs)) reads them into `get_vfs_port()`, `get_net_port()` and `get_audio_port()`. DRM has no tag: it is reached through `/dev/dri/*` as on Linux. musl ignores tags it does not know.
 
-The whole vector: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_RANDOM`, `AT_PAGESZ`, `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, the three ports, `AT_ENTRY`, `AT_BASE`, `AT_SECURE`, `AT_HWCAP`, `AT_EXECFN`, `AT_RSEQ_FEATURE_SIZE`, `AT_RSEQ_ALIGN`, `AT_SYSINFO_EHDR` (the vDSO), `AT_NULL`. `prctl(PR_GET_AUXV)` answers `EINVAL`. The stack layout is in [processes.md](processes.md#execve); why these tags are enough for musl's dynamic linker is in [../design/k3-elf-design.md](../design/k3-elf-design.md).
+The whole vector: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_RANDOM`, `AT_PAGESZ`, `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, the three ports, `AT_ENTRY`, `AT_BASE`, `AT_SECURE`, `AT_HWCAP`, `AT_EXECFN`, `AT_RSEQ_FEATURE_SIZE`, `AT_RSEQ_ALIGN`, `AT_SYSINFO_EHDR` (the vDSO), `AT_NULL`. `prctl(PR_GET_AUXV)` answers `EINVAL`; `/proc/<pid>/auxv` has the vector as `execve` wrote it. Go programs on aarch64 need that file: without it they read the CPU's ID registers, which traps in user mode. The stack layout is in [processes.md](processes.md#execve); why these tags are enough for musl's dynamic linker is in [../design/k3-elf-design.md](../design/k3-elf-design.md).
 
 ## Design decisions
 
