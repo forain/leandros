@@ -226,9 +226,10 @@ impl InterfaceInner {
                     return None;
                 }
 
-                // LEANDROS: a neighbour is also what a route without a router leads to (`Route::ON_LINK`).
+                // LEANDROS: a neighbour is also what a route without a router leads to (`Route::ON_LINK`). One in a subnet of
+                // ours stays a neighbour when our own packets to it take a more exact route through a router.
                 let source = IpAddress::Ipv4(source_protocol_addr);
-                if self.route(&source, self.now) != Some(source) {
+                if !self.ip_addrs.iter().any(|c| c.contains_addr(&source)) && self.route(&source, self.now) != Some(source) {
                     net_debug!("arp: source IP address not in same network as us");
                     return None;
                 }
