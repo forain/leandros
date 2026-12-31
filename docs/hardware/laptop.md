@@ -126,6 +126,8 @@ training with fallback to lower rates, retraining on a short hotplug pulse, the 
 **but not verified on the machine.** COSMIC's extended and mirrored layouts and lid handling have not
 been tried by a person.
 
+`scripts/laptop-display-trial.py` helps with trials on the machine: `snapshot` and `compare` show what a step (a replug, a pointer on the second screen) changed in `/proc/i915`, `boots` boots an armed `i915.ccs=1` trial several times, and `crc` judges the pipe CRCs of `i915test ytc`.
+
 How it behaves:
 
 - **Hotplug.** A plug or unplug probes the port again and sends the `change` uevent so the compositor
