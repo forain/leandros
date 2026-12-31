@@ -944,6 +944,27 @@ fn pfx_match(net: &[u8; 16], a: &[u8; 16], p: u8) -> bool {
     net[..full] == a[..full] && (p % 8 == 0 || (net[full] ^ a[full]) >> (8 - p % 8) == 0)
 }
 
+/// Delete the IPv6 route over a link of `ns` that a delete without a device means, the one with the lowest metric. The
+/// link may be down: its routes stay. False: no link has it.
+fn del_route6(ns: u16, op: &RtOp) -> bool {
+    let RtOp::DelRoute6 { dst, plen, gw, oif: 0, metric } = op else { return false };
+    let sids = sids_of(ns);
+    let sid = {
+        let mut v = VIFS.lock();
+        let hit = sids.into_iter().filter_map(|s| {
+            let x = v[s as usize].as_ref().filter(|x| x.netns == ns && is_tun_kind(x.kind))?;
+            let is = |r: &([u8; 16], u8, [u8; 16], u32)| r.0 == *dst && r.1 == *plen && gw.map_or(true, |g| r.2 == g) && metric.map_or(true, |m| r.3 == m);
+            x.routes6.iter().enumerate().filter(|(_, r)| is(r)).map(|(i, r)| (r.3, s, i)).min()
+        }).min();
+        let Some((_, s, i)) = hit else { return false };
+        if let Some(x) = v[s as usize].as_mut() { x.routes6.remove(i); }
+        s
+    };
+    resync_routes(ns, sid);
+    drivers::netdev::kick();
+    true
+}
+
 /// Apply an IPv6 gateway-route write to a vif of `ns`; None when `oif`/gateway names no vif of ours.
 fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
     let sid;
@@ -998,11 +1019,12 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
     Some(0)
 }
 
-/// Is a route write in the initial namespace one over a virtual link, named or found by its gateway, and not over a NIC?
+/// Is a route write in the initial namespace one over a virtual link, named or (a new route) found by its gateway, and not over
+/// a NIC?
 fn over_vif6(op: &RtOp) -> bool {
     let (RtOp::AddRoute6 { gw, oif, .. } | RtOp::DelRoute6 { gw, oif, .. }) = op else { return false };
     if *oif != 0 { return sid_by_ifindex(0, *oif).is_some(); }
-    gw.is_some_and(|g| !crate::ip6::is_link_local(&g) && crate::ip6::route_any(smoltcp::wire::Ipv6Address(g)).is_some_and(|s| s >= FIRST_DYN))
+    matches!(op, RtOp::AddRoute6 { .. }) && gw.is_some_and(|g| !crate::ip6::is_link_local(&g) && crate::ip6::route_any(smoltcp::wire::Ipv6Address(g)).is_some_and(|s| s >= FIRST_DYN))
 }
 
 fn resync_routes(ns: u16, sid: Sid) {
@@ -1082,6 +1104,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), CAP_NET_ADMIN) { return 1; }
     match op {
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } if sid_by_ifindex(ns, match &op { RtOp::AddAddr6 { index, .. } | RtOp::DelAddr6 { index, .. } => *index, _ => 0 }).is_some() => rtnl_addr6(ns, op).unwrap_or(19),
+        RtOp::DelRoute6 { oif: 0, .. } if del_route6(ns, &op) => 0,
+        RtOp::DelRoute6 { oif: 0, .. } if ns != 0 => 3, // ESRCH
         RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } if ns != 0 || over_vif6(&op) => rtnl_route6(ns, op).unwrap_or(19),
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } | RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } => crate::ip6::apply(ns, op),
         RtOp::SetLink { index, up, mtu, mac, name, master, ns: nsel } => {
