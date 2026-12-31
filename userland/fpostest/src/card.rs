@@ -1,7 +1,7 @@
 //! The SD card as a whole, `/dev/mmcblk0`, which is read-only for everybody but an installer (suite sdcard).
 //! `fpostest -C <dir>`: LeandrOS's own card, the root file system is on it. BLKROSET does not open it; a window (BLKWRWIN) does, and
 //! nothing outside of the window is written, nor over the home partition (the fourth) within one. It leaves [`MARK`] at [`AT`] for the host to look at.
-//! As pid 1 (the test puts this program into an initrd as `init`): a card of another system. It is read-only until root says
+//! As init (the test puts this program into an initrd as `init`): a card of another system. It is read-only until root says
 //! BLKROSET 0, then it can be written and its second partition, an f2fs volume, be mounted; BLKROSET 1 closes it again.
 
 use super::*;
@@ -96,20 +96,20 @@ pub fn own(o: &mut Out) {
 }
 
 /// The kernel starts the init of an initrd with an empty stack: no auxiliary vector, so no page size, and musl's malloc fails.
-/// Before anything allocates, start the same program again through execve, which gives it all of that. `CARD` tells the two apart.
+/// Before anything allocates, start the same program again through execve, which gives it all of that. Init has not pid 1 here,
+/// so the environment says to `main` what it is.
 #[used]
 #[link_section = ".init_array"]
 static AGAIN: extern "C" fn() = again;
 
 extern "C" fn again() {
     extern "C" {
-        static environ: *const *const c_char;
-        fn getpid() -> i32;
+        fn getauxval(t: u64) -> u64;
         fn execve(p: *const c_char, a: *const *const c_char, e: *const *const c_char) -> i32;
     }
     unsafe {
-        if getpid() != 1 || !(environ.is_null() || (*environ).is_null()) { return; }
-        let (a, e) = ([c"init".as_ptr(), std::ptr::null()], [c"CARD=foreign".as_ptr(), std::ptr::null()]);
+        if getauxval(6) != 0 { return; } // AT_PAGESZ
+        let (a, e) = ([c"init".as_ptr(), std::ptr::null()], [c"CARD_FOREIGN=1".as_ptr(), std::ptr::null()]);
         execve(c"/bin/init".as_ptr(), a.as_ptr(), e.as_ptr());
     }
 }

@@ -1553,7 +1553,7 @@ fn bench(dir: &str) {
 const CASES: [&str; 55] = ["pipename", "sendwait", "lockwaits", "splicewait", "splicekill", "lockdb", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
-    if std::process::id() == 1 { card::foreign(); }
+    if std::env::var_os("CARD_FOREIGN").is_some() { card::foreign(); }
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Out { bad: 0, once: true, again: false };
     unsafe { alarm(600); }
