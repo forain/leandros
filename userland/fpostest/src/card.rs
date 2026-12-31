@@ -96,21 +96,30 @@ pub fn own(o: &mut Out) {
 }
 
 /// The kernel starts the init of an initrd with an empty stack: no auxiliary vector, so no page size, and musl's malloc fails.
-/// Before anything allocates, start the same program again through execve, which gives it all of that. Init has not pid 1 here,
-/// so the environment says to `main` what it is.
+/// Before anything allocates, start the C library once more on a stack that has one. (execve of a file of the initrd is EACCES.)
+/// The environment says to `main` what it is; init has not pid 1 here.
 #[used]
 #[link_section = ".init_array"]
 static AGAIN: extern "C" fn() = again;
 
+#[repr(C, align(16))]
+struct Start([usize; 16]);
+
 extern "C" fn again() {
     extern "C" {
+        static __ehdr_start: u8;
         fn getauxval(t: u64) -> u64;
-        fn execve(p: *const c_char, a: *const *const c_char, e: *const *const c_char) -> i32;
     }
     unsafe {
         if getauxval(6) != 0 { return; } // AT_PAGESZ
-        let (a, e) = ([c"init".as_ptr(), std::ptr::null()], [c"CARD_FOREIGN=1".as_ptr(), std::ptr::null()]);
-        execve(c"/bin/init".as_ptr(), a.as_ptr(), e.as_ptr());
+        let h = std::ptr::addr_of!(__ehdr_start);
+        let (phdr, phnum) = (h as usize + *(h.add(32) as *const usize), *(h.add(56) as *const u16) as usize);
+        // argc, argv, the environment, then AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_NULL
+        let s = Start([1, c"init".as_ptr() as usize, 0, c"CARD_FOREIGN=1".as_ptr() as usize, 0, 3, phdr, 4, 56, 5, phnum, 6, 4096, 0, 0, 0]);
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("mov sp, {}", "b _start", in(reg) &s, options(noreturn));
+        #[cfg(target_arch = "x86_64")]
+        std::arch::asm!("mov rsp, {}", "jmp _start", in(reg) &s, options(noreturn));
     }
 }
 
