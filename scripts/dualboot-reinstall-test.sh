@@ -38,6 +38,10 @@ ok() { echo "ok: $*"; }
 cleanup() { [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true; rm -f "$STATE"; }
 trap cleanup EXIT
 
+# The installer built in this tree; without one (a farm machine has only the images) the stick's own.
+LI=leandros-install
+new_bin() { [ ! -f "$BIN" ] || { $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'; LI=/tmp/leandros-install; }; }
+
 boot_vm() { # <log> <run-qemu args...>
     local log="$WORK/$1.log"; shift
     echo "127.0.0.1 $PORT" > "$STATE"
@@ -118,8 +122,7 @@ export LEANDROS_USB_ALLOW_GENERIC_GPU=1  # QEMU fixture: non-INTEL image is fine
 
 echo "== phase 1: v1a free install"
 LEANDROS_USB_IMAGE="$STICK" boot_vm stick --usb-stick=gpt --install-target="$IMG,nvme"
-[ -f "$BIN" ] && { $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'; }
-LI=/tmp/leandros-install
+new_bin
 # Default: the plain flow (no --user; the installed root equals the stick root byte for byte).
 # DBREINST_SETUP=1: the first install personalizes the account (alice, uid 1000), the keep-home reinstall must keep it
 # (same --user, new time zone) and refuses a different --user; the sha256 root check does not apply (root is personalized).
@@ -167,7 +170,7 @@ fullsnap() {
 neg() { # <name> <img> <gate>
     local n=$1 img=$2 gate=$3
     LEANDROS_USB_IMAGE="$STICK" boot_vm "neg-$n" --usb-stick=gpt --install-target="$img,nvme"
-    $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'
+    new_bin
     r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json; echo rc=\$?" > "$WORK/neg-$n.out"
     stop_vm
     grep -q "\"id\":\"$gate\".*\"status\":\"fail\"" "$WORK/neg-$n.out" || { tail -5 "$WORK/neg-$n.out"; fail "negative $n: gate $gate did not fail"; }
@@ -185,7 +188,7 @@ rm -f "$WORK/negA.img" "$WORK/negB.img" "$WORK"/neg-?.snap
 
 echo "== phase 5: dry run, then the reinstall"
 LEANDROS_USB_IMAGE="$STICK" boot_vm re --usb-stick=gpt --install-target="$IMG,nvme"
-$REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'
+new_bin
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --dry-run --json" > "$WORK/dry.log"
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" || { tail -3 "$WORK/dry.log"; fail "dry run did not finish"; }
 grep -q '"mode":"reinstall"' "$WORK/dry.log" && grep -q '"action":"keep"' "$WORK/dry.log" && grep -q 'EFI/leandros' "$WORK/dry.log" || fail "dry run plan lacks partitions/actions/esp files"
