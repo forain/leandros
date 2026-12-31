@@ -233,6 +233,16 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # memfdbench: memfd create/ftruncate/mmap/fault and wl_shm-like timings (lane memfs2).
     echo "[userland] Building memfdbench (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/memfdbench" userland/memfdbench/memfdbench.c
+    # allocbench: jemalloc giving memory back. Linked to the shared libc, which the static sysroot does not have: a stand-in
+    # with the same name and the symbols the program takes serves the linker; the image's own libc is used at run time.
+    echo "[userland] Building allocbench (clang $ZT)..."
+    allocbench_stub=$(mktemp -d)
+    for f in __libc_start_main _exit access clock_gettime execl fflush fork free getrusage malloc perror printf puts putchar setenv \
+             strcmp waitpid; do echo "int $f;"; done > "$allocbench_stub/libc.c"
+    "$DENIED_CC" -shared -nostdlib -fPIC -fno-builtin -w -Wl,-soname,"libc.musl-${ZT%%-*}.so.1" -o "$allocbench_stub/libc.so" "$allocbench_stub/libc.c"
+    "$CCT" -O2 -s -Wall -fPIE -pie -fno-stack-protector -nodefaultlibs -Wl,-dynamic-linker,"/lib/ld-musl-${ZT%%-*}.so.1" \
+        -o "${OUT}/allocbench" userland/allocbench/allocbench.c "$allocbench_stub/libc.so"
+    rm -r "$allocbench_stub"
     # conmontest: syscall sequences conmon performs at start (lane conmondbg).
     echo "[userland] Building conmontest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/conmontest" userland/conmontest/conmontest.c

@@ -893,7 +893,7 @@ REGRESS2 = [
 NIGHT_FIRST = [
                 *[alone(x) for x in (
                     "aio", "uring", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
-                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "userret", "uvc", "a64root0", "a64asid")],
+                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "onecopy1", "onecopy2", "userret", "uvc", "a64root0", "a64asid")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
@@ -1362,6 +1362,7 @@ SUITES = {
     "memfd": ["/bin/memfdtest"],
     "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest", "/bin/abitest uring"],  # booted with io_uring=1 and the memfd.memfs= that is not the default (set below): memfds, their seals and ring buffers in them where `memfd` does not have them (memfs, or the VMO pool once memfs is the default)
     "memfdbench": ["/bin/memfdbench"],
+    "allocbench": ["/bin/memfdbench free", "/bin/allocbench"],  # timing, no gate: what giving freed memory back costs an allocator, and a program with jemalloc
     "tablebench": ["/bin/fdmaxtest tablebench"],  # timing, no gate: fork, unshare and exec with 20 and 10000 descriptors (null, sockets)
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
     "podbridge": ["host:podbridgetest.py"],
@@ -1397,6 +1398,12 @@ SUITES = {
     # Everything tmpfs on memfs: memfds and the built-in /tmp, /dev/shm and /run too (own boot: memfd.memfs=1 tmpfs.builtin=all, set below).
     "memfsall": ["/bin/memfstest", "/bin/memfdtest", "/bin/shmtest", "/bin/scmtest", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos", "/bin/mnttest"],
     "nsrun": ["/bin/mnttest nsrun"],
+    # An overwrite of a cached page that copies once (own boot: fscore.onecopy=1 or 2, set below): f2fs and a mounted tmpfs.
+    **{f"onecopy{n}": [f"grep -q fscore.onecopy={n} /proc/cmdline", "/bin/memfstest", "/bin/pcachetest quick",
+                       "mkdir -p /home/fpos && /bin/fpostest /home/fpos",
+                       "mkdir -p /home/ow && /bin/ec2bench speed /home/ow overwrite256,overwrite4k,overwrite64k,overwrite4k4",
+                       "mkdir -p /run/ow && mount -t tmpfs none /run/ow && { mkdir /run/ow/fpos && /bin/fpostest /run/ow/fpos && /bin/ec2bench speed /run/ow overwrite256,overwrite4k,overwrite64k,overwrite4k4; r=$?; umount /run/ow; test $r = 0; }"]
+       for n in (1, 2)},
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
     "ovlmode": [OVLMODE],
@@ -3326,7 +3333,7 @@ BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
-    **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockbenchlo", "sockclosebench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("allocbench", "fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockbenchlo", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "jitmove", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
@@ -3610,6 +3617,9 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "a64.zeroroot=0") if x)
     if "a64asid" in suites and "a64.asid" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "a64.asid=1") if x)
+    for n in ("1", "2"):
+        if "onecopy" + n in suites and "fscore.onecopy" not in (cmdline or ""):
+            cmdline = " ".join(x for x in (cmdline, "fscore.onecopy=" + n) if x)
     if "farun" in suites and "memfd.memfs" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "memfd.memfs=1") if x)
     # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).

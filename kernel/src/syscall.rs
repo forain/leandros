@@ -4599,7 +4599,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     if flags & MS_ASYNC != 0 && flags & MS_SYNC != 0 { return -22; }
     if flags & MS_INVALIDATE != 0 {
         let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
-        if with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some() { return -16; } // EBUSY
+        if mlock::any_locked(addr, end) { return -16; } // EBUSY
     }
     let keys = match with_current_address_space(|as_| as_.shared_file_keys(addr, len)) {
         Some(Some(k)) => k,
@@ -4848,7 +4848,11 @@ fn sys_mremap(
     let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
     // RLIMIT_MEMLOCK, for an error before anything changes. The hold that moves or grows the mapping decides (`try_move`).
     let lock_limit = core::cell::Cell::new(if src.locked { Some(mlock::limit()) } else { None });
-    let lock_more = new_len.saturating_sub(old_len) + if fixed || dontunmap { src.lock_spare * PAGE } else { 0 };
+    // A smaller mapping is measured by its new size: the tail goes first.
+    let spare = if src.lock_spare == 0 || !(fixed || dontunmap) { 0 } else if new_len >= old_len { src.lock_spare } else {
+        match with_current_address_space(|a| a.mremap_source(old_addr, new_len)) { Some(Ok(s)) => s.lock_spare, _ => 0 }
+    };
+    let lock_more = new_len.saturating_sub(old_len) + spare * PAGE;
     if let Some(limit) = lock_limit.get().filter(|_| lock_more != 0) {
         if with_current_address_space(|a| mlock::over(a, lock_more, limit)) == Some(true) { return -11; } // EAGAIN
     }
@@ -7754,10 +7758,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         | MADV_KEEPONFORK | MADV_POPULATE_READ | MADV_POPULATE_WRITE | MADV_DONTNEED_LOCKED | MADV_GUARD_INSTALL | MADV_GUARD_REMOVE) {
         let r = abi_noop::madvise(advice);
         if r != 0 { return r as isize; }
-        let locked = || {
-            let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
-            with_current_address_space(|as_| as_.first_locked(addr, end)).flatten().is_some()
-        };
+        let locked = || mlock::any_locked(addr, addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF);
         return if addr & 0xFFF != 0 || (matches!(advice, MADV_COLD | MADV_PAGEOUT) && locked()) { -22 } else { 0 };
     }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
@@ -7796,20 +7797,19 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         _ => {}
     }
     // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
-    let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
-    // Locked pages stay: Linux drops what is before them and answers EINVAL.
+    let (mut at, mut width, mut hole, mut root) = (addr, usize::MAX, false, 0usize);
+    // Locked pages stay: Linux drops what is before them and answers EINVAL. Each hold looks for them in the part it drops:
+    // another thread may lock pages between two holds.
+    let keep_locked = matches!(advice, MADV_DONTNEED | MADV_FREE);
     let (mut end, mut locked) = (end, false);
     while at < end && advice != MADV_GUARD_REMOVE {
         let step = with_current_address_space_mut(|as_| {
             root = as_.root();
-            if covered.is_none() {
-                if as_.locked_pages() != 0 && matches!(advice, MADV_DONTNEED | MADV_FREE) {
-                    if let Some(l) = as_.first_locked(addr, end) { (end, locked) = (l, true); }
-                    if at >= end { return end; }
-                }
-                covered = Some(as_.covers(addr, end));
-            }
-            as_.drop_pages(at, end, &mut width, true)
+            let seen = as_.look(at, end, keep_locked);
+            hole |= seen.hole;
+            if seen.locked { (end, locked) = (seen.to, true); }
+            if at >= seen.to { return at; }
+            as_.drop_pages(at, seen.to, &mut width, true)
         });
         let Some(next) = step else { return -22 };
         at = next;
@@ -7824,8 +7824,9 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         (at, width) = (addr, usize::MAX);
         while at < end {
             let Some(next) = with_current_address_space_mut(|as_| {
-                covered = Some(as_.covers(addr, end));
-                as_.mprotect_pages(at, end, &mut width)
+                let seen = as_.look(at, end, false);
+                hole |= seen.hole;
+                as_.mprotect_pages(at, seen.to, &mut width)
             }) else { return -22 };
             at = next;
             if at < end { irq_window(); }
@@ -7833,7 +7834,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         join_vmas(addr, end);
     }
     if locked { return -22; }
-    if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
+    if hole { -12 } else { 0 } // ENOMEM: part of the range is not mapped
 }
 
 /// `MADV_POPULATE_READ` / `MADV_POPULATE_WRITE`: every page of the range is there when this returns 0, as if it had been touched.
@@ -12280,6 +12281,8 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && (dirfd as u32 as i32 as isize as usize != AT_FDCWD || vfs::cwdref::on()) { return None; }
     if path_needs_walk(&raw[..rn]).0 || dots_ask(&raw[..rn]) { return None; }
+    // A file in /tmp ends at `open_early_decline` below: before the walk and its lock, for the general path does both again.
+    if abs && raw[..rn].starts_with(b"/tmp/") && vfs::op::open_early_decline(&raw[..rn]) { return None; }
     // One mount's own read-only state, which matters to opens for writing only. (With a nosymfollow mount somewhere the walk below
     // ends at the first link: that one may lead there.)
     if flags & 3 != 0 && vfs::own_flags() & 1 != 0 { return None; }
@@ -25415,7 +25418,8 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
-    // We back memfds with named tmpfs nodes "/tmp/memfd:<name>", so a reused name
+    // The loop at the end of this function, for the trace of `mm::gap2` only (the ways before it make a file
+    // without a name), backs a memfd with a named tmpfs node "/tmp/memfd:<name>", so a reused name
     // would otherwise reopen the SAME inode: smithay-client-toolkit creates every
     // wl_shm SlotPool with the one fixed name "smithay-client-toolkit", and once
     // the first pool sealed its inode (F_SEAL_SHRINK|F_SEAL_SEAL), the next
@@ -25459,6 +25463,22 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         }
         why = fd;
     }
+    // The count is in /proc/kobjcount; a line for each would fill the log.
+    let fell_back = || if memfs_server::memfd_wanted() && memfs_server::memfd_fell_back() {
+        // Without the heap: it may be memory that is short.
+        let mut line = *b"[MEMFD] memfs made no file (errno 000), so this memfd is in the pool; more are only counted in /proc/kobjcount\n";
+        let (at, e) = (34, why.unsigned_abs());
+        for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
+        crate::stat_line(&line);
+    };
+    // The pool, without a name from the start. An error is final: the open of a path below would leave
+    // its file in /tmp when no descriptor is free. That path is for the trace, which wants a name.
+    if !mm::gap2::ON {
+        return match vfs::memfd_new_pool(pid, mode as u32, &Some(name.clone()), seals, flags & 1 != 0) {
+            Ok(fd) => { fell_back(); fd as isize }
+            Err(e) => e as isize,
+        };
+    }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {
         let mut path = [0u8; 80];
@@ -25494,14 +25514,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
             vfs::mark_memfd(pid, fd as usize, Some(name), &path[b"/tmp/".len()..plen], seals);
-            // The count is in /proc/kobjcount; a line for each would fill the log.
-            if memfs_server::memfd_wanted() && memfs_server::memfd_fell_back() {
-                // Without the heap: it may be memory that is short.
-                let mut line = *b"[MEMFD] memfs made no file (errno 000), so this memfd is in the pool; more are only counted in /proc/kobjcount\n";
-                let (at, e) = (34, why.unsigned_abs());
-                for (i, d) in [100, 10, 1].into_iter().enumerate() { line[at + i] = b'0' + (e / d % 10) as u8; }
-                crate::stat_line(&line);
-            }
+            fell_back();
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also
@@ -26967,7 +26980,11 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
         if !validate_user_buf(req.pidfd, 4) { return -14; }
         // Linux stores the number before the child exists and fails with EFAULT. Here it is stored after the clone, or the
         // child would see it in its copy: so make sure now that it can be.
-        if !(sched::prefault_user_page_for(req.pidfd, true) && sched::prefault_user_page_for(req.pidfd + 3, true)) { return -14; }
+        match sched::prefault_user_range_why(req.pidfd, 4, true) {
+            Ok(()) => {}
+            Err(sched::NoPage::Memory) => return -12, // ENOMEM: the address is good
+            Err(sched::NoPage::Access) => return -14, // EFAULT
+        }
         // Placeholder: names no process until the child exists (pid 0 is
         // never a live process, so the window cannot signal anything).
         let fd = vfs::install_pidfd(current_pid(), 0, 0);

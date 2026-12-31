@@ -182,6 +182,7 @@ Both architectures call `sched::handle_page_fault(addr, is_write)`, for faults f
 
 - **Private pages** become read-only in parent and child and get a reference; a write fault copies that one page.
 - **Clean pages of a private file mapping** that still are the cache's frames are left out; the child faults them in from the cache. This is decided once per mapping. `mm.forkskip=0` shares them like any page.
+- Consecutive pages with the same rights are written as a run of up to 32 (`cow::SharedRun`): one walk per page table on each side, before `COW_LOCK` is let go.
 - **Shared mappings** keep their rights; a shared anonymous VMA hands its object to the child.
 - **Device mappings** are aliased.
 - **Pinned pages** (DMA, a KVM guest: `pin_user_page`) are copied for the child at fork, as Linux does. A pin is counted apart from sharers, so a pinned page with one owner is written in place.
@@ -193,14 +194,14 @@ A write fault replaces the entry in this order: unmap, flush, map the new frame,
 
 *Why lazy:* an eager copy of all writable memory was tried and cost 90 ms for a compositor's fork against 13 ms. The lost writes it was meant to cure had two other causes, both closed above.
 
-Tests: `forktest` (`cow_isolation`, `cow_kernel_write`, `cow_threads_fork`, `cow_socket_fork`, `cow_fork_cost`, `madv_dontfork`, `madv_wipeonfork`).
+Tests: `forktest` (`cow_isolation`, `cow_kernel_write`, `cow_runs`, `cow_threads_fork`, `cow_socket_fork`, `cow_fork_cost`, `madv_dontfork`, `madv_wipeonfork`).
 
 ### `madvise`, `mprotect`, `mremap`
 
 | Call | Behaviour that differs from what one might expect |
 |---|---|
 | `MADV_DONTNEED` | Private anonymous memory reads as zeros afterwards. Shared anonymous memory keeps its data (the next touch maps the same frame). tmpfs, memfd and page-cache mappings are left alone. Refused for locked memory; `MADV_DONTNEED_LOCKED` exists |
-| `MADV_FREE` | Drops the pages at once, like `MADV_DONTNEED`; private anonymous memory only. Linux frees lazily. `/bin/memfdbench free` measures what that costs |
+| `MADV_FREE` | Drops the pages at once, like `MADV_DONTNEED`; private anonymous memory only. Linux frees lazily. Suite `allocbench` measures what that costs an allocator and a program with jemalloc; `userland/allocbench/gobench.go` does so for Go |
 | `MADV_REMOVE` | Punches a hole into shared anonymous memory, a System V segment, a tmpfs file or a memfd, in every process. A file of a mounted volume answers `EOPNOTSUPP`; use `fallocate` |
 | `MADV_POPULATE_READ`/`WRITE` | Fault the range in by the ordinary path |
 | `MADV_GUARD_INSTALL`/`REMOVE` | Private anonymous memory. A guard is a VMA without rights (`MAP_GUARD`), not a mark in the page table: it costs a VMA, shows in `/proc/<pid>/maps`, and `mremap` of a range that contains one is `EFAULT` |

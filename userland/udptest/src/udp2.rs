@@ -306,6 +306,12 @@ pub fn udp_broadcast() {
         fail!(n, "without SO_BROADCAST: send {} {}, to 127.255.255.255 {} {}, connect {} {}", s1, strerror(e1), s2, strerror(e2), c1, strerror(ec));
         close(s); return;
     }
+    // Every other address of 127/8 is the host itself, also one that ends in 255: no broadcast.
+    for to in ["127.0.0.1", "127.0.0.255", "127.1.255.255"] {
+        let r = send_to(s, b"u", &sin4(to, port)); let e = errno();
+        // With no receiver the answer to the send before may be reported here.
+        if r != 1 && e != libc::ECONNREFUSED { fail!(n, "without SO_BROADCAST: send to {} {} {}", to, r, strerror(e)); close(s); return; }
+    }
     if nic_addr().is_none() { close(s); pass(n); return; }
     let r1 = bound_reuse(port, SO_REUSEADDR);
     let r2 = bound_reuse(port, SO_REUSEADDR);

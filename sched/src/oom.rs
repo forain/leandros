@@ -600,6 +600,12 @@ pub fn kernel_charge(kind: usize, pages: usize) -> Option<mm::memcg::Owned> {
     }
 }
 
+/// The process ended last for the limit of `cg`, once its address space is gone; else 0.
+pub fn memcg_victim_gone(cg: crate::cgroup::CgId) -> u32 {
+    let v = CG_VICTIM[cg as usize % crate::cgroup::CG_MAX].load(Ordering::Relaxed);
+    if v != 0 && crate::proc_mem_of(v as Pid).is_none() { v } else { 0 }
+}
+
 /// One step towards `cg` having room for `need` pages: true when it has, or when its page cache gave pages back, is being written back,
 /// or when a victim is on its way out or was just chosen.
 pub fn memcg_step(cg: crate::cgroup::CgId, need: usize) -> bool {

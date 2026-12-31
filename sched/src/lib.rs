@@ -9051,12 +9051,12 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     // time; the census row `sysacct::NR_UFAULT` makes their cost visible.
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     if CUR_SYSCALL[id].load(Ordering::Relaxed) != NO_SYSCALL {
-        return page_fault(addr, is_write, false);
+        return page_fault(addr, is_write, false).is_ok();
     }
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
     let mut pages = 1;
-    let r = page_fault_pages(addr, is_write, false, &mut pages);
+    let r = page_fault_pages(addr, is_write, false, &mut pages).is_ok();
     sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0), pages);
     r
 }
@@ -9066,21 +9066,44 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
 /// so a file-backed page is read with the address space unlocked. Silent
 /// on failure: the caller's own access reports the bad pointer.
 pub fn prefault_user_page(addr: usize) -> bool {
-    page_fault(addr, false, true)
+    page_fault(addr, false, true).is_ok()
+}
+
+/// Why a page fault could not be served.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoPage {
+    /// The access is not allowed, or there is nothing to read the page from (the end of a file, a read error).
+    Access,
+    /// No memory for the page and nothing that can be ended for it, or this task is being killed.
+    Memory,
 }
 
 /// [`prefault_user_page`] for an access the caller repeats only a few times (a hypervisor's pin): like a real access it
 /// faults until the page is there and, for `write`, private. So without memory it waits, or the OOM policy decides.
 /// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
-pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
+pub fn prefault_user_page_for(addr: usize, write: bool) -> bool { prefault_user_page_why(addr, write).is_ok() }
+
+/// [`prefault_user_page_for`] of all pages of `len` bytes at `addr` (at least one byte), with the reason of a failure.
+pub fn prefault_user_range_why(addr: usize, len: usize, write: bool) -> Result<(), NoPage> {
+    let last = addr.checked_add(len.max(1) - 1).ok_or(NoPage::Access)?;
+    let mut at = addr;
+    loop {
+        prefault_user_page_why(at, write)?;
+        at = (at | (mm::buddy::PAGE_SIZE - 1)).wrapping_add(1);
+        if at == 0 || at > last { return Ok(()); }
+    }
+}
+
+fn prefault_user_page_why(addr: usize, write: bool) -> Result<(), NoPage> {
     loop {
         // Looked at before the first fault: a mapping whose pages were all put in when it was made (a private one of a file
         // that is not read page by page) takes no fault at all. `None`: the address space is going away.
         match with_current_address_space_mut(|a| a.user_prefix(addr, 1, write) == 1 && a.page_ready(addr, write)) {
             Some(false) => {}
-            r => return r.is_some(),
+            r => return r.map(|_| ()).ok_or(NoPage::Access),
         }
-        if signal::fatal_signal_pending() || !page_fault(addr, write, true) { return false; }
+        if signal::fatal_signal_pending() { return Err(NoPage::Memory); }
+        page_fault(addr, write, true)?;
     }
 }
 
@@ -9186,11 +9209,11 @@ pub fn prefault_current_range(ptr: usize, len: usize, read_only: bool) {
     }
 }
 
-fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool { page_fault_pages(addr, is_write, quiet, &mut 1) }
+fn page_fault(addr: usize, is_write: bool, quiet: bool) -> Result<(), NoPage> { page_fault_pages(addr, is_write, quiet, &mut 1) }
 
 /// `pages`: set to the number of pages a fault handled without I/O mapped. Read under the address-space lock: once that
 /// is dropped, another fault on this CPU may have replaced `mm::vmm::fault_extra`.
-fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -> bool {
+fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -> Result<(), NoPage> {
     fn print_str(s: &str) {
         extern "C" { fn arch_serial_putc(c: u8); }
         for &b in s.as_bytes() {
@@ -9202,7 +9225,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
     let mut pk = prof::F_ANON;
     let pid = current_pid();
     FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(false, Ordering::Relaxed);
-    if pid == 0 { return false; }
+    if pid == 0 { return Err(NoPage::Access); }
     // This fault's own, read before anything sleeps.
     let fault_pc = FAULT_PC[unsafe { cpu_id() } % MAX_CPUS].load(Ordering::Relaxed);
 
@@ -9229,7 +9252,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
                 loop { core::hint::spin_loop(); }
             }
             print_str("[PF] no address space for faulting task\n");
-            return false;
+            return Err(NoPage::Access);
         }
     };
     // A file-backed page is read with the address space UNLOCKED: the read
@@ -9396,10 +9419,10 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
     };
     if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }
     match outcome {
-        mm::vmm::Fault::Handled => true,
+        mm::vmm::Fault::Handled => Ok(()),
         mm::vmm::Fault::Bus => {
             FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(true, Ordering::Relaxed);
-            false
+            Err(NoPage::Access)
         }
         mm::vmm::Fault::Oom => {
             // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
@@ -9414,17 +9437,17 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             let over = if mm::memcg::on() { with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0) } else { 0 };
             // A killed thread that copies to or from user memory in the kernel gives the copy up (EFAULT) rather than wait for
             // the memory its own end sets free.
-            if killunwind::on() && (quiet || uaccess::fixup(fault_pc).is_some()) && killunwind::leaving() { return false; }
+            if killunwind::on() && (quiet || uaccess::fixup(fault_pc).is_some()) && killunwind::leaving() { return Err(NoPage::Memory); }
             // A page the limit refused: that cgroup's own OOM killer.
             if over != 0 {
-                if oom::on_memcg_oom(over as u16, (over >> 16) as usize) { return true; }
+                if oom::on_memcg_oom(over as u16, (over >> 16) as usize) { return Ok(()); }
             } else if !mm::buddy::below_reserve(64) {
                 mm::spare::refill();
-                if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
-            } else if oom::on_fault_oom() { return true; }
-            if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
+                if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return Ok(()); }
+            } else if oom::on_fault_oom() { return Ok(()); }
+            if current_tgid() == 1 { yield_now("oom: init waits"); return Ok(()); }
             if !quiet { report_segv(pid, addr, is_write); }
-            false
+            Err(NoPage::Memory)
         }
         mm::vmm::Fault::Segv => {
             // A fault inside a fault-tolerant uaccess copy is an expected
@@ -9433,7 +9456,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             // errtrace probe of a non-pointer argument).
             let pc = FAULT_PC[unsafe { cpu_id() } % MAX_CPUS].load(Ordering::Relaxed);
             if !quiet && uaccess::fixup(pc).is_none() { report_segv(pid, addr, is_write); }
-            false
+            Err(NoPage::Access)
         }
     }
 }

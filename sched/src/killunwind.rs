@@ -84,7 +84,13 @@ pub(crate) fn dying() -> bool {
 }
 
 /// With the option on: the running thread is on its way out and gives a copy to or from user memory up instead of waiting for a page.
-pub(crate) fn leaving() -> bool { on() && !crate::current_sig_quiet() && dying() }
+/// Not a thread that ends while others of its process go on: one of them may sleep until its number is cleared
+/// (`set_tid_address`), and the memory the end of the process sets free does not come.
+pub(crate) fn leaving() -> bool {
+    if !on() || crate::current_sig_quiet() { return false; }
+    let ends = crate::RUN_QUEUE.lock().find_pid(crate::current_pid()).map_or(false, |t| t.exiting);
+    if ends { process_leaves() } else { crate::signal::fatal_pending(false) }
+}
 
 /// The system call `t` is in. Exact for a task that is on no CPU (its last switch-back stored it before it let the task go);
 /// for one on a CPU a snapshot, wrong if the CPU switches meanwhile.

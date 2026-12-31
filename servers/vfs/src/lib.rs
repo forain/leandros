@@ -1325,6 +1325,63 @@ pub fn memfd_open(pid: u32, port: u32, mode: u32, name: fscore::fast::MemfdName,
     fd
 }
 
+/// memfd_create in the pool: the new descriptor. The file is made without a name, so no path is walked, nothing appears in
+/// /tmp for a moment, and neither the rights nor the watches of /tmp have a say, as on Linux. `mode` is taken as it is.
+/// After an error (the errno, negative) nothing has been left behind.
+pub fn memfd_new_pool(pid: u32, mode: u32, name: &fscore::fast::MemfdName, seals: u32, cloexec: bool) -> Result<usize, i32> {
+    let cred = cred_of(pid);
+    if !cred.owner_mapped() { return Err(-75); } // EOVERFLOW
+    let pid = sched::tgid_of(pid);
+    let flags = O_RDWR | if cloexec { O_CLOEXEC } else { 0 };
+    let pos = tmpofd::alloc(0).ok_or(-23)?; // ENFILE
+    let (idx, kind) = {
+        let mut tmp = TMP_FILES.lock();
+        let Some(idx) = tmp_free_slot(&mut tmp) else {
+            let full = tmp.count() >= MAX_TMP_FILES - tmppool::LIMITS.reserve; // else the user has its share
+            drop(tmp);
+            tmpofd::put(pos);
+            if full { tmpfs_pool_full(); }
+            return Err(-28); // ENOSPC
+        };
+        // Its path is never shown: a memfd goes by `mname`.
+        if !tmp.claim_nameless(idx, b"/tmp/memfd:") { drop(tmp); tmpofd::put(pos); return Err(-12); }
+        (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode) = (cred.euid, cred.egid, mode);
+        tmp_stamp_new(&mut tmp[idx]);
+        let mut v = TmpVmo::new_owned(true);
+        (v.seals, v.mname) = (seals, name.clone());
+        TMP_VMOS.lock()[idx] = Some(v);
+        // The descriptor's reference, before anybody can take the slot for one to collect.
+        let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
+        tmp_fdref_inc(&kind);
+        (idx, kind)
+    };
+    let desc = ofd::alloc_file(writer_port(&kind, flags));
+    // As in `memfd_open`: a path that nobody watches.
+    if inotify::files_watched() { inotify_note(desc, MEMFD_MOUNT.as_bytes(), true, false); }
+    let fd = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(open_table(pid), &mut tbls) {
+            None => Err(-23), // ENFILE
+            Some(tbl) => match tbl.alloc_fd() {
+                None => Err(tbl.no_fd),
+                Some(fd) => {
+                    tbl.fds.set_counted(fd, FdEntry { kind, flags, in_use: true, ofd: desc });
+                    Ok(fd)
+                }
+            },
+        }
+    };
+    if fd.is_err() {
+        if desc != 0 { ofd::put(desc); }
+        tmpofd::put(pos);
+        let mut tmp = TMP_FILES.lock();
+        TMP_VMOS.lock()[idx] = None; // no page and no mapping yet
+        tmp_fdref_dec(&kind);
+        tmp.release(idx);
+    }
+    fd
+}
+
 // ── memfd as the running executable ─────────────────────────────────────────
 // fexecve(memfd) / execve("/proc/self/fd/N"): the nameless tmpfs inode keeps
 // living as the task's /proc/self/exe ("/memfd:<name> (deleted)"), so crun's
@@ -3311,9 +3368,36 @@ pub fn reserve_handle(pid: u32) -> isize {
     let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
     if tbl.fds.waits.try_reserve(1).is_err() { return -12; }
-    tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid() });
+    tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid(), open: false });
     tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd_from` made the room
     fd as isize
+}
+
+/// The descriptor number of an open that may make or empty a file, taken before it does (Linux `get_unused_fd_flags`): without
+/// one the open has no effect. [`ProcFdTable::alloc_opened`] gives it to the file, and the open ends with `end`.
+/// A thread killed in between: as in [`reserve_handle`].
+struct OpenNumber(Option<(u32, usize)>);
+impl OpenNumber {
+    /// For an open with `flags` in table `key`. The other opens have nothing to undo and take their number at the end.
+    #[inline]
+    fn take(key: u32, flags: u32) -> Result<OpenNumber, i32> {
+        if flags & (O_CREAT | O_TRUNC) == 0 || flags & O_PATH != 0 { return Ok(OpenNumber(None)); }
+        let mut tbls = TblSlot::new();
+        let tbl = get_or_create(key, &mut tbls).ok_or(-23)?;
+        let fd = tbl.alloc_fd().ok_or(tbl.no_fd)?;
+        if tbl.fds.waits.try_reserve(1).is_err() { return Err(-12); }
+        tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid(), open: true });
+        tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd` made the room
+        Ok(OpenNumber(Some((key, fd))))
+    }
+
+    /// The open answered `r`. When that is not the number taken, the number is free again.
+    #[inline]
+    fn end(self, r: i64) {
+        let Some((key, fd)) = self.0 else { return };
+        if r == fd as i64 { return; }
+        with_tbl(key, |t| if let Some(fd) = t.fds.opened_number() { t.fds.unreserve(fd); });
+    }
 }
 
 /// End a [`reserve_handle`]: `fd` names handle `h` now, or is free again. False: there is no table, the caller still owns `h`.
@@ -5259,10 +5343,11 @@ pub fn proc_sys_open(rem: &[u8], pid: u32, write: bool, at: Option<u64>) -> Resu
     }
     Ok(tok)
 }
-/// The path of `/proc<rem>` and the namespace `tok` names, held (0 for a file that has none). ENOENT when the namespace has ended.
+/// The path of `/proc<rem>` and the namespace `tok` names, held (0 for a file that has none). ENOENT when the namespace has ended, ENOMEM.
 fn proc_sys_at(rem: &[u8], tok: u64) -> Result<(alloc::vec::Vec<u8>, sched::ns::NsRef), i32> {
     let ns = match proc_sys_ns(rem) { Some(kind) => sched::ns::by_token(kind, tok).ok_or(-2)?, None => sched::ns::NsRef::INIT };
-    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    let mut p = alloc::vec::Vec::new();
+    p.try_reserve_exact(5 + rem.len()).map_err(|_| -12)?; // ENOMEM
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
     Ok((p, ns))
 }
@@ -6751,8 +6836,8 @@ struct FdVec {
     spare: Option<FdChunk>,
 }
 
-/// Number `fd` is reserved by a thread that waits.
-struct NumberWait { fd: usize, tid: u32, tgid: u32 }
+/// Number `fd` is reserved by a thread that waits. `open`: for the file it opens ([`OpenNumber`]).
+struct NumberWait { fd: usize, tid: u32, tgid: u32, open: bool }
 
 fn fd_chunk() -> Option<FdChunk> {
     if mm::failinj::fail(mm::failinj::FDTAB) { return None; }
@@ -6953,6 +7038,18 @@ impl FdVec {
         }
     }
 
+    /// The number that the calling thread's open has reserved here; its wait is over.
+    fn opened_number(&mut self) -> Option<usize> {
+        let i = self.opening()?;
+        Some(self.waits.swap_remove(i).fd)
+    }
+
+    fn opening(&self) -> Option<usize> {
+        if self.waits.is_empty() { return None; }
+        let me = sched::current_pid();
+        self.waits.iter().position(|w| w.open && w.tid == me)
+    }
+
     /// The entry for a number taken by `reserve`.
     fn fill(&mut self, fd: usize, e: FdEntry) {
         if self.is_reserved(fd) {
@@ -7097,6 +7194,17 @@ impl ProcFdTable {
     fn alloc_fd(&mut self) -> Option<usize> {
         self.alloc_fd_from(0)
     }
+
+    /// [`Self::alloc_fd`] for a file that was opened: the number its open has taken already ([`OpenNumber`]), if it has.
+    fn alloc_opened(&mut self) -> Option<usize> {
+        match self.fds.opened_number() {
+            Some(fd) => { self.fds.unreserve(fd); self.with_room(fd) } // its memory is still there
+            None => self.alloc_fd(),
+        }
+    }
+
+    /// Will [`Self::alloc_opened`] have a number?
+    fn can_open(&mut self) -> bool { self.fds.opening().is_some() || self.alloc_fd().is_some() }
 
     /// The lowest free number `>= min` below the limit (F_DUPFD), with the
     /// memory for its entry, or None: `no_fd` says why.
@@ -14995,12 +15103,16 @@ fn is_dev_path(path: &[u8]) -> bool {
 }
 
 fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut OpenMnt) -> Message {
-    loop {
+    let number = match OpenNumber::take(open_table(pid), flags) { Ok(n) => n, Err(e) => return err_reply(e) };
+    let r = loop {
         let r = handle_open_once(pid, path_ptr, flags, mode, rm);
         // The groups were asked for a file of the pool, without the lock: again, and the file must still be that one.
-        if !(rm.ask && !rm.asked && reply_val(&r) == OPEN_POOL_ASKED as i64) { return r; }
-        if rm.pool_asks >= 40 { return err_reply(-40); }
-    }
+        if !(rm.ask && !rm.asked && reply_val(&r) == OPEN_POOL_ASKED as i64) { break r; }
+        if rm.pool_asks >= 40 { break err_reply(-40); }
+    };
+    // (An open of a FIFO that has to wait has made nothing: it takes a number at its end.)
+    number.end(if fifo_waits(&r) { -1 } else { reply_val(&r) });
+    r
 }
 
 /// Answer of [`handle_open_once`]: [`OpenMnt::asked_pool`] was asked for.
@@ -15976,7 +16088,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                         };
                     }
                 }
-                match tbl.alloc_fd() {
+                match tbl.alloc_opened() {
                     None     => Err(tbl.no_fd),
                     Some(fd) => {
                         // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
@@ -21900,6 +22012,9 @@ fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
     m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
 }
 
+/// Does this open reply say that the open of a FIFO waits (`fifo_wait_encode`)?
+fn fifo_waits(m: &Message) -> bool { m.data[8..16] != [0; 8] }
+
 /// The file system the FIFO of `ring` is on. `TMPFS_SB`: the pool, or a pipe.
 fn fifo_port(ring: RingId) -> u32 { pipe::lock(ring).filter(|r| r.fifo != 0).map_or(TMPFS_SB, |r| r.fifo_port) }
 
@@ -22060,7 +22175,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt, desc: u32
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
             None => Err(-23),
-            Some(tbl) => match tbl.alloc_fd() {
+            Some(tbl) => match tbl.alloc_opened() {
                 None => Err(tbl.no_fd),
                 Some(fd) => install_opened(tbl, fd, kind, flags, desc, false),
             },
