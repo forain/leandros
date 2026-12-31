@@ -12,6 +12,7 @@ mod procstat;
 pub(crate) mod shard;
 mod edgeseq;
 pub mod pollwake;
+pub mod parkdue;
 pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
@@ -5098,7 +5099,7 @@ pub fn net_daemon() -> ! {
     read_net_knobs();
     let (mut prev_tx, mut prev_rx) = (0u64, 0u64);
     loop {
-        NETD_PLANNED_NS.store(0, Ordering::Release);
+        NETD_DUE.running();
         vif::daemon_pass();
         nlsock::poll_notify();
         // This task runs with IRQs masked between parks: let the tick in on
@@ -5418,6 +5419,16 @@ pub fn net_daemon() -> ! {
             if immediate_streak < 8 { continue; }
             sleep_ns = 200_000;
         }
+        let planned = sched::monotonic_ns() + sleep_ns;
+        let mut deadline = NETD_DUE.park(planned);
+        let now = sched::monotonic_ns();
+        if deadline < planned && deadline <= now {
+            // A loopback poll left a timer that is due already: the same rule.
+            immediate_streak += 1;
+            procnet::NETD_IMMEDIATE.fetch_add(1, Ordering::Relaxed);
+            if immediate_streak < 8 { continue; }
+            deadline = now + 200_000;
+        }
         immediate_streak = 0;
         // Keyed park: every kick is a keyed wake of NETD_KEY, so the daemon
         // refines its bit to that key's fingerprint and a keyed wake of some
@@ -5426,8 +5437,6 @@ pub fn net_daemon() -> ! {
         rearm.parked();
         busy_marked = false;
         sched::wedge::mark(sched::wedge::SLOT_NETD, 0, 0);
-        let deadline = sched::monotonic_ns() + sleep_ns;
-        NETD_PLANNED_NS.store(deadline, Ordering::Release);
         sched::block_on_poll_prepare_tag(deadline, &NETD_PARK);
         if drivers::netdev::kicked() {
             sched::block_on_poll_cancel();
@@ -8669,8 +8678,8 @@ pub(crate) fn uninit_vec_upto(want: usize) -> Option<alloc::vec::Vec<u8>> {
 /// softirq too. The daemon is kicked only when the poll left a timer due
 /// before the one the daemon is parked on.
 static LO_INLINE: AtomicBool = AtomicBool::new(true);
-/// The deadline the daemon is parked until (monotonic ns); 0 while it runs.
-static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
+/// Until when the daemon is parked, and the timers it must see before it parks.
+static NETD_DUE: parkdue::ParkDue = parkdue::ParkDue::new();
 
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
@@ -8706,7 +8715,7 @@ fn lo_inline_poll(s: &mut NetStack, sid: Sid) -> Option<InlinePoll> {
 }
 
 /// Publish an inline poll's wakes (no lock held) and wake the daemon only if
-/// its parked deadline is later than the stack's next timer.
+/// its parked deadline is later than the stack's next timer (`parkdue`).
 fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
     let Some(p) = p else { drivers::netdev::kick(); return };
     if p.mask != 0 {
@@ -8718,7 +8727,7 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
     if listen::short() { drivers::netdev::kick(); }
     if let Some(d) = p.delay {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
-        if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
+        if NETD_DUE.note(due) { drivers::netdev::kick(); }
     }
 }
 
