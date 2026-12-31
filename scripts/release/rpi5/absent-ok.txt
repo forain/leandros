@@ -12,3 +12,15 @@ aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vkwl -- Vulkan on Wayland test pro
 aarch64 $ART/m9-wlglobals/out/wl-globals-aarch64 -- lists the Wayland globals, for measurement only
 aarch64 $ART/m14-wlinput/out/wlinput-aarch64 -- counts Wayland input events, for measurement only
 aarch64 $ART/greetd-lane*/aarch64/*/fakegreet -- test stand-in for greetd, started only by hand (greeter-fake)
+aarch64 $TREE/target/doom/doom-aarch64 -- DOOM: its source is not among the public inputs, and it needs game data that may not be passed on
+aarch64 $SIB/doomgeneric/doom-aarch64 -- DOOM, as above
+aarch64 $ART/s1-musl-spike/target/*/release/tokio-echo-selftest -- test program
+aarch64 $ART/musl-dynamic/test/* -- test programs of the dynamic loader (hello-dyn, hello-dyn-rs, dlopen-host with its plugin)
+aarch64 $ART/m3-gl-stack/out/anvil-aarch64 -- test compositor, the desktop is cosmic-comp
+aarch64 $ART/m4-client/wlclient-aarch64 -- Wayland test client
+aarch64 $ART/venus-lane/stage-aarch64/usr/bin/vktest -- Vulkan test program
+aarch64 $ART/m13-liprobe/out/liprobe-aarch64 -- libinput test program
+aarch64 $ART/m6-session-data/m14-input -- test driver for wlinput
+aarch64 $ART/m6-session-data/m4-vkwl-a64 -- test driver for vkwl
+aarch64 $ART/m6-session-data/shared -- desktop files and wallpaper of a COSMIC built from source; a release takes the cosmic-* packages
+aarch64 $ART/pipewire-gap/lib/aarch64/libpipewire-0.3.so.0 -- stub library, used only when ports/pipewire staged nothing; a release has the real one

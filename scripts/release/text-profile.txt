@@ -100,10 +100,10 @@ remove /bin/procmax
 remove /bin/pollnarrow
 remove /bin/fsmodhold
 remove /bin/v3dbocnt
-remove /bin/dlopen-host
-remove */plugin.so
+remove ?/bin/dlopen-host
+remove ?*/plugin.so
 remove /bin/hello
-remove /bin/hello-dyn*
+remove ?/bin/hello-dyn*
 remove /bin/m[0-9]*-*
 remove /car-horn.wav
 remove /usr/share/leandros-tests/*

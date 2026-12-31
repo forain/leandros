@@ -23,7 +23,7 @@
 /bin/tlbreuse
 /bin/procmax
 /bin/hello
-/bin/hello-dyn*
+?/bin/hello-dyn*
 /bin/m[0-9]*-*
 ?/bin/wlclient
 ?/bin/wlinput
