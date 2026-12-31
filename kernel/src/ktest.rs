@@ -3362,6 +3362,21 @@ fn kmodkapi_thermal(t: &mut T) {
     t.check(registry::release_all(owner) && registry::reg_count(owner) == 0, "thermal: failed init releases zone and chip");
     let mut b = [0u8; 16];
     t.check(zid < 0 || shim::show(KIND_ZONE, zid as u32, "type", &mut b).is_err(), "thermal: the zone is gone");
+
+    // The objects of `owner` are gone in the core, its records are left; another provider got the ids meanwhile.
+    let other = KmodId(60015);
+    let _g2 = crate::kmod::gate::create(other);
+    let add = |who: KmodId| (exports::kapi_thermal_zone_register(who, &z as *const KTzOps as *const u8, core::mem::size_of::<KTzOps>()),
+        exports::kapi_hwmon_register(who, &h as *const KHwmonOps as *const u8, core::mem::size_of::<KHwmonOps>()));
+    let old = add(owner);
+    let gone = old.0 >= 0 && old.1 >= 0 && shim::zone_unregister(owner.0 as u32, old.0 as u32) == 0 && shim::hwmon_unregister(owner.0 as u32, old.1 as u32) == 0;
+    let new = add(other);
+    t.check(gone && new == old, "thermal: another provider gets the ids of objects that are gone");
+    t.check(registry::release_all(owner) && registry::reg_count(owner) == 0, "thermal: records of objects that are gone are released");
+    let there = |kind: u32, id: i32| { let mut b = [0u8; 16]; id >= 0 && shim::show(kind, id as u32, if kind == KIND_ZONE { "type" } else { "name" }, &mut b).is_ok() };
+    t.check(there(KIND_ZONE, new.0) && there(KIND_HWMON, new.1), "thermal: the other provider's objects with these ids stay");
+    t.check(registry::release_all(other) && !there(KIND_ZONE, new.0) && !there(KIND_HWMON, new.1), "thermal: and go with their own provider");
+    crate::kmod::gate::remove(other);
     crate::kmod::gate::remove(owner);
 }
 
@@ -5502,6 +5517,29 @@ fn t_kvmmem() -> T {
     t.check(pe != 0 && mm::pageref::is_pinned(pe) && mm::pageref::get(pe) == 1, "pinned frame of an eager VMA survives unmap (only the pin holds it)");
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
+
+    // A fork copies a pinned page. Without memory for that copy the fork fails, and the pages it had already made read-only
+    // are writable again at the parent's next store: every pin turns an eager VMA into a per-page one first, which fork marks
+    // copy-on-write before it touches a page.
+    let fork_root = if mm::kfail::ENABLED.load(Ordering::Relaxed) { unsafe { arch_alloc_page_table_root() } } else { 0 };
+    if fork_root != 0 {
+        for (dma, what) in [(false, "a hypervisor's pin"), (true, "a device's pin")] {
+            let child_root = if dma { unsafe { arch_alloc_page_table_root() } } else { fork_root };
+            t.check(child_root != 0 && as_.map(eb, 4 * 4096, flags), "map 4 eager pages to fork");
+            if child_root == 0 { break; }
+            let p = if dma { as_.pin_user_page_dma(eb + 2 * 4096, true) } else { as_.pin_user_page(eb + 2 * 4096, true) };
+            t.check(p.is_some() && as_.find(eb).map_or(false, |r| r.lazy), &format!("{} makes the VMA per-page", what));
+            let armed = mm::kfail::command(sched::current_tgid() as u32, b"pages").is_ok();
+            let child = mm::cow::clone_as(&mut as_, child_root);
+            let _ = mm::kfail::command(sched::current_tgid() as u32, b"0");
+            t.check(armed && child.is_none(), "no memory for the copy of the pinned page: the fork fails");
+            drop(child);
+            t.check(!mm::paging::user_writable(root, eb) && mm::paging::user_writable(root, eb + 2 * 4096), "it failed after the first pages were read-only");
+            t.check((0..4).all(|i| as_.handle_user_page_fault(eb + i * 4096, true) && mm::paging::user_writable(root, eb + i * 4096)), "the parent's stores work");
+            if let Some(p) = p { mm::vmm::unpin_user_page(p); }
+            as_.unmap_range(eb, 4 * 4096);
+        }
+    }
 
     // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
     let ro = 0x7000_0000usize;

@@ -176,9 +176,9 @@ stick or as a disc, by UEFI or BIOS. Its header lists the options.
 | `scripts/dualboot-gui-test.sh`, suite `guiwalk` | the GUI walked through its steps |
 | suite `ahciinst` | an install onto a SATA disk and a boot from it. On aarch64 the boot loader starts from a copy of the ESP on a virtio disk, because the virtual machine's ARM firmware has no SATA driver |
 | suite `piinstall` (aarch64) | a stick laid out for the Pi 5: refusals, a full install to a USB disk, and a start of the new root alone and beside the stick. The board's firmware is not part of it |
-| `leandros-installer --self-test-setup` | the GUI's setup steps, also with a made-up Raspberry Pi |
+| `leandros-installer --self-test-setup` (suite `instgui`) | the GUI's setup steps, also with a made-up Raspberry Pi; needs no display |
 | `scripts/release/iso/iso-test.py` | the PC image itself ([testing](../development/testing.md#release-images)) |
 | suite `instsetup` | account, zone and keymap end to end on NVMe |
 | suite `rawwrite` | floors for the write rate to a raw disk (virtio and NVMe) and a SHA check |
 
-All of these are opt-in in `runtests`.
+All of these are opt-in in `runtests`, except `instgui`, which is part of the everyday run.

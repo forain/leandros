@@ -274,6 +274,36 @@ pub(crate) fn look(st: &NetNsState, vifs: &VifTable, table: u32, dst: [u8; 4], o
     best.map(|(p, _, h)| (p, h))
 }
 
+/// Netns 0 keeps the subnets of the NICs apart from the other routes: which of the two best ones holds, each with its prefix
+/// length? A NIC keeps its subnet when a dynamic interface has the same one.
+pub(crate) fn longer(nic: Option<(u8, Sid)>, dynamic: Option<(u8, Sid)>) -> Option<Sid> {
+    match (nic, dynamic) {
+        (Some((n, _)), Some((d, sid))) if d > n => Some(sid),
+        (Some((_, sid)), _) | (None, Some((_, sid))) => Some(sid),
+        (None, None) => None,
+    }
+}
+
+/// The routes one stack holds, of both families (`iface-max-route-count` in Cargo.toml).
+pub(crate) const STACK_ROUTES: usize = 64;
+
+/// The IPv4 routes the stack of `sid`, which has the addresses `addrs`, takes from the list of its namespace: first those
+/// through a gateway, the main table's before the others (one that is in two tables counts once; `clash`), then those without
+/// one, one for each prefix. A gateway of another table for a part of one of the link's own subnets is left out: the stack
+/// picks by the destination alone, and would send what the main table has on the link to that gateway.
+pub(crate) fn stack_routes(routes: &[Route], sid: Sid, addrs: &[([u8; 4], u8)]) -> Vec<Route> {
+    let on = || routes.iter().filter(|r| r.oif == sid);
+    let main = |r: &&Route| r.table == TABLE_MAIN;
+    let twice = |r: &Route| on().any(|q| main(&q) && (q.dst, q.prefix, q.gw) == (r.dst, r.prefix, r.gw));
+    let shadows = |r: &Route| addrs.iter().any(|&(a, p)| p < r.prefix && crate::rules::covers(a, p, r.dst));
+    let others = on().filter(|r| !main(r) && !twice(r) && !shadows(r));
+    let mut out: Vec<Route> = on().filter(main).chain(others).filter(|r| r.gw.is_some()).copied().collect();
+    for r in on().filter(|r| r.gw.is_none()) {
+        if !out.iter().any(|q| (q.dst, q.prefix) == (r.dst, r.prefix)) { out.push(*r); }
+    }
+    out
+}
+
 /// A stack finds the next hop by the destination alone. Would route `new` give it two for one address, of different tables?
 /// `direct`: a route to addresses that are on the link of its interface, for which it asks no route.
 pub(crate) fn clash(routes: &[Route], new: &Route, direct: impl Fn(&Route) -> bool) -> bool {
@@ -300,6 +330,24 @@ mod tests {
         assert!(o(NO, 7).admits(6, &[8, 7]) && !o(NO, 7).admits(7, &[8]));
         assert!(o(5, 7).admits(5, &[7]));
         assert!(!o(5, 7).admits(5, &[8]) && !o(5, 7).admits(6, &[7]));
+    }
+
+    #[test]
+    fn what_a_stack_takes() {
+        let sid = FIRST;
+        let route = |dst, prefix, gw, table| Route { dst, prefix, gw, oif: sid, metric: 0, table };
+        let addrs = [([10, 0, 1, 2], 24)];
+        let (g, h) = (Some([10, 0, 1, 1]), Some([10, 0, 1, 9]));
+        let routes = [
+            route([10, 8, 0, 0], 16, None, TABLE_MAIN),
+            route([0; 4], 0, g, TABLE_MAIN),
+            route([0; 4], 0, g, 100),                  // in two tables
+            route([10, 0, 1, 50], 32, h, TABLE_MAIN),  // a part of the link's subnet
+            route([10, 0, 1, 60], 32, h, 100),         // the same of another table: not taken
+            route([10, 8, 0, 0], 16, None, 100),       // one for each prefix
+            Route { oif: sid + 1, ..route([10, 9, 0, 0], 16, None, TABLE_MAIN) },
+        ];
+        assert_eq!(stack_routes(&routes, sid, &addrs), [routes[1], routes[3], routes[0]]);
     }
 
     #[test]
@@ -400,6 +448,17 @@ mod tests {
         assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(lo)), None);
         vifs[tap as usize].as_mut().unwrap().admin_up = false;
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
+    }
+
+    #[test]
+    fn longest_prefix_of_nic_and_dynamic() {
+        let (nic, tun) = (1, FIRST);
+        assert_eq!(longer(None, None), None);
+        assert_eq!(longer(Some((24, nic)), None), Some(nic));
+        assert_eq!(longer(None, Some((0, tun))), Some(tun));
+        assert_eq!(longer(Some((24, nic)), Some((32, tun))), Some(tun));
+        assert_eq!(longer(Some((24, nic)), Some((24, tun))), Some(nic));
+        assert_eq!(longer(Some((24, nic)), Some((0, tun))), Some(nic));
     }
 
     #[test]

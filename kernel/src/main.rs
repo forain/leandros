@@ -45,6 +45,7 @@ mod f2fsfs;
 mod fstype;
 mod fsdetach;
 mod loopdisk;
+mod process_vm;
 mod syscall;
 mod vdso;
 mod timex;

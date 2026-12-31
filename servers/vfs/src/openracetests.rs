@@ -15,6 +15,10 @@ pub fn between() {
 
 const PID: u32 = 1;
 
+/// The tests here count the files of the one pool and the descriptors of the one process.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn alone() -> std::sync::MutexGuard<'static, ()> { ALONE.lock().unwrap_or_else(|e| e.into_inner()) }
+
 fn open(path: &'static [u8], flags: u32) -> i64 { reply_val(&handle_open_m(PID, path.as_ptr() as usize, flags, 0o600, &mut OpenMnt::none())) }
 fn mkdir(path: &'static [u8]) { assert_eq!(reply_val(&handle_mkdir(PID, path.as_ptr() as usize, 0o700)), 0); }
 fn rmdir(path: &'static [u8]) { assert_eq!(reply_val(&handle_rmdir(PID, path.as_ptr() as usize)), 0); }
@@ -32,6 +36,7 @@ fn used() -> usize { TMP_FILES.lock().count() }
 
 #[test]
 fn slot_stays() {
+    let _alone = alone();
     hoststubs::on_cpu0();
     let before = used();
 
@@ -80,4 +85,36 @@ fn slot_stays() {
     rmdir(b"/tmp/a\0");
     rmdir(b"/tmp/b\0");
     assert_eq!(used(), before);
+}
+
+/// With the table of shared offsets full an open fails (ENFILE), and it neither makes nor empties a file.
+#[test]
+fn no_offset_no_file() {
+    let _alone = alone();
+    hoststubs::on_cpu0();
+    mkdir(b"/tmp/no\0");
+    let fd = open(b"/tmp/no/old\0", O_CREAT | O_RDWR);
+    let old = slot_of(fd);
+    TMP_FILES.lock()[old].len = 77;
+    handle_close(PID, fd as usize, false);
+
+    tmpofd::FULL.set(true);
+    for flags in [O_CREAT | O_RDWR, O_CREAT | O_EXCL | O_WRONLY, O_CREAT | O_TRUNC | O_WRONLY] {
+        assert_eq!(open(b"/tmp/no/new\0", flags), -23);
+        assert_eq!(slot(b"/tmp/no/new"), None, "a file that nobody has open");
+    }
+    assert_eq!(open(b"/tmp/no/old\0", O_TRUNC | O_WRONLY), -23);
+    assert_eq!(TMP_FILES.lock()[old].len, 77, "emptied, and the open failed");
+    assert_eq!(open(b"/tmp/no/old\0", O_RDWR), -23);
+    let fd = open(b"/tmp/no\0", O_DIRECTORY); // needs no entry
+    assert!(fd >= 0, "{fd}");
+    handle_close(PID, fd as usize, false);
+    tmpofd::FULL.set(false);
+
+    let fd = open(b"/tmp/no/new\0", O_CREAT | O_RDWR);
+    assert!(fd >= 0, "{fd}");
+    handle_close(PID, fd as usize, false);
+    unlink(b"/tmp/no/new\0");
+    unlink(b"/tmp/no/old\0");
+    rmdir(b"/tmp/no\0");
 }

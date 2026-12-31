@@ -64,6 +64,7 @@ Options:
                              kerneltag host:kerneltagtest.py (the build tag is written after the link: every kernel file, uname -v, banner; one boot)
                              fastbuild host:fastbuildtest.py (host only: a second build compiles nothing and takes seconds; every kind of kernel input compiles the kernel again, nothing else does)
                              fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
+                             twofolder host:twofoldertest.py (host only: leandros-install built from two folders is the same file)
                              stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
                              regress2  second run beside regress: host:suitetest.py <suite> for the suites with a cmdline, RAM or devices of their own, timing suites
                              (runtests.py --where says for every suite which run has it: regress, alonenight, one with other kernel settings, or nobody's and why)
@@ -133,6 +134,7 @@ Options:
                              dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; x86_64 only, needs the fixture)
                              dbwindows host:dbwindowstest.py alone (dualboot-windows-test.sh: --mode dualboot --windows next to a made-up Windows disk, opt-in, slow)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
+                             instgui  /bin/leandros-installer --self-test-setup alone (the pages' logic and the exact arguments for the backend, no display)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
                              textroot host:textroottest.py alone (the root of the text-only Raspberry Pi 5 card in QEMU: login, first password, every library, services, apk)
@@ -737,6 +739,7 @@ ALONENEW = [
                 "host:rootpicktest.py",
                 "host:rpi5checktest.py",
                 "host:fastbuildtest.py",
+                "host:twofoldertest.py",
                 "host:sleepstresstest.py",
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
@@ -1078,7 +1081,7 @@ SUITES = {
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/scmtest mcastns", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
                 "/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs",
-                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/bin/mnttest reapkill", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/bin/mnttest reapkill", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/leandros-installer --self-test-setup", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -1513,6 +1516,7 @@ SUITES = {
     # lane fastbuild: an unchanged tree compiles nothing, each kind of kernel input does (private copy of the tree, no boot, ~8 min).
     "fastbuild": ["host:fastbuildtest.py"],
     "fastbuildfull": ["host:fastbuildtest.py --full"],
+    "twofolder": ["host:twofoldertest.py"],
     # a file a build step reads but does not declare would let a stale output through (strace of a build, ~20 min: nightly).
     "stepaudit": ["host:stepaudittest.py"],
     "failevid": ["host:failevidtest.py"],
@@ -1706,6 +1710,8 @@ SUITES = {
     "dbwindows": ["host:dbwindowstest.py"],
     # lane instsetup-tests: the installer GUI setup pages in a live GPU COSMIC session against the fake backend. Opt-in.
     "guiwalk": ["host:../../../ports/leandros-installer/test/guiwalk.py"],
+    # the same pages without a session: the update logic of the installer GUI against the backend in the program itself.
+    "instgui": ["/bin/leandros-installer --self-test-setup"],
     # lane sleepwake: ktest=sleepstress (6 kthreads loop msleep, a busy-waiting watcher reports a stuck sleeper). Opt-in.
     "sleepstress": ["host:sleepstresstest.py"],
     # How late a sleep of 100 ms ends during the boot: 21 boots with 80 sleeps, 51 with the one of ktest=sync. By hand, with --keep-output.
@@ -1940,6 +1946,7 @@ HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
+HOST_TIMEOUTS["twofoldertest.py"] = 1200  # two builds of one program
 HOST_TIMEOUTS["textroottest.py"] = 7200  # a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800

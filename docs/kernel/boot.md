@@ -277,7 +277,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `io_uring=1` | off | io_uring: `io_uring_setup`, `io_uring_enter`, `io_uring_register` | [syscalls](syscalls.md#io_uring-io_uring1) |
 | `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
 | `landlock=` | `off` | `on` switches Landlock on | [namespaces](namespaces.md#landlock) |
-| `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)` on with that scope | [processes](processes.md) |
+| `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)`, `process_vm_readv`/`writev` and other processes' `/proc/<pid>/mem` on with that scope | [processes](processes.md) |
 | `console.sharedflags=1` | off | the status flags of the console belong to its open file, as on Linux | [processes](processes.md) |
 | `vfs.mnttree=` | `0` | `1` gives init a mount namespace with a tree of its own; the state is in `/proc/leandros_mnttree` | [namespaces](namespaces.md#mount-namespaces) |
 | `vfs.bindid=1`, `vfs.cwdref=1` | off | a bind mount goes by the volume, not the path; `chdir` and `chroot` hold their directory open | [namespaces](namespaces.md) |

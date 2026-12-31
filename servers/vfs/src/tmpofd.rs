@@ -10,6 +10,8 @@
 //!
 //! Leaf lock: may be taken under FD_TABLES and TMP_FILES, never held while taking another lock.
 
+#[cfg(test)]
+extern crate std;
 use alloc::{boxed::Box, vec::Vec};
 use spin::Mutex;
 
@@ -53,8 +55,36 @@ impl Table {
     }
 }
 
+/// The entry of an open that is under way; it goes back when the open fails.
+#[derive(Default)]
+pub(crate) struct Reserved(u32);
+impl Reserved {
+    /// False: no memory, or the table is full.
+    pub(crate) fn reserve(&mut self) -> bool {
+        if self.0 == 0 { self.0 = alloc(0).unwrap_or(0); }
+        self.0 != 0
+    }
+    /// The entry for the file, with offset `pos`: the reserved one, or else a new one as from [`alloc`].
+    pub(crate) fn take(&mut self, pos: usize) -> Option<u32> {
+        let n = core::mem::take(&mut self.0);
+        if n == 0 { return alloc(pos); }
+        if pos != 0 { T.lock().at(n).pos = pos; }
+        Some(n)
+    }
+}
+impl Drop for Reserved {
+    #[inline]
+    fn drop(&mut self) { put(self.0); }
+}
+
+// For the tests of the open: this thread finds the table full.
+#[cfg(test)]
+std::thread_local! { pub static FULL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
+
 /// A description with one reference and offset `pos`. None: no memory, or the table is full.
 pub(crate) fn alloc(pos: usize) -> Option<u32> {
+    #[cfg(test)]
+    if FULL.get() { return None; }
     if let Some(n) = T.lock().take(pos) { return Some(n); }
     // The page is allocated without the lock, where the allocator may reclaim.
     let mut v = Vec::new();

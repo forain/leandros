@@ -58,6 +58,7 @@ mod privexec;
 mod interp;
 mod tracecases;
 mod gdbcases;
+mod memcases;
 
 type c_int = i32;
 type c_long = i64;

@@ -1289,6 +1289,9 @@ pub fn route_lookup(d: [u8; 4]) -> Option<RouteHit> {
     use smoltcp::wire::{IpAddress, Ipv4Address};
     if let Some(h) = super::iface::policy(0, [0; 4], d, None) { return h.map(|h| (super::vif::ifindex(h.sid), h.gw)); }
     let sid = super::iface::route_select(0, IpAddress::Ipv4(Ipv4Address::from_bytes(&d)))?;
+    if sid >= super::iface::FIRST_DYN {
+        return Some((super::vif::ifindex(sid), super::vif::main_look(0, d, sid).and_then(|(_, h)| h.gw)));
+    }
     let gw = super::iface::snapshot().into_iter().find(|s| s.id as u32 + 1 == sid as u32)
         .and_then(|s| match (s.addr, s.gateway) {
             (Some((a, p)), Some(g)) if !super::iface::IfCfg { addr: a, prefix: p, gateway: None }.on_link(d) => Some(g),

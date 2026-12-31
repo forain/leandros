@@ -1938,16 +1938,19 @@ impl InterfaceInner {
         }
     }
 
-    fn in_same_network(&self, addr: &IpAddress) -> bool {
-        self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr))
-    }
-
     fn route(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
         // Send directly.
-        // note: no need to use `self.is_broadcast()` to check for subnet-local broadcast addrs
-        //       here because `in_same_network` will already return true.
-        if self.in_same_network(addr) || addr.is_broadcast() {
+        if addr.is_broadcast() {
             return Some(*addr);
+        }
+
+        // LEANDROS: inside a subnet of the interface a more exact route through a router wins, as on Linux.
+        let subnet = self.ip_addrs.iter().filter(|c| c.contains_addr(addr)).map(|c| c.prefix_len()).max();
+        if let Some(subnet) = subnet {
+            if self.has_ip_addr(*addr) || self.is_broadcast(addr) {
+                return Some(*addr);
+            }
+            return Some(self.routes.lookup_longer(addr, subnet, timestamp).unwrap_or(*addr));
         }
 
         // Route via a router.

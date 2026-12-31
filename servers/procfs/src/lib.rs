@@ -408,6 +408,7 @@ impl fscore::synth::DirProvider for PidProv {
             });
             return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" || file == b"auxv" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
         }
+        if file == b"mem" { return Some(mem_spec(v, t).owned(ou, og)); }
         if file == b"cmdline" {
             let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, _tok: u64| vfs_server::proc_cmdline_next(v.s(), t.as_ref().map(Nm::s), c, o).map_err(errno));
             return Some(Spec::seq(next).with_mode(0o444).owned(ou, og).mute(EINVAL));
@@ -535,6 +536,39 @@ impl fscore::synth::DirProvider for RootProv {
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
+
+/// `/proc/<pid>/mem`: the memory of the process at its own addresses, to read and to write also where the mapping forbids it to
+/// the process itself, as Linux does. Who may is decided once, at the open, as for ptrace(PTRACE_ATTACH); the open file then
+/// belongs to that memory. After an execve or the exit of the process it reads as empty and takes no byte.
+fn mem_spec(v: Nm, t: Option<Nm>) -> Spec {
+    type By = dyn core::any::Any + Send + Sync;
+    type Mem = Option<sched::ProcMem>;
+    /// What a failed access answers.
+    fn failed(m: &sched::ProcMem) -> fscore::R<usize> {
+        if sched::signal::fatal_signal_pending_fast() { Err(errno(-4)) } else if m.gone() { Ok(0) } else { Err(EIO) }
+    }
+    let open: OpenBy = Arc::new(move |_fl, cx: &fscore::types::Cx| {
+        let tid = vfs_server::proc_family_tid(v.s(), t.as_ref().map(Nm::s)).ok_or(errno(-2))?;
+        match sched::ProcMem::open(cx.pid, tid, sched::cred::PtraceMode::AttachFs) {
+            Ok(m) => Ok(Arc::new(m) as Arc<By>),
+            Err(-1) => Err(errno(-13)),
+            // It ended after its number was looked up.
+            Err(-3) => Err(errno(-2)),
+            Err(e) => Err(errno(e as i32)),
+        }
+    });
+    let read = Arc::new(|by: &By, at: u64, b: &mut [u8]| match by.downcast_ref::<Mem>() {
+        Some(Some(m)) => if m.read(at as usize, b, true) { Ok(b.len()) } else { failed(m) },
+        Some(None) => Ok(0),
+        None => Err(EIO),
+    });
+    let write = Arc::new(|by: &By, at: u64, b: &[u8]| match by.downcast_ref::<Mem>() {
+        Some(Some(m)) => if m.write(at as usize, b, true) { Ok(b.len()) } else { failed(m) },
+        Some(None) => Ok(0),
+        None => Err(EIO),
+    });
+    Spec::live(open, read, write)
+}
 
 /// Does an open with these flags need the right to write? O_TRUNC does in every mode.
 fn changes(flags: u32) -> bool { flags & (3 | 0o1000) != 0 }

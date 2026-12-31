@@ -490,3 +490,17 @@ A socket with a peer accepts messages from that address only (a connected raw so
   IPv6 frames from a neighbour keep its entries alive too.
 - Tests: `test_hush_only_the_one_asked_for`, `test_give_up`, `test_tcp_connect_fails_with_its_neighbor`,
   `test_stale_ipv6_neighbor_used_while_refreshing`.
+
+## Routes without a router (2026-12-30)
+
+- `Route::ON_LINK` as the `via_router` of a route: its destinations are neighbours themselves, also outside the subnets of
+  the interface. `Interface::route()` returns the destination, and the ARP answer of such a neighbour is taken.
+- Tests: `test_on_link`, `test_arp_reply_on_link_route`.
+
+## A more exact route inside a subnet of the interface (2026-12-30)
+
+- `Interface::route()` sends a destination inside a subnet of the interface through the router of a route whose prefix is longer
+  than the subnet's (`Routes::lookup_longer`), as Linux does. Its own addresses and the broadcast addresses stay direct.
+- `ROUTE_CAPACITY` tells the user of the crate how many routes an interface holds. With `alloc` the entries are on the heap
+  (`Table`): 64 of them in place made `init_nic`'s stack frame too large for the kernel stack.
+- Test: `test_longer_than_the_subnet`.
