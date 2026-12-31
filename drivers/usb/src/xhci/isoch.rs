@@ -231,7 +231,6 @@ impl IsochPipe {
     pub fn is_in(&self) -> bool { self.dir_in }
     /// Max bytes one service interval carries.
     pub fn max_packet(&self) -> u32 { self.esit }
-    pub fn interval_us(&self) -> u32 { self.ival_us }
     /// Bytes waiting in the FIFO (OUT: not yet in a TD; IN: not yet read).
     pub fn queued(&self) -> usize { (self.wr - self.rd) as usize }
     /// FIFO space left for [`write`](Self::write).
@@ -564,9 +563,6 @@ pub fn take_audio() -> Option<UsbFunction> {
     let mut a = AUDIO.lock();
     if a.is_empty() { None } else { Some(a.remove(0)) }
 }
-
-/// Number of audio functions waiting for a class driver.
-pub fn audio_count() -> usize { AUDIO.lock().len() }
 
 /// The device on (`hc`, `slot`) left: forget its function and test stream.
 pub fn detach(hc: &Hc, slot: u8) {

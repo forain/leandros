@@ -1,146 +1,94 @@
 # What the desktop still cannot do
 
-The COSMIC desktop runs, logs in, renders on the GPU and shuts down cleanly on both
-architectures, but it is not yet everything a Linux COSMIC install is. This page lists the
-gaps that remain, why each exists, and which earlier gaps have closed — so that a stale
-limitation is not rediscovered as a new bug. the [project board](https://github.com/users/forain/projects/1) is the live tracker;
-this page is the explanation.
+The COSMIC desktop logs in, renders on the GPU and shuts down cleanly on both
+architectures, but it is not yet everything a Linux COSMIC installation is. This page
+lists the gaps and why each exists. The
+[project board](https://github.com/users/forain/projects/1) tracks the work.
 
-## Open gaps
+## Session services
 
-### Session services
+- **No document portal.** The portal package is built without `xdg-document-portal` and
+  the file-transfer service. FileChooser, Screenshot, ScreenCast, Settings and Access
+  work; programs get plain `file://` addresses.
+- **No sleep states.** Suspend, hibernate and hybrid sleep answer `NotSupported`. Power
+  management is shut down and restart.
+- **Shutdown inhibitors are not enforced.** logind "block" inhibitors are accepted only.
+- **Services run as the session user**
+  ([session.md](session.md#services-as-the-session-user-refusing-honestly)), so
+  `SetLocale` and `SetTimezone` are `AccessDenied` for a normal user. The backlight is the
+  one sysfs file opened to group `video`.
+- **No `locale -a`**, so "Add language" in Settings lists nothing. timedate1 has no NTP
+  switch, SwitcherooControl no PRIME, and there is no at-spi registry.
+- **Battery and Bluetooth applets need hardware.** The battery applet shows data only
+  where the kernel has a battery (a laptop; QEMU has none). The Bluetooth applet needs an
+  adapter (`/dev/hci0`).
+- **Brightness and volume keys** are mapped for the HP EliteBook 840 G5 only; the keys of
+  another machine appear as `kbd: unmapped sc` lines until they are mapped.
+- **cosmic-monitor shows no CPU frequency.** There is no `cpufreq` in `/sys`
+  (`/proc/cpufreq` is LeandrOS's own file).
+- **cosmic-initial-setup's Network pages** work only with `DBUS_SYSTEM_BUS_ADDRESS` set as
+  in the session, not from a bare shell.
+- **A headless screenshot needs a stored grant** in the permission store; without one the
+  call waits for a dialog ([session.md](session.md#the-desktop-portal)).
+- **gnome-keyring is not unlocked by the login.**
 
-- **No document portal.** The portal package is built without `xdg-document-portal` and without
-  the file-transfer service, although the kernel now has the FUSE it needs.
-  The FileChooser, Screenshot, Settings and Access portals work; applications receive plain
-  `file://` URIs, and the portal frontend logs one `unknown destination
-  org.freedesktop.portal.Documents` warning per login.
-- **No `locale -a`**, so Settings' "Add language" list is empty. timedate1, SwitcherooControl and
-  the a11y bus exist but are minimal ([session.md](session.md#system-services-leandros-sysbus)): no
-  NTP switch, no PRIME, no at-spi registry.
-- **Services run as the session user.** The session uses its own bus for the "system" names too
-  (a real system bus runs beside it, [session.md](session.md#the-real-system-bus-dbus-daemon)), so the
-  login1/locale1/UPower implementations cannot do anything that needs root. `SetLocale` as a
-  normal user answers `AccessDenied` (`/etc` is root's); power-off is the one root operation
-  that is supported, by delegation to init ([session.md](session.md#shut-down-and-restart)).
-  Backlight brightness is the one sysfs write opened to group `video`
-  ([session.md](session.md#brightness-keys-and-login1-setbrightness)).
-- **Power management is shutdown and reboot only.** Suspend, hibernate and hybrid sleep are
-  `NotSupported`; logind "block" inhibitors for shutdown are accepted but not enforced
-  (COSMIC only takes handle-power-key inhibitors). The
-  power applet's Lock is a no-op (no screen locker exists) and its log-out path to the greeter
-  is unverified on hardware. Power off and restart from the greeter and from a user session
-  work through login1.
-- **Applets without a backing service.** The battery applet shows data only where the
-  kernel exports a power_supply class (the laptop's ACPI battery); QEMU shows none. The
-  Bluetooth applet depends on an adapter (`/dev/hci0`) and the `org.bluez` shim, and is only
-  checked against the shim, not yet in a live session on hardware.
-- **Brightness and volume hotkeys are partly unconfirmed.** The EliteBook 840 G5 brightness
-  keys are mapped (`E0 12`/`E0 17`) but a real key press reaching the compositor has not been
-  confirmed; other machines' keys appear as `kbd: unmapped sc` lines until mapped.
-- **cosmic-monitor shows no CPU-frequency data.** `cpufreq` does not exist (`/sys/devices/system/cpu` has the topology files only). `/proc/diskstats`, `/proc/stat`, memory, load, the process list, the `/sys/class/drm` connectors ([drm-kms.md](../graphics/drm-kms.md#sysfs-view-of-the-connectors)) and, on machines with a sensor driver, `/sys/class/thermal` and `/sys/class/hwmon` are there.
-- **cosmic-initial-setup's Network pages need the system bus.** They `unwrap()` `zbus::Connection::system()`; it works only with `DBUS_SYSTEM_BUS_ADDRESS` set as in the session, not from a bare shell.
-- **Headless portal Screenshot needs a stored grant.** The portal asks the user through an
-  Access dialog first; without an answer (or a "screenshot" entry in the permission store) the
-  non-interactive call waits for the dialog, without a time limit. With the grant the cosmic backend's
-  screencopy capture works (`leandros-sysbus portal screenshot`, 1280x800 PNG).
-- **Firefox video decode is hardware only where a driver exists.** On the laptop, VA-API decodes H.264 and HEVC (the RDD process burns no CPU); on the Pi 5, HEVC goes through the V4L2 decoder ([v4l2-hevc.md](../graphics/v4l2-hevc.md)) at about 2 % CPU. Elsewhere (QEMU guests, other codecs, 10-bit HEVC) it decodes in software and is heavy. A first greetd login after boot
-  once failed on the laptop and was not reproduced (diagnostics are in
-  [login.md](login.md#login-diagnostics-and-the-greetd-build-cache)).
+## Login and privilege
 
-### Login and privilege
+- **The greeter's compositor runs as root** unless the kernel command line has
+  `seat=1 greeter=user` ([login.md](login.md#limitations--open-work)). In the user's
+  session every COSMIC process runs as the user.
+- **The greeter's own session is not recorded in utmpx.**
+- **The libseat and libudev shims are not seatd and udevd.** Without `seat=1` the
+  compositor opens its devices itself. The libudev shim knows input, DRM and backlight
+  devices only; the real `libudev.so.1` is in `/usr/lib/eudev` for udisks2 and gvfs
+  ([../input.md](../input.md)).
+- **File capabilities are not honoured by `execve`**, and some resource limits are stored
+  without effect ([../servers/security.md](../servers/security.md)).
 
-- **PAM is Alpine's real Linux-PAM** ([login.md](login.md#real-linux-pam)) for greetd, `sudo`
-  and `su`. greetd sessions are recorded in utmpx by `pam_open_session`/`pam_close_session`
-  (line `greetd`); the greeter's own session is not recorded.
-- **The greeter's compositor runs as root by default.** In the user session every COSMIC process,
-  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root and only the
-  greeter client drops to uid 990, unless the kernel command line has `seat=1 greeter=user`
-  ([login.md](login.md#limitations--open-work)). That is a recorded gap, not a design.
-- **The privilege model is Linux's, with gaps.** Since the `perms` and `privcheck`
-  work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,
-  credentials, scheduling, rlimits and device nodes follow Linux's rules (checked by
-  `permtest` and a 124-case comparison against a Linux host). Capabilities are real, per thread,
-  but file capabilities are not honoured by `execve`, and some rlimits (`CORE`,
-  `MSGQUEUE`) are stored without effect. Details are in
-  [../servers/security.md](../servers/security.md).
+## Applications and toolkits
 
-### Applications and toolkits
+- **`cosmic-term` and `cosmic-settings` can crash while they exit.** A thread of iced's
+  event loop uses a Wayland display that winit has already freed. The fault is in the
+  application (Linux with musl crashes the same way; glibc usually hides it), costs
+  nothing visible, and is deliberately not patched.
+- **Panel applets render on the CPU** ([session.md](session.md#the-panel-and-its-applets)).
+- **On a host GL below GLES 3.1** the clients fall back to the CPU renderer with a banner;
+  the compositor still renders on the GPU.
+- **No Xwayland.** The package is in the image as a dependency of cosmic-session, but it
+  is switched off (`COSMIC_DISABLE_XWAYLAND=1`, `--no-xwayland`).
+- **A virgl client that runs out of file descriptors while it submits loses its GPU
+  context**, as on Linux. The limits are 1024 (soft) and 524288 (hard).
+- **cosmic-player** plays with sound through the patched PipeWire plugin of
+  [`ports/gstreamer`](../../ports/gstreamer); sound on x86_64 is not verified. The check is
+  `gstsession.py <arch> <outdir>`.
+- **Firefox decodes video in hardware only where a driver exists**: H.264 and HEVC through
+  VA-API on the laptop, HEVC through V4L2 on the Pi 5
+  ([../graphics/v4l2-hevc.md](../graphics/v4l2-hevc.md)). Elsewhere (QEMU, other codecs,
+  10-bit HEVC) it decodes in software.
 
-- **`cosmic-term` and `cosmic-settings` can crash on exit.** iced's SCTK event-loop thread
-  holds a foreign `wl_display` that winit disconnects and frees while the thread is still
-  awake; the thread then writes through the freed map (`wl_map_insert_at`). The kernel half —
-  epoll waking that thread with `POLLNVAL` for a closed fd — is fixed; the residual
-  use-after-free is in the application, and musl's mallocng unmapping the freed chunk means
-  Linux with musl crashes the same way (glibc usually hides it). The fix belongs in iced or
-  COSMIC and has deliberately not been patched. It costs nothing visible: the window is
-  already closing.
-- **Panel applets render with iced's CPU renderer.** Every other COSMIC client renders through
-  wgpu on the GPU, but applets are clients of cosmic-panel's embedded server, which exposes no
-  `zwp_linux_dmabuf_v1` unless its own GLES renderer exists at bind time.
-- **On a host GL below GLES 3.1** (a virgl host without storage buffers), wgpu cannot create
-  a device and the clients fall back to tiny-skia with a banner; the compositor still renders
-  on the GPU. The Mac's default QEMU now provides GLES 3.1, so this is a fallback for unusual
-  hosts rather than the Mac's normal path.
-- **No Xwayland.** The package is in the image as a dependency of cosmic-session, but it is
-  switched off (`COSMIC_DISABLE_XWAYLAND=1` in the session profile, `--no-xwayland` for the greeter).
-- **A virgl client that hits `EMFILE` while submitting loses its GPU context**, as on Linux.
-  The defence is fd headroom (`RLIMIT_NOFILE`, 1024 soft and 524288 hard), not a different failure mode.
+## Display and hardware
 
-### Display, input and hardware
+- COSMIC runs in QEMU, on Intel graphics, on an NVIDIA RTX 3070 and on the Raspberry Pi 5
+  ([../hardware/README.md](../hardware/README.md)). On the Pi 5 the frosted glass is off
+  by default and frame rates are lower than on a PC
+  ([../graphics/pi-kms.md](../graphics/pi-kms.md)).
+- **cosmic-comp is never fully idle**: it allocates and frees on every wake-up. That is
+  upstream behaviour.
+- Log-out from the power applet back to the greeter is not verified on hardware.
 
-- **QEMU was the first place the desktop was verified.** COSMIC now also renders on the
-  HP EliteBook's Intel graphics, on an NVIDIA RTX 3070 PC and, since 2026-11-25, on a Raspberry Pi 5
-  (v3d, scanned out through the HVS, on a real monitor attached before power-on, see
-  [pi-kms.md](../graphics/pi-kms.md)). Low frame rates and software video decode remain open
-  ([../hardware/README.md](../hardware/README.md)).
-- **cosmic-comp is never fully idle.** It does an allocate/free cycle per wakeup; the kernel
-  side of the idle cost was cut (greeter dispatches roughly halved, host QEMU CPU at idle
-  ~2.5–3 % in a session) but the compositor-side churn is upstream behaviour.
+## Ruled out
 
-## Closed since earlier records
+These were suspected and are not limitations; do not reopen them without new evidence.
 
-These were listed as limitations in older documentation and are no longer true. They are
-kept here because each was a real, recorded gap and the reason it closed is worth knowing.
-
-| Earlier limitation | Now |
-|---|---|
-| **No D-Bus activation** — `busd` omitted `<servicedir>`, so no portal, no screenshot, no file chooser | busd activates `.service` files (`84ec91a`), spawns each service once for concurrent callers (`e1b6dcf`) and waits 25 s like dbus-daemon (`6593739`); login1, locale1, UPower, power-profiles, PolicyKit1, RealtimeKit1 and the portal all start on demand ([session.md](session.md)) |
-| **VT switching lands, device arbitration does not** — a background VT could read live keyboard/pointer events | DRM master is per VT and follows the switch (`959710d`, `869014d`); `EVIOCGRAB` is enforced and `EVIOCREVOKE` implemented; VT 2..6 are real terminals with their own logins; a measured round trip shows cosmic-comp dropping and retaking master itself through the shim ([../servers/tty-and-vt.md](../servers/tty-and-vt.md)) |
-| **The privilege boundary is thinner than it looks** — the greeter reached a `0700 root` `/run/user/0` and a root-owned socket because path resolution applied no search-permission test and `AF_UNIX` connect discarded the caller's identity | Search permission is enforced on every component and write permission on socket inodes; the greeter now uses its own `/run/user/990` ([login.md](login.md#where-greetds-control-socket-lives)) |
-| **A compositor death leaks kernel memory** — roughly 140 MB per `cosmic-comp` respawn; a fast respawn storm could exhaust the buddy allocator | It was user pages, not kernel heap: eager VMAs are backed by a power-of-two buddy block, and the unmapped tail was lost whenever the VMA was split or forked. `free_eager_tail` returns it (14.1k pages per death → −26) ([lane-greeterleak](../../artifacts/notes/lane-greeterleak-2026-09-24.md)) |
-| **Closed windows leak a GPU texture each** | the approved `weak_window` cosmic-comp patch ([README.md](README.md#few-cosmic-source-patches)) |
-| **cosmic-comp runs as root** | true only for the greeter session; the user session's compositor runs as the user |
-| **Software rendering (softpipe) by default** | GPU by default (Zink over Venus, else virgl); softpipe only by explicit opt-in |
-| **No `#!` scripts** — every launcher had to be run as `sh <script>` | `execve` follows Linux `binfmt_script` semantics (`3762fb6`, `userland/exectest`); the launchers are still invoked through `sh` |
-| **The greeter's power buttons do nothing** — cosmic-greeter was built without its `logind` feature and had no system bus | built with the `logind` feature, run under `dbus-run-session` with its own bus; shut down and restart work from the greeter and, via `leandros-sysbus power`, for a regular user ([session.md](session.md#power-off-and-restart-from-the-greeter-and-as-a-user)) |
-| **Battery and Bluetooth applets have nothing to show** — UPower answered "no battery" and there was no bluez | UPower reads `/sys/class/power_supply`; the `org.bluez` shim over btd serves the Bluetooth applet and Settings ([../servers/bluetooth.md](../servers/bluetooth.md)) |
-| **Only the clock stand-in and five applets** | all of Alpine's `cosmic-applets` package (time, battery, audio, network, notifications, status-area, input-sources, a11y, app-list, power, Bluetooth, ...), plus cosmic-files, cosmic-edit, cosmic-store (its backend is the PackageKit facade over apk, `leandros-sysbus packagekit`, with a build-time Alpine appstream snapshot, and a Flatpak backend on a libflatpak port that lists Flathub apps), cosmic-player, cosmic-monitor, cosmic-screenshot and a Firefox launcher entry |
-| **No power-off** — the shutdown dialog's Confirm failed | login1 → init → `reboot(2)` → ACPI S5 / PSCI, with a clean f2fs unmount |
-
-## Refuted limitations
-
-Recorded so they are not reopened without new evidence:
-
-- **"libcosmic/iced cannot render."** The applications blocked in a D-Bus probe before they
-  ever opened a Wayland connection ([session.md](session.md#busd-answers-serviceunknown)).
-- **"More than ~4 applets kill the panel."** One listening socket could not be `dup`ed or
-  passed over SCM_RIGHTS ([session.md](session.md#the-applet-ceiling-that-was-one-listening-socket)).
-- **"The first launch of an application is slow."** On fresh images first and second launches
-  measured the same to within noise (terminal ~1.1–1.4 s, file-chooser dialog ~0.9 s on both
-  arches); a 60 s first dialog was host load from parallel builds.
-- **"busd's tokio runtime wedges."** A capture confound; see
-  [session.md](session.md#the-historical-busd-wedge).
+- "libcosmic cannot render": the programs waited for a D-Bus answer that busd never sent
+  ([session.md](session.md#busd)).
+- "More than four applets kill the panel": one listening socket could not be duplicated or
+  passed to another process; fixed in the net server.
+- "The first start of an application is slow": first and second start take the same time
+  on a fresh image.
 
 ## See also
 
-- [README.md](README.md), [login.md](login.md), [session.md](session.md)
-- [Project board](https://github.com/users/forain/projects/1) — the live open-work list
-- [../servers/security.md](../servers/security.md) — the full privilege-gap list
-- [../graphics/README.md](../graphics/README.md) — GPU paths and their host requirements
-
-## cosmic-player (GStreamer)
-
-| Limit | Detail |
-|---|---|
-| **cosmic-player is gated by `gstsession.py` (aarch64 + x86_64 on the Mac)** | Audio works through the patched PipeWire GStreamer plugin of [`ports/gstreamer`](../../ports/gstreamer). The gate (`.claude/skills/run-leandros/gstsession.py <arch> <outdir>`) passes when the player is still running after ~40 s with no panic and no GStreamer error line; sound on x86_64 is unverified. See `artifacts/notes/lane-gstport-2026-10-30.md`. |
+- [README.md](README.md), [login.md](login.md), [session.md](session.md), [flatpak.md](flatpak.md)
+- [../servers/security.md](../servers/security.md): the privilege gaps
+- [../graphics/README.md](../graphics/README.md): GPU paths and what they need from the host

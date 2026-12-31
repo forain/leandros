@@ -6,8 +6,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-#[cfg(feature = "dbg")]
-extern crate std;
 
 pub mod bmap;
 pub mod defer;

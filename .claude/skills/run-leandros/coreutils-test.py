@@ -279,7 +279,10 @@ TESTS = [
 
 TESTS.append(("yes", "timeout 1 yes", contains_all("y"), False))
 
-assert len(TESTS) == 105, f"expected 105 tests, have {len(TESTS)}"
+# Not of coreutils: GNU sed is Alpine's package, and guest scripts may rely on it.
+TESTS.append(("sed", "sed 's/b/X/' w1", equals("a\nX\nc"), False))
+
+assert len(TESTS) == 106, f"expected 106 tests, have {len(TESTS)}"
 
 
 def main():

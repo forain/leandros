@@ -1,0 +1,6 @@
+//! `CONFIG_AHCI=n` (or `=m`, where the module owns the driver): the entry points other code calls.
+use alloc::string::String;
+use alloc::vec::Vec;
+pub fn init(_cmdline: &str) -> usize { 0 }
+pub fn shutdown_all() {}
+pub fn kexec_disable() -> Vec<String> { Vec::new() }

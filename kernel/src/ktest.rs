@@ -328,7 +328,58 @@ fn t_vmatable() -> T {
     let left = a.regions.iter().flatten().count();
     t.check(ok && cut == PIECES && left == 1 && good && holds == 3, &format!("{} equal pieces: {} left after {} holds", cut, left, holds));
     a.unmap_range(MMAP_BASE, PIECES * PG);
+    drop(a);
+    kept_tables(&mut t);
     t
+}
+
+/// The page tables that small unmaps leave (`AddressSpace::keeps_tables`): those of one 2 MiB block stay, no others.
+fn kept_tables(t: &mut T) {
+    use mm::vmm::{AddressSpace, MMAP_BASE};
+    use mm::paging::PageFlags as F;
+    const PG: usize = 4096;
+    const BLOCK: usize = 1 << 21;
+    let root = unsafe { sched::arch_alloc_page_table_root() };
+    if root == 0 { t.check(false, "page table root"); return; }
+    let Some(mut a) = AddressSpace::try_new(root) else { t.check(false, "address space"); return; };
+    let tables = |a: &AddressSpace| {
+        let (mut n, mut at) = (0, 0);
+        while at != usize::MAX { let (k, next) = a.page_table_pages(at); n += k; at = next; }
+        n
+    };
+    let map = |a: &mut AddressSpace, va: usize, pages: usize| a.map_lazy(va, pages * PG, F::PRESENT | F::USER | F::WRITABLE, false);
+    let touch = |a: &mut AddressSpace, va: usize| a.write_user_buf(va, &1u64.to_le_bytes());
+    // One round of map, touch, unmap; the tables that are left.
+    let round = |a: &mut AddressSpace, va: usize| { let ok = map(a, va, 1) && touch(a, va) && a.unmap_range(va, PG); if ok { tables(a) } else { usize::MAX } };
+    // Blocks of different directories, so that each has three tables of its own but for the shared top one.
+    let (x, y) = (MMAP_BASE, MMAP_BASE + (1 << 30));
+    let n = [round(&mut a, x), round(&mut a, x), round(&mut a, y), round(&mut a, x), round(&mut a, y), round(&mut a, y), round(&mut a, x)];
+    t.check(n == [0, 3, 3, 3, 3, 3, 3], &format!("the tables of one block stay: {:?}", n));
+    t.check(a.unmap_range(y, BLOCK) && tables(&a) == 0, "an unmap of the whole block takes them");
+
+    // A window that moves on, once and twice in each block.
+    let (mut once, mut twice) = (0, 0);
+    for i in 0..1000 { once = once.max(round(&mut a, x + i * BLOCK)); }
+    for i in 0..1000 { round(&mut a, x + i * BLOCK); twice = twice.max(round(&mut a, x + i * BLOCK)); }
+    t.check(once <= 3 && twice <= 3, &format!("a moving window keeps {} and {} tables at most", once, twice));
+
+    // Mappings that stay, untouched, beside the ones that go: their blocks keep no table either.
+    a.unmap_range(x, 1000 * BLOCK);
+    let mut ok = tables(&a) == 0;
+    for i in 0..64 { let v = x + i * BLOCK; ok &= map(&mut a, v, 1) && map(&mut a, v + PG, 1) && touch(&mut a, v); }
+    let full = tables(&a);
+    for i in 0..64 { ok &= a.unmap_range(x + i * BLOCK, PG); }
+    let left = tables(&a);
+    t.check(ok && full == 66 && left <= 3, &format!("64 blocks with a mapping left in each: {} tables, {} after the touched pages went", full, left));
+    // What a table still maps stays.
+    let v = x + 70 * BLOCK;
+    let ok = map(&mut a, v, 3) && touch(&mut a, v) && touch(&mut a, v + 2 * PG) && a.unmap_range(v, PG) && a.unmap_range(v + PG, PG);
+    let mut b = [0u8; 8];
+    t.check(ok && a.read_user_buf(v + 2 * PG, &mut b) && u64::from_le_bytes(b) == 1 && a.virt_to_phys(v + 2 * PG).is_some(), "a page beside the unmapped ones keeps its entry");
+
+    // The last pages of the address space: nothing is there, and nothing overflows.
+    let last = usize::MAX & !(PG - 1);
+    t.check(a.unmap_range(last - PG, PG) && a.unmap_range(last - PG, PG) && a.unmap_range(last, PG) && a.table_consistent(), "an unmap at the top of the address space");
 }
 
 // ── tlbirepeat ───────────────────────────────────────────────────────────────
@@ -2511,7 +2562,9 @@ fn lateflush_once(other: Option<&AtomicU32>) -> Option<LateRes> {
         unsafe { hv.write(head); hv.add(1).write(order); }
         head = p;
         grabbed += 1;
-        if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+        // Threads run with IRQs masked: let the tick through. A big block is far more work than a page, and 128 of them on
+        // a slow host were 2 s without a tick, which the watchdog reports.
+        if grabbed % if order > 0 { 4 } else { 128 } == 0 { kthread::msleep(1); }
     };
     while mm::buddy::free_pages() > res + 2048 { match mm::buddy::alloc(9) { Some(p) => keep(p, 9), None => break } }
     // To the first refusal, page cache included.
@@ -3019,7 +3072,7 @@ fn t_kmodkapi() -> T {
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
         extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
         extern "C" fn flush(_: usize) -> i32 { 0 }
-        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None };
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None, set_access: None };
         let mut d = KBlkDesc::zeroed();
         d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
         t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
@@ -3224,6 +3277,26 @@ static KT_CAM_OPS: kmod_abi::KCameraOps = kmod_abi::KCameraOps {
 extern "C" fn kt_pm_w2(_: usize, _: *mut u8, _: usize) -> i32 { 0 }
 
 /// kmodW2 W2-1: failed-init cleanup for every callback kind, virt_to_phys, pm2 ordering.
+/// Threads that do not listen to the stop: they run until `W2_DEAF_END` (at most 30 s).
+static W2_DEAF: AtomicU32 = AtomicU32::new(0);
+static W2_DEAF_END: AtomicU32 = AtomicU32::new(0);
+extern "C" fn w2_deaf(_: *mut u8) {
+    W2_DEAF.fetch_add(1, Ordering::SeqCst);
+    let end = now() + 30_000_000_000;
+    while now() < end && W2_DEAF_END.load(Ordering::SeqCst) == 0 { kthread::msleep(5); }
+    W2_DEAF.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// After the stop, looks whether the object registered before it is still there: 3 = running, 1 yes, 2 no.
+static W2_SAW: AtomicU32 = AtomicU32::new(0);
+extern "C" fn w2_user(ticks_without: *mut u8) {
+    W2_SAW.store(3, Ordering::SeqCst);
+    let end = now() + 20_000_000_000;
+    while now() < end && !crate::kmod::exports::kapi_kthread_should_stop() { kthread::msleep(1); }
+    kthread::msleep(20);
+    W2_SAW.store(if usb::class::tick_count() > ticks_without as usize { 1 } else { 2 }, Ordering::SeqCst);
+}
+
 static W2_KTH: AtomicU32 = AtomicU32::new(0);
 /// Runs until its module is told to stop (at most 20 s): 1 = running, 2 = told to stop, 3 = gave up.
 extern "C" fn w2_kthread(_: *mut u8) {
@@ -3362,6 +3435,44 @@ fn kmodkapi_w2(t: &mut T) {
         t.check(W2_KTH.load(Ordering::SeqCst) == 2 && registry::reg_count(kowner) == 0, "w2: the kthread has ended, record gone");
         registry::remove(kowner);
         crate::kmod::gate::remove(kowner);
+
+        // Threads that do not stop: one wait for all of them, and nothing else is taken from them.
+        let downer = KmodId(60031);
+        let _g4 = crate::kmod::gate::create(downer);
+        let nm = b"ktest-w2-deaf";
+        W2_DEAF_END.store(0, Ordering::SeqCst);
+        t.check(treg(downer, kt_w2_tick, 5) == 0, "w2: tick_register before the deaf threads");
+        t.check((0..2).all(|_| spawn(nm.as_ptr(), nm.len(), w2_deaf, core::ptr::null_mut(), downer) > 0), "w2: two deaf threads spawned");
+        let end = now() + 5_000_000_000;
+        while W2_DEAF.load(Ordering::SeqCst) < 2 && now() < end { kthread::msleep(1); }
+        let t0 = now();
+        let gone = registry::release_all(downer);
+        let ms = (now() - t0) / 1_000_000;
+        t.check(!gone && registry::reg_count(downer) == 3, "w2: threads that do not stop keep every record");
+        t.check((4500..9500).contains(&ms), &format!("w2: two threads that do not stop cost one wait ({} ms)", ms));
+        W2_DEAF_END.store(1, Ordering::SeqCst);
+        let end = now() + 5_000_000_000;
+        while W2_DEAF.load(Ordering::SeqCst) != 0 && now() < end { kthread::msleep(1); }
+        t.check(registry::release_all(downer) && registry::reg_count(downer) == 0, "w2: released once the threads have ended");
+        registry::remove(downer);
+        crate::kmod::gate::remove(downer);
+
+        // An object registered before the thread that uses it is still there while the thread stops.
+        let uowner = KmodId(60032);
+        let _g5 = crate::kmod::gate::create(uowner);
+        let ticks = usb::class::tick_count();
+        W2_SAW.store(0, Ordering::SeqCst);
+        t.check(treg(uowner, kt_w2_tick, 5) == 0, "w2: tick_register before its user");
+        t.check(spawn(nm.as_ptr(), nm.len(), w2_user, ticks as *mut u8, uowner) > 0, "w2: user thread spawned");
+        // Released before it has started, it would find the gate closed and never look.
+        let end = now() + 5_000_000_000;
+        while W2_SAW.load(Ordering::SeqCst) == 0 && now() < end { kthread::msleep(1); }
+        t.check(W2_SAW.load(Ordering::SeqCst) == 3, "w2: user thread runs");
+        t.check(registry::release_all(uowner), "w2: failed init with an object and its user thread");
+        t.check(W2_SAW.load(Ordering::SeqCst) == 1, "w2: the object was there while the thread stopped");
+        t.check(usb::class::tick_count() == ticks, "w2: the object is gone afterwards");
+        registry::remove(uowner);
+        crate::kmod::gate::remove(uowner);
 
         // virt_to_phys: HHDM yes, module window and kernel statics no.
         static PROBE: u8 = 0;
@@ -4333,6 +4444,10 @@ impl Cksum {
 #[cfg(any(feature = "drv-virtio-gpu", feature = "mod-virtio-gpu"))]
 fn t_gpulock() -> T {
     let mut t = T::new("gpulock");
+    // Where the console does not need the card during the boot, the first program that opens it starts the driver, which can
+    // be after this thread.
+    let t0 = now();
+    while !drivers::vgpu::present() && now() - t0 < 30_000_000_000 { kthread::msleep(20); }
     if !drivers::vgpu::present() { t.skip("no virtio-gpu device"); return t; }
     gpulock_print(&mut t, "from the kernel");
     let prev = sched::kmodgen::get();

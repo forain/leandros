@@ -1,6 +1,6 @@
 //! DRM framebuffer object management
 
-use super::core::{DrmObject, DrmObjectId, DrmObjectType};
+use super::core::{DrmObject, DrmObjectId};
 use super::super::DriverError;
 
 /// DRM framebuffer pixel formats
@@ -20,14 +20,6 @@ pub enum DrmFormat {
 }
 
 impl DrmFormat {
-    pub fn bytes_per_pixel(self) -> u32 {
-        match self {
-            DrmFormat::Xrgb8888 | DrmFormat::Bgrx8888 | DrmFormat::Argb8888 => 4,
-            DrmFormat::Rgb888 => 3,
-            DrmFormat::Rgb565 => 2,
-        }
-    }
-
     pub fn has_alpha(self) -> bool {
         match self {
             DrmFormat::Argb8888 => true,
@@ -121,31 +113,6 @@ impl DrmFramebuffer {
         }
     }
 
-    /// Create framebuffer with multiple planes
-    pub fn new_planar(width: u32, height: u32, format: DrmFormat,
-                      handles: [u32; 4], pitches: [u32; 4], offsets: [u32; 4]) -> Self {
-        Self {
-            id: DrmObjectId::new(),
-            width,
-            height,
-            pitch: pitches[0],
-            format,
-            modifier: 0,
-            handles,
-            offsets,
-            pitches,
-            physical_addresses: [0u64; 4],
-            blob_res: 0,
-            virtio_format: 0,
-            bo_obj: 0,
-            bo_more: [0; 3],
-            owner: 0,
-            uid: 0,
-            ext_fb: 0,
-            fourcc: 0,
-        }
-    }
-
     /// Get buffer size in bytes
     pub fn size(&self) -> u32 {
         self.height * self.pitch
@@ -178,7 +145,6 @@ impl DrmFramebuffer {
 
 impl DrmObject for DrmFramebuffer {
     fn id(&self) -> DrmObjectId { self.id }
-    fn object_type(&self) -> DrmObjectType { DrmObjectType::Mode }
 }
 
 /// Dumb buffer for software rendering
@@ -232,34 +198,3 @@ impl DrmDumbBuffer {
     }
 }
 
-/// Framebuffer creation request
-pub struct DrmFramebufferRequest {
-    pub width: u32,
-    pub height: u32,
-    pub format: DrmFormat,
-    pub flags: u32,
-}
-
-impl DrmFramebufferRequest {
-    pub fn new(width: u32, height: u32, format: DrmFormat) -> Self {
-        Self {
-            width,
-            height,
-            format,
-            flags: 0,
-        }
-    }
-
-    /// Validate the framebuffer request
-    pub fn validate(&self) -> Result<(), DriverError> {
-        if self.width == 0 || self.height == 0 {
-            return Err(DriverError::Unsupported);
-        }
-
-        if self.width > 4096 || self.height > 4096 {
-            return Err(DriverError::Unsupported);
-        }
-
-        Ok(())
-    }
-}

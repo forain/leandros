@@ -11,7 +11,6 @@ pub use bt_host::Addr;
 
 pub const SOCK_PATH: &[u8] = b"/run/bluetooth/btd.sock\0";
 pub const KEYS_PATH: &[u8] = b"/var/lib/bluetooth/linkkeys\0";
-pub const KEYS_TMP: &[u8] = b"/var/lib/bluetooth/linkkeys.tmp\0";
 pub const SETTINGS_PATH: &[u8] = b"/var/lib/bluetooth/settings\0";
 
 pub mod sys {

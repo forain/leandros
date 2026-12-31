@@ -322,6 +322,11 @@ kthread_trampoline:
     mov  x9, sp
     str  x9, [x0, #96]
 .if \saveuser
+    // User code may clean and invalidate caches itself (dc cvau, ic ivau). Only a
+    // DSB on the CPU that issued them waits for their end, and the task can go on
+    // on another CPU before it reaches its own: wait here, before on_cpu is
+    // released. Ahead of the stores below, so that they need no waiting for.
+    dsb  ish
     mrs  x9, tpidr_el0
     str  x9, [x0, #104]
 

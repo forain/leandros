@@ -51,8 +51,17 @@ def main():
 
     def num(expr):
         """The number that `expr` prints in the guest, or -1. The command's own echo does not match."""
+        if expr in (seen, gone):
+            return newest(expr)
         m = re.findall(r"NUM=(\d+)", sh(f"echo NUM=$({expr})"))
         return int(m[-1]) if m else -1
+
+    def newest(expr):
+        """The time in microseconds of the newest line that `expr` shows, or -1. Not a count: dmesg shows the last
+        256 KiB, so old lines leave it while a new one is waited for. A line shown again keeps its old time."""
+        what = "ID 46f4:0001[^\n]*connected on" if expr == seen else "disconnected from"
+        m = re.findall(r"\[ *(\d+)\.(\d{6})\] \[USB\] Bus [^\n]*" + what, sh(expr))
+        return max((int(a) * 1000000 + int(b) for a, b in m), default=-1)
 
     def until(expr, pred, secs=40):
         end = time.time() + secs
@@ -62,8 +71,8 @@ def main():
                 return v
             time.sleep(1)
 
-    seen = "dmesg | grep -a -c '[I]D 46f4:0001.*connected on'"
-    gone = "dmesg | grep -a -c '[d]isconnected from'"
+    seen = "dmesg | grep -a '[I]D 46f4:0001.*connected on' | tail -n 3"
+    gone = "dmesg | grep -a '[d]isconnected from' | tail -n 3"
     loaded = "grep -c '^usb_storage ' /proc/modules"
     disks = "grep -c ' sd[a-z]$' /proc/partitions"
 
@@ -94,6 +103,11 @@ def main():
             print("FAIL usbhelper: boot or login")
             return 1
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": "st", "file": {"driver": "file", "filename": img}}), timeout=60)
+
+        # On a kernel with usb_storage built in no modprobe line can count: say that, not a failure for each of them.
+        if num("ls /lib/modules/*/usb_storage.kmod /run/modules/*/usb_storage.kmod 2>/dev/null | grep -c .") < 1:
+            check("usb_storage is a module (fleet run --kcfg usbfsmod)", False, "no usb_storage.kmod in the image")
+            return 1
 
         # The boot list loads usb_storage (modules/BOOT): take it out, and have the catch-all there.
         # (With USB_DEVIO=y usbfs is built in and there is nothing to load.)

@@ -1,11 +1,10 @@
-//! Text of the `/proc/<pid>` files made from a process's address space: `maps`, `smaps`, `smaps_rollup`, `cmdline`, `environ`.
+//! Text of the `/proc/<pid>` files made from a process's address space: `maps`, `smaps`, `smaps_rollup`, `cmdline`, `environ`, `auxv`.
 //!
 //! They grow with the process, so they are made about one page at a time ([`fscore::synth::Kind::Seq`]). `maps` and `smaps`
 //! continue at the next address, `cmdline` and `environ` at the next byte. Nothing here asks for more than two pages in a row,
 //! and nothing panics: no memory is ENOMEM for the reader.
 use alloc::vec::Vec;
 use fscore::synth::{try_box, SeqCur};
-use fscore::text::Text;
 use mm::vmm::{CensusCursor, VmaAhead, VmaStat};
 
 use crate::{try_zeroed, HOST_PATH_MAX, PATH_MAX};
@@ -210,15 +209,10 @@ pub(crate) fn args_next(pid: u32, environ: bool, c: &mut SeqCur, out: &mut Vec<u
     }
 }
 
-/// All pieces of a producer as one [`Text`] (`cmdline`, whose snapshot is kept in a tmpfs slot).
-pub(crate) fn whole(next: impl Fn(&mut SeqCur, &mut Vec<u8>) -> Result<bool, i32>) -> Text {
-    let (mut t, mut c, mut b) = (Text::new(), SeqCur::default(), Vec::new());
-    loop {
-        b.clear();
-        if b.try_reserve_exact(PIECE).is_err() { t.set_oom(); return t; }
-        match next(&mut c, &mut b) {
-            Ok(more) => { t.extend_from_slice(&b); if !more || t.oom() { return t; } }
-            Err(_) => { t.set_oom(); return t; }
-        }
-    }
+/// The whole of `auxv`: the vector `execve` made for `pid`. Empty for a process that is over or never exec'd.
+pub(crate) fn auxv_all(pid: u32, out: &mut Vec<u8>) -> Result<bool, i32> {
+    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) { return Ok(false); }
+    out.try_reserve(512).map_err(|_| ENOMEM)?;
+    sched::read_proc_auxv(pid, out);
+    Ok(false)
 }

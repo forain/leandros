@@ -131,8 +131,6 @@ pub const fn ioc_nr(cmd: u32) -> u8 { cmd as u8 }
 pub const fn ioc_type(cmd: u32) -> u8 { (cmd >> 8) as u8 }
 /// `_IOC_SIZE`.
 pub const fn ioc_size(cmd: u32) -> usize { ((cmd >> 16) & 0x3FFF) as usize }
-/// `_IOC_DIR`.
-pub const fn ioc_dir(cmd: u32) -> u32 { cmd >> 30 }
 
 use core::mem::size_of;
 

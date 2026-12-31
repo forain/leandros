@@ -76,19 +76,7 @@ pub unsafe fn write<T: Mmio>(p: *mut T, v: T) {
 #[inline(always)]
 pub unsafe fn read8(p: *const u8) -> u8 { read(p) }
 #[inline(always)]
-pub unsafe fn read16(p: *const u16) -> u16 { read(p) }
-#[inline(always)]
-pub unsafe fn read32(p: *const u32) -> u32 { read(p) }
-#[inline(always)]
-pub unsafe fn read64(p: *const u64) -> u64 { read(p) }
-#[inline(always)]
 pub unsafe fn write8(p: *mut u8, v: u8) { write(p, v) }
-#[inline(always)]
-pub unsafe fn write16(p: *mut u16, v: u16) { write(p, v) }
-#[inline(always)]
-pub unsafe fn write32(p: *mut u32, v: u32) { write(p, v) }
-#[inline(always)]
-pub unsafe fn write64(p: *mut u64, v: u64) { write(p, v) }
 
 /// Method-call spelling of `read`, so `p.read_volatile()` converts by renaming.
 pub trait MmioRd<T: Mmio> {

@@ -395,9 +395,6 @@ impl TxAgg {
         false
     }
 
-    /// Whether a BAR's TX status is awaited.
-    pub fn bar_inflight(&self) -> bool { self.bar_inflight.is_some() }
-
     pub fn line(&self) -> String {
         let s = &self.st;
         let state = match self.state {

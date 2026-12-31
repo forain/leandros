@@ -57,7 +57,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             return if edges && shared && store && adapt { 0 } else { 1 };
         }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
-        if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
+        if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() & test_private_tmpfs_smaps() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
         if *a == b'l' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'k' {
             if argc >= 3 { ALT_TRUE = *argv.add(2); }
@@ -78,6 +78,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             write(STDOUT_FILENO, b"\n".as_ptr(), 1);
             if !report(b"private_tmpfs_per_page_path\0", used >= 3) { f += 1; }
             if !test_private_tmpfs_ops() { f += 1; }
+            if !test_private_tmpfs_smaps() { f += 1; }
             if !test_prot_none_per_page() { f += 1; } // checks its own 3 maps
             if !test_private_map_refused_early() { f += 1; }
             if !test_two_private_maps_at_once() { f += 1; }
@@ -86,6 +87,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         }
         // `memtest execsync`: only the check that code made executable by mprotect is the code in memory.
         if cstr_eq(a, b"execsync") { return if test_mprotect_exec_fresh_code() { 0 } else { 1 }; }
+        // `memtest jitmove`: only the check that cache maintenance holds when the program changes CPU in the middle of it.
+        if cstr_eq(a, b"jitmove") { return if test_cache_maintenance_across_cpus() { 0 } else { 1 }; }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -196,6 +199,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
+    if !test_private_tmpfs_smaps() { failures += 1; }
     if !test_big_private_cow() { failures += 1; }
     if !test_big_shared_map() { failures += 1; }
     if !test_big_private_truncate() { failures += 1; }
@@ -212,6 +216,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mmap_fixed_noreplace() { failures += 1; }
     if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
+    if !test_cache_maintenance_across_cpus() { failures += 1; }
     if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_wx_steps() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
@@ -1793,6 +1798,69 @@ unsafe fn test_el0_cache_maintenance() -> bool {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn test_el0_cache_maintenance() -> bool { true }
+
+/// New code written through one mapping and run through another, while the program changes CPU in the middle of the
+/// cache maintenance: between `ic ivau` and its `dsb ish` (even rounds), or between `dc cvau` and its `dsb ish` (odd
+/// rounds). The barrier then runs on another CPU than the maintenance and does not wait for it; the kernel has to, when
+/// it switches the task out. Each round has other code at the same address, so stale code gives an old number.
+/// Can fail only on real caches, never under TCG, and rarely there: the kernel passes other barriers on most ways.
+#[cfg(target_arch = "aarch64")]
+unsafe fn test_cache_maintenance_across_cpus() -> bool {
+    const ROUNDS: usize = 4000;
+    unsafe fn child() -> i32 {
+        const SETAFFINITY: usize = 122;
+        const GETAFFINITY: usize = 123;
+        const GETCPU: usize = 168;
+        const RX: usize = (PROT_READ | 4) as usize;
+        let mut mask = [0u64; 16];
+        let n = syscall3(GETAFFINITY, 0, 128, mask.as_mut_ptr() as usize);
+        if n <= 0 { return 1; }
+        let allowed = |c: usize| mask[c / 64] >> (c % 64) & 1 != 0;
+        if (0..1024).filter(|&c| allowed(c)).count() < 2 { return 99; }
+        let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-jitmove\0".as_ptr() as usize, 0) as i32;
+        if fd < 0 || ftruncate(fd, PAGE) != 0 { return 2; }
+        let map = |prot: usize| leandros_libc::syscall::syscall6(nr::MMAP, 0, PAGE, prot, MAP_SHARED as usize, fd as usize, 0);
+        let (w, x) = (map((PROT_READ | PROT_WRITE) as usize), map(RX));
+        if w <= 0 || x <= 0 { return 3; }
+        let f: extern "C" fn() -> i32 = core::mem::transmute(x);
+        let mut cpu = 0;
+        // Returns once this thread runs on the next allowed CPU.
+        let mut hop = || -> bool {
+            loop { cpu = (cpu + 1) % 1024; if allowed(cpu) { break; } }
+            let mut one = [0u64; 16];
+            one[cpu / 64] = 1 << (cpu % 64);
+            if syscall3(SETAFFINITY, 0, 128, one.as_ptr() as usize) != 0 { return false; }
+            let mut now = u32::MAX;
+            while now as usize != cpu {
+                if syscall3(GETCPU, &mut now as *mut u32 as usize, 0, 0) != 0 { return false; }
+            }
+            true
+        };
+        for i in 0..ROUNDS {
+            let want = (i % 0x7000 + 1) as u32;
+            put_code(w as *mut u8, want);
+            // The two instructions share one line: code starts at a page boundary.
+            core::arch::asm!("dc cvau, {}", in(reg) w);
+            if i % 2 == 1 && !hop() { return 4; }
+            core::arch::asm!("dsb ish", "ic ivau, {}", in(reg) x);
+            if i % 2 == 0 && !hop() { return 4; }
+            core::arch::asm!("dsb ish", "isb");
+            if f() != want as i32 { return 5; }
+        }
+        100
+    }
+    let s = in_child(child);
+    if s == 99 << 8 { puts(b"  jitmove: one CPU only, nothing to check\0".as_ptr()); return report(b"cache_maintenance_across_cpus\0", true); }
+    report_why(b"cache_maintenance_across_cpus\0", s == 100 << 8, match (s >> 8) & 0xff {
+        _ if s & 0x7f != 0 => b"killed by a signal\0",
+        4 => b"could not change CPU\0",
+        5 => b"old code ran\0",
+        _ => b"setup failed\0",
+    })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn test_cache_maintenance_across_cpus() -> bool { true }
 
 /// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
 /// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
@@ -6389,6 +6457,95 @@ unsafe fn test_private_tmpfs_lazy() -> bool {
         chk(free_ram() + (16 << 20) > free0, b"  the map was copied\0");
         munmap(p as _, 64 << 20);
     }
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Sum of the `Anonymous:` lines of /proc/self/smaps, in pages, over the VMAs inside `[lo, hi)`. None: they do not cover the range.
+unsafe fn smaps_anon_pages(lo: usize, hi: usize, buf: &mut [u8]) -> Option<usize> {
+    fn hex(s: &[u8]) -> Option<usize> {
+        if s.is_empty() { return None; }
+        s.iter().try_fold(0usize, |v, &c| (c as char).to_digit(16).map(|d| v << 4 | d as usize))
+    }
+    let n = slurp(b"/proc/self/smaps\0", buf);
+    let (mut inside, mut covered, mut kb) = (false, 0, 0);
+    for line in buf[..n].split(|&b| b == b'\n') {
+        let head = line.split(|&b| b == b' ').next().unwrap_or(b"");
+        if let Some(dash) = head.iter().position(|&b| b == b'-') {
+            if let (Some(a), Some(b)) = (hex(&head[..dash]), hex(&head[dash + 1..])) {
+                inside = a >= lo && b <= hi;
+                if inside { covered += b - a; }
+                continue;
+            }
+        }
+        if inside && line.starts_with(b"Anonymous:") { kb += parse_num(&line[10..])?; }
+    }
+    if covered == hi - lo { Some(kb * 1024 / PAGE) } else { None }
+}
+
+/// smaps counts a page of a private tmpfs mapping as Anonymous once it was written, by a store or by the kernel, and not before
+/// (Linux). The count lives through mprotect, a split, mremap and fork, and neither a store nor the child's reaches the wrong side.
+unsafe fn test_private_tmpfs_smaps() -> bool {
+    let name = b"private_tmpfs_smaps\0";
+    const N: usize = 8;
+    const BUF: usize = 1 << 20;
+    let path = b"/tmp/.tmpsmaps\0";
+    let fd = pc_make_file(path, N, 0x41);
+    let bp = mmap(core::ptr::null_mut(), BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    let p = mmap(core::ptr::null_mut(), N * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if fd < 0 || bp as isize == -1 || p as isize == -1 { puts(b"  setup failed\0".as_ptr()); return report(name, false); }
+    let buf = core::slice::from_raw_parts_mut(bp, BUF);
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let byte = |pg: usize| { let mut b = [0u8; 1]; if pread_all(fd, pg * PAGE, b.as_mut_ptr(), 1) { b[0] } else { 0 } };
+    let rd = |p: *mut u8, pg: usize| core::ptr::read_volatile(p.add(pg * PAGE));
+    let mut anon = |p: *mut u8| smaps_anon_pages(p as usize, p as usize + N * PAGE, buf);
+    chk((0..N).all(|i| rd(p, i) == byte(i)), b"  wrong data\0");
+    chk(anon(p) == Some(0), b"  unwritten pages are Anonymous\0");
+    let (b1, b2) = (byte(1), byte(2));
+    core::ptr::write_volatile(p.add(PAGE + 1), 0xE1);
+    core::ptr::write_volatile(p.add(6 * PAGE), 0xE6);
+    chk(anon(p) == Some(2), b"  two stores: not 2 Anonymous pages\0");
+    chk(rd(p, 1) == b1 && byte(6) != 0xE6, b"  a store lost the page or reached the file\0");
+    // A store by the kernel.
+    chk(pread_all(fd, 0, p.add(2 * PAGE), 1) && anon(p) == Some(3), b"  read(2) into the map: not 3 Anonymous pages\0");
+    // Split, and join again.
+    chk(mprotect_raw(p.add(2 * PAGE), 2 * PAGE, PROT_READ) == 0 && anon(p) == Some(3), b"  the split changed the count\0");
+    chk(mprotect_raw(p.add(2 * PAGE), 2 * PAGE, PROT_READ | PROT_WRITE) == 0 && anon(p) == Some(3), b"  mprotect changed the count\0");
+    core::ptr::write_volatile(p.add(3 * PAGE), 0xE3);
+    chk(anon(p) == Some(4), b"  store after mprotect: not 4 Anonymous pages\0");
+    // The child stores to one page that was written before and to one that was not.
+    let pid = fork();
+    if pid == 0 {
+        let mut good = anon(p) == Some(4);
+        core::ptr::write_volatile(p.add(3 * PAGE), 0xC3);
+        core::ptr::write_volatile(p.add(4 * PAGE), 0xC4);
+        good &= anon(p) == Some(5) && rd(p, 6) == 0xE6;
+        exit(if good { 0 } else { 1 });
+    }
+    let mut st = 0i32;
+    chk(pid > 0 && wait4(pid, &mut st, 0, core::ptr::null_mut()) == pid && st == 0, b"  wrong count in the child\0");
+    chk(anon(p) == Some(4) && rd(p, 3) == 0xE3 && rd(p, 4) == byte(4), b"  the child's stores show in the parent\0");
+    core::ptr::write_volatile(p.add(4 * PAGE), 0xE4);
+    chk(anon(p) == Some(5), b"  store after fork: not 5 Anonymous pages\0");
+    munmap(p as _, N * PAGE);
+    // Moved as a whole, and written first after it was mapped read-only.
+    let p = mmap(core::ptr::null_mut(), N * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as *mut u8;
+    let to = mmap(core::ptr::null_mut(), N * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 || to as isize == -1 { chk(false, b"  second map failed\0"); } else {
+        chk(mprotect_raw(p, N * PAGE, PROT_READ | PROT_WRITE) == 0 && anon(p) == Some(0), b"  writable: pages became Anonymous\0");
+        core::ptr::write_volatile(p, 0xD0);
+        // MREMAP_MAYMOVE | MREMAP_FIXED
+        let q = syscall5(nr::MREMAP, p as usize, N * PAGE, N * PAGE, 3, to as usize) as usize as *mut u8;
+        chk(q == to && anon(q) == Some(1), b"  mremap changed the count\0");
+        if q == to {
+            core::ptr::write_volatile(q.add(2 * PAGE + 1), 0xD2);
+            chk(anon(q) == Some(2) && rd(q, 0) == 0xD0 && rd(q, 2) == b2, b"  store after mremap: not 2 Anonymous pages\0");
+        }
+        munmap(to as _, N * PAGE);
+    }
+    munmap(bp as _, BUF);
     close(fd);
     unlink(path.as_ptr());
     report(name, ok)

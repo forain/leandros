@@ -441,9 +441,6 @@ mod hw {
     #[inline]
     pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
-    /// Physical address of the kernel page table (0 until the MMU is up).
-    pub fn kernel_pt_pa() -> u64 { PT_PA.load(Ordering::Acquire) }
-
     fn conv(e: CtxError) -> MmuError {
         match e { CtxError::Mmu(m) => m, CtxError::NoMemory | CtxError::TooMany => MmuError::NoMemory }
     }

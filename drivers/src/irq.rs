@@ -131,8 +131,6 @@ const VEC_FREE: u8 = 0;
 const VEC_ALLOC: u8 = 1;
 /// Fixed (legacy) vector registered by the arch.
 const VEC_FIXED: u8 = 2;
-/// System vector (timer, IPIs, exceptions): never handed out.
-const VEC_SYSTEM: u8 = 3;
 
 /// First vector `alloc_vector` hands out (0x41: the vector virtio-gpu has
 /// always used is the first allocation, as it is the first MSI user).
@@ -179,11 +177,6 @@ pub fn request_fixed_vector(v: u8, h: IrqHandler, ctx: usize) -> bool {
     s.ctx.store(ctx, Ordering::Release);
     s.handler.store(h as usize, Ordering::Release);
     true
-}
-
-/// Mark a vector as owned by the system (never allocated).
-pub fn reserve_system_vector(v: u8) {
-    VECTORS[v as usize].state.store(VEC_SYSTEM, Ordering::Release);
 }
 
 fn set_vector_handler(v: u8, h: IrqHandler, ctx: usize) -> Result<(), IrqError> {
@@ -329,12 +322,6 @@ pub fn dispatch_lpi(id: u32) -> bool {
     let f: IrqHandler = unsafe { core::mem::transmute::<usize, IrqHandler>(h) };
     let _ = f(l.ctx.load(Ordering::Acquire));
     true
-}
-
-/// Deliveries on LPI `id` since boot.
-pub fn lpi_count(id: u32) -> u64 {
-    let i = id.wrapping_sub(LPI_BASE) as usize;
-    if i >= NUM_LPIS { 0 } else { LPIS[i].count.load(Ordering::Relaxed) }
 }
 
 /// `/proc/interrupts` body: one line per registered source, `INTID: count kind`.

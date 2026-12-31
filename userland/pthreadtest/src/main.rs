@@ -14,7 +14,6 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
-#[allow(unused_imports)]
 use rt::syscall;
 
 use core::ffi::c_void;

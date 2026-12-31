@@ -532,14 +532,6 @@ pub fn register_handler(port: Port, handler: HandlerFn) -> bool {
     }
 }
 
-/// Return queue depth and capacity for `port`.
-pub fn port_stats(port: Port) -> Option<(usize, usize)> {
-    let table = PORT_TABLE.lock();
-    let b = table.entry(port)?;
-    let n = b.depth();
-    let depth = (b.tail as usize + n - b.head as usize) % n;
-    Some((depth, n - 1))
-}
 
 /// Dequeue one message from `port`.  Returns `None` if empty.
 pub fn recv(port: Port) -> Option<Message> {

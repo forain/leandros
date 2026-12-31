@@ -347,7 +347,6 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
     pub fn geometry(&self) -> Geometry { self.geo }
     pub fn leaf_count(&self) -> usize { self.leaves }
     pub fn allocator(&self) -> &A { &self.alloc }
-    pub fn allocator_mut(&mut self) -> &mut A { &mut self.alloc }
 
     /// Physical address of the root table (VTTBR_EL2.BADDR / VMCB N_CR3).
     pub fn root_pa(&self) -> u64 { self.root_pa }

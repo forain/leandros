@@ -152,7 +152,6 @@ const AT_LEANDROS_VFS_PORT: u64 = 256;
 /// Register the VFS server port so sys_execve can embed it in auxv.
 pub fn set_vfs_server_port(port: u32) {
     VFS_SERVER_PORT.store(port, Ordering::Relaxed);
-    sched::set_vfs_port(port);
 }
 
 /// IPC port of the net server; u32::MAX = not yet registered.
@@ -163,7 +162,6 @@ const AT_LEANDROS_NET_PORT: u64 = 257;
 
 pub fn set_net_server_port(port: u32) {
     NET_SERVER_PORT.store(port, Ordering::Relaxed);
-    sched::set_net_port(port);
 }
 
 /// IPC port of the audio server; u32::MAX = not yet registered.
@@ -174,7 +172,6 @@ const AT_LEANDROS_AUDIO_PORT: u64 = 258;
 
 pub fn set_audio_server_port(port: u32) {
     AUDIO_SERVER_PORT.store(port, Ordering::Relaxed);
-    sched::set_audio_port(port);
 }
 
 // ── Demand-paged exec: backing-file registry ──────────────────────────────────
@@ -3891,6 +3888,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return -17; // EEXIST
     }
 
+    // Before any path that maps, also those of a module: MAP_FIXED unmaps what is at its address.
+    if virt.checked_add(len).is_none_or(|e| e > USER_SPACE_END) { return -22; }
+
     // KVM vCPU fd: the kvm_run page (drv-kvm / mod-kvm; inert for every other fd).
     #[cfg(any(feature = "drv-kvm", feature = "mod-kvm"))]
     if let Some(vfs::VnodeKind::KvmObj { .. }) = file.kind() {
@@ -3898,11 +3898,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if let Some(r) = crate::kvm_slot::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
 
-    let end = match virt.checked_add(len) {
-        Some(e) => e,
-        None    => return -22,
-    };
-    if end > USER_SPACE_END { return -22; }
     if let Err(e) = tr.lock.early(len) { return e; }
 
     // ── Anonymous mmap ────────────────────────────────────────────────────────
@@ -10445,7 +10440,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
                 return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
             }
             // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
-            let got = vfs::fd_pos_lock(pid, fd, false);
+            let got = vfs::fd_pos_lock(pid, fd);
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             if !g.is_pipe() { prefault(); }
             let _append = append_lock_for(g).map(|m| m.lock());
@@ -10722,7 +10717,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         _ => {
             if !is_kernel && count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
             let pid = current_pid();
-            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let got = vfs::fd_pos_lock(pid, fd); // borrowed, not moved out: see sys_write_inner
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
             let file = &**g;
             let mut count = count;
@@ -10995,7 +10990,7 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 }
             }
             // One position lock for the whole vector: a readv is one piece of the file.
-            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+            let (file, nonblock) = match vfs::fd_pos_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
             let mut total: isize = 0;
             for i in 0..iovcnt {
                 let iov_addr = iov_ptr + i * 16;
@@ -12288,7 +12283,7 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
         normalize_stack(&raw[..rn], abs, cwd, &mut out)
     })??;
     let ns = &out[..on];
-    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return vfs::op::open_proc_dir(ns, flags as u32); }
     // Only an open that got past everything below is remembered, so a hit needs none of it.
     let fast = fscore::vfast::mode() != 0;
     let g0 = if fast { fscore::vfast::gen() } else { 0 };
@@ -13941,7 +13936,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             }
             // ENODEV: nothing yet — a USB disk may still be enumerating, and
             // init retries on exactly this errno.
-            Err(drivers::blkdev::RootErr::NotFound) => return Err(-19),
+            Err(drivers::blkdev::RootErr::NotFound) => { crate::kmod::autoload::root_missing(); return Err(-19) }
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(r) = drivers::blkdev::resolve_source(source_str, crate::boot_cmdline(), crate::boot_disk()) {
@@ -13971,6 +13966,8 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     } else {
         return Err(-22); // EINVAL
     };
+    // Read-only or not is settled then, for a disk that its module has just registered too.
+    crate::kmod::exports::boot_root_rule_done();
 
     // The device, the whole disk of a partition or the partitions of a disk, and what a loop device shares its file with.
     let relatives = || drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])
@@ -17997,6 +17994,9 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
     const BOUNCE_MAX: usize = 64 * 1024;
     if buf_ptr == 0 || !validate_user_buf(buf_ptr, count) { return -14; }
     let n = count.min(BOUNCE_MAX);
+    let pid = current_pid();
+    // What the open directory already holds needs no buffer: it is copied from there.
+    let file = match vfs::getdents_enter(pid, fd, buf_ptr, n) { vfs::DirRead::Done(r) => return r, vfs::DirRead::Locked(g) => g };
     let mut kbuf: Vec<u8> = Vec::new();
     if kbuf.try_reserve_exact(n).is_err() { return -12; }
     kbuf.resize(n, 0);
@@ -18014,8 +18014,6 @@ fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
             a = (a & !4095) + 4096;
         }
     }
-    let pid = current_pid();
-    let (file, _) = match vfs::fd_pos_lock(pid, fd, true) { Ok(g) => g, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_GETDENTS64, &[fd as u64, kbuf.as_mut_ptr() as u64, n as u64]);
     let r = vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
     if r <= 0 { return r; }
@@ -18561,7 +18559,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     let kpath = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let path = kpath.bytes();
 
-    // The magic links of a process directory: by the synth tree with their option, else here.
+    // The magic links of a process directory: by the synth tree, or here when the way to the link is plain.
     if let Some((pid, what)) = proc_link_of(path) {
         if let Some(r) = vfs_server::proc_link_read(pid, what, path, kpath.ptr(), buf_ptr, size) { return r as isize; }
         // Who may not search the folder fd (0500) learns nothing of what is in it.
@@ -26187,7 +26185,7 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
-    let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let (file, nonblock) = match vfs::fd_pos_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
     let _append = append_lock_for(&file).map(|m| m.lock()); // O_APPEND was set after the check in sys_splice
     let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64, file.append_arg()]);
     let r = block_until_ready(nonblock,

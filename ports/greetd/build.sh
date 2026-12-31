@@ -40,6 +40,8 @@ REPO=https://github.com/kennylevinsen/greetd.git
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$HERE/.work"
 SHIP="$HOME/code/leandros-artifacts/greetd-lane"
+# Built with cargo's trim-paths (a release image): a cache of its own, the source hash does not tell them apart.
+[ -z "${CARGO_PROFILE_RELEASE_TRIM_PATHS:-}" ] || SHIP="$SHIP-trimmed"
 # One tree for each state of the patches: they are applied once, to a new tree.
 SRC="$WORK/greetd-$PIN-$(LC_ALL=C cat "$HERE"/patches/* | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
 
@@ -77,7 +79,8 @@ for arch in ${ARCHES:-aarch64 x86_64}; do
   sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\", \"-C\", \"link-arg=-lpam_misc\",|" "$SRC/.cargo/config.toml"
   (
     cd "$SRC"
-    cargo +nightly build --release -p greetd -p fakegreet --target "$target"
+    # the pinned compiler, not whatever `nightly` the machine installed last
+    cargo "+$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$HERE/../../rust-toolchain.toml" | head -1)" build --release -p greetd -p fakegreet --target "$target"
   )
   mkdir -p "$KEYED"
   install -m 0755 "$SRC/target/$target/release/greetd" "$KEYED/greetd"

@@ -8,7 +8,7 @@ Picture size is capped at 8192x4320 luma samples (and 144000 CTBs).
 
 * `nal`: Annex-B splitter (`split_annexb`), `NalHeader`, `unescape`,
   `unescape_with_positions` (records removed 0x03 bytes for entry-point mapping).
-* `bits::BitReader`: `u(n)`, `ue`, `se`, `more_rbsp_data`, bounded.
+* `bits::BitReader`: `u(n)`, `ue`, `se`, bounded.
 * `sps`/`pps`/`rps`/`scaling`: VPS (minimal), SPS (PTL, sub-layer ordering info,
   scaling lists, short-term RPS with inter prediction, long-term SPS pics, VUI/HRD
   skipping, range ext flags), PPS (tiles, WPP, QP, deblocking, range ext) with

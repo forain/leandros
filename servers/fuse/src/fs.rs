@@ -409,9 +409,6 @@ impl FuseFs {
         }
     }
 
-    /// Nodes the server must still be told about: (nodeid, nlookup), without the root and open nodes.
-    pub fn outstanding(&self) -> usize { self.st.lock().nodes.len() }
-
     // ── remote invalidation (FUSE notify), hooks for the generic caches ─────────────────────
     pub fn notify_inval_inode(&self, ino: u64, off: i64, len: i64) {
         if !self.st.lock().nodes.contains_key(&ino) { return; }

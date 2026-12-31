@@ -62,6 +62,9 @@ pub struct SeqCur { pub pos: u64, pub aux: Option<alloc::boxed::Box<dyn core::an
 /// `Ok(true)`: there may be more, `Ok(false)`: this was the end. Called with no lock held. On an error the reader drops the piece
 /// and puts the position back to where it was before the call, so the next read makes the same records again.
 pub type SeqNext = Arc<dyn Fn(&mut SeqCur, &mut Vec<u8>, &Cx, u64) -> R<bool> + Send + Sync>;
+/// Appends the bytes of a [`Kind::Window`] file from the offset (first argument) on, at most a [`SEQ_PIECE`] and at most the length asked for;
+/// nothing appended = the end. The length is what is left of the whole read, so the first call sees the size the reader gave. Called with no lock held.
+pub type WinRead = Arc<dyn Fn(u64, usize, &mut Vec<u8>, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`ShowTok`] into page-sized pieces; a text with `oom()` set fails the read with ENOMEM.
 pub type ShowPages = Arc<dyn Fn(&mut Text, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`Store`] with the open-time gate token of the handle.
@@ -96,6 +99,8 @@ pub enum Kind {
     AttrBy { show: ShowCx, open: OpenBy, store: StoreBy },
     /// Read-only file made piece by piece while it is read (see [`SeqNext`]).
     Seq { next: SeqNext },
+    /// Read-only binary file computed for the window that is read: no snapshot and no state between reads (`pagemap`).
+    Window { read: WinRead },
     /// Read-only file whose snapshot is kept in page-sized pieces.
     Pages { show: ShowPages },
     Link(LinkTarget),
@@ -105,33 +110,34 @@ pub enum Kind {
 
 /// What a node is plus its permission bits (`mode` is only the permission part) and owner.
 #[derive(Clone)]
-pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool, /** See [`Spec::gate_decides`]. */ pub gate_all: bool, pub per_caller: bool, /** See [`Spec::mute`]. */ pub mute: i32 }
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool, /** See [`Spec::gate_decides`]. */ pub gate_all: bool, /** See [`Spec::gate_of_dir`]. */ pub gate_dir: bool, pub per_caller: bool, /** See [`Spec::mute`]. */ pub mute: i32 }
 
 impl Spec {
-    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(Arc::from(target))), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(Arc::from(target))), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// `size` is what lstat reports: the links of a process say 0, or 64 (`fd`), whatever they lead to.
     pub fn link_try(f: LinkTry, size: u32) -> Spec { let mut s = Spec::link(b""); s.kind = Kind::Link(LinkTarget::Try(f, size)); s }
-    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
-    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
-    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
-    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// Text for the caller, written with the rights `open` looked at: it alone decides who may open for writing.
     pub fn attr_by(show: ShowCx, open: OpenBy, store: StoreBy) -> Spec {
-        Spec { kind: Kind::AttrBy { show, open, store }, mode: 0o644, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: true, gate_all: false, per_caller: false, mute: 0 }
+        Spec { kind: Kind::AttrBy { show, open, store }, mode: 0o644, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: true, gate_all: false, gate_dir: false, per_caller: false, mute: 0 }
     }
-    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
-    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, per_caller: false, mute: 0 } }
+    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn window(read: WinRead) -> Spec { Spec { kind: Kind::Window { read }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
+    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, gate_all: false, gate_dir: false, per_caller: false, mute: 0 } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).
@@ -139,6 +145,9 @@ impl Spec {
     /// With a gate on a directory: the gate alone decides who searches and opens it, the owner/mode check is skipped (a rule that lets in
     /// more than the reported mode does). access(2) for reading and searching asks both; writing stays with the mode.
     pub fn gate_decides(mut self) -> Spec { self.gate_all = true; self }
+    /// On a file: its gate is the rule of the directory it is in, so whoever passes this one would have passed that one, and an open that
+    /// asks this gate again needs no walk through the directory.
+    pub fn gate_of_dir(mut self) -> Spec { self.gate_dir = true; self }
     /// The name exists for some callers only: nothing remembers that it was found (see [`DirProvider::per_caller`]).
     pub fn per_caller(mut self) -> Spec { self.per_caller = true; self }
     /// A file without a store can be opened for writing by those who have the right, and a write is the error `e` (procfs).
@@ -230,10 +239,17 @@ pub trait DirProvider: Send + Sync {
     /// [`DirProvider::dir_ents`], and [`DirProvider::key`] is not used. A listing without attributes asks this first: children the tree
     /// has need no more than their number. None (default): not such a directory.
     fn numbers(&self, _cursor: u64, _out: &mut [usize; 64]) -> Option<usize> { None }
+    /// Tells later, without the provider, whether [`DirProvider::numbers`] would still say the same: an open directory that is listed again
+    /// and again then gives the entries it holds. Taken before the numbers it is for. Only for a directory without static children.
+    /// None (default): there is no such notice, and every listing asks.
+    fn watch(&self) -> Option<Watch> { None }
     /// A key naming the state of the listing as seen by the current reader (the same key = the same names, order and cursors):
     /// a complete listing is cached with the node and replayed while the key is unchanged, without asking the provider again.
     /// None (default): never cached. The key must be read before the listing pass it guards.
     fn listing_key(&self) -> Option<u64> { None }
+    /// What gives [`DirProvider::listing_key`] without the provider, from atomics alone: an open directory that is listed again and again
+    /// then holds the listing while it says the same. None (default): there is no such function, and every listing asks.
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { None }
     /// Does [`DirProvider::dir_ents`] fill a batch while there are entries? Then a batch that is not full is the last one, and the
     /// provider is not asked for an empty one.
     fn full_batches(&self) -> bool { false }
@@ -261,6 +277,32 @@ enum Listed { More, End, Unknown }
 /// The last whole listing of a directory of numbers ([`DirProvider::numbers`]): the numbers, and their entries as `DirSink::blob` takes them.
 struct NumList { nums: Vec<usize>, recs: Vec<u8> }
 
+/// When a held listing is over: `gen`, if there is one, moves when an entry comes or goes ([`DirProvider::watch`]), and `key` says
+/// something else than `at` when the directory may be gone or may show another set. `key` is called under a lock: it only reads atomics.
+pub struct Watch { pub gen: Option<Arc<core::sync::atomic::AtomicU64>>, pub seen: u64, pub key: fn() -> Option<u64>, pub at: u64 }
+impl Watch {
+    fn holds(&self) -> bool {
+        self.gen.as_ref().map_or(true, |g| g.load(core::sync::atomic::Ordering::Acquire) == self.seen) && (self.key)() == Some(self.at)
+    }
+}
+/// The whole listing of a directory, held by an open file of it. It shares the entries kept with the directory: fewer than
+/// [`NUMBERS_FULL`] numbers, or [`HELD_MAX`] bytes, so an open file holds 4 KiB at most.
+pub struct Held { list: HeldList, last: u64, epoch: u64, watch: Watch }
+enum HeldList { Nums(Arc<NumList>), Names(Arc<Listing>) }
+/// A longer listing is not held: it would stay with an open file that nobody reads any more.
+const HELD_MAX: usize = 4096;
+impl Held {
+    /// Would a new listing say the same?
+    pub fn holds(&self) -> bool { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) == self.epoch && self.watch.holds() }
+    /// The entries, as `DirSink::blob` takes them, and the cookie of the last one.
+    pub fn recs(&self) -> (&[u8], u64) {
+        (match &self.list { HeldList::Nums(l) => &l.recs, HeldList::Names(l) => &l.2 }, self.last)
+    }
+}
+
+/// A complete listing: the key it is for, its entries (name, inode, kind, cursor), and them as `DirSink::blob` takes them.
+type Listing = (u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>);
+
 struct Kids {
     by_name: Map<Vec<u8>, u64>,
     by_seq: Map<u64, u64>,
@@ -269,7 +311,7 @@ struct Kids {
     dyn_ids: Map<Vec<u8>, u64>,
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
-    listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
+    listing: Option<Arc<Listing>>,
     /// Given again while the provider names the same numbers. Dropped when one of the children is retired or becomes another kind of
     /// file, so what it says of them holds as long as it is here.
     nums: Option<Arc<NumList>>,
@@ -377,6 +419,8 @@ pub fn try_box<T>(v: T) -> Option<alloc::boxed::Box<T>> {
 /// moment starts from the beginning with a state of its own and goes forward to its offset.
 struct SeqSt { next: SeqNext, ver: u64, cur: SeqCur, buf: Vec<u8>, base: u64, eof: bool }
 impl SeqSt { fn new(next: SeqNext, ver: u64) -> SeqSt { SeqSt { next, ver, cur: SeqCur::default(), buf: Vec::new(), base: 0, eof: false } } }
+/// How many read states of closed handles are kept, each with its buffer, for the next first reads (`St::seq_spare`).
+const SEQ_SPARE: usize = 4;
 
 struct Handle { by: Option<Arc<dyn core::any::Any + Send + Sync>>, seq: Option<alloc::boxed::Box<SeqSt>>, snap: Arc<Snap>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
 
@@ -433,6 +477,8 @@ struct St {
     sweep_cursor: u64,
     /// Stamps of reaped nodes, recycled for the next published one (see the hit path of `revalidate_ev`).
     stamp_pool: Vec<&'static Stamp>,
+    /// Read states of closed handles, empty: a small file read once needs neither the state nor its buffer from the allocator.
+    seq_spare: [Option<alloc::boxed::Box<SeqSt>>; SEQ_SPARE],
 }
 
 impl St {
@@ -456,6 +502,8 @@ pub struct Synth {
     magic: core::sync::atomic::AtomicU32,
     /// Version of what a [`Kind::Pages`] file with this open-time token shows (see [`Synth::set_page_events`]).
     page_ver: spin::Once<fn(u64) -> u64>,
+    /// How often attributes were set (`FileOps::dir_key`).
+    sets: core::sync::atomic::AtomicU64,
     /// Lock-free revalidation memo: the table of published stamps and the key function (see [`Synth::set_memo_key`]).
     memo: MemoTab,
     memo_key: spin::Once<fn() -> Option<u64>>,
@@ -478,7 +526,7 @@ impl Synth {
         let mut nodes = map();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, born: born_now(), next: Cell::new(0) });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new(), seq_spare: [const { None }; SEQ_SPARE] }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(), sets: core::sync::atomic::AtomicU64::new(0),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -699,7 +747,7 @@ impl Synth {
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
             Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
-            Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
+            Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Window { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             // The text is made at readlink, perhaps another one for each reader: Linux reports size 0 (/proc/self).
@@ -810,13 +858,18 @@ impl Synth {
     #[inline(never)]
     fn list_numbers(&self, dir: u64, p: &dyn DirProvider, cur: &mut u64, old: &(Option<Arc<NumList>>, u64), sink: &mut dyn DirSink) -> R<Listed> {
         let mut nums = [0usize; 64];
+        let watch = if *cur == 0 && sink.relist() { p.watch() } else { None };
         let Some(n) = p.numbers(*cur, &mut nums) else { return Ok(Listed::Unknown) };
         if n == 0 { return Ok(Listed::End); }
         let epoch = || RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire);
         let whole = *cur == 0 && n < NUMBERS_FULL;
         let kept = whole && old.0.as_ref().map_or(false, |l| l.nums[..] == nums[..n]) && old.1 == epoch();
         if let (true, Some(l)) = (kept, &old.0) {
-            if sink.blob(&l.recs, DYN_COOKIE + nums[n - 1] as u64 + 1) { return Ok(Listed::End); }
+            let last = DYN_COOKIE + nums[n - 1] as u64 + 1;
+            if sink.blob(&l.recs, last) {
+                if let Some(watch) = watch { sink.keep(Held { list: HeldList::Nums(l.clone()), last, epoch: old.1, watch }); }
+                return Ok(Listed::End);
+            }
         }
         let seen;
         let mut kids = [(0u64, DirKind::Unknown); 64];
@@ -1076,7 +1129,7 @@ impl Synth {
             Kind::AttrCx { show: f, .. } | Kind::AttrBy { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((Snap::Flat(v), ver)) }
             Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((Snap::Flat(v), ver)) }
             Kind::Pages { show: f } => { let mut t = Text::new(); f(&mut t, cx, tok)?; if t.oom() { return Err(ENOMEM); } Ok((Snap::Pages(t), ver)) }
-            Kind::Seq { .. } => Err(EIO), // never read through a snapshot
+            Kind::Seq { .. } | Kind::Window { .. } => Err(EIO), // never read through a snapshot
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((Snap::Bin(b), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -1091,6 +1144,24 @@ impl Synth {
             let n = part.len().min(len - done);
             if n == 0 { break; }
             let left = (self.copy_out)(dst.wrapping_add(done), part.as_ptr(), n);
+            done += n - left.min(n);
+            if left != 0 { if done == 0 { return Err(EFAULT); } break; }
+        }
+        Ok(done)
+    }
+
+    /// Read `len` bytes at `off` of a [`Kind::Window`] file, a piece at a time. Errors only when nothing was read.
+    fn read_win(&self, read: &WinRead, cx: &Cx, tok: u64, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len.min(SEQ_PIECE)).is_err() { return Err(ENOMEM); }
+        let mut done = 0usize;
+        while done < len {
+            buf.clear();
+            let Some(at) = off.checked_add(done as u64) else { break };
+            match read(at, len - done, &mut buf, cx, tok) { Ok(()) => {} Err(e) if done == 0 => return Err(e), Err(_) => break }
+            let n = buf.len().min(len - done);
+            if n == 0 { break; }
+            let left = (self.copy_out)(dst.wrapping_add(done), buf.as_ptr(), n);
             done += n - left.min(n);
             if left != 0 { if done == 0 { return Err(EFAULT); } break; }
         }
@@ -1240,6 +1311,7 @@ impl InodeOps for Synth {
         if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
         if sa.mask & sa::UID != 0 { n.uid = Some(sa.uid); }
         if sa.mask & sa::GID != 0 { n.gid = Some(sa.gid); }
+        self.sets.fetch_add(1, core::sync::atomic::Ordering::Release);
         self.attr_of(&st, ino.0)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
@@ -1282,7 +1354,14 @@ impl InodeOps for Synth {
         if let Some(l) = lst {
             // A complete listing cached with the node: replayed with no provider call (the revalidation above already proved
             // the directory is alive and the same object).
-            if !plus && cur == 0 && sink.blob(&l.2, DYN_COOKIE + l.1.last().map_or(0, |e| e.3)) { return Ok(()); }
+            let last = DYN_COOKIE + l.1.last().map_or(0, |e| e.3);
+            if !plus && cur == 0 && sink.blob(&l.2, last) {
+                if let Some(key) = p.listing_now().filter(|_| !has_static && l.2.len() <= HELD_MAX && sink.relist()) {
+                    let watch = Watch { gen: None, seen: 0, key, at: l.0 };
+                    sink.keep(Held { list: HeldList::Names(l), last, epoch: nums.1, watch });
+                }
+                return Ok(());
+            }
             let st = self.st.lock();
             for (name, ino, kind, next) in l.1.iter().filter(|e| e.3 > cur) {
                 let c = DYN_COOKIE + *next;
@@ -1387,6 +1466,29 @@ impl FileOps for Synth {
         // Answered from the stamp or not at all: `open` does the rest, and would do it again.
         if self.stamped(ino.0, match self.memo_key.get() { Some(f) => f()?, None => return None })? { Some((Fh(0), OpenFlags::default())) } else { None }
     }
+    fn dir_key(&self) -> Option<(u64, u64)> {
+        let sets = self.sets.load(core::sync::atomic::Ordering::Acquire);
+        Some((self.memo_key.get()?()?, sets))
+    }
+    fn dir_lasting(&self, ino: Ino) -> bool {
+        let st = self.st.lock();
+        let Ok(a) = self.attr_of(&st, ino.0) else { return false };
+        if !a.is_dir() && a.kind() != S_IFREG || a.attributes & ATTR_GATE_ALL == 0 && a.mode & 0o444 != 0o444 { return false; }
+        let mut at = ino.0;
+        for _ in 0..16 {
+            if at == ROOT { return true; }
+            let Some(n) = st.nodes.get(&at).filter(|n| !n.dead) else { return false };
+            at = n.parent;
+            let own = n.spec.gate_dir && n.spec.gate.is_some();
+            if !st.nodes.get(&at).is_some_and(|p| p.spec.gate.is_none() || own) || !self.attr_of(&st, at).is_ok_and(|a| a.mode & 0o111 == 0o111) { return false; }
+        }
+        false
+    }
+    fn open_dir_known(&self, ino: Ino, k: u64, flags: u32, cx: &Cx) -> Option<R<()>> {
+        if self.stamped(ino.0, k)? { return Some(Ok(())); }
+        let g = self.st.lock().nodes.get(&ino.0)?.spec.gate.clone()?;
+        Some(g(Access::Open(flags), cx).map(|_| ()))
+    }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         // A provider directory found current by the revalidation (no gate) needs nothing else: one lock fewer per directory open.
         if self.revalidate_ev(ino.0, false)? { return Ok((Fh(0), OpenFlags::default())); }
@@ -1438,12 +1540,18 @@ impl FileOps for Synth {
     }
     fn release(&self, _ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
-        let _by; // dropped after the lock
+        let (_h, epoch, ino); // the handle is dropped after the lock
         let mut st = self.st.lock();
         let Some(mut h) = st.handles.take(&fh.0) else { return };
-        _by = h.by.take();
-        if h.epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
-        let ino = h.ino;
+        if h.seq.as_ref().is_some_and(|s| s.cur.aux.is_none() && s.buf.capacity() <= 2 * SEQ_PIECE) {
+            if let Some(to) = st.seq_spare.iter_mut().find(|s| s.is_none()) {
+                *to = h.seq.take();
+                if let Some(s) = to { s.buf.clear(); s.cur.pos = 0; s.base = 0; s.eof = false; }
+            }
+        }
+        (epoch, ino) = (h.epoch, h.ino);
+        _h = h;
+        if epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
         let gone = match st.nodes.get_mut(&ino) { Some(n) if n.dead => { n.opens = n.opens.saturating_sub(1); n.opens == 0 } _ => false };
         if gone { Self::reap_chain(&mut st, ino); }
     }
@@ -1452,7 +1560,7 @@ impl FileOps for Synth {
     fn poll_edge(&self, ino: Ino, fh: Fh, ev: u32) -> Option<(u32, u32, u64)> {
         let mut st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
-        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
+        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Window { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
         if self.page_ver.get().is_some() && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
         if st.handles.get(&fh.0).is_none() { return None; }
         let (ev, seq) = self.poll_locked(&mut st, ino, fh, ev).ok()?;
@@ -1462,8 +1570,22 @@ impl FileOps for Synth {
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let (tok, hgen, hpar, hep, mut seq);
+        // The first read of a [`Kind::Seq`] file takes its producer in the same lock round. (A version read this early can only be too
+        // old: one `poll` too many.)
+        let mut first = None;
         let cached = { let mut st = self.st.lock(); match st.handles.get_mut(&fh.0) {
-            Some(h) => { tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take(); if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
+            Some(h) => {
+                tok = h.tok; hgen = h.gen; hpar = h.parent; hep = h.epoch; seq = h.seq.take();
+                let have = h.have;
+                let c = if off == 0 || !have { None } else { Some(h.snap.clone()) };
+                if seq.is_none() && !have && off == 0 {
+                    let stm = &mut *st;
+                    if let Some(Node { spec: Spec { kind: Kind::Seq { next }, .. }, ver, .. }) = stm.nodes.get(&ino.0) {
+                        first = Some((next.clone(), *ver, stm.seq_spare.iter_mut().find_map(|s| s.take())));
+                    }
+                }
+                c
+            },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
@@ -1472,7 +1594,11 @@ impl FileOps for Synth {
                 let current = self.handle_current(ino.0, hgen, hpar, hep)
                     .or_else(|e| { let p = Self::provider(&self.st.lock(), hpar); if p.is_some_and(|p| p.outlived()) { Ok(()) } else { Err(e) } }).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
                 // A handle that read before has its producer in the state; its version can only be old at offset 0.
-                let kind = if seq.is_some() && off != 0 { None } else { match self.kind_of(ino.0) {
+                let kind = if seq.is_some() && off != 0 { None } else if let Some((next, ver, spare)) = first {
+                    current?;
+                    seq = Some(match spare { Some(mut s) => { s.next = next; s.ver = ver; s } None => try_box(SeqSt::new(next, ver)).ok_or(ENOMEM)? });
+                    None
+                } else { match self.kind_of(ino.0) {
                     Ok((Kind::Seq { next }, ver)) => {
                         match seq.as_mut() { Some(s) => s.ver = ver, None if current.is_ok() => seq = Some(try_box(SeqSt::new(next, ver)).ok_or(ENOMEM)?), None => {} }
                         if seq.is_none() && off != 0 { return Ok(0); }
@@ -1488,8 +1614,14 @@ impl FileOps for Synth {
                     if let Some(h) = st.handles.get_mut(&fh.0) { if off == 0 { h.seen = s.ver; } h.seq = Some(s); }
                     return r;
                 }
-                current?;
-                let (kind, ver) = kind.unwrap_or(Err(ESTALE))?;
+                let gone = current.err();
+                let (kind, ver) = match (kind.unwrap_or(Err(ESTALE)), gone) {
+                    // As for the pieces above: the process went away in the middle of a pass.
+                    (Ok((Kind::Window { .. }, _)), Some(_)) if off != 0 => return Ok(0),
+                    (_, Some(e)) => return Err(e),
+                    (k, None) => k?,
+                };
+                if let Kind::Window { read } = &kind { return self.read_win(read, cx, tok, off, dst, len); }
                 let (snap, ver) = self.snapshot(kind, ver, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
@@ -1509,6 +1641,7 @@ impl FileOps for Synth {
         let cx = self.caller_cx();
         let (kind, ver) = self.kind_of(ino.0)?;
         if let Kind::Seq { next } = kind { return self.read_seq(&mut SeqSt::new(next, ver), &cx, 0, off, dst, len); }
+        if let Kind::Window { read } = &kind { return self.read_win(read, &cx, 0, off, dst, len); }
         let (snap, _) = self.snapshot(kind, ver, &cx, 0)?;
         self.read_window(&snap, off, dst, len)
     }

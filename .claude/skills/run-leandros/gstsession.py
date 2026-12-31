@@ -90,12 +90,6 @@ def click(x, y, w, h, button="left"):
         s.close()
 
 
-def session_logs(sh):
-    """The session's log (cosmic-session relays every component's stdout and
-    stderr, busd-activated services included, into greetd.log), ANSI-stripped."""
-    return re.sub(r"\x1b\[[0-9;]*m|\\x1b\[[0-9;]*m", "", sh("cat /var/log/greetd.log", 180))
-
-
 def clone_path(arch, what="boot"):
     p = f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-gstsession-{what}-{arch}.img"
     imgclone.track(p)

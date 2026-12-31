@@ -89,14 +89,14 @@ unsafe fn cstr_len(p: *const u8) -> usize {
 /// `lsblk --setrw <dev>`: BLKROSET(0) on a whole disk (root only; the kernel
 /// answers EACCES otherwise). `lsblk --wtest <dev>` then writes a 4 KiB
 /// pattern at offset 0 and reads it back (DESTROYS the first 4 KiB).
-unsafe fn setrw_cmd(argv: *const *const u8) -> i32 {
+/// `lsblk --setro <dev>`: BLKROSET(1), read-only again.
+unsafe fn setro_cmd(argv: *const *const u8, ro: i32) -> i32 {
     let dev = *argv.add(2);
     let fd = open(dev, O_RDONLY, 0);
-    if fd < 0 { out(b"setrw: open failed\n"); return 1; }
-    let zero: i32 = 0;
-    let r = ioctl(fd, 0x125D, &zero as *const i32 as usize);
+    if fd < 0 { out(b"BLKROSET: open failed\n"); return 1; }
+    let r = ioctl(fd, 0x125D, &ro as *const i32 as usize);
     close(fd);
-    out(b"BLKROSET(0) = ");
+    out(if ro == 0 { b"BLKROSET(0) = " } else { b"BLKROSET(1) = " });
     out_num(r as i64);
     out(b"\n");
     if r < 0 { 1 } else { 0 }
@@ -190,7 +190,8 @@ unsafe fn wrwin_user_cmd(argv: *const *const u8) -> i32 {
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if argc >= 3 {
         let a = core::slice::from_raw_parts(*argv.add(1), cstr_len(*argv.add(1)));
-        if a == b"--setrw" { return setrw_cmd(argv); }
+        if a == b"--setrw" { return setro_cmd(argv, 0); }
+        if a == b"--setro" { return setro_cmd(argv, 1); }
         if a == b"--wtest" { return wtest_cmd(argc, argv); }
         if a == b"--wrwin" && argc >= 7 { return wrwin_cmd(argv); }
         if a == b"--wrwin-user" { return wrwin_user_cmd(argv); }

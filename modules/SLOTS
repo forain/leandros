@@ -51,3 +51,4 @@ k10temp 542 1
 fat 376 8
 ext4 524 8
 f2fs 546 16
+ahci 562 4

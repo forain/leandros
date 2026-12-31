@@ -840,7 +840,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
 // order <= COSTLY_ORDER (up to 32 KiB) from a per-owner `Pool` of pages set aside beforehand, and when the pool cannot
 // answer it waits for memory without the 10 s and fragmentation limits instead of returning null. Only the slow path
 // looks at the scope table (keyed by task id like `IN_SLOW`), so allocations that succeed pay nothing. See
-// docs/design/xfslog-mem.md (3.1).
+// docs/servers/filesystems.md#xfs ("Memory").
 //
 // Guarantees: a small request (<= 32 KiB) made by the scoped task while it may sleep is not answered with null; it is
 // served from the pool or waits; if memory is short and nothing can be killed the kernel panics ("nofail pool empty").

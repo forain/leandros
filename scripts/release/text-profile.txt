@@ -1,0 +1,118 @@
+# What a text-only LeandrOS image leaves out. Read by scripts/imageprofile.py, which has the meaning of each word at
+# its top. The rules derive the list from package dependencies; a new package of ports/alpine/world needs no line here.
+
+# The graphics stack: a package that leads to one of these stays out.
+graphical wayland-libs-client
+graphical wayland-libs-server
+graphical wayland-libs-egl
+graphical libx11
+graphical libxkbcommon
+graphical xkeyboard-config
+graphical libinput-libs
+graphical libdrm
+graphical mesa-leandros
+graphical vulkan-loader
+graphical pixman
+graphical cairo
+graphical fontconfig
+
+# Only the desktop uses these, and their dependencies do not show it.
+drop libevdev
+drop mtdev
+drop libdisplay-info
+drop iso-codes
+drop mame-leandros
+drop gvfs-leandros
+drop fprintd-pam
+
+# In ports/alpine/world only as something the desktop needs.
+add alsa-utils
+add ca-certificates
+
+# Built against libleandros_ssp in our own ports, and gone with them. Kept: the desktop's packages bring none.
+keep-lib /usr/lib/libleandros_ssp.so.1
+
+# The greeter and what it starts. init finds no /bin/greeter-real and gives the consoles to a text login.
+remove /bin/greetd*
+remove /bin/greeter-*
+remove /bin/gpu-env
+remove /bin/start-cosmic-leandros
+remove /etc/greetd/*
+remove /etc/pam.d/greetd
+
+# Launchers, menus and settings of graphical programs.
+remove /bin/firefox
+remove /usr/lib/firefox/*
+remove /usr/local/share/applications/*
+remove /usr/share/applications/*
+remove /etc/xdg/autostart/*
+remove /usr/share/cosmic/*
+remove /usr/share/wayland-sessions/*
+remove /usr/share/xdg-desktop-portal/*
+remove /usr/libexec/xdg-desktop-portal-launch
+remove /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+remove /usr/share/dbus-1/services/org.a11y.Bus.service
+remove /usr/local/share/dbus-1/services/org.gtk.vfs.*
+remove /usr/lib/flatpak/*
+remove /usr/bin/pw-screencast-probe
+
+# Icons, fonts, the software catalogue and the caches of toolkits. apk's triggers write the caches again when the
+# desktop is installed later.
+remove /usr/share/icons/*
+remove /usr/share/fonts/*
+remove /var/lib/swcatalog/*
+remove ?/usr/share/iso-codes/*
+remove /usr/share/glib-2.0/schemas/gschemas.compiled
+remove /usr/lib/gdk-pixbuf-2.0/*
+remove /usr/lib/gtk-3.0/*
+remove /usr/share/mime/*
+
+# The desktop session's sound server. In a text system programs open the ALSA device themselves.
+remove /usr/bin/pipewire*
+remove /usr/bin/pw-*
+remove /usr/bin/wireplumber
+remove /usr/bin/wpctl
+remove /usr/lib/pipewire-0.3/*
+remove /usr/lib/spa-0.2/*
+remove /usr/lib/wireplumber-0.5/*
+remove /usr/lib/libpipewire-0.3.so*
+remove /usr/lib/libwireplumber-0.5.so*
+remove /usr/share/pipewire/*
+remove /usr/share/wireplumber/*
+remove /usr/share/sounds/leandros/*
+
+# Test programs and their data.
+remove /bin/?*test
+remove /bin/?*test2
+remove /bin/?*bench
+remove ?/bin/?*bench-musl
+remove /bin/exectest-*
+remove ?/bin/proctest-cold.bin
+remove /bin/dbusprobe
+remove /bin/drmsmoke
+remove /bin/schedstress
+remove /bin/spawnwedge
+remove /bin/sockrace
+remove /bin/mmapfixrace
+remove /bin/killmt
+remove /bin/tlbreuse
+remove /bin/procmax
+remove /bin/pollnarrow
+remove /bin/fsmodhold
+remove /bin/v3dbocnt
+remove ?/bin/dlopen-host
+remove ?*/plugin.so
+remove /bin/hello
+remove ?/bin/hello-dyn*
+remove /bin/m[0-9]*-*
+remove /car-horn.wav
+remove /usr/share/leandros-tests/*
+remove /usr/share/dbus-1/services/org.leandros.ActivationProbe.service
+# The second kernel for kexec tests.
+remove /boot/kexec*
+
+# DOOM and its music.
+remove ?/bin/doom
+remove ?/usr/share/soundfonts/*
+remove ?/*.wad
+remove ?/*.WAD

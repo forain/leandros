@@ -119,9 +119,8 @@ impl TableList {
         while at != 0 { n += 1; at = unsafe { (crate::phys_to_virt(at) as *const usize).read() }; }
         n
     }
-    /// Free the tables; how many there were. Every CPU must have flushed.
-    pub fn free(mut self) -> usize {
-        let mut n = 0;
+    /// Free the tables. Every CPU must have flushed.
+    pub fn free(mut self) {
         while self.head != 0 {
             let phys = self.head;
             // SAFETY: an unlinked table nobody else uses; its first entry is the link.
@@ -129,9 +128,7 @@ impl TableList {
             // SAFETY: as above. The other entries are empty already.
             unsafe { (crate::phys_to_virt(phys) as *mut usize).write(0); }
             crate::buddy::free(phys, 0);
-            n += 1;
         }
-        n
     }
 }
 

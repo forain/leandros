@@ -2,9 +2,8 @@
 //! block device driver.
 //!
 //! Public API mirrors `virtio_blk.rs` exactly (`init`, `device_count`,
-//! `read_block`, `write_block`, `has_f2fs`, 4096-byte block granularity) so
-//! `drivers::blkdev` (see `lib.rs`) can select between the two at compile
-//! time with no call-site changes anywhere else in the tree.
+//! `read_block`, `write_block`, `has_f2fs`, 4096-byte block granularity).
+//! `sdhci_blk.rs` puts its devices into the disk registry (`blkdev.rs`).
 //!
 //! ## Base address provenance
 //!
@@ -405,9 +404,12 @@ static EXPOSE_RO: AtomicBool = AtomicBool::new(false);
 static LOCKED_RO: AtomicBool = AtomicBool::new(false);
 /// The probe found the F2FS magic (rpi5: in an MBR 0x83 partition; else at 0).
 static F2FS_FOUND: AtomicBool = AtomicBool::new(false);
-/// 0 = not probed, 1 = granted, 2 = locked (no device), 3 = locked, exposed ro.
+/// 0 = not probed, 1 = granted, 2 = locked (at most the whole card, read-only), 3 = locked, root exposed ro (`sdhci.expose=ro`),
+/// 4 = a locked card that root opened for writing (`unlock_foreign`).
 static SD_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static SD_REASON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// The whole card is there although it is not LeandrOS's own: a change of the card is watched for without a grant too.
+static FOREIGN: AtomicBool = AtomicBool::new(false);
 /// The previous command was an accepted CMD55: the next is an ACMD.
 static APP_NEXT: AtomicBool = AtomicBool::new(false);
 static CMDLINE: Mutex<alloc::string::String> = Mutex::new(alloc::string::String::new());
@@ -456,7 +458,7 @@ fn write_refused(is_write: bool) -> bool {
 /// `/proc/leandros_sd`.
 pub fn proc_text() -> Option<alloc::string::String> {
     let st = match SD_STATE.load(Ordering::Relaxed) {
-        1 => "granted", 2 => "locked", 3 => "locked-ro-exposed", _ => "unprobed",
+        1 => "granted", 2 => "locked", 3 => "locked-ro-exposed", 4 => "unlocked", _ => "unprobed",
     };
     let card = match SD_STATE.load(Ordering::Relaxed) { 1 => "own", 0 => "unknown", _ => "foreign" };
     let range = if SD_STATE.load(Ordering::Relaxed) == 1 {
@@ -465,7 +467,8 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={} dma={} dma_fails={} adma_left={:#x} pio_lost_ready={} card_errors={}\n", st,
+    let whole = match (dev_at(WHOLE_IDX).is_some(), SD_STATE.load(Ordering::Relaxed)) { (false, _) => "none", (_, 1) => "window", (_, 4) => "rw", _ => "ro" };
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={} dma={} dma_fails={} adma_left={:#x} pio_lost_ready={} card_errors={} whole={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -481,7 +484,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
         VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed),
         cmd23_mode().name(), FLUSHES.load(Ordering::Relaxed), FLUSH_FAILS.load(Ordering::Relaxed),
         if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Relaxed) { "on" } else { "off" },
-        DMA_FAILS.load(Ordering::Relaxed), ADMA_LEFT.load(Ordering::Relaxed), PIO_LOST.load(Ordering::Relaxed), CARD_ERRORS.load(Ordering::Relaxed)))
+        DMA_FAILS.load(Ordering::Relaxed), ADMA_LEFT.load(Ordering::Relaxed), PIO_LOST.load(Ordering::Relaxed), CARD_ERRORS.load(Ordering::Relaxed), whole))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -947,8 +950,8 @@ struct SdhciDevice {
     /// 0 for a `raspi4b` QEMU test image that has no partition
     /// table and starts F2FS directly at block 0.
     partition_offset: u64,
-    /// Length in 4096-byte blocks; 0 = unbounded (the f2fs device). Non-zero
-    /// only for the boot-FAT device, whose reads/writes are bound by it.
+    /// Length in 4096-byte blocks, which bounds reads and writes; 0 = unbounded
+    /// (the root device).
     limit_blocks: u64,
     /// Boot-FAT device (`/dev/vdc`): reported read-only; the only write path
     /// is a root BLKWRWIN window in the VFS block layer, and every write is
@@ -1363,7 +1366,8 @@ impl SdhciDevice {
         let app = APP_NEXT.swap(false, Ordering::Relaxed);
         // Card removed or (re)inserted since the grant: the grant belonged to
         // the card that was probed. Lock until the next probe.
-        if WRITE_GRANT.load(Ordering::Acquire) && self.card_changed() {
+        if (WRITE_GRANT.load(Ordering::Acquire) || FOREIGN.load(Ordering::Relaxed)) && self.card_changed() {
+            FOREIGN.store(false, Ordering::Relaxed);
             WRITE_GRANT.store(false, Ordering::Release);
             SD_STATE.store(2, Ordering::Relaxed);
             SD_REASON.store(crate::rpi_misc_logic::sdgrant::R_CARD_CHANGED, Ordering::Relaxed);
@@ -2953,8 +2957,10 @@ static CARD_BLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Size of the root device (`sdmbr::root_bytes`), 0 = unknown.
 static ROOT_DEV_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Device index of the whole card (`/dev/mmcblk0`, rpi5 only).
+/// Device index of the whole card (`/dev/mmcblk0`).
 pub const WHOLE_IDX: usize = 3;
+/// Device index of the home partition (`/dev/vdd`) of the card the system runs from.
+pub const HOME_IDX: usize = 4;
 
 /// CSD v2.0 (SDHC/SDXC): C_SIZE = CSD[69:48], capacity (C_SIZE+1) * 512 KiB.
 /// The response registers hold CSD[127:8] as bits [119:0] (see probe_card),
@@ -2980,17 +2986,18 @@ pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
     }
 }
 
+/// Do `len` bytes at byte `at` of the whole card touch the root file system or the home partition? Both have a device of their own,
+/// so the whole card is never the way to write them, mounted or not.
+pub fn owned_hits(at: u64, len: u64) -> bool {
+    let hit = |(s, l): (u64, u64)| len > 0 && at < s.saturating_add(l) && s < at.saturating_add(len);
+    let home = dev_at(HOME_IDX).map(|d| (d.partition_offset * BLOCK_SIZE as u64, d.limit_blocks * BLOCK_SIZE as u64));
+    busy_range(WHOLE_IDX).is_some_and(hit) || home.is_some_and(hit)
+}
+
 /// The whole-card device refuses (driver-level, below the VFS EBUSY check)
-/// any write overlapping the mounted root filesystem.
+/// any write that `owned_hits`.
 fn whole_write_blocked(dev_idx: usize, blk: u64, n: u64) -> bool {
-    if dev_idx != WHOLE_IDX { return false; }
-    match busy_range(WHOLE_IDX) {
-        Some((s, l)) => {
-            let (a, e) = (blk * BLOCK_SIZE as u64, (blk + n) * BLOCK_SIZE as u64);
-            a < s.saturating_add(l) && s < e
-        }
-        None => false,
-    }
+    dev_idx == WHOLE_IDX && owned_hits(blk * BLOCK_SIZE as u64, n * BLOCK_SIZE as u64)
 }
 
 pub fn is_whole_card(idx: usize) -> bool {
@@ -3022,6 +3029,16 @@ unsafe fn find_boot_partition(dev: &SdhciDevice) -> Option<(u64, u64)> {
         return None;
     }
     Some((lba / spb, len / spb))
+}
+
+/// The home partition of the card with the root device `dev` (`sdmbr::home_part`): `(offset, length)` in 4096-byte blocks.
+unsafe fn find_home_partition(dev: &SdhciDevice, card_blocks: u64) -> Option<(u64, u64)> {
+    use crate::rpi_misc_logic::sdmbr;
+    let raw = SdhciDevice { partition_offset: 0, limit_blocks: card_blocks, boot_fat: false, ..*dev };
+    let mut mbr = [0u8; BLOCK_SIZE];
+    if !read_retry(&raw, 0, &mut mbr) { return None; }
+    let root = sdmbr::Pick { lba: dev.partition_offset * SECTORS_PER_BLOCK as u64, pno: PICK_PNO.load(Ordering::Relaxed), labelled: true };
+    sdmbr::home_part(&mbr[..512], &root, card_blocks, |blk, buf| read_retry(&raw, blk, buf))
 }
 
 unsafe fn probe_card(base: usize) -> Option<SdhciDevice> {
@@ -3286,12 +3303,14 @@ fn dev_at(idx: usize) -> Option<SdhciDevice> {
 /// Decide, once, whether this driver may ever write the probed card, and log
 /// the verdict. Runs before any device is registered, so before the first
 /// legitimate write (the root mount, the card tools, the panic log).
-fn decide_grant(_d: &SdhciDevice) -> bool {
+fn decide_grant(d: &SdhciDevice) -> bool {
     // The magic and label were read (tri-state, retried) through the final
     // partition offset by `probe_card_inner`; no root partition: no grant.
     let found = F2FS_FOUND.load(Ordering::Relaxed);
     let label = SB_LABEL.lock().clone();
     let cmdline = CMDLINE.lock();
+    let cd = unsafe { d.w16(REG_NORMAL_INT_STATUS, NI_CARD_INS | NI_CARD_REM); d.r32(REG_PRESENT_STATE) & PSTATE_CARD_INSERTED != 0 };
+    CD_AT_GRANT.store(cd, Ordering::Relaxed);
     let ctx = crate::rpi_misc_logic::sdgrant::Ctx {
         found, label: &label,
         disk_id: DISK_ID.load(Ordering::Relaxed), pno: PICK_PNO.load(Ordering::Relaxed),
@@ -3303,8 +3322,6 @@ fn decide_grant(_d: &SdhciDevice) -> bool {
     SD_REASON.store(reason, Ordering::Relaxed);
     if granted {
         SD_STATE.store(1, Ordering::Relaxed);
-        let cd = unsafe { _d.w16(REG_NORMAL_INT_STATUS, NI_CARD_INS | NI_CARD_REM); _d.r32(REG_PRESENT_STATE) & PSTATE_CARD_INSERTED != 0 };
-        CD_AT_GRANT.store(cd, Ordering::Relaxed);
         crate::kenv::pci::serial_debug(&alloc::format!("[sdhci] card-detect at grant: inserted={}\n", cd as u8));
         WRITE_GRANT.store(true, Ordering::Release);
     }
@@ -3343,63 +3360,64 @@ pub fn init() {
     let n_devs = match unsafe { probe_card(virt_base) } {
         Some(d) => {
             let granted = decide_grant(&d);
-            if !granted && !EXPOSE_RO.load(Ordering::Relaxed) {
-                // Not LeandrOS's card: no SD device at all.
-                SD_STATE.store(2, Ordering::Relaxed);
-                PROBE_DONE.store(true, core::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-            if !granted {
+            let cb = CARD_BLOCKS.load(Ordering::Relaxed);
+            if granted {
+                devs[1] = Some(d);
+            } else if EXPOSE_RO.load(Ordering::Relaxed) {
                 SD_STATE.store(3, Ordering::Relaxed);
                 LOCKED_RO.store(true, Ordering::Relaxed);
+                devs[1] = Some(d);
+            } else {
+                // Not LeandrOS's card, or not the one it runs from: only the whole card, read-only until root asks for more (`unlock_foreign`).
+                SD_STATE.store(2, Ordering::Relaxed);
+                if cb == 0 {
+                    crate::kenv::pci::serial_debug("[sdhci] whole card NOT exposed: capacity unknown (CSD)\n");
+                    PROBE_DONE.store(true, core::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                FOREIGN.store(true, Ordering::Relaxed);
             }
-            #[cfg(feature = "rpi5")]
-            let boot = if granted { unsafe { find_boot_partition(&d) } } else { None };
-            devs[1] = Some(d);
+            #[allow(unused_mut)] // the boot FAT is of the Pi 5 only
+            let mut n = if devs[1].is_some() { 2 } else { 0 };
             // MBR partition 1 as /dev/vdc (read-only; BLKWRWIN windows only).
             // Registered only; nothing reads, mounts or scans it.
             #[cfg(feature = "rpi5")]
-            let n = if let (Some((off, len)), Some(d1)) = (boot, devs[1].as_ref()) {
-                devs[2] = Some(SdhciDevice {
-                    base: d1.base, high_capacity: d1.high_capacity,
-                    partition_offset: off, limit_blocks: len, boot_fat: true,
-                });
+            if let Some((off, len)) = if granted { unsafe { find_boot_partition(&d) } } else { None } {
+                devs[2] = Some(SdhciDevice { partition_offset: off, limit_blocks: len, boot_fat: true, ..d });
                 crate::kenv::pci::serial_debug("[sdhci] boot FAT (MBR p1) exposed as /dev/vdc\n");
-                3
-            } else { 2 };
-            // The whole card as /dev/mmcblk0 (index 3): MBR, every partition,
-            // free space. Writes overlapping the mounted root are refused.
-            #[cfg(feature = "rpi5")]
-            let n = {
-                let cb = CARD_BLOCKS.load(Ordering::Relaxed);
-                if let (true, Some(d1)) = (cb > 0 && granted, devs[1].as_ref()) {
-                    devs[WHOLE_IDX] = Some(SdhciDevice {
-                        base: d1.base, high_capacity: d1.high_capacity,
-                        partition_offset: 0, limit_blocks: cb, boot_fat: false,
-                    });
-                    crate::kenv::pci::serial_debug("[sdhci] whole card exposed as /dev/mmcblk0\n");
-                    WHOLE_IDX + 1
-                } else {
-                    crate::kenv::pci::serial_debug(if !granted {
-                        "[sdhci] whole card NOT exposed: write grant withheld\n"
-                    } else {
-                        "[sdhci] whole card NOT exposed: capacity unknown (CSD)\n"
-                    });
-                    n
+                n = 3;
+            }
+            // The whole card as /dev/mmcblk0 (index 3): MBR, every partition, free space. Writes overlapping the mounted
+            // root are refused. A card without a table is its own root device (raspi4b) and has no second name.
+            if cb > 0 && if granted { d.partition_offset != 0 } else { devs[1].is_none() } {
+                devs[WHOLE_IDX] = Some(SdhciDevice { partition_offset: 0, limit_blocks: cb, boot_fat: false, ..d });
+                crate::kenv::pci::serial_debug(if granted { "[sdhci] whole card exposed as /dev/mmcblk0\n" }
+                    else { "[sdhci] card of another system: read-only as /dev/mmcblk0\n" });
+                n = WHOLE_IDX + 1;
+                // The home partition of this very card as /dev/vdd, under the same write grant as the root and only within its bounds.
+                if let Some((off, len)) = if granted { unsafe { find_home_partition(&d, cb) } } else { None } {
+                    devs[HOME_IDX] = Some(SdhciDevice { partition_offset: off, limit_blocks: len, boot_fat: false, ..d });
+                    crate::kenv::pci::serial_debug("[sdhci] home partition (leandros-home) exposed as /dev/vdd\n");
+                    n = HOME_IDX + 1;
                 }
-            };
-            #[cfg(not(feature = "rpi5"))]
-            let n = 2;
-            let _ = granted;
+            } else {
+                crate::kenv::pci::serial_debug(if !granted {
+                    "[sdhci] whole card NOT exposed: write grant withheld\n"
+                } else if cb == 0 {
+                    "[sdhci] whole card NOT exposed: capacity unknown (CSD)\n"
+                } else {
+                    "[sdhci] whole card NOT exposed: it has no partition table\n"
+                });
+            }
             // ADMA2: allocate the bounce buffer, then prove one read against PIO.
             let dma_state: &str = if !DMA_ON.load(Ordering::Relaxed) { "off (sdhci.dma=0)" }
             else if !MULTI_ON.load(Ordering::Relaxed) { DMA_ON.store(false, Ordering::Relaxed); "off (multi-block off)" }
-            else if let Some(ref d) = devs[1] {
+            else {
                 if unsafe { d.r32(REG_CAPABILITIES) } & CAP_ADMA2 == 0 { DMA_ON.store(false, Ordering::Relaxed); "off (no ADMA2 capability)" }
                 else if !dma_alloc() { DMA_ON.store(false, Ordering::Relaxed); "off (no DMA memory)" }
                 else if unsafe { d.dma_selftest() } { "ADMA2 (32-bit descriptors, bounce below 4 GiB)" }
                 else { DMA_ON.store(false, Ordering::Relaxed); "off (selftest failed)" }
-            } else { "off" };
+            };
             crate::kenv::pci::serial_debug("[sdhci] DMA: ");
             crate::kenv::pci::serial_debug(dma_state);
             crate::kenv::pci::serial_debug(" (sdhci.dma=0 opts out)\n");
@@ -3408,7 +3426,7 @@ pub fn init() {
             crate::kenv::dma_quiesce_register("sdhci", kexec_shutdown);
             dbg(b']');
             if MULTITEST.load(Ordering::Relaxed) {
-                if let Some(ref d) = devs[1] { unsafe { d.multitest(); } }
+                unsafe { d.multitest(); }
             }
             crate::kenv::pci::serial_debug(if !MULTI_ON.load(Ordering::Relaxed) {
                 "[sdhci] I/O mode: PIO single-sector CMD17/CMD24 (multi-block off; sdhci.multi=1 enables it)\n"
@@ -3545,7 +3563,49 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize, t
 
 /// The boot-FAT device is always read-only (writable only inside a BLKWRWIN window).
 pub fn read_only(dev_idx: usize) -> bool {
-    matches!(dev_at(dev_idx), Some(d) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
+    matches!(dev_at(dev_idx), Some(d) if d.boot_fat || LOCKED_RO.load(Ordering::Relaxed)
+        || dev_idx == WHOLE_IDX && SD_STATE.load(Ordering::Relaxed) != 4)
+}
+
+/// Let writes to a card through that is not LeandrOS's own, on the whole-card device: what an installer started from another disk
+/// needs. The caller has checked CAP_SYS_ADMIN (BLKROSET 0 on `/dev/mmcblk0` is the only way here). It ends with
+/// `lock_foreign`, a change of the card, or the boot. False: nothing changed.
+#[allow(dead_code)] // not in the module
+pub fn unlock_foreign() -> bool {
+    let Some(d) = dev_at(WHOLE_IDX) else { return false };
+    let Some(_host) = host_lock(false) else { return false };
+    if SD_STATE.load(Ordering::Relaxed) == 4 { return true; }
+    if !crate::rpi_misc_logic::sdgrant::unlock_allowed(SD_STATE.load(Ordering::Relaxed), SD_REASON.load(Ordering::Relaxed),
+        RW_ON.load(Ordering::Relaxed), !FOREIGN.load(Ordering::Relaxed) || unsafe { d.card_changed() }) {
+        crate::kenv::pci::serial_debug("[sdhci] the card stays read-only: sdhci.rw=0, or it was changed since the start\n");
+        return false;
+    }
+    SD_STATE.store(4, Ordering::Relaxed);
+    WRITE_GRANT.store(true, Ordering::Release);
+    crate::kenv::pci::serial_debug("[sdhci] card of another system opened for writing (BLKROSET)\n");
+    true
+}
+
+/// Take back `unlock_foreign`: no write command goes out once this returns true.
+#[allow(dead_code)] // not in the module
+pub fn lock_foreign() -> bool {
+    let Some(_host) = host_lock(false) else { return false };
+    if SD_STATE.load(Ordering::Relaxed) == 4 {
+        WRITE_GRANT.store(false, Ordering::Release);
+        SD_STATE.store(2, Ordering::Relaxed);
+        crate::kenv::pci::serial_debug("[sdhci] card of another system is read-only again\n");
+    }
+    SD_STATE.load(Ordering::Relaxed) == 2
+}
+
+/// The card is open for writing through `unlock_foreign`.
+#[allow(dead_code)] // not in the module
+pub fn foreign_open() -> bool { SD_STATE.load(Ordering::Relaxed) == 4 }
+
+/// Whether `PARTUUID=<v>` names the root partition of this card.
+#[allow(dead_code)] // not in the module
+pub fn is_root_partuuid(v: &str) -> bool {
+    crate::rpi_misc_logic::sdgrant::partuuid_matches(v, DISK_ID.load(Ordering::Relaxed), PICK_PNO.load(Ordering::Relaxed))
 }
 
 /// True when the card is LeandrOS's own (write grant given). Only then may the

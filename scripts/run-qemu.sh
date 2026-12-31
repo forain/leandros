@@ -222,6 +222,7 @@ RESET_HOME="${LEANDROS_RESET_HOME:-}"
 SCRATCH_HOME=""
 INSTALL_TARGET=""
 BOOT_DISK=""
+FW_DISK=""
 while [[ "$#" -gt 0 ]]; do
     case $1 in
         x86_64|aarch64) ARCH="$1"; shift ;;
@@ -234,13 +235,16 @@ while [[ "$#" -gt 0 ]]; do
         --usb-stick) USB_STICK="mbr"; shift ;;
         --usb-stick=mbr|--usb-stick=gpt) USB_STICK="${1#--usb-stick=}"; shift ;;
         --usb-stick=*) echo "❌ --usb-stick takes mbr or gpt (got '${1#--usb-stick=}')"; exit 1 ;;
-        # --install-target=<img>[,nvme|virtio]: a blank (sparse 24 GiB when
+        # --install-target=<img>[,nvme|virtio|ahci]: a blank (sparse 24 GiB when
         # missing) install target, never boot-indexed. --boot-disk=<img>[,bus]:
         # boot UEFI from that disk (bootindex=0) with a fresh vars file; the
         # virtio data disks are dropped, and with --usb-stick the stick is
         # attached too, but not as the boot device. See "Installer disks".
         --install-target=*) INSTALL_TARGET="${1#--install-target=}"; shift ;;
         --boot-disk=*) BOOT_DISK="${1#--boot-disk=}"; shift ;;
+        # --fw-disk=<img>: with --boot-disk, a small virtio disk the firmware
+        # starts from instead, for a bus the firmware has no driver for.
+        --fw-disk=*) FW_DISK="${1#--fw-disk=}"; shift ;;
         --usb-input) USB_INPUT="kbd,mouse"; shift ;;
         --usb-input=*) USB_INPUT="${1#--usb-input=}"; shift ;;
         --no-i8042) NO_I8042=1; shift ;;
@@ -875,14 +879,15 @@ if [ -n "$USB_STICK" ]; then
 fi
 
 # ── Installer disks (--install-target, --boot-disk) ─────────────────────────
-# "img[,nvme|virtio]" (default virtio). The target is a blank sparse image the
+# "img[,nvme|virtio|ahci]" (default virtio; ahci = a SATA disk on an ich9-ahci of its own). The target is a blank sparse image the
 # installer (scripts/installer-test.sh) writes; the boot disk is that image
 # booted alone through UEFI.
 disk_spec_args() { # <img> <id> <bus> <bootindex-suffix>; prints one arg per line
     case "$3" in
         nvme) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "nvme,drive=$2,serial=leandros$2$4" ;;
         virtio) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "virtio-blk-pci,drive=$2$4" ;;
-        *) echo "❌ disk bus must be nvme or virtio (got '$3')" >&2; exit 1 ;;
+        ahci) printf '%s\n' -drive "if=none,id=$2,format=raw,file=$1" -device "ich9-ahci,id=ahci$2" -device "ide-hd,drive=$2,bus=ahci$2.0,serial=leandros$2$4" ;;
+        *) echo "❌ disk bus must be nvme, virtio or ahci (got '$3')" >&2; exit 1 ;;
     esac
 }
 INSTALL_ARGS=()
@@ -898,7 +903,14 @@ if [ -n "$BOOT_DISK" ]; then
     _img="${BOOT_DISK%%,*}"; _bus=virtio
     [[ "$BOOT_DISK" == *,* ]] && _bus="${BOOT_DISK#*,}"
     [ -f "$_img" ] || { echo "❌ --boot-disk: no such image: $_img"; exit 1; }
-    while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$_img" bootdisk "$_bus" ",bootindex=0")
+    _idx=",bootindex=0"
+    if [ -n "$FW_DISK" ]; then
+        [ -f "$FW_DISK" ] || { echo "❌ --fw-disk: no such image: $FW_DISK"; exit 1; }
+        while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$FW_DISK" fwdisk virtio "$_idx")
+        _idx=""
+        echo "💿 firmware starts from: $FW_DISK (virtio)"
+    fi
+    while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$_img" bootdisk "$_bus" "$_idx")
     echo "💿 boot disk: $_img ($_bus), fresh UEFI vars"
 fi
 

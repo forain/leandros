@@ -13,6 +13,15 @@ pub fn vgpu_shared() -> &'static crate::vgpu_abi::VgShared { &crate::vgpu_shared
 /// True in the loadable-module build (its `kenv` sets it).
 pub const IN_KMOD: bool = false;
 
+/// The board's activity LED, for one access to the SD card.
+#[inline]
+pub fn sd_activity() {
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    crate::pi5_board::act_activity();
+}
+/// Held around an operation that a kill may not end half-way.
+pub fn must_finish() -> sched::ksync::MustFinish { sched::ksync::must_finish() }
+
 extern "C" {
     fn serial_print_str_raw(s: *const u8, len: usize);
 }

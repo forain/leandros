@@ -1,0 +1,6 @@
+# Kernel command line of the Raspberry Pi 5 USB image (one line on the stick; lines with # are left out).
+# The root is this stick's second partition by its partition id: an installed LeandrOS on the SD card has a root with
+# the same label (leandros-root). mkimage.py puts the id in; it follows from the version and the variant.
+# leandros.live=1: the stick is mounted read-only below a file system in memory, and /usr/lib/leandros/live-setup runs.
+# Never here: leandros.vmimage=1, credentials.
+root=PARTUUID=@PARTUUID@ leandros.live=1

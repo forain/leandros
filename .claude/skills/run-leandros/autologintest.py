@@ -191,7 +191,8 @@ try:
     check("3 desktop session runs as alice (cosmic-comp + cosmic-panel uid 1000)", up,
           sorted({(c, u) for c, u, _ in ps if c.startswith(("cosmic", "greet"))}))
     check("3 cosmic-session runs as alice", has(ps, "cosmic-session", 1000))
-    check("3 no greeter process", not has(ps, "cosmic-greeter") and not has(ps, "greeter-launch"))
+    # the session's lock screen is the same program, run by the user; the greeter is the greeter account's (uid 990)
+    check("3 no greeter process", not has(ps, "cosmic-greeter", 990) and not has(ps, "greeter-launch"))
     sp = pid_of(ps, "cosmic-session")
     env = cb.SER.cmd(f"tr '\\0' '\\n' < /proc/{sp}/environ | grep -E '^(USER|LOGNAME|HOME|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|XDG_SESSION_CLASS)='; echo ENVEND", 30, wait=r"\nENVEND") if sp else ""
     check("3 session env is the user's", f"USER={NEW}" in env and f"HOME=/home/{NEW}" in env and "XDG_RUNTIME_DIR=/run/user/1000" in env

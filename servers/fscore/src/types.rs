@@ -381,6 +381,10 @@ pub trait DirSink {
     /// A whole run of `linux_dirent64` records already encoded (cookies as `push` would have been given them), the last one's
     /// cookie being `last`: taken when it fits, so a cached listing is copied once instead of pushed entry by entry. Default: refused.
     fn blob(&mut self, _recs: &[u8], _last: u64) -> bool { false }
+    /// Has the same open directory been listed from the start before? Then the listing it gets now may be worth holding ([`DirSink::keep`]).
+    fn relist(&self) -> bool { false }
+    /// What `blob` was given just now, to be given again without asking the file system while it holds ([`crate::synth::Held::holds`]).
+    fn keep(&mut self, _held: crate::synth::Held) {}
 }
 
 /// One dirty page handed to `writepages`.

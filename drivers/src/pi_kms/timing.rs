@@ -92,8 +92,6 @@ impl Mode {
         let t = self.htotal as u64 * self.vtotal as u64;
         if t == 0 { 0 } else { (self.clock_khz as u64 * 1_000_000 / t) as u32 }
     }
-    /// Same raster (not the clock)?
-    pub fn same_size(&self, o: &Mode) -> bool { self.hdisplay == o.hdisplay && self.vdisplay == o.vdisplay }
 }
 
 /// Highest TMDS rate offered: above it HDMI needs scrambling (SCDC over DDC), not implemented.

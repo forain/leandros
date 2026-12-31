@@ -27,6 +27,8 @@ const USAGE: &str = "usage:
   leandros-install install --mode dualboot --target /dev/X --reinstall [--keep-home|--wipe-home]
                            --yes [--json] [--dry-run]   (rewrite the existing LeandrOS partition set in
                            place: GPT untouched, home kept by default, marker-owned ESP files only)
+  on a Raspberry Pi 5, started from the USB image, the first form of install writes the board's own layout (MBR, boot
+  partition with config.txt and cmdline.txt, root, log, home) to an SD card or another USB disk; the others are for PCs
   leandros-install repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]
       recreate the three LeandrOS files on a dual-boot disk's shared ESP (runs espctl repair-esp, which refuses while a
       Windows that starts from it is not shut down cleanly; --ignore-windows writes all the same)
@@ -43,6 +45,13 @@ const USAGE: &str = "usage:
   leandros-install live-apply [--timezone Z] [--console-keymap K] [--json]
   leandros-install validate-setup [setup flags] [--json]
   leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full] [--user NAME]";
+
+/// On a Raspberry Pi the installer only erases a whole disk: what belongs to a PC's EFI partition is not there.
+fn not_on_a_pi(cmd: &str) {
+    if leandros_install::rpi::is_pi() {
+        die(&format!("{cmd}: not on a Raspberry Pi (install erases a whole SD card or USB disk there)"));
+    }
+}
 
 fn mkhome_cmd(args: &[String]) {
     let (mut out, mut size, mut uuid, mut time, mut full, mut user) = (None, None, None, None, false, None::<String>);
@@ -198,6 +207,7 @@ fn run_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("repair-esp") => {
+            not_on_a_pi("repair-esp");
             // The ESP logic lives in espctl (fatfs, owner markers); one implementation. It calls `check-windows` first.
             let st = std::process::Command::new("espctl").arg("repair-esp").args(&args[1..]).status();
             match st {
@@ -220,6 +230,9 @@ fn run_main() {
         }
         Some("shrink") | Some("shrink-status") => {
             let o = shrink_cmd(&args);
+            if args[0] == "shrink" {
+                not_on_a_pi("shrink");
+            }
             let r = if args[0] == "shrink" { shrink::shrink(&o) } else { shrink::status(&o) };
             if let Err(e) = r {
                 Out { json: o.json }.error(&e);

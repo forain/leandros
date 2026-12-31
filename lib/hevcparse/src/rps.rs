@@ -24,10 +24,6 @@ pub struct StRps {
 }
 
 impl StRps {
-    /// NumDeltaPocs.
-    pub fn num_delta_pocs(&self) -> usize {
-        usize::from(self.num_negative) + usize::from(self.num_positive)
-    }
     /// UsedByCurrPicS0[i].
     pub fn used0(&self, i: usize) -> bool {
         i < 16 && (self.used_s0 >> i) & 1 == 1

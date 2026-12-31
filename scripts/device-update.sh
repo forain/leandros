@@ -10,7 +10,7 @@
 #           dual-boot laptop ALWAYS pass --via-linux USER@<ip>: its firmware default is Linux)
 #           build: ./scripts/build-all.sh --arch x86_64
 #   pi:     remote.py pi-deploy (kexec)   (LEANDROS_REMOTE=pi:<ip>, or =pi with LEANDROS_PI_HOST)
-#           build: ./scripts/build-all.sh --arch aarch64 --rpi5   (never RPI5_USBROOT)
+#           build: ./scripts/build-all.sh --arch aarch64 --rpi5
 #
 # <expected-tag> must appear in `uname -v` of the booted kernel.
 # Promotes only if every check passed; otherwise exits 1 and the previous good

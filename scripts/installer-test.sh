@@ -2,7 +2,11 @@
 # End-to-end test of the LeandrOS installer backend (userland/leandros-install)
 # in QEMU:
 #
-#   scripts/installer-test.sh [aarch64|x86_64] [virtio|nvme] [--via-gui]     (default: aarch64 virtio)
+#   scripts/installer-test.sh [aarch64|x86_64] [virtio|nvme|ahci] [--via-gui]     (default: aarch64 virtio)
+#
+# ahci: the target is a SATA disk (needs a kernel with CONFIG_AHCI, build-all.sh --kconfig ahci or ahcimod). It is an
+# `sd` disk like the stick, so its name is read from the installer's list, and after the install the root disk is told
+# from the stick by not being removable.
 #
 #  1. boot a GPT USB stick image with a blank install-target disk attached;
 #  2. over ssh (scripts/remote.py, LEANDROS_REMOTE=qemu): `leandros-install list`
@@ -29,8 +33,8 @@ cd "$ROOT"
 ARCH="${1:-aarch64}"
 BUS="${2:-virtio}"
 [ "${3:-}" = "--via-gui" ] && VIA_GUI=1
-case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme]"; exit 2 ;; esac
-case "$BUS" in virtio|nvme) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme]"; exit 2 ;; esac
+case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme|ahci]"; exit 2 ;; esac
+case "$BUS" in virtio|nvme|ahci) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme|ahci]"; exit 2 ;; esac
 TARGET_DEV=/dev/vda; [ "$BUS" = nvme ] && TARGET_DEV=/dev/nvme0n1
 PSEP=""; [ "$BUS" = nvme ] && PSEP=p
 WORK="$ROOT/target/installer-test-$ARCH-$BUS"
@@ -62,6 +66,8 @@ boot_vm() {
         if $REMOTE run true >/dev/null 2>&1; then ok "ssh up (${i}x2s) log=$log"; return 0; fi
         sleep 2
     done
+    # The log stays on the machine that ran the test: show its end.
+    tr -d '\r' < "$log" | grep -av '^[[:space:]]*$' | tail -40 | cut -c1-200
     fail "no ssh within 240 s ($log)"
 }
 
@@ -93,6 +99,13 @@ if [ -n "${GUI_BIN:-}" ]; then
     $REMOTE run 'chmod +x /tmp/leandros-installer && cp /tmp/leandros-installer /bin/leandros-installer && sync' >/dev/null
 fi
 $REMOTE run 'leandros-install list --json' > "$WORK/list.json"
+if [ "$BUS" = ahci ]; then
+    # The one disk that may be installed to: the stick is the boot disk.
+    TARGET_DEV="/dev/$(python3 -c "import json,sys; e=[json.loads(l)['name'] for l in open('$WORK/list.json') if l.startswith('{') and json.loads(l)['eligible'] and json.loads(l)['name'].startswith('sd')]; print(e[0] if len(e)==1 else '')")"
+    [ "$TARGET_DEV" != /dev/ ] || { cat "$WORK/list.json"; fail "no single eligible sd disk in the list"; }
+    $REMOTE run "cat /sys/block/${TARGET_DEV#/dev/}/removable" | tr -d '\r' | grep -qx 0 || fail "$TARGET_DEV is removable: not the SATA disk"
+    ok "SATA target is $TARGET_DEV"
+fi
 python3 - "$WORK/list.json" "${TARGET_DEV#/dev/}" <<'PY' || fail "list --json"
 import json, sys
 disks = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
@@ -190,14 +203,73 @@ if [ "$BUS" = nvme ]; then grep -q 'nvme.rw=1' "$WORK/limine.conf" || fail "nvme
 mdir -i "$TGT@@$P1" ::/EFI/BOOT | grep -qi 'BOOT.*EFI' || fail "EFI/BOOT/BOOT*.EFI missing"
 ok "ESP: limine.conf rewritten, EFI/BOOT present"
 
+# root_on_sata: with an sd target the root disk must be the fixed (SATA) one, never the stick.
+root_on_sata() {
+    [ "$BUS" = ahci ] || return 0
+    local d
+    d="$($REMOTE run "sed -n 's|^/dev/\\(sd[a-z]\\)2 / .*|\\1|p' /proc/mounts" | tr -d '\r' | head -1)"
+    [ -n "$d" ] || fail "no sd root in /proc/mounts"
+    $REMOTE run "cat /sys/block/$d/removable" | tr -d '\r' | grep -qx 0 || fail "root disk $d is removable: it is the stick"
+    ok "root disk $d is the SATA disk (not removable)"
+}
+
+# The ARM firmware for virtual machines (edk2 ArmVirtQemu) has no SATA driver, so it cannot start a boot loader from a SATA
+# disk. There the firmware starts from a small virtio disk: a GPT with the target's disk GUID and a copy of its ESP, nothing
+# else. Kernel, initrd and limine.conf are the installed ones; root, /home and the kernel log can only come from the SATA disk.
+FW_ARGS=()
+if [ "$ARCH" = aarch64 ] && [ "$BUS" = ahci ]; then
+    python3 - "$TGT" "$WORK/esp.img" <<'PY' || fail "copy of the target's ESP"
+import struct, sys, uuid, zlib
+S = 512
+src, dst = open(sys.argv[1], "rb"), open(sys.argv[2], "wb")
+src.seek(S)
+hdr = bytearray(src.read(S))
+n, esz = struct.unpack_from("<II", hdr, 80)
+src.seek(struct.unpack_from("<Q", hdr, 72)[0] * S)
+ents = bytearray(src.read(n * esz))
+ents[esz:] = bytes(len(ents) - esz)     # p1 (the ESP) only
+ents[16:32] = uuid.uuid4().bytes_le     # its own PARTUUID: the target's stays unique
+first, last = struct.unpack_from("<QQ", ents, 32)
+esecs = (len(ents) + S - 1) // S
+total = last + 1 + esecs + 1
+def header(my, alt, at):
+    h = bytearray(hdr[:92])
+    struct.pack_into("<QQQQ", h, 24, my, alt, 2 + esecs, last)
+    struct.pack_into("<Q", h, 72, at)
+    struct.pack_into("<I", h, 88, zlib.crc32(ents))
+    struct.pack_into("<I", h, 16, 0)
+    struct.pack_into("<I", h, 16, zlib.crc32(bytes(h)))
+    return bytes(h).ljust(S, b"\0")
+mbr = bytearray(S)
+mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\0\2\0", 0xEE, b"\xff\xff\xff", 1, total - 1)
+mbr[510:512] = b"\x55\xaa"
+dst.truncate(total * S)
+dst.write(mbr + header(1, total - 1, 2) + ents)
+src.seek(first * S); dst.seek(first * S)
+left = (last - first + 1) * S
+while left:
+    d = src.read(min(left, 1 << 20))
+    assert d, "short read"
+    if d.count(0) == len(d): dst.seek(len(d), 1)
+    else: dst.write(d)
+    left -= len(d)
+dst.seek((last + 1) * S)
+dst.write(bytes(ents).ljust(esecs * S, b"\0") + header(total - 1, 1, last + 1))
+PY
+    FW_ARGS=(--fw-disk="$WORK/esp.img")
+    ok "no SATA driver in this firmware: it starts from a virtio copy of the target's ESP"
+fi
+
 # 4. Boot the target alone.
 echo "== boot the target alone"
-boot_vm alone --boot-disk="$TGT,$BUS"
+[ "$BUS" = ahci ] && TARGET_DEV='/dev/sd[a-z]'
+boot_vm alone --boot-disk="$TGT,$BUS" ${FW_ARGS[@]+"${FW_ARGS[@]}"}
 CMD="$($REMOTE run 'cat /proc/cmdline' | tr -d '\r')"
 case "$CMD" in *"root=PARTUUID=$ROOT_PUUID"*) ok "booted with root=PARTUUID=$ROOT_PUUID" ;; *) fail "cmdline: $(echo "$CMD" | sed -E 's/([A-Za-z0-9_.]*(psk|password)[A-Za-z0-9_.]*=)[^ ]*/\1<redacted>/g')" ;; esac
 MNT="$($REMOTE run 'cat /proc/mounts' | tr -d '\r')"
 echo "$MNT" | grep -Eq "^${TARGET_DEV}${PSEP}2 / " || { echo "$MNT" | head -5; fail "root is not ${TARGET_DEV}${PSEP}2"; }
 echo "$MNT" | grep -Eq "^${TARGET_DEV}[p]?4 /home " || { echo "$MNT" | head -8; fail "/home is not on the target"; }
+root_on_sata
 ok "root and /home mounted from the target"
 # Headless --no-gpu: init declines to start COSMIC (no software rendering) and
 # leaves the serial login; ssh answering (above) and that message are the
@@ -220,12 +292,13 @@ stop_vm
 
 # 5. Boot the target with the stick also attached.
 echo "== boot the target with the stick attached"
-LEANDROS_USB_IMAGE="$STICK" boot_vm both --boot-disk="$TGT,$BUS" --usb-stick=gpt
+LEANDROS_USB_IMAGE="$STICK" boot_vm both --boot-disk="$TGT,$BUS" ${FW_ARGS[@]+"${FW_ARGS[@]}"} --usb-stick=gpt
 CMD="$($REMOTE run 'cat /proc/cmdline' | tr -d '\r')"
 case "$CMD" in *"root=PARTUUID=$ROOT_PUUID"*) ;; *) fail "cmdline with stick: $(echo "$CMD" | sed -E 's/([A-Za-z0-9_.]*(psk|password)[A-Za-z0-9_.]*=)[^ ]*/\1<redacted>/g')" ;; esac
 MNT="$($REMOTE run 'cat /proc/mounts' | tr -d '\r')"
 echo "$MNT" | grep -Eq "^${TARGET_DEV}${PSEP}2 / " || { echo "$MNT" | head -5; fail "with the stick attached, root is not ${TARGET_DEV}${PSEP}2"; }
 echo "$MNT" | grep -Eq "^${TARGET_DEV}[p]?4 /home " || { echo "$MNT" | head -8; fail "with the stick attached, /home is not on the target"; }
+root_on_sata
 ok "stick attached: root and /home still come from the target"
 stop_vm
 

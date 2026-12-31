@@ -33,11 +33,6 @@ pub fn is_secret_key(key: &str) -> bool {
     EXACT.iter().any(|e| lc == e.as_bytes()) || SUFFIX.iter().any(|s| lc.ends_with(s.as_bytes()))
 }
 
-/// Does `cmdline` contain any secret knob with a non-empty value?
-pub fn has_secret(cmdline: &str) -> bool {
-    cmdline.split_ascii_whitespace().any(|t| matches!(t.split_once('='), Some((k, v)) if !v.is_empty() && is_secret_key(k)))
-}
-
 /// Emit `cmdline` in pieces with every secret knob's value replaced by
 /// `<redacted len=N>`. Whitespace runs are kept as they are.
 pub fn redact(cmdline: &str, mut out: impl FnMut(&str)) {

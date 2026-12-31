@@ -1682,14 +1682,6 @@ fn send(id: u8, wide: Option<(u8, u8)>, payload: &[u8]) -> Res<Vec<u8>> {
     }
 }
 
-/// A command whose response starts with a u32 status that must be 0.
-fn send_status0(id: u8, payload: &[u8], what: &'static str) -> Res<()> {
-    let r = send(id, None, payload)?;
-    let st = cmd::le32(&r, 0).unwrap_or(0);
-    if st != 0 { return Err(Err::Status(what, st)); }
-    Ok(())
-}
-
 /// Wait for a notification `pred` accepts; others are handed to `other`.
 fn wait_notif(timeout_ms: u64, mut pred: impl FnMut(&RxPacket) -> bool, mut other: impl FnMut(RxPacket)) -> Res<RxPacket> {
     let t0 = now_ms();

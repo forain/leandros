@@ -49,9 +49,6 @@ static MONO_CLAMP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 static MONO_LAST: AtomicU64 = AtomicU64::new(0);
 /// The same for the bare count (`clock_count`).
 static COUNT_LAST: AtomicU64 = AtomicU64::new(0);
-/// Where `TSC_KHZ` came from (a `TscSource` discriminant), for `/proc/cpuinfo`
-/// readers and the boot line.
-static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
 /// TSC at `init` on the BSP: the origin of the tick grid, which has the rate of
 /// the TSC. 0 until the BSP timer has started. The clocks have their own
 /// (`sched::clock::CLOCK`).
@@ -59,8 +56,6 @@ static EPOCH_TSC: AtomicU64 = AtomicU64::new(0);
 /// The grid point (TSC value `EPOCH_TSC + TICK_COUNT × TSC_PER_TICK`) of the
 /// most recent tick the BSP has accounted. See `on_tick`.
 static GRID_TSC: AtomicU64 = AtomicU64::new(0);
-/// Ticks the BSP accounted without an interrupt of their own (diagnostic).
-static CATCH_UP_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics for `/proc/stat` `timerstat`: every cpu0 timer interrupt, the
 /// pure-deadline ones that returned before the tick work, and UART RX drains.
 static CPU0_TIMER_IRQS: AtomicU64 = AtomicU64::new(0);
@@ -174,10 +169,6 @@ pub fn next_event_tsc() -> Option<u64> {
     Some(tick.min(os))
 }
 
-/// Ticks the BSP has had to account without their own interrupt (diagnostic).
-pub fn catch_up_ticks() -> u64 {
-    CATCH_UP_TICKS.load(Ordering::Relaxed)
-}
 
 /// Resolution of `monotonic_ns` in nanoseconds: the period of the TSC the
 /// sub-tick fraction is interpolated from, floored at 1 ns. Falls back to a
@@ -229,17 +220,6 @@ pub enum TscSource {
     KvmClock = 5,
 }
 
-/// Where the TSC frequency came from.
-pub fn tsc_source() -> TscSource {
-    match TSC_SOURCE.load(Ordering::Relaxed) {
-        1 => TscSource::HvLeaf,
-        2 => TscSource::Crystal,
-        3 => TscSource::Nominal,
-        4 => TscSource::Pit,
-        5 => TscSource::KvmClock,
-        _ => TscSource::None,
-    }
-}
 
 impl TscSource {
     pub fn name(self) -> &'static str {
@@ -537,7 +517,6 @@ pub unsafe fn init() {
     let (khz, src) = resolve_tsc_khz(stated, measured_khz);
     TSC_KHZ.store(khz, Ordering::Release);
     TSC_PER_TICK.store(khz * 10, Ordering::Release);
-    TSC_SOURCE.store(src as u32, Ordering::Release);
     log_tsc(khz, src, stated, measured_khz);
     if super::pvclock::bsp_init() {
         crate::cpus::log("[TSCSYNC] KVM pvclock stable: it is the cross-CPU TSC reference\n");
@@ -977,7 +956,6 @@ pub fn on_tick() {
         if per != 0 && grid != 0 {
             elapsed = rdtsc().wrapping_sub(grid) / per;
             GRID_TSC.store(grid.wrapping_add(elapsed.wrapping_mul(per)), Ordering::Relaxed);
-            if elapsed > 1 { CATCH_UP_TICKS.fetch_add(elapsed - 1, Ordering::Relaxed); }
         }
         if per != 0 {
             let next_tick = GRID_TSC.load(Ordering::Relaxed).wrapping_add(per);

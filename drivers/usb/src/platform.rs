@@ -34,9 +34,6 @@ static FALLBACK_CLOCK: AtomicU64 = AtomicU64::new(0);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// Run the BOT self-test on every mass-storage interface at enumeration.
 static SELFTEST: AtomicBool = AtomicBool::new(false);
-/// Force every DMA allocation below 4 GiB even on an AC64=1 controller —
-/// exercises the 32-bit-only path real AC64=0 hardware takes.
-static FORCE_DMA32: AtomicBool = AtomicBool::new(false);
 
 pub fn install(h: Hooks) {
     NOW_NS.store(h.now_ns as usize, Ordering::Release);
@@ -48,8 +45,6 @@ pub fn set_verbose(on: bool) { VERBOSE.store(on, Ordering::Relaxed); }
 pub fn verbose() -> bool { VERBOSE.load(Ordering::Relaxed) }
 pub fn set_selftest(on: bool) { SELFTEST.store(on, Ordering::Relaxed); }
 pub fn selftest() -> bool { SELFTEST.load(Ordering::Relaxed) }
-pub fn set_force_dma32(on: bool) { FORCE_DMA32.store(on, Ordering::Relaxed); }
-pub fn force_dma32() -> bool { FORCE_DMA32.load(Ordering::Relaxed) }
 
 /// Device (bus) address = CPU physical address + this offset. 0 (identity) on
 /// x86_64 and QEMU `virt`; the Pi 5's RP1 sees RAM at PCI 0x10_0000_0000.

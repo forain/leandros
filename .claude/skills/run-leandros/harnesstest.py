@@ -359,6 +359,10 @@ check("the_limit_holds", _r is None and 3 <= _t < 4)
 _banner = "\n######\n## NO GPU RENDERER: the graphical login was NOT started.\n## Details: /var/log/greetd.log.\n######\nStarting getty loop...\n\nLeandrOS\n\n"
 check("no_part_of_a_banner_is_a_prompt", not [i for i in range(len(_banner) + 1) if driver._at_prompt(_banner[:i].encode())])
 check("a_banner_after_the_password_is_no_prompt", not driver._login_prompt_seen(_banner.encode()))
+_kl = b"[   20.261089] [pcache] 5 s: hits 23697 (dirty 0 KiB, written back 0)\n"
+check("a_kernel_line_is_not_the_echo_of_a_command",
+      driver._echo_end(_kl, b"dir") == -1 and driver._echo_end(_kl[:40] + b"[   20.3] x dir", b"dir") == -1
+      and driver._echo_end(_kl + b"brush-0.5#   dir\x1b7", b"dir") == len(_kl) + len(b"brush-0.5#   dir"))
 check("shell_prompts_are_seen", all(driver._at_prompt(b"\n" + p) for p in (b"brush-0.5# ", b"# ", b"$ ", b"user@host:~$ "))
       and driver._login_prompt_seen(b"\n" + _banner.encode() + b"brush-0.5# "))
 check("a_start_waits_for_the_login_behind_a_banner", (_boot(["\n######\n## ", "NO GPU RENDERER\n######\n", "login: "], 0.7, timeout=6)[0] or "").endswith("login: "))
@@ -895,9 +899,11 @@ _flat = {c for x in _std for c in (runtests.SUITES.get(x.split()[1], ()) if re.m
 check("nothing_in_the_standard_runs_needs_a_hardware_renderer", "/bin/pidwraptest" in _flat and not _flat & runtests.GPU_ONLY_CMDS)
 _bad = [s for s in runtests.KCFG if runtests.alone(s) in _std or set(runtests.SUITES[s]) & _std]
 check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
-check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
+# A fragment (configs/<name>.config) or a whole configuration (configs/<name>_defconfig, build-all.sh --kconfig).
+check("the_other_kernels_have_a_config", all(any(os.path.exists(os.path.join(HERE, f"../../../configs/{k}{e}")) for e in (".config", "_defconfig"))
+                                             for k in runtests.KCFG.values()))
 _told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if re.match(r"host:suite(test|x86|a64)\.py ", c)}
-_one = {"stepaudittest.py": "x86_64", "batlowtest.py": "x86_64", "s3gstest.py": "x86_64", "suitex86.py nitrox86": "x86_64", "suitex86.py nitrolevel": "x86_64",
+_one = {"stepaudittest.py": "x86_64", "vmmovetest.py": "x86_64", "batlowtest.py": "x86_64", "s3gstest.py": "x86_64", "suitex86.py nitrox86": "x86_64", "suitex86.py nitrolevel": "x86_64",
         "suitex86.py cpuidlepoll": "x86_64", "suitex86.py cpuidleteo": "x86_64", "suitea64.py el2boot": "aarch64",
         "suitea64.py a64root0": "aarch64", "suitea64.py a64asid": "aarch64",
         "userroottest.py 0": "aarch64", "userroottest.py 1": "aarch64", "userroottest.py asid": "aarch64"}

@@ -20,8 +20,8 @@
 //!
 //! # Runtime write enable
 //!
-//! `set_writable(disk)` clears the read-only flag of the controller that owns
-//! the named whole disk (`nvme0n1`) for the rest of this boot only; nothing
+//! `BlockDevice::set_access` on a whole disk (`nvme0n1`) clears the read-only
+//! flag of the controller that owns it for the rest of this boot only; nothing
 //! persists. The VFS reaches it through `BLKROSET(0)` on the whole-disk node,
 //! which it allows for euid 0 only (the installer uses this to write its
 //! target disk). The flag is per controller, so every namespace of that
@@ -97,6 +97,7 @@ use crate::kenv::IrqWait;
 use crate::kenv::pm;
 
 use crate::blkdev::{self, BlkBuf, BlkErr, BlkReq, BlockDevice};
+use crate::blockdev::Access;
 use crate::partscan;
 use crate::kenv::pci::{serial_debug, PciDevice, PciFunction};
 
@@ -1073,29 +1074,6 @@ pub fn ident(name: &str) -> Option<(Ident, u32)> {
     Some((ctrl.ident, n))
 }
 
-/// Writable-root policy for Amazon controllers: the disk holding the booted
-/// root (`is_boot(disk name)`) is made writable without `nvme.rw=1`, unless
-/// `nvme.rw=0` was given. Other NVMe disks and every non-Amazon controller
-/// (the laptop dual-boot case) keep the read-only default.
-pub fn amazon_root_writable(is_boot: &dyn Fn(&str) -> bool) {
-    if RW_FORCED_RO.load(Ordering::Relaxed) { return; }
-    let ctrls: Vec<&'static Ctrl> = CTRLS.lock().clone();
-    for c in ctrls {
-        if !c.amzn || !c.read_only.load(Ordering::Relaxed) { continue; }
-        let mut n = 1u32;
-        while n <= 64 {
-            let mut name = String::new();
-            let _ = write!(name, "nvme{}n{}", c.index, n);
-            if is_boot(&name) {
-                c.read_only.store(false, Ordering::SeqCst);
-                nlog!("nvme{}: Amazon controller holds the booted root; writes enabled (nvme.rw=0 opts out)", c.index);
-                break;
-            }
-            n += 1;
-        }
-    }
-}
-
 struct Ctrl {
     st: KMutex<CtrlState>,
     core: &'static Core,
@@ -1947,6 +1925,22 @@ impl BlockDevice for Ns {
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "nvme" }
     fn read_only(&self) -> bool { self.ctrl.read_only.load(Ordering::Relaxed) }
+    /// The flag is the controller's: every namespace of it follows. `BootRoot` counts for Amazon controllers only, and not
+    /// with `nvme.rw=0`; every other one (the laptop dual-boot case) keeps the read-only default.
+    fn set_access(&self, a: Access) -> bool {
+        let c = self.ctrl;
+        match a {
+            Access::Writable => if c.read_only.swap(false, Ordering::SeqCst) { nlog!("nvme{}: writes enabled at runtime", c.index); },
+            Access::ReadOnly => if !c.read_only.swap(true, Ordering::SeqCst) { nlog!("nvme{}: read-only again", c.index); },
+            Access::BootRoot => {
+                if !c.amzn || RW_FORCED_RO.load(Ordering::Relaxed) { return false; }
+                if c.read_only.swap(false, Ordering::SeqCst) {
+                    nlog!("nvme{}: Amazon controller holds the booted root; writes enabled (nvme.rw=0 opts out)", c.index);
+                }
+            }
+        }
+        true
+    }
     fn disk_name(&self) -> Option<&'static str> { Some(self.name) }
 }
 
@@ -2540,33 +2534,6 @@ fn report_partitions(ns: &'static Ns) {
             ns.name, p.pno, p.start_lba, human(p.num_lbas * ss as u64), p.num_lbas, ty,
             core::str::from_utf8(&u[..un]).unwrap_or("?"), fs);
     }
-}
-
-/// Make the controller behind whole disk `name` (`nvme<C>n<NSID>`) writable
-/// until the next boot. Returns false when no such NVMe disk exists.
-pub fn set_writable(name: &str) -> bool {
-    let rest = match name.strip_prefix("nvme") { Some(r) => r, None => return false };
-    let (c, n) = match rest.split_once('n') { Some(x) => x, None => return false };
-    let (c, n) = match (c.parse::<usize>(), n.parse::<u32>()) { (Ok(c), Ok(n)) if n > 0 => (c, n), _ => return false };
-    let _ = n;
-    let ctrl = match CTRLS.lock().iter().find(|k| k.index == c) { Some(k) => *k, None => return false };
-    if ctrl.read_only.swap(false, Ordering::SeqCst) {
-        nlog!("nvme{}: writes enabled at runtime", c);
-    }
-    true
-}
-
-/// Undo `set_writable`: the controller behind `name` is read-only again
-/// (the installer restores the state it found). False when no such disk.
-pub fn set_read_only(name: &str) -> bool {
-    let rest = match name.strip_prefix("nvme") { Some(r) => r, None => return false };
-    let (c, n) = match rest.split_once('n') { Some(x) => x, None => return false };
-    let c = match (c.parse::<usize>(), n.parse::<u32>()) { (Ok(c), Ok(n)) if n > 0 => c, _ => return false };
-    let ctrl = match CTRLS.lock().iter().find(|k| k.index == c) { Some(k) => *k, None => return false };
-    if !ctrl.read_only.swap(true, Ordering::SeqCst) {
-        nlog!("nvme{}: read-only again", c);
-    }
-    true
 }
 
 // ── Public entry points ──────────────────────────────────────────────────────

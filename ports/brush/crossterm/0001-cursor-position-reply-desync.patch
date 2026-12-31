@@ -1,0 +1,93 @@
+crossterm 0.29.0 (crates.io, MIT): cursor::position() on Unix no longer loses step with the terminal.
+
+A reply to an earlier, given-up query is taken out of the event queue before a new query is sent; an
+interrupted wait (a signal) is no timeout; the whole wait is 10 s instead of 2 s per try.
+Applied by scripts/release/inputs.sh to the unpacked crate; see ports/brush/README.md.
+
+diff --git a/src/cursor/sys/unix.rs b/src/cursor/sys/unix.rs
+index e0c18f1..998b2e2 100644
+--- a/src/cursor/sys/unix.rs
++++ b/src/cursor/sys/unix.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     io::{self, Error, ErrorKind, Write},
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ 
+ use crate::{
+@@ -30,13 +30,47 @@ fn read_position() -> io::Result<(u16, u16)> {
+ }
+ 
+ fn read_position_raw() -> io::Result<(u16, u16)> {
+-    // Use `ESC [ 6 n` to and retrieve the cursor position.
+     let mut stdout = io::stdout();
++
++    // LEANDROS PATCH (a): drain any CursorPosition reply already sitting in
++    // the event queue before we send our own query. crossterm's event queue
++    // has NO request/response correlation: `poll`/`read` hand back whatever
++    // `CursorPosition` they find, even if it is the answer to a query this
++    // function abandoned on a previous call (timeout, or the Interrupted
++    // case below). One orphaned reply desyncs every future caller of
++    // `position()` for the rest of the process. Do NOT remove this drain "to
++    // simplify" — it is what makes a stale reply harmless instead of
++    // permanently poisonous.
++    while poll_internal(Some(Duration::ZERO), &CursorPositionFilter)? {
++        let _ = read_internal(&CursorPositionFilter);
++    }
++
++    // Use `ESC [ 6 n` to and retrieve the cursor position.
+     stdout.write_all(b"\x1B[6n")?;
+     stdout.flush()?;
+ 
++    // LEANDROS PATCH (c): raised from 2000ms. On a slow/emulated terminal
++    // (e.g. aarch64 under TCG, ~30x slower than KVM) the real round-trip can
++    // approach the old bound under load, and timing out here is exactly the
++    // failure this function exists to avoid.
++    let overall_timeout = Duration::from_secs(10);
++    let start = Instant::now();
++
+     loop {
+-        match poll_internal(Some(Duration::from_millis(2000)), &CursorPositionFilter) {
++        // LEANDROS PATCH (b): track our own deadline instead of handing the
++        // full timeout to every `poll_internal` call. See the `Ok(false)`
++        // arm below for why.
++        let remaining = match overall_timeout.checked_sub(start.elapsed()) {
++            Some(remaining) if remaining > Duration::ZERO => remaining,
++            _ => {
++                return Err(Error::new(
++                    ErrorKind::Other,
++                    "The cursor position could not be read within a normal duration",
++                ));
++            }
++        };
++
++        match poll_internal(Some(remaining), &CursorPositionFilter) {
+             Ok(true) => {
+                 if let Ok(InternalEvent::CursorPosition(x, y)) =
+                     read_internal(&CursorPositionFilter)
+@@ -45,10 +79,20 @@ fn read_position_raw() -> io::Result<(u16, u16)> {
+                 }
+             }
+             Ok(false) => {
+-                return Err(Error::new(
+-                    ErrorKind::Other,
+-                    "The cursor position could not be read within a normal duration",
+-                ));
++                // `InternalEventReader::poll` returns `Ok(false)` both for a
++                // genuine timeout AND for `ErrorKind::Interrupted` bubbling
++                // up from the underlying poll/select (e.g. SIGWINCH,
++                // SIGCHLD arriving mid-wait) — the two are indistinguishable
++                // from here. This function used to treat every `Ok(false)`
++                // as a hard timeout and return immediately, so a stray
++                // signal during the CPR window failed the read instantly
++                // and orphaned the reply that arrived moments later (see
++                // patch (a)). Loop and recheck our own deadline instead of
++                // trusting a single call's internal timeout: a real timeout
++                // will have consumed the whole budget already and fall
++                // through to the error above on the next iteration, while a
++                // signal-induced `Ok(false)` just costs one extra loop.
++                continue;
+             }
+             Err(_) => {}
+         }

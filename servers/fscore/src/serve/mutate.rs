@@ -810,7 +810,7 @@ impl Serve {
         if path.last() != Some(&b'/') { path.push(b'/'); }
         path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
         if flags & O_EXCL != 0 { path.extend_from_slice(TMPFILE_EXCL); }
-        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None };
+        let f = OFile { listed: false, held: None, ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None };
         match self.add_file(f) {
             Ok(slot) => Ok(slot as i64),
             Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
@@ -827,7 +827,7 @@ impl Serve {
         path.try_reserve_exact(dir.len() + MARK.len() + 20 - at).map_err(|_| ENOMEM)?;
         for part in [dir.as_bytes(), MARK, &num[at..]] { path.extend_from_slice(part); }
         let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-        self.add_file(OFile { ino: ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None })
+        self.add_file(OFile { listed: false, held: None, ino: ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: 0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None })
             .map(|slot| slot as u64)
     }
 
@@ -899,7 +899,7 @@ impl Serve {
                     r => r?,
                 },
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx), share: None };
+            let f = OFile { listed: false, held: None, ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx), share: None };
             match self.add_file(f) {
                 Ok(slot) => Ok(Some(slot as i64)),
                 Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }

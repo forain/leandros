@@ -50,6 +50,9 @@ for arch in "${ARCHES[@]}"; do
   # /usr/bin/pkcon: the PackageKit client, as a tiny sh wrapper.
   printf '#!/bin/sh\nexec /usr/libexec/leandros-sysbus pkcon "$@"\n' > "$SHIP/$arch/usr/bin/pkcon"
   chmod 0755 "$SHIP/$arch/usr/bin/pkcon"
+  # /usr/bin/loginctl: what the desktop's lock actions run (login1 client, lock and unlock only).
+  printf '#!/bin/sh\nexec /usr/libexec/leandros-sysbus loginctl "$@"\n' > "$SHIP/$arch/usr/bin/loginctl"
+  chmod 0755 "$SHIP/$arch/usr/bin/loginctl"
   install -m 0755 "$HERE/target/$target/release/busctl" "$SHIP/$arch/usr/bin/busctl"
-  echo "staged $arch: usr/libexec/leandros-sysbus usr/libexec/leandros-pk-helper usr/lib/polkit-1/polkit-agent-helper-1 usr/libexec/leandros-seat usr/bin/busctl usr/bin/pkcon"
+  echo "staged $arch: usr/libexec/leandros-sysbus usr/libexec/leandros-pk-helper usr/lib/polkit-1/polkit-agent-helper-1 usr/libexec/leandros-seat usr/bin/busctl usr/bin/pkcon usr/bin/loginctl"
 done

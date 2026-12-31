@@ -1,9 +1,16 @@
-//! Block-device types shared by every backend and by both façades
-//! (`blkdev.rs`, the runtime registry, and `blkdev_sdhci.rs`, the
-//! compile-time SD-card path on rpi5/raspi4b).
+//! Block-device types shared by every backend and the disk registry (`blkdev.rs`).
 //!
 //! Always compiled, so a driver can implement [`BlockDevice`] regardless of
 //! which façade the build selects as `drivers::blkdev`.
+
+/// What [`BlockDevice::set_access`] is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    ReadOnly,
+    Writable,
+    /// The disk holds the booted root: the driver decides by its own rule whether that makes it writable.
+    BootRoot,
+}
 
 /// A whole disk as a driver presents it to the block registry.
 ///
@@ -111,6 +118,9 @@ pub trait BlockDevice: Send + Sync {
     /// Its requests end as requests of other entries (a loop device). Those pass the suspend gate and are flushed themselves; a
     /// request that waited there while it is counted here would never let the count fall.
     fn stacked(&self) -> bool { false }
+    /// Read-only for everyone but the holder of a write window (BLKWRWIN, checked by the VFS): the registry passes 4096-byte block
+    /// writes on although `read_only` is true, and the driver itself refuses what it must not write.
+    fn window_writes(&self) -> bool { false }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -122,6 +132,9 @@ pub trait BlockDevice: Send + Sync {
     /// it and its partitions before it reaches the driver; the VFS answers
     /// EROFS and `mount` refuses a read-write mount.
     fn read_only(&self) -> bool { false }
+    /// Change what [`Self::read_only`] says until the next boot. False: the driver refuses, nothing changed. The caller has
+    /// checked who asks.
+    fn set_access(&self, _a: Access) -> bool { false }
     /// SCSI START STOP UNIT: `op` 0 stops the drive, 1 starts it, 2 ejects the medium, 3 loads it; the write cache is
     /// flushed before 0 and 2. `None`: not a drive with that command. `Some(Ok(true))`: the medium has left.
     fn start_stop(&self, _op: u8) -> Option<Result<bool, BlkErr>> { None }

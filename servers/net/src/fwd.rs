@@ -19,7 +19,6 @@
 //! Locks: `FWD` is a leaf. It is taken under a stack lock (NIC rx hook) and
 //! takes only `VIFS`/`IFRT` leaf locks in the non-hook paths, never both
 //! orders: the hook paths take `FWD` alone.
-#![allow(dead_code)]
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

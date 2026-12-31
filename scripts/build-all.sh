@@ -55,7 +55,8 @@ show_usage() {
     echo "  --nvidia             x86_64 standard kernel with the OpenRM NVIDIA driver (feature nvidia):"
     echo "                       builds libnvrm.a (ports/openrm/build.sh) first; the GSP firmware in"
     echo "                       \$OPENRM_CACHE is staged into the root image either way when present"
-    echo "  --kconfig NAME       Append configs/NAME.config to the kernel config (repeatable; e.g. kvm = CONFIG_KVM=y)"
+    echo "  --kconfig NAME       Append configs/NAME.config to the kernel config (repeatable; e.g. kvm = CONFIG_KVM=y);"
+    echo "                       or use configs/NAME_defconfig as the whole configuration (x86_64_pc: the PC release image)"
     echo "  --reset-home         Recreate the persistent /home volume f2fs-data1-<arch>.img"
     echo "                       (also LEANDROS_RESET_HOME=1). Without it the volume is kept"
     echo "                       across builds and only created when missing."
@@ -75,7 +76,19 @@ while [[ $# -gt 0 ]]; do
         *) echo "❌ Unknown option: $1"; show_usage; exit 1 ;;
     esac
 done
-for _f in $KCONFIG_FRAGS; do [[ -f "configs/$_f.config" ]] || { echo "❌ --kconfig $_f: no configs/$_f.config"; exit 1; }; done
+# A NAME with configs/NAME_defconfig and no configs/NAME.config is a whole configuration (x86_64_pc): it takes the place of
+# the target's defconfig. At most one, and only for the architecture its name starts with.
+KCONFIG_DEF=""
+for _f in $KCONFIG_FRAGS; do
+    [[ -f "configs/$_f.config" ]] && continue
+    [[ -f "configs/${_f}_defconfig" ]] || { echo "❌ --kconfig $_f: no configs/$_f.config and no configs/${_f}_defconfig"; exit 1; }
+    [[ -z "$KCONFIG_DEF" ]] || { echo "❌ --kconfig $_f: $KCONFIG_DEF is a whole configuration already"; exit 1; }
+    KCONFIG_DEF="$_f"
+done
+if [[ -n "$KCONFIG_DEF" ]]; then
+    case "$KCONFIG_DEF" in x86_64|x86_64_*) _a=x86_64 ;; *) _a=aarch64 ;; esac
+    [[ "$ARCH" == "$_a" ]] || { echo "❌ --kconfig $KCONFIG_DEF is a configuration for $_a: build it with --arch $_a"; exit 1; }
+fi
 
 echo "🚀 LeandrOS Build Process Started"
 echo "🏗️  Architecture(s): $ARCH"
@@ -248,14 +261,14 @@ kconfig_features() {
     local arch="$1" def cfg
     if [[ "$arch" == "aarch64" && "$RPI5" == "true" ]]; then
         def="rpi5"
-        [[ "${RPI5_USBROOT:-}" == "1" ]] && def="rpi5_usbroot"
     elif [[ "$arch" == "aarch64" && "${RASPI4B:-}" == "true" ]]; then def="raspi4b"
     elif [[ "$arch" == "x86_64" && "${INTEL:-}" == "1" ]]; then def="x86_64_laptop"
     else def="$arch"; fi
     mkdir -p "$ROOT_DIR/target/kconfig-$arch"
     cfg="$ROOT_DIR/target/kconfig-$arch/.config"
     local frags=() f
-    for f in $KCONFIG_FRAGS; do frags+=("$ROOT_DIR/configs/$f.config"); done
+    for f in $KCONFIG_FRAGS; do [[ "$f" == "$KCONFIG_DEF" ]] || frags+=("$ROOT_DIR/configs/$f.config"); done
+    [[ -z "$KCONFIG_DEF" ]] || def="$KCONFIG_DEF"   # its architecture was checked with the options
     if [[ -f "$ROOT_DIR/.config" || ${#frags[@]} -gt 0 ]]; then
         # .config overrides the target's defconfig instead of replacing it: a
         # partial .config (say CONFIG_MODULES=y + one =m line) used to drop the
@@ -267,6 +280,9 @@ kconfig_features() {
     else
         python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" defconfig --arch "$arch" --defconfig "$ROOT_DIR/configs/${def}_defconfig" --out "$cfg" >&2
     fi
+    # What decides which modules the initrd carries is part of the modules' digest (scripts/kmod/digest.sh); other builds have no such file.
+    if grep -q '^CONFIG_MODULES_ON_ROOT=y' "$cfg"; then grep -E '^CONFIG_(MODULES_ON_ROOT|INITRD_MODULES)=' "$cfg" > "$ROOT_DIR/target/kconfig-$arch/kmod-split"
+    else rm -f "$ROOT_DIR/target/kconfig-$arch/kmod-split"; fi
     python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" features --arch "$arch" --config "$cfg" --kmod-list "$ROOT_DIR/target/kconfig-$arch/kmod-list"
 }
 
@@ -397,7 +413,6 @@ build_kernel() {
     local ktag="${LEANDROS_KERNEL_TAG:-}"
     if [[ -z "$ktag" ]]; then
         ktag="$(python3 "$ROOT_DIR/scripts/kernel-tag.py" pick "$rel/kernel" "$target_root_std/build-tag.json" "$KTAG_REV" "$KTAG_TIME")"
-        [[ "$arch" == "aarch64" && "$RPI5" == "true" && "${RPI5_USBROOT:-}" == "1" ]] && ktag="$ktag-usbroot"
     fi
     echo "  build tag: $ktag"
     # Loadable modules: their sources go into the build-id, which names their directory (see kernel-tag.py).
@@ -556,31 +571,21 @@ build_doom() {
         fi
     done
 
-    # Per-worktree, per-arch object directory, and no shared `make clean`:
-    # two worktrees (or two arches) building concurrently against this one
-    # shared sibling never read or clobber each other's .o files. The final
-    # doom-$arch binary is still a shared, fixed path (mkfs-f2fs-populated.py
-    # reads it by that name), but Makefile.leandros now links it atomically
-    # (temp name + mv), so a concurrent reader never sees a torn file.
-    # make does not see another compiler, so its version is part of the name.
-    local cv objdir
-    cv="$( (clang --version; ld.lld --version) 2>/dev/null | cksum | cut -d' ' -f1)"
-    objdir="$doom_dir/.obj-$(basename "$ROOT_DIR")-$arch-$cv"
-    (
-        cd "$doom_dir" || exit 1
-        make -f Makefile.leandros ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" \
-            DOOM_BIN="$objdir/doom-$arch"
-    ) || return 1
-    # The image takes DOOM from this worktree (mkfs-f2fs-populated.py prefers
-    # target/doom/), never from the shared ../doomgeneric/doom-$arch, which
-    # whichever tree linked last owns. See Makefile.leandros on DOOM_BIN.
+    # Objects and binary stay in this tree's target/, and `make -B` compiles and
+    # links all of them each time. make goes by file times and knows few of the
+    # headers, so it must not reuse an earlier build's output: from a directory
+    # in the shared sibling it kept a DOOM that another commit had linked after
+    # this tree's libc was built, and a warm build differed from a cold one.
     mkdir -p "$ROOT_DIR/target/doom"
+    local objdir="$ROOT_DIR/target/doom/obj-$arch"
+    local doom_bin="$ROOT_DIR/target/doom/doom-$arch"
+    make -C "$doom_dir" -f Makefile.leandros -B -j"${CARGO_BUILD_JOBS:-4}" \
+        ARCH="$arch" LEANDROS_ROOT="$ROOT_DIR" OBJDIR="$objdir" DOOM_BIN="$doom_bin" || return 1
     if [[ "$arch" == "x86_64" ]]; then
         # C callers pass doubles in xmm0; every float-ABI symbol DOOM links
         # must read SSE registers, or DOOM's synth computes garbage and clips.
-        python3 "$ROOT_DIR/scripts/check-c-float-abi.py" "$objdir/doom-$arch" || return 1
+        python3 "$ROOT_DIR/scripts/check-c-float-abi.py" "$doom_bin" || return 1
     fi
-    cp -f "$objdir/doom-$arch" "$ROOT_DIR/target/doom/doom-$arch"
 }
 
 # Function to build floattest: a C program linked against libleandros_libc.a

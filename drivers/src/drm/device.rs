@@ -188,13 +188,6 @@ impl DrmDevice {
         }
     }
 
-    /// Get plane resources
-    pub fn get_plane_resources(&self) -> DrmPlaneResources {
-        DrmPlaneResources {
-            planes: self.planes.iter().map(|p| p.id()).collect(),
-        }
-    }
-
     /// Get CRTC by ID
     pub fn get_crtc(&self, id: DrmObjectId) -> Option<&DrmCrtc> {
         self.crtcs.iter().find(|c| c.id() == id)
@@ -552,13 +545,6 @@ impl DrmDevice {
         } else {
             Err(DriverError::NotFound)
         }
-    }
-
-    /// Enable integration with existing framebuffer driver
-    pub fn enable_fb_integration(&mut self) -> Result<(), DriverError> {
-        // Integration happens automatically through shared framebuffer
-        self.fb_integration = true;
-        Ok(())
     }
 }
 

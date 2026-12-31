@@ -27,6 +27,7 @@ Options:
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk; BLKDISCARD on both, FITRIM under writes, loop discard)
                              heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
+                             vmmove   host:vmmovetest.py alone (the VM's state is saved and started in a second QEMU: no clock reading goes back)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
@@ -34,7 +35,7 @@ Options:
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3; UNMAP on usb-storage)
-                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
+                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver, built in and as module, on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
@@ -86,8 +87,9 @@ Options:
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|lockscreen|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
+                             lockbus  the buses behind the lock screen: whose signals the fprint relay acts on and its limits, unlock calls refused to a sandboxed caller, services keep their names; a fingerprint login on the system bus (stand-in service); no GPU, seconds
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              portalloop host:portallooptest.py alone (live COSMIC session: the portal is started again and again, dump on a hang; by hand)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
@@ -123,13 +125,17 @@ Options:
                              sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
+                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, changed disc, S3; --kcfg ahci or ahcimod)
+                             ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
+                             piinstall host:piinstalltest.py alone (leandros-install the way of a Raspberry Pi 5: from a stick laid out for the board to an empty USB disk, whose root is then started; aarch64 only, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
                              dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; x86_64 only, needs the fixture)
                              dbwindows host:dbwindowstest.py alone (dualboot-windows-test.sh: --mode dualboot --windows next to a made-up Windows disk, opt-in, slow)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
+                             textroot host:textroottest.py alone (the root of the text-only Raspberry Pi 5 card in QEMU: login, first password, every library, services, apk)
                              rootpick host:rootpicktest.py alone (extra modern virtio disk ahead: root still found by LABEL)
                              net-e2e  netctltest + nmtest (mock, full and --ro) + host:nmrealtest.py
                                       (the NM shim on the real /dev/netctl + wifi_sim stack, own boot)
@@ -346,6 +352,9 @@ _CA_TESTS = (
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
     ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | grep -E '^(ERROR|WARNING)'; echo "$o" | tail -n 3)"; n=1; fi; done; [ $n = 0 ] || echo "marked broken: $(awk '/^P:/ {p = substr($0, 3)} /^f:.*[fs]/ {print p}' /lib/apk/db/installed)"; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
+    # the default wallpaper of each of the three settings names an installed picture (the first data directory that has the
+    # component's v1 counts, as for cosmic-config)
+    ("wallpaper", r"""for c in CosmicBackground CosmicBackground.Dark CosmicBackground.Light; do f=; for d in /usr/local/share /usr/share; do [ -d $d/cosmic/com.system76.$c/v1 ] && { f=$d/cosmic/com.system76.$c/v1/all; break; }; done; p=$(grep -o 'Path("[^"]*")' "$f"); p=${p#*\"}; p=${p%\"*}; [ -f "$p" ] || { echo "$c: $f names '$p', which is not there"; exit 1; }; done"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex
@@ -578,6 +587,9 @@ BTHID_STATS_CHECK = (
     "cat $O; grep -q \"^bthid counts\" $O && grep -qx 600 $O; __r=$?; rm -f $O /tmp/bthidstats.keys; exit $__r'"
 )
 BLUEZ_CHECK = "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test"
+# busctl prints the contents of a reply, not its signature alone.
+BUSCTL_CHECK = ("/bin/sh /usr/bin/dbus-run-session -- /bin/sh -c '/usr/bin/busctl --user call org.freedesktop.DBus /org/freedesktop/DBus "
+                "org.freedesktop.DBus NameHasOwner s org.freedesktop.DBus | grep -x \"b true\"'")
 # Minimum end-to-end serial input rate (bytes/s) on KVM/HVF; divided by
 # wait_scale on TCG. Fixed x86_64/KVM measures ~1 KB/s and up; the unfixed one
 # well under 400 B/s.
@@ -854,7 +866,7 @@ NIGHT_FIRST = [
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
-                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py",
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py", "host:vmmovetest.py",
                 "host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "/bin/killmt 5 exec_root",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -942,6 +954,7 @@ SUITES = {
     "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, a page copied on write and then made executable, or written over after its mprotect, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
+    "jitmove": ["/bin/memtest jitmove"],  # a program that changes CPU between cache maintenance and its barrier runs its new code (also in plain memtest); aarch64 only, can fail only on real caches (KVM/HVF or a board), never under TCG
     "tmplazy": ["/bin/memtest tmplazy", "/bin/exectest"],  # mm.tmplazy=1 (set below): private tmpfs maps alias the file on demand
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
@@ -1118,14 +1131,22 @@ SUITES = {
                 # that claims its name after 40 s is waited for, one that exits
                 # unclaimed fails at once (Spawn.ChildExited), one that never claims
                 # fails at the 120 s cap with TimedOut, an unknown name is ServiceUnknown.
-                "/usr/libexec/leandros-sysbus activation-test",
+                "/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK,
                 # PackageKit facade over apk (cosmic-store backend): activation,
                 # resolve/search/install/remove through pkcon's client code,
                 # refusal of the helper to anybody but root. Needs network.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test",
                 # The password question of package changes: own users, agent and a stand-in for apk in
-                # a mount namespace of its own. No network, no package is changed.
+                # a mount namespace of its own. No network, no package is changed. Also who may register as
+                # the session's password dialog.
                 "/usr/libexec/leandros-sysbus pk-auth-test",
+                # The fprint relay and login1's unlock calls on private buses, with a
+                # stand-in for fprintd and callers in and out of a sandbox. The services keep their names.
+                "/usr/libexec/leandros-sysbus lockbus-test",
+                # A login by fingerprint on the real system bus: only the service's owner sends its signals,
+                # only the bus says that it has left, sudo and su do not take the bus address from their
+                # caller, and users without rights cannot take a service's name.
+                "/usr/libexec/leandros-sysbus fprint-login-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).
                 "host:evherdtest.py",
@@ -1241,7 +1262,8 @@ SUITES = {
     # /etc/resolv.conf, so it runs unchanged on slirp (10.0.2.x) and on
     # socket_vmnet (192.168.105.x); LEANDROS_NET=user forces slirp. Its DNS
     # cases resolve example.com, so the host needs internet access.
-    "busdact": ["/usr/libexec/leandros-sysbus activation-test"],
+    "busdact": ["/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK],
+    "lockbus": ["/usr/libexec/leandros-sysbus lockbus-test", "/usr/libexec/leandros-sysbus fprint-login-test"],
     "leakdns": ["/bin/leakns 16", "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
@@ -1316,7 +1338,7 @@ SUITES = {
     # /proc/<pid>/comm, prctl names and /bin/ps.
     # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
     "proc": ["/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/pstest", "/bin/procdirfdtest"],
-    # The parts of /proc that are on the tree with an option only (its options are set below).
+    # The readers of /proc with the tests that look at it through another root, namespace or owner.
     "procopt": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest", "/bin/chroottest", "/bin/nstest", "/bin/fusetest owner"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
@@ -1412,11 +1434,15 @@ SUITES = {
     "blkslow": ["host:blkslowtest.py"],
     "s3gs": ["host:s3gstest.py"],
     "heldcpu": ["host:heldcputest.py"],
+    "vmmove": ["host:vmmovetest.py"],
     "ptrace": ["/bin/exectest ptrace off", "host:ptracetest.py"],
     "landlock": ["/bin/landlocktest", "host:landlocktest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
+    # SATA disks behind AHCI (kernel with CONFIG_AHCI: --kcfg ahci built in, --kcfg ahcimod as module; a skip without).
+    "ahci": ["host:ahcitest.py data root poll err timeout slow flush disc", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
+    "ahciinst": ["host:ahciinsttest.py"],  # scripts/installer-test.sh onto a SATA disk
     "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
@@ -1461,8 +1487,11 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    # Every large driver as a module in one kernel (--kcfg bigmod, or the check fails): each is loaded and Live. kvm is only
+    # shown: its load needs virtualization in the guest, which the kvm suites of the same run require.
+    "bigmod": ["/bin/sh -c 'cat /proc/modules; r=0; for m in virtio_gpu wifi_stack amdgpu; do grep -q \"^$m .* Live \" /proc/modules || { echo MISSING $m; r=1; }; done; exit $r'"],
     # The build with the SD card driver (Pi) on QEMU's raspi4b, emulated: a private kernel, own boot. Not in the default list.
-    "sdcard": ["host:sdcardtest.py"],
+    "sdcard": ["host:sdcardtest.py", "host:sdcardtest.py mod"],
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
     "fsabi": ["host:fsabitest.py"],
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
@@ -1574,6 +1603,9 @@ SUITES = {
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
     "seatdesk": ["host:virglsessiontest.py seatdesk"],
+    "lockscreen": ["host:virglsessiontest.py lockscreen"],
+    # The two graphics tests on a Venus device, each in a guest of its own (the farm passes no --venus): needs a host with Venus.
+    "venusgate": ["host:suitetest.py venustest --venus", "host:suitetest.py drm --venus"],
     "coreutils": ["host:virglsessiontest.py coreutils"],
     "flathub": ["host:virglsessiontest.py flathub"],
     "storeclick": ["host:virglsessiontest.py storeclick"],
@@ -1641,6 +1673,10 @@ SUITES = {
     # kmod.helper=1 with usb_storage as a module (fleet run --kcfg usbfsmod or usbfsy): modprobe.d counts for a stick plugged in,
     # the hot-plug scan does not wait for modprobe, and what happens without one.
     "usbhelper": ["host:usbhelpertest.py"],
+    # The PC release configuration (fleet run --kcfg x86_64_pc --arch x86_64, or the check fails): disk modules from the initrd, every other
+    # driver from /lib/modules of the root when its hardware is there (NVMe root, e1000e + virtio-net, HD Audio, USB keyboard, virtio-gpu),
+    # display and input before init goes on, nothing loaded for absent hardware, the command line's blacklist.
+    "pcmod": ["host:pcmodtest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1652,6 +1688,7 @@ SUITES = {
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
              "host:pagecache-crashtest.py", *PARTS["host:usbunplugtest.py"], "host:powerctltest.py",
              "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
+    "textroot": ["host:textroottest.py"],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
     "cmdline": ["host:cmdlinetest.py"],
@@ -1659,6 +1696,8 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane instsetup-tests: personalized wipe-mode install on nvme (alice / Europe/Berlin / de:nodeadkeys / --lock-root), ~25+ min per arch. Opt-in.
     "instsetup": ["host:instsetuptest.py"],
+    # The installer on a Raspberry Pi 5 (MBR, FAT boot files, cmdline.txt), from a USB stick to a USB disk of a virtual machine. Opt-in.
+    "piinstall": ["host:piinstalltest.py"],
     # lane rawwrite: raw block-node write rate (aligned + unaligned head/tail) with MB/s floors on virtio-blk and NVMe. Opt-in.
     "rawwrite": ["host:rawwritetest.py"],
     # lane rawwrite: dualboot-reinstall-test.sh (keep-home reinstall on the 60 GiB fixture). Opt-in, slow; skips without the fixture.
@@ -1887,16 +1926,21 @@ HOST_TIMEOUTS["stoplocktest.py"] = 5400
 HOST_TIMEOUTS["sdcardtest.py"] = 7200  # builds a kernel, then an emulated Pi 4
 HOST_TIMEOUTS["libfusetest.py"] = 900
 HOST_TIMEOUTS["f2fslxmeasure.py"] = 6000  # --minutes 60, and the volumes before and after it
+HOST_TIMEOUTS["piinstalltest.py"] = 3000  # LIMIT in the test is 2700
 HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["pcmodtest.py"] = 3600  # five boots to the login, one of them with hanging drivers, and one without a root
 HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["ahcitest.py"] = 2100  # eight boots and a kexec
+HOST_TIMEOUTS["ahciinsttest.py"] = 5400  # an installation and three boots
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
+HOST_TIMEOUTS["textroottest.py"] = 7200  # a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
@@ -1977,7 +2021,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "s3guesttest.py": "x86_64", "mcfgsegtest.py": "x86_64",
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
@@ -1991,7 +2035,9 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   "stepaudittest.py": "x86_64",
                   "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "sdcardtest.py": "aarch64",
+                  "piinstalltest.py": "aarch64",
                   "tlbirepeattest.py": "aarch64", "userroottest.py": "aarch64",
+                  "vmmovetest.py": "x86_64",  # the clock of the host (pvclock) is x86_64 only, and it reads /proc of the host
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
@@ -2009,7 +2055,7 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
-                   "host:sdcardtest.py": "the machine raspi4b",
+                   "host:sdcardtest.py": "the machine raspi4b", "host:sdcardtest.py mod": "the machine raspi4b",
                    **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback). Without --gpu virgl|venus they run in a
 # guest with virgl where the host has a renderer, and are required there; where it has none (gpu_renderer_missing) they are
@@ -3211,7 +3257,10 @@ KCFG = {
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
     "kvmgen": "kvmmod",
     "nfs": "nfs",
+    "ahci": "ahci",
     "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
+    "pcmod": "x86_64_pc",
+    "bigmod": "bigmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
 _SPEED = "a speed test without a verdict: run it with `fleet perf`"
@@ -3219,15 +3268,17 @@ _PLAIN = "also in plain memtest, which is in regress"
 BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
-                     "storeclick", "seatdesk"), _GL),
+                     "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
     **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
-    **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    **dict.fromkeys(("execsync", "jitmove", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
+    "textroot": "the text-only card's root, which no other image has; run it after a change to scripts/release/text-profile.txt, the image "
+                "builder, init or login",
     "deadtimer": "host:deadtimertest.py in regress boots it",
     "s3guest": "host:s3guesttest.py in regress boots it",
     "pidnszap": "host:pidnszaptest.py in regress boots it",
@@ -3250,12 +3301,14 @@ BY_HAND = {
     "sockacceptrep": "ten times one part of /bin/sockrace, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
-    "procopt": "options that are off by default; run it before one of their defaults changes",
+    "procopt": "the /proc cases of other suites in one short run; run it after a change to /proc",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
-    "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
+    "kexecblk": "needs a build with VIRTIO_BLK=m (--kcfg virtioblkmod, or scripts/kmod/kexecblktest.sh)",
+    "ahciinst": "a whole installation onto a SATA disk (needs --kcfg ahci or ahcimod); run it after a change to the AHCI driver or the installer",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
+    "piinstall": "a whole installation to a USB disk; run it after a change to the installer or to the boot files of the Raspberry Pi 5",
     "dbwindows": "a whole installation next to a made-up Windows; run it after a change to the installer",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
@@ -3439,12 +3492,14 @@ def main(argv, _claimed=False):
     if "procseq" in suites or "mntgrow" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
-    if "procopt" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["procfs.fdinfo=1", "procfs.cmdline=1", "procfs.fd=1", "procfs.ns=1", "procfs.exe=1", "procfs.cwd=1", "procfs.root=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
+    if "bigmod" in suites:
+        # virtio_gpu first: modules.load= replaces the initrd's list, which loads it at boot.
+        cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["modules.load=virtio_gpu,wifi_stack,amdgpu,kvm", "amdgpu.fake=1", "wifi_stack.selftest=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
@@ -3471,6 +3526,8 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.ccs=1"  # i915fence has the same test without CCS
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
+        if kernel_cfg(arch, "AMDGPU") == "m":
+            cmdline += " modules.load=amdgpu"  # the fake card has no PCI device that would load it
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
     # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).

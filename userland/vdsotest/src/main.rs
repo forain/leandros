@@ -5,6 +5,7 @@
 //!   * the image exports the Linux time symbols;
 //!   * vDSO time against the raw syscall, for every clock, bracketed in time;
 //!   * gettimeofday / time / clock_getres agree with the syscalls;
+//!   * getcpu (x86_64) names the CPU the thread is pinned to;
 //!   * monotonicity across threads (and so CPUs): a reading taken after another
 //!     thread published its own must not be earlier;
 //!   * CLOCK_REALTIME follows settimeofday and clock_settime;
@@ -12,6 +13,10 @@
 //!   * fork and exec keep the mapping; the data page is read-only for the process.
 //! It prints whether the fast path was active (`vdso.tsc=0` forces the fallback;
 //! every check must hold either way) and the cost per call.
+//!
+//! `vdsotest watch [seconds]` (default 60) does nothing but read CLOCK_MONOTONIC, by turns through the vDSO and
+//! the syscall, on one CPU after the other. It is for the time in which something happens to the machine below:
+//! a VM saved and restored or moved to another host. Fails if a reading is earlier than the one before it.
 
 #![no_std]
 #![no_main]
@@ -136,13 +141,33 @@ fn elf_hash(s: &[u8]) -> u32 {
     h
 }
 
-/// The Go runtime's lookup (runtime/vdso_linux.go): DT_VERSYM/DT_VERDEF must exist, the version
-/// LINUX_2.6 (x86_64) / LINUX_2.6.39 (arm64) must be found in verdef by name and hash, and the
-/// clock_gettime symbol's versym must name it. A vDSO without these crashed every Go binary (podman).
-unsafe fn test_go_versions() -> bool {
+/// rustix (cosmic-comp and most Rust programs) panics at its first clock call when the x86_64 vDSO
+/// has no `__vdso_getcpu`. arm64 has no such symbol, there or on Linux.
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_getcpu() -> bool {
+    type GetcpuFn = unsafe extern "C" fn(*mut u32, *mut u32, *mut c_void) -> i32;
+    let Some(f) = lookup(vd().base, b"__vdso_getcpu") else { return check("vdso_getcpu", false) };
+    let f: GetcpuFn = core::mem::transmute(f);
+    let mut ok = true;
+    for cpu in 0..4u32 {
+        let m = 1u64 << cpu;
+        if rt::raw_syscall(SETAFF, [0, 8, &m as *const u64 as i64, 0, 0, 0]) != 0 { ok &= cpu != 0; break; }
+        let (mut c, mut n) = (99u32, 99u32);
+        ok &= f(&mut c, &mut n, core::ptr::null_mut()) == 0 && c == cpu && n == 0;
+        ok &= f(core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) == 0;
+    }
+    let all = !0u64;
+    rt::raw_syscall(SETAFF, [0, 8, &all as *const u64 as i64, 0, 0, 0]);
+    check("vdso_getcpu", ok)
+}
+
+/// The lookup by version, as the Go runtime (runtime/vdso_linux.go) and rustix do it: DT_VERSYM/DT_VERDEF
+/// must exist, the version LINUX_2.6 (x86_64) / LINUX_2.6.39 (arm64) must be found in verdef by name and
+/// hash, and the symbol's versym must name it. A vDSO without these crashed every Go binary (podman).
+unsafe fn test_versions(name: &str, symn: &[u8]) -> bool {
     let base = vd().base;
-    #[cfg(target_arch = "x86_64")] let (ver, symn) = (&b"LINUX_2.6"[..], &b"__vdso_clock_gettime"[..]);
-    #[cfg(target_arch = "aarch64")] let (ver, symn) = (&b"LINUX_2.6.39"[..], &b"__kernel_clock_gettime"[..]);
+    #[cfg(target_arch = "x86_64")] let ver = &b"LINUX_2.6"[..];
+    #[cfg(target_arch = "aarch64")] let ver = &b"LINUX_2.6.39"[..];
     let phoff: u64 = rd(base + 32);
     let mut dynp = 0usize;
     for i in 0..rd::<u16>(base + 56) as usize {
@@ -181,7 +206,7 @@ unsafe fn test_go_versions() -> bool {
             if k == symn.len() && rd::<u8>(np + k) == 0 { ok = rd::<u16>(vsym + i * 2) & 0x7fff == want; break; }
         }
     }
-    check("vdso_go_versions", ok)
+    check(name, ok)
 }
 
 unsafe fn fast_path_on() -> bool { rd::<u32>(vd().base - 4096 + 4) & 1 != 0 }
@@ -503,6 +528,48 @@ unsafe fn bench() {
     outn("  clock_gettime(MONOTONIC) via syscall, ns/call: ", sc_ns);
 }
 
+/// The thread reads both ways into the same clock, so every reading must be at least the one before it, on
+/// whatever CPU either was taken. A move of the machine shows as one long gap.
+unsafe fn watch(secs: u64) -> i32 {
+    let mut allowed = [0u64; 16];
+    let len = rt::raw_syscall(SETAFF + 1, [0, 128, allowed.as_mut_ptr() as i64, 0, 0, 0]);
+    if len <= 0 { return !check("watch: sched_getaffinity", false) as i32; }
+    let has = |c: usize| allowed[c / 64] >> (c % 64) & 1 != 0;
+    let ncpu = (0..1024).filter(|&c| has(c)).count();
+    outn("watch: CPUs ", ncpu as u64);
+    let mut fast = fast_path_on();
+    out(if fast { "watch: 0 s: fast path ON\n" } else { "watch: 0 s: fast path OFF\n" });
+    let mut t = Ts::default();
+    sys_cgt(1, &mut t);
+    let start = ns(&t);
+    let (mut last, mut back, mut worst, mut gap, mut gap_at, mut reads, mut cpu) = (start, 0u64, 0i128, 0i128, 0i128, 0u64, 0usize);
+    while last - start < secs as i128 * 1_000_000_000 {
+        cpu = (cpu + 1..cpu + 1025).map(|c| c % 1024).find(|&c| has(c)).unwrap_or(0);
+        let mut one = [0u64; 16];
+        one[cpu / 64] = 1 << (cpu % 64);
+        rt::raw_syscall(SETAFF, [0, 128, one.as_ptr() as i64, 0, 0, 0]);
+        for i in 0..64 {
+            let r = if i & 1 == 0 { (vd().cgt)(1, &mut t) as i64 } else { sys_cgt(1, &mut t) };
+            if r != 0 { check("watch: clock_gettime", false); return 1; }
+            let d = ns(&t) - last;
+            if d < 0 { back += 1; worst = worst.max(-d); }
+            if d > gap { gap = d; gap_at = last - start; }
+            last = ns(&t);
+            reads += 1;
+        }
+        if fast_path_on() != fast {
+            fast = !fast;
+            outn(if fast { "watch: fast path ON after ms " } else { "watch: fast path OFF after ms " }, ((last - start) / 1_000_000) as u64);
+        }
+    }
+    outn("watch: reads ", reads);
+    outn("watch: longest gap us ", (gap / 1000) as u64);
+    outn("watch: longest gap after ms ", (gap_at / 1_000_000) as u64);
+    outn("watch: readings that went back ", back);
+    if back != 0 { outn("watch: worst step back ns ", worst as u64); }
+    !check("vdso_watch", back == 0) as i32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let a1 = if argc > 1 { *(*argv.add(1)) } else { 0 };
@@ -516,11 +583,23 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         let ok = VD.load(Ordering::Relaxed) != 0 && { let mut t = Ts::default(); (vd().cgt)(1, &mut t) == 0 };
         return if ok { 0 } else { 1 };
     }
+    if a1 == b'w' {
+        if VD.load(Ordering::Relaxed) == 0 { return !check("vdso_symbols", false) as i32; }
+        let (mut secs, mut p) = (0u64, if argc > 2 { *argv.add(2) as *const u8 } else { b"60\0".as_ptr() });
+        while (*p).is_ascii_digit() { secs = secs.saturating_mul(10).saturating_add((*p - b'0') as u64); p = p.add(1); }
+        return watch(secs);
+    }
     if a1 == b'p' { let m = 1u64; rt::raw_syscall(SETAFF, [0, 8, &m as *const u64 as i64, 0, 0, 0]); out("pinned to cpu0\n"); }
     let mut fails = 0;
     if !test_symbols() { return 1; }
     out(if fast_path_on() { "vdso fast path: ON\n" } else { "vdso fast path: OFF (syscall fallback)\n" });
-    if !test_go_versions() { fails += 1; }
+    #[cfg(target_arch = "x86_64")] {
+        if !test_versions("vdso_go_versions", b"__vdso_clock_gettime") { fails += 1; }
+        if !test_versions("vdso_getcpu_version", b"__vdso_getcpu") { fails += 1; }
+        if !test_getcpu() { fails += 1; }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !test_versions("vdso_go_versions", b"__kernel_clock_gettime") { fails += 1; }
     if !test_crosscheck() { fails += 1; }
     if !test_gtod_time_getres() { fails += 1; }
     if !test_fallback_clocks() { fails += 1; }

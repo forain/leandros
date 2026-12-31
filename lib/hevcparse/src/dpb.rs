@@ -249,10 +249,6 @@ impl Dpb {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Pending output frames.
-    pub fn output_pending(&self) -> usize {
-        self.q_len
-    }
     /// Pop the next frame released for output (increasing POC within a CVS).
     pub fn pop_output(&mut self) -> Option<OutFrame> {
         if self.q_len == 0 {
@@ -656,11 +652,6 @@ impl Dpb {
             }
         }
         Ok(out)
-    }
-
-    /// The RPS lists of the picture being decoded.
-    pub fn current_rps(&self) -> Option<&RpsLists> {
-        self.cur.as_ref().map(|c| &c.rps)
     }
 
     /// Build RefPicList0/1 for a slice of the current picture (8.3.4).

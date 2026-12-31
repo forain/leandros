@@ -81,3 +81,6 @@ required-features = ["kernel"]
 [[test]]
 name = "number_listing"
 required-features = ["kernel"]
+[[test]]
+name = "held_listing"
+required-features = ["kernel"]

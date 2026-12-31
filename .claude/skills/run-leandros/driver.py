@@ -467,6 +467,26 @@ def _vnc_port_free(p):
     return True
 
 
+def _listening(p):
+    """Whether a program listens on TCP port `p` of this host. Never binds the
+    port to find out: a bind at the moment QEMU binds it makes QEMU exit with
+    "Address already in use"."""
+    try:
+        rows = []
+        for t in ("/proc/net/tcp", "/proc/net/tcp6"):
+            if os.path.exists(t):
+                with open(t) as f:
+                    rows += [l.split() for l in f.readlines()[1:]]
+        if rows:
+            return any(r[3] == "0A" and int(r[1].rsplit(":", 1)[1], 16) == p for r in rows)
+    except (OSError, ValueError, IndexError):
+        pass
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", p)) == 0
+
+
 def _pick_vnc_port():
     """Pick a free VNC port (>= base) and keep the host-wide pick lock until
     _release_vnc_pick() (after QEMU has bound it), so two starts cannot choose
@@ -498,13 +518,13 @@ def _release_vnc_pick(wait_bind=True):
     global _VNC_PICK_LOCK
     if _VNC_PICK_LOCK is not None:
         deadline = time.time() + 5
-        while wait_bind and _vnc_port_free(VENUS_VNC_PORT) and time.time() < deadline:
+        while wait_bind and not _listening(VENUS_VNC_PORT) and time.time() < deadline:
             time.sleep(0.1)
         try:  # the ssh hostfwd listener must exist before the next start probes ports
             with open(SSH_STATE_FILE) as f:
                 h, sp = f.read().split()[:2]
             deadline = time.time() + 5
-            while h == "127.0.0.1" and _port_free(int(sp)) and time.time() < deadline:
+            while h == "127.0.0.1" and not _listening(int(sp)) and time.time() < deadline:
                 time.sleep(0.1)
         except (OSError, ValueError):
             pass
@@ -1397,9 +1417,10 @@ def _build_cmd(arch, mode="uefi", venus=False, virgl=False):
 
 
 def _root_bus_args(virtio_args):
-    """LEANDROS_ROOT_BUS=virtio|nvme|usb (default virtio): attach the ROOT disk (drive0) as an
-    NVMe namespace or a usb-storage device on qemu-xhci instead of virtio-blk; the data disks
-    stay virtio. Exercises the boot-path drivers (NVME, USB_STORAGE) in QEMU."""
+    """LEANDROS_ROOT_BUS=virtio|nvme|usb|ahci (default virtio): attach the ROOT disk (drive0) as an
+    NVMe namespace, a usb-storage device on qemu-xhci or a SATA disk on an ich9-ahci of its own
+    (id ahciroot) instead of virtio-blk; the data disks stay virtio. Exercises the boot-path
+    drivers (NVME, USB_STORAGE, AHCI) in QEMU."""
     # LEANDROS_ROOTFS_BPS_WRITE=<bytes/s>: throttle the root FILESYSTEM disk's writes
     # (QEMU throttling.bps-write on data0), a slow-flash stand-in (lane f2fsatomic).
     bps = os.environ.get("LEANDROS_ROOTFS_BPS_WRITE", "")
@@ -1407,32 +1428,40 @@ def _root_bus_args(virtio_args):
         virtio_args = [a + f",throttling.bps-write={bps}" if a.startswith("if=none,id=data0,") else a
                        for a in virtio_args]
     bus = os.environ.get("LEANDROS_ROOT_BUS", "virtio") or "virtio"
-    # LEANDROS_ROOTFS_BUS=nvme|usb moves the root FILESYSTEM disk (data0, LABEL=leandros-root) instead
+    # LEANDROS_ROOTFS_BUS=nvme|usb|ahci moves the root FILESYSTEM disk (data0, LABEL=leandros-root) instead
     # of the boot disk: the kernel must then mount root through the nvme / usb_storage driver
     # (the root-on-module gate, scripts/kmod/rootmodtest.sh).
     fsbus = os.environ.get("LEANDROS_ROOTFS_BUS", "virtio") or "virtio"
     if bus == "virtio" and fsbus == "virtio":
         return virtio_args
-    if bus not in ("virtio", "nvme", "usb") or fsbus not in ("virtio", "nvme", "usb"):
-        sys.exit(f"ERROR: LEANDROS_ROOT_BUS / LEANDROS_ROOTFS_BUS must be virtio, nvme or usb (got {bus}/{fsbus})")
+    if bus not in ("virtio", "nvme", "usb", "ahci") or fsbus not in ("virtio", "nvme", "usb", "ahci"):
+        sys.exit(f"ERROR: LEANDROS_ROOT_BUS / LEANDROS_ROOTFS_BUS must be virtio, nvme, usb or ahci (got {bus}/{fsbus})")
     out, hit = [], False
     for i, a in enumerate(virtio_args):
         if bus != "virtio" and a.startswith("virtio-blk-pci,drive=drive0"):
             hit = True
             if bus == "nvme":
                 out.append("nvme,drive=drive0,serial=leandros-root,bootindex=0")
+            elif bus == "ahci":
+                out.append("ide-hd,drive=drive0,bus=ahciroot.0,serial=leandros-root,bootindex=0")
             else:
                 out.append("usb-storage,bus=xhci.0,drive=drive0,id=usbroot,bootindex=0")
         elif fsbus != "virtio" and a.startswith("virtio-blk-pci,drive=data0"):
             hit = True
             if fsbus == "nvme":
                 out.append("nvme,drive=data0,serial=leandros-rootfs")
+            elif fsbus == "ahci":
+                out.append("ide-hd,drive=data0,bus=ahciroot.1,serial=leandros-rootfs")
             else:
                 out.append("usb-storage,bus=xhci.0,drive=data0,id=usbrootfs")
         else:
             out.append(a)
     if not hit:
         return virtio_args
+    if "ahci" in (bus, fsbus):
+        # the controller must exist before its disks
+        j = min(k for k, a in enumerate(out) if a.startswith("ide-hd,drive=")) - 1
+        out[j:j] = ["-device", "ich9-ahci,id=ahciroot"]
     if "usb" in (bus, fsbus):
         # the controller must exist before the usb-storage device
         j = min(k for k, a in enumerate(out) if a.startswith("usb-storage,bus=xhci.0")) - 1
@@ -2011,6 +2040,14 @@ def cmd_login(user, password, timeout=20):
         sys.exit(2)
 
 
+def _echo_end(buf, needle):
+    """Where the echo of the sent line `needle` ends in `buf`, or -1. Kernel lines do not count: a short command is part of many
+    of them ("dir" in "(dirty 0 KiB"), and one that came between the send and the echo ended the read at the prompt that was
+    painted before the command ran, with no output."""
+    pos = _KLOG_LINE_RE.sub(lambda m: bytes(len(m.group())), buf).find(needle)
+    return -1 if pos == -1 else pos + len(needle)
+
+
 def _serial_send(command, timeout=8):
     """Send one command to the shell, return output up to next prompt."""
     s = _connect_with_retry(SERIAL_SOCK)
@@ -2108,10 +2145,10 @@ def _serial_send(command, timeout=8):
                 # already printed RC=0 and redrawn its prompt. Only bytes after
                 # the echo count, so the pre-command repaint cannot match.
                 if not armed:
-                    pos = buf.find(echo_needle)
-                    if pos != -1:
+                    end = _echo_end(buf, echo_needle)
+                    if end != -1:
                         armed = True
-                        echo_end = pos + len(echo_needle)
+                        echo_end = end
                 if armed and _at_prompt(buf[max(echo_end, len(buf) - 4096):]):
                     break
             except BlockingIOError:
@@ -2979,7 +3016,24 @@ def _end_gl(pid):
     return True
 
 
+def keep_session_log():
+    """LEANDROS_SESSION_LOG_OUT=<file> (the session suites set it): before the VM ends, keep the end of the desktop
+    session's log there, as evidence. Best effort: a serial line that another program holds gives nothing."""
+    path = os.environ.get("LEANDROS_SESSION_LOG_OUT")
+    if not path or _qemu_pid() is None:
+        return
+    try:
+        r = serial_run('for f in /run/user/*/cosmic-session.log; do echo "== $f"; tail -c 40000 "$f"; done',
+                       timeout=40, echo_timeout=5)
+        if "== /run/user/" in r["output"]:
+            with open(path, "w", errors="replace") as out:
+                out.write(r["output"] + "\n")
+    except Exception as e:  # the stop must go on
+        print(f"session log not kept: {e}")
+
+
 def cmd_stop():
+    keep_session_log()
     pid = _qemu_pid()
     if pid is None:
         print("QEMU not running.")

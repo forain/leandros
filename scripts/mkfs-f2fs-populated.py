@@ -12,6 +12,7 @@ import os
 import subprocess
 import stepcache
 stepcache.trace()   # build-all.sh skips the packer when nothing it read or looked for has changed
+import imageprofile
 import imgmanifest
 import soundfont
 import cosmicapk_check
@@ -136,10 +137,12 @@ def _greetd_stage_dir(arch):
     (another lane may have built different sources there). Missing -> run
     ports/greetd/build.sh for this arch (cached per hash). Returns None when
     the cache is absent and GREETD_NO_AUTOBUILD is set (image ships no greetd,
-    as before when nothing was staged)."""
+    as before when nothing was staged). A build with cargo's trim-paths (a
+    release image) has its own folder, greetd-lane-trimmed, as in build.sh."""
     import subprocess
+    lane = "greetd-lane-trimmed" if os.environ.get("CARGO_PROFILE_RELEASE_TRIM_PATHS") else "greetd-lane"
     d = os.path.expanduser(
-        f"~/code/leandros-artifacts/greetd-lane/{arch}/{_greetd_src_hash()}")
+        f"~/code/leandros-artifacts/{lane}/{arch}/{_greetd_src_hash()}")
     if os.path.exists(os.path.join(d, "greetd")):
         return d
     if os.environ.get("GREETD_NO_AUTOBUILD"):
@@ -189,7 +192,8 @@ def _check_greetd_fresh(path):
 # volume format is not Linux's). Left zero, every staged file stat'ed as
 # 1970-01-01 00:00. Files copied from the host carry their source's mtime;
 # directories and generated content the build time (SOURCE_DATE_EPOCH; build-all.sh
-# sets it to the commit's time, for a reproducible image).
+# sets it to the commit's time, for a reproducible image: no file is then newer
+# than it, and the volume's UUID comes from the file list, scripts/f2fslxpop.py).
 INO_ATIME, INO_MTIME, INO_CTIME = 36, 48, 60
 BUILD_TIME = int(os.environ.get("SOURCE_DATE_EPOCH") or __import__("time").time())
 
@@ -298,7 +302,11 @@ SHADOW_ROUNDS = 65536
 def shadow_hash(salt, password):
     """sha512-crypt `$6$rounds=65536$<salt>$<hash>`, verified by
     lib/shadowhash/shadowhash.rs (login, sshd, greetd PAM). `salt` is a fixed
-    per-user string (<=16 chars) so images stay deterministic."""
+    per-user string (<=16 chars) so images stay deterministic.
+    LEANDROS_ACCOUNTS_LOCKED=1 (a release image, scripts/release/pc-iso.sh): `!`, no password at all; the
+    installer sets the account's password, and the live session gives its own user none (live-setup)."""
+    if os.environ.get("LEANDROS_ACCOUNTS_LOCKED") == "1":
+        return "!"
     return sha512_crypt(password, salt, SHADOW_ROUNDS)
 
 
@@ -1148,7 +1156,7 @@ def main():
                 hp = os.path.join(dirpath, fn)
                 if not os.path.isfile(hp):
                     continue
-                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper", "polkit-agent-helper-1", "leandros-seat"):  # must be executable
+                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "loginctl", "leandros-pk-helper", "polkit-agent-helper-1", "leandros-seat"):  # must be executable
                     m5_exec_files.append((image_dir, fn, hp))
                 else:                                       # session.conf etc. = data
                     m4_share_files.append((image_dir, fn, hp))
@@ -1611,6 +1619,7 @@ def main():
                                       # defaults it ships live in /usr/lib/pam.d (base-auth,
                                       # login, other ...), these override/extend them.
                                       ("/etc/pam.d",  "greetd",      "pam.d-greetd"),
+                                      ("/etc/pam.d",  "cosmic-greeter", "../../pam-rundir/data/cosmic-greeter"),
                                       ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
@@ -2880,6 +2889,13 @@ def main():
         m4_share_files.append(("/usr/share/dbus-1/services", "org.freedesktop.portal.Desktop.service",
                                os.path.join(_glue, "org.freedesktop.portal.Desktop.service")))
         m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
+        # The default wallpaper: the packaged defaults name pictures that no package has (ports/desktop-defaults/wallpaper).
+        _wall = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "desktop-defaults", "wallpaper")
+        for _sfx, _fn in (("", "all"), (".Dark", "all.dark"), (".Light", "all.light")):
+            _dd = f"/usr/local/share/cosmic/com.system76.CosmicBackground{_sfx}/v1"
+            _parts = _dd.strip("/").split("/")
+            m4_share_dirs.update("/" + "/".join(_parts[:i]) for i in range(2, len(_parts) + 1))
+            m4_share_files.append((_dd, "all", os.path.join(_wall, _fn)))
         m5_exec_files.append(("/usr/libexec", "xdg-desktop-portal-launch", os.path.join(_glue, "xdg-desktop-portal-launch")))
     _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
     # udisks ejects a medium with the program `eject`. busybox-static has it, but brings no links; the package eject
@@ -2898,6 +2914,10 @@ def main():
         for _n in _cos:
             if _n not in _have:
                 bin_files.append((_n, f"/usr/bin/{_n}".encode(), S_IFLNK | 0o777))
+        # The lock screen. cosmic-session starts "cosmic-greeter" in the session; the binary is the login greeter's
+        # (it takes the role of the account it runs as: any but cosmic-greeter is the lock screen). The package keeps
+        # it out of /usr/bin, so the name is given here. It waits for login1's Lock signal (ports/sysbus).
+        bin_files.append(("cosmic-greeter", b"/usr/libexec/cosmic-greeter-login", S_IFLNK | 0o777))
         if "/usr/libexec/cosmic-greeter-login" not in _ap_owned or "/usr/bin/cosmic-comp" not in _ap_owned:
             sys.exit("mkfs: cosmic-greeter-leandros / cosmic-comp-leandros missing from the Alpine set (cosmic-leandros in ports/alpine/world)")
         bin_files.append(("cosmic-greeter-login", b"/usr/libexec/cosmic-greeter-login", S_IFLNK | 0o777))
@@ -3048,6 +3068,61 @@ def main():
     if any(name == "doom" for name, _path, _mode in bin_files):
         m4_share_dirs.update(("/usr/share", "/usr/share/soundfonts"))
         m4_share_files.extend(soundfont.packaged_files())
+
+    # LEANDROS_IMAGE_PROFILE=text: the root without the graphical system (scripts/imageprofile.py). Everything above
+    # looked at the whole system, so a text image comes from the same checked build; from here on the lists hold only
+    # what the image gets. The apk records of what stays out go too: on that system the desktop is not installed.
+    _text = imageprofile.active() == "text"
+    if _text:
+        _before = (len(_ap_stanzas), sum(e["size"] for e in _ap_entries if e["kind"] == "file"))
+        _ap_keep, _names, _left_out = imageprofile.apply_text(
+            alpinepkgs, apkdb, arch, _ap_entries, _ap_stanzas, _ap_pkgs, _ap_gen, alpine_files,
+            [("/bin", bin_files), ("/lib", lib_files), ("/usr/lib", usr_lib_files), ("/usr/lib/gbm", gbm_files),
+             ("/", root_files), ("/etc", etc_files)],
+            [m4_share_files, m5_exec_files], m4_share_dirs, _ap_dirmode)
+        _ap_world = _ap_world[:2] + _names
+        m4_share_files[:] = [t if t[:2] != ("/etc/apk", "world") else ("/etc/apk", "world", ("\n".join(_ap_world) + "\n").encode())
+                             for t in m4_share_files]
+        _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
+        _win_owners &= _ap_keep
+        # /bin/login asks for a new password when somebody logs in with the published one.
+        m4_share_dirs.add("/etc/leandros")
+        m4_share_files.append(("/etc/leandros", "ask-new-password", b""))
+        print(f"  text profile: {len(_ap_stanzas)} of {_before[0]} packages, "
+              f"{sum(e['size'] for e in _ap_entries if e['kind'] == 'file') >> 20} of {_before[1] >> 20} MiB, "
+              f"{len(_left_out)} files of no package left out")
+        with open(out_file + ".left-out", "w") as _f:
+            _f.writelines(f"{_p}\t{_r}\n" for _p, _r in sorted(_left_out.items()))
+
+    # LEANDROS_IMAGE_REMOVE=<file>: files a release image leaves out (scripts/release/iso/trim.txt). One shell pattern
+    # per line (fnmatch on the whole path, `*` also crosses `/`), `#` comments; a pattern that matches nothing stops
+    # the build, so the list cannot go stale (`?pattern` may match nothing). Before the sizing, so the image is sized
+    # for what it holds. The apk records of a removed package file stay: `apk fix <package>` brings the files back.
+    _rm_list = os.environ.get("LEANDROS_IMAGE_REMOVE")
+    if _rm_list:
+        import fnmatch
+        _pats = [l.split("#", 1)[0].strip() for l in open(_rm_list)]
+        _opt = {x[1:] for x in _pats if x.startswith("?")}        # `?pattern`: may match nothing
+        _pats = [x.lstrip("?") for x in _pats if x]
+        _hit = dict.fromkeys(_pats, 0)
+        _rm_bytes = [0]
+
+        def _gone(path, src):
+            for _pt in _pats:
+                if fnmatch.fnmatchcase(path, _pt):
+                    _hit[_pt] += 1
+                    _rm_bytes[0] += len(src) if isinstance(src, (bytes, bytearray)) else (os.path.getsize(src) if os.path.isfile(src) else 0)
+                    return True
+            return False
+        for _lst, _dir in ((bin_files, "/bin"), (lib_files, "/lib"), (usr_lib_files, "/usr/lib"), (gbm_files, "/usr/lib/gbm"),
+                           (root_files, ""), (etc_files, "/etc")):
+            _lst[:] = [e for e in _lst if not _gone(_dir + "/" + e[0], e[1])]
+        for _lst in (m4_share_files, m5_exec_files, alpine_files):
+            _lst[:] = [e for e in _lst if not _gone(e[0].rstrip("/") + "/" + e[1], e[2])]
+        _unused = [x for x, n in _hit.items() if n == 0 and x not in _opt]
+        if _unused:
+            sys.exit(f"mkfs: LEANDROS_IMAGE_REMOVE: no file matches {' '.join(_unused)} ({_rm_list})")
+        print(f"  removed (LEANDROS_IMAGE_REMOVE): {sum(_hit.values())} files, {_rm_bytes[0] >> 20} MiB")
 
     # 2. Dynamically calculate required blocks and image size
     # Each meta segment takes 512 blocks. We have 8 meta segments (4096 blocks).
@@ -3373,6 +3448,11 @@ def main():
                 if _l.startswith("p:"):
                     _lock_names.update(x.split("=")[0] for x in _l[2:].split())
         _provs += [p for p in apkdb.closure_provides(_p_dirs) if p.split("=")[0] not in _lock_names]
+        # In a text image leandros-base stands in only for what a package of the image asks for: the name of a desktop
+        # package here would make a later `apk add` take the missing package as installed.
+        _asked = {alpinepkgs.lk.parse_dep(d)[1] for d_ in apkdb.parse_db(b"\n\n".join(x[1] for x in _ap_stanzas)) for d in d_["D"]}
+        if _text:
+            _provs = [p for p in _provs if p.split("=")[0] in _asked or p in apkdb.STATIC_PROVIDES]
         _libs = [(n, h) for n, h, _m in lib_files + usr_lib_files]
         _libs += [(n, h) for d, n, h in m4_share_files + m5_exec_files if d in ("/lib", "/usr/lib")]
         # The libc soname belongs to the real musl package (lock entry): the
@@ -3383,6 +3463,8 @@ def main():
         _provs += _sop
         _held_explicit = set(alpinepkgs.lk.read_list(os.path.join(alpinepkgs.lk.ADIR, "held")))
         for _h in alpinepkgs.lk._held_provides(arch):
+            if _text and _h.split("=")[0] not in _asked:
+                continue
             if _h.startswith("so:") and _h.split("=")[0] in _held_explicit:
                 if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop) and _h.split("=")[0] not in _lock_names:
                     sys.exit(f"apk: held dependency {_h.split('=')[0]} is provided by no base library")
@@ -3418,6 +3500,8 @@ def main():
 
     if strict:
         strict.check()
+    # LEANDROS_IMAGE_LIST=1: the file list alone, without the strict check of the inputs.
+    if strict or os.environ.get("LEANDROS_IMAGE_LIST", "0") not in ("", "0"):
         imgmanifest.write_list(lx_pop, dir_nodes, dir_owner, out_file + ".files")
 
     # scripts/pi_sync.py: describe the tree (paths, modes, owners, sha256) and

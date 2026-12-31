@@ -4,7 +4,7 @@
 //! every parsed length is validated before use and every access is checked.
 //!
 //! * [`nal`]: Annex-B splitter, NAL header, emulation prevention removal.
-//! * [`bits`]: bounded bit reader (u/ue/se, `more_rbsp_data`).
+//! * [`bits`]: bounded bit reader (u/ue/se).
 //! * [`sps`], [`pps`], [`rps`], [`scaling`]: parameter sets and derived values.
 //! * [`params::ParamSets`]: VPS/SPS/PPS store.
 //! * [`slice`]: slice segment header parser ([`slice::parse_slice`]).

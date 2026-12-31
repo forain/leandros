@@ -232,7 +232,6 @@ impl FsContext {
     }
     pub fn log_error(&mut self, msg: &str) { self.logline('e', msg) }
     pub fn log_warn(&mut self, msg: &str) { self.logline('w', msg) }
-    pub fn log_info(&mut self, msg: &str) { self.logline('i', msg) }
 
     /// Pending log text (what reads of the fd return), not consumed.
     pub fn log_text(&self) -> Vec<u8> { self.log.concat().into_bytes() }

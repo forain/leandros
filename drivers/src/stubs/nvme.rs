@@ -5,8 +5,6 @@ pub fn init(_cmdline: &str) -> usize { 0 }
 pub fn proc_text() -> Option<String> { None }
 pub fn shutdown_all() {}
 pub fn kexec_disable() -> Vec<String> { Vec::new() }
-pub fn set_writable(_name: &str) -> bool { false }
-pub fn set_read_only(_name: &str) -> bool { false }
 /// Shape of the real driver's identity record (the kernel names it when it builds a disk's identity).
 #[derive(Clone, Copy)]
 pub struct Ident {
@@ -19,4 +17,3 @@ pub struct Ident {
     pub amzn: bool,
 }
 pub fn ident(_name: &str) -> Option<(Ident, u32)> { None }
-pub fn amazon_root_writable(_is_boot: &dyn Fn(&str) -> bool) {}

@@ -703,6 +703,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     if !o.yes {
         return Err("refusing to write without --yes".into());
     }
+    crate::install::need_account(o)?;
     let _ = nvme;
 
     // Backups first.
@@ -1048,6 +1049,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     if !o.yes {
         return Err("refusing to write without --yes".into());
     }
+    crate::install::need_account(o)?;
     if let (Some(st), false) = (&o.setup, o.wipe_home) {
         // Keeping /home: the account (and its home directory) cannot be renamed.
         if let Some(u) = &st.user {

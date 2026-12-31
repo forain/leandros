@@ -1,12 +1,19 @@
 # release edge
 # build-time -dev packages for the cross sysroot; scripts/alpine-dev.py lock
 pkg dbus-dev 1.16.6-r1 main Q1UBEXoY+p/P67CN85WhRy+ScuhtE= f9b7b4e3d0f3a1c3a295f7e855721a030efa60aab3df29bcbb11bb8472fce1f8 -
+pkg expat-dev 2.11.0-r0 main Q1HuDhU1VSV91Ho8g+r8l1At/HlRs= 29c16ba25f942362621dfe11919c2d3e71d2c0ed2929aa216c2d62ad2181094d -
 pkg libdisplay-info-dev 0.4.0-r0 main Q190/XknUoc+L+9qUVgX5fF/Y+PgA= cc279b0d25105f866fefd8bc9259eb3cd46314d83d780cfd9f019786ab72e9c8 -
+pkg libdrm-dev 2.4.134-r0 main Q1ko+hB8JFcgsLozkd5f30r7Alu7s= 2fe9dd99034a7394f42af41be6ee239d1f4097b45567115fd24984722bff6322 -
 pkg libevdev-dev 1.13.6-r0 community Q1XSSskdncHghOiTqz665lidVCwP0= 989cb52faecf7580eeb480da9ef6746947de58417d16b3fb17de1a32dee374a9 -
+pkg libffi-dev 3.8.3-r0 main Q1JLutSDG2+1e4I4cNBghgsBK6pU8= f924269ac38e256b93b5874e6c2dbff81e337d6a1ed1732328e2ad6c71479f46 -
 pkg libinput-dev 1.33.1-r0 community Q1dm2FpV8vqRh5KaaejMLiWWDbORo= 6b9aeb3f2a2f9243db038a9b39236dc689df79b1a8b556c1e1a215ebb1bfec53 -
 pkg libxkbcommon-dev 1.13.2-r1 main Q1KSjQBvaG9TACZMwOncursgm/gQU= 9279afce841f7f03167e54b367a615a998ff601be34a4fc3a7dbb8c15745466f -
+pkg linux-pam-dev 1.7.3-r0 main Q1KY9gnn+48O1UYKK0Loas53uff8I= 26f0b2737ef2db53cd4f78ee55536545558785395cc7b53ce4990f3bb1efc855 -
 pkg mesa-leandros-dev 26.3.3-r2 leandros Q1oImDCSjJMvgRxGjYn9RugrlLOBw= 17a5b250250c12f511a993569cd00c2b15f4efb448067c90aa5cdb6b335529ea -
 pkg mtdev-dev 1.1.7-r0 community Q1wgx3/Lv65KnOLx25FTUyurguzoQ= 9d3f67545a3ef61bef4b4809b44ec1ab14e99d53c3d7b37943372f86eea8ada5 -
 pkg pixman-dev 0.46.4-r0 main Q1GDrTci3wkqmdalQGpwX3xWtpeZY= 2817a58d5bbdbb99f094c3b8d1b5fb42072a0541b5f6dd5a0949b15402cdc6e7 -
 pkg vulkan-headers 1.4.372-r0 main Q1YgYpuvS8v9YU2Cb1muJcvbcbsZQ= d17577827a6456308c8cc917634d9ae50a738ca96f72e0021820bdb270bf770a -
 pkg vulkan-loader-dev 1.4.372-r0 main Q1/yOLfULqdEwWxcrcUIcMLmIMkK8= e6cd858ac68f93d0b7682173fd05b2ebe24621f1c1d4874df3f7f41ae58d3ba2 -
+pkg wayland-dev 1.26.0-r1 main Q1l4KO7YBig1WL7ujknZTzAI9pSPE= 68fdd8be516eb3417959f726fe46f9401494614a84b61088e046c4ce92cff65b -
+pkg wayland-protocols 1.50-r0 main Q1WKlMdFFFC+ROyjuzyK3UZVv7q0U= 535f789a7f6c4120ac05b8c2053edd67eb7a06bee08d86473176cdff589e6920 -
+pkg zlib-dev 1.4-r0 main Q1PPLLgDY4+WyjQvF2HBM7h1pn1jo= b970ed0aa0473cc5e1a73d6a9d79580704a5f646b0777e8764f0b2f0c633e860 -

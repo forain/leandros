@@ -10,4 +10,3 @@ kmod-abi = { path = "../../lib/kmod-abi" }
 ipc = { path = "../../ipc" }
 vfs-server = { path = "../vfs" }
 net-server = { path = "../net" }
-spin.workspace = true
