@@ -950,8 +950,8 @@ struct SdhciDevice {
     /// 0 for a `raspi4b` QEMU test image that has no partition
     /// table and starts F2FS directly at block 0.
     partition_offset: u64,
-    /// Length in 4096-byte blocks; 0 = unbounded (the f2fs device). Non-zero
-    /// only for the boot-FAT device, whose reads/writes are bound by it.
+    /// Length in 4096-byte blocks, which bounds reads and writes; 0 = unbounded
+    /// (the root device).
     limit_blocks: u64,
     /// Boot-FAT device (`/dev/vdc`): reported read-only; the only write path
     /// is a root BLKWRWIN window in the VFS block layer, and every write is
@@ -2959,6 +2959,8 @@ static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 static ROOT_DEV_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Device index of the whole card (`/dev/mmcblk0`).
 pub const WHOLE_IDX: usize = 3;
+/// Device index of the home partition (`/dev/vdd`) of the card the system runs from.
+pub const HOME_IDX: usize = 4;
 
 /// CSD v2.0 (SDHC/SDXC): C_SIZE = CSD[69:48], capacity (C_SIZE+1) * 512 KiB.
 /// The response registers hold CSD[127:8] as bits [119:0] (see probe_card),
@@ -2984,17 +2986,18 @@ pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
     }
 }
 
+/// Do `len` bytes at byte `at` of the whole card touch the root file system or the home partition? Both have a device of their own,
+/// so the whole card is never the way to write them, mounted or not.
+pub fn owned_hits(at: u64, len: u64) -> bool {
+    let hit = |(s, l): (u64, u64)| len > 0 && at < s.saturating_add(l) && s < at.saturating_add(len);
+    let home = dev_at(HOME_IDX).map(|d| (d.partition_offset * BLOCK_SIZE as u64, d.limit_blocks * BLOCK_SIZE as u64));
+    busy_range(WHOLE_IDX).is_some_and(hit) || home.is_some_and(hit)
+}
+
 /// The whole-card device refuses (driver-level, below the VFS EBUSY check)
-/// any write overlapping the mounted root filesystem.
+/// any write that `owned_hits`.
 fn whole_write_blocked(dev_idx: usize, blk: u64, n: u64) -> bool {
-    if dev_idx != WHOLE_IDX { return false; }
-    match busy_range(WHOLE_IDX) {
-        Some((s, l)) => {
-            let (a, e) = (blk * BLOCK_SIZE as u64, (blk + n) * BLOCK_SIZE as u64);
-            a < s.saturating_add(l) && s < e
-        }
-        None => false,
-    }
+    dev_idx == WHOLE_IDX && owned_hits(blk * BLOCK_SIZE as u64, n * BLOCK_SIZE as u64)
 }
 
 pub fn is_whole_card(idx: usize) -> bool {
@@ -3026,6 +3029,16 @@ unsafe fn find_boot_partition(dev: &SdhciDevice) -> Option<(u64, u64)> {
         return None;
     }
     Some((lba / spb, len / spb))
+}
+
+/// The home partition of the card with the root device `dev` (`sdmbr::home_part`): `(offset, length)` in 4096-byte blocks.
+unsafe fn find_home_partition(dev: &SdhciDevice, card_blocks: u64) -> Option<(u64, u64)> {
+    use crate::rpi_misc_logic::sdmbr;
+    let raw = SdhciDevice { partition_offset: 0, limit_blocks: card_blocks, boot_fat: false, ..*dev };
+    let mut mbr = [0u8; BLOCK_SIZE];
+    if !read_retry(&raw, 0, &mut mbr) { return None; }
+    let root = sdmbr::Pick { lba: dev.partition_offset * SECTORS_PER_BLOCK as u64, pno: PICK_PNO.load(Ordering::Relaxed), labelled: true };
+    sdmbr::home_part(&mbr[..512], &root, card_blocks, |blk, buf| read_retry(&raw, blk, buf))
 }
 
 unsafe fn probe_card(base: usize) -> Option<SdhciDevice> {
@@ -3381,6 +3394,12 @@ pub fn init() {
                 crate::kenv::pci::serial_debug(if granted { "[sdhci] whole card exposed as /dev/mmcblk0\n" }
                     else { "[sdhci] card of another system: read-only as /dev/mmcblk0\n" });
                 n = WHOLE_IDX + 1;
+                // The home partition of this very card as /dev/vdd, under the same write grant as the root and only within its bounds.
+                if let Some((off, len)) = if granted { unsafe { find_home_partition(&d, cb) } } else { None } {
+                    devs[HOME_IDX] = Some(SdhciDevice { partition_offset: off, limit_blocks: len, boot_fat: false, ..d });
+                    crate::kenv::pci::serial_debug("[sdhci] home partition (leandros-home) exposed as /dev/vdd\n");
+                    n = HOME_IDX + 1;
+                }
             } else {
                 crate::kenv::pci::serial_debug(if !granted {
                     "[sdhci] whole card NOT exposed: write grant withheld\n"

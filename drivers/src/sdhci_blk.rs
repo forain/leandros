@@ -1,4 +1,4 @@
-//! The SD card (`sdhci.rs`) as devices of the disk registry: vdb the root volume, vdc the boot FAT, mmcblk0 the whole card.
+//! The SD card (`sdhci.rs`) as devices of the disk registry: vdb the root volume, vdc the boot FAT, mmcblk0 the whole card, vdd the home partition.
 //! One source for the built-in driver and the module (`modules/sdhci`); what differs between them comes from `crate::kenv`.
 
 use alloc::boxed::Box;
@@ -59,14 +59,14 @@ impl BlockDevice for Card {
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { if sdhci::is_whole_card(self.idx) { "mmcblk" } else { "vd" } }
     fn disk_name(&self) -> Option<&'static str> {
-        Some(if sdhci::is_whole_card(self.idx) { "mmcblk0" } else { ["vda", "vdb", "vdc", "vdd"].get(self.idx).copied()? })
+        ["vda", "vdb", "vdc", "mmcblk0", "vdd"].get(self.idx).copied()
     }
     fn special(&self) -> bool { sdhci::is_boot_fat(self.idx) }
     fn logical_sector_size(&self) -> u32 { 512 }
     fn sys_parent(&self) -> &str { sdhci::sys_parent() }
 }
 
-/// The devices of the card after `sdhci::init`, in the order vdb, vdc, mmcblk0; none without a card.
+/// The devices of the card after `sdhci::init`, in the order vdb, vdc, mmcblk0, vdd; none without a card.
 pub fn probe_all() -> Vec<&'static dyn BlockDevice> {
     (0..sdhci::device_count()).filter_map(|idx| {
         let blocks = match sdhci::info(idx)?.total_blocks { 0 => UNKNOWN_BLOCKS, n => n };

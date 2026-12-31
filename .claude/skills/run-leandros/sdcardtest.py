@@ -8,7 +8,9 @@ table and the root file system in partition 2, as on a real one. The variant has
   loop     file systems are mounted from loop devices (`fpostest -M`; it was EOPNOTSUPP), and a loop device loses its file (`fpostest -L`)
   discard  FITRIM under writes (`fpostest -t`), and the mount option `discard` on the root (`fpostest -T`). QEMU writes over what the card
            is told to erase, so a wrong block shows in the files these read back
-  own      the card is /dev/vdb and, as a whole, /dev/mmcblk0, which is written only through a window (`fpostest -C`)
+  own      the card is /dev/vdb and, as a whole, /dev/mmcblk0, which is written only through a window (`fpostest -C`), and there not
+           over the home partition
+  home     partition 4 of the own card, a volume labelled leandros-home, is /dev/vdd and mounted as /home; what is written stays
   foreign  a second boot with the card of another system and no root: `fpostest` is `init` and sees that the card is read-only until root
            opens it (BLKROSET), as an installer started from another disk does, and that its partition can then be mounted
   whole    no panic, no failed discard; the partition table and what is outside the partition are as they were
@@ -35,6 +37,10 @@ ARGS = [a for a in sys.argv[1:] if a != "mod"]
 START, MIB = 8192, 1 << 20   # first sector of the root partition
 AT, MARK = 2 * MIB, b"\x5a" * 65536   # userland/fpostest/src/card.rs
 CARD = 16 << 30              # QEMU takes only powers of two, and above 2 GiB the card is addressed by sector
+HOME_LEN = (2 << 30) // 512  # partition 4, in sectors; 4 MiB are free on both sides of it
+HOME = CARD // 512 - START - HOME_LEN
+ROOT_LEN = HOME - 2 * START
+OUTSIDE = (MIB, (HOME - START) * 512, HOME * 512 - 65536, CARD - START * 512, CARD - MIB)
 fails = []
 
 
@@ -84,30 +90,40 @@ def build():
 def mbr():
     t = bytearray(512)
     t[440:444] = b"SDCT"
-    e = 446 + 16
-    t[e + 4] = 0x83
-    t[e + 8:e + 12] = START.to_bytes(4, "little")
-    t[e + 12:e + 16] = (CARD // 512 - 2 * START).to_bytes(4, "little")
+    for i, first, n in ((1, START, ROOT_LEN), (3, HOME, HOME_LEN)):
+        e = 446 + 16 * i
+        t[e + 4] = 0x83
+        t[e + 8:e + 12] = first.to_bytes(4, "little")
+        t[e + 12:e + 16] = n.to_bytes(4, "little")
     t[510:512] = b"\x55\xaa"
     return bytes(t)
 
 
-def make_card(root, card):
-    """`root`, an f2fs volume, as partition 2. A pattern before and after it, where nobody may write."""
-    if os.path.getsize(root) > CARD - 2 * START * 512:
-        sys.exit("FAIL: the root image does not fit on the card")
-    with open(root, "rb") as r, open(card, "wb") as c:
-        c.truncate(CARD)
-        c.write(mbr())
-        for at in (MIB, CARD - MIB):
-            c.seek(at)
-            c.write(b"\xa5" * 65536)
-        at, zero = START * 512, bytes(MIB)
+def put_image(c, img, first):
+    at, zero = first * 512, bytes(MIB)
+    with open(img, "rb") as r:
         while b := r.read(MIB):
             if b != zero[:len(b)]:
                 c.seek(at)
                 c.write(b)
             at += len(b)
+
+
+def make_card(root, card):
+    """`root`, an f2fs volume, as partition 2, and a new home volume as partition 4. A pattern outside of them, where nobody may write."""
+    if os.path.getsize(root) > ROOT_LEN * 512:
+        sys.exit("FAIL: the root image does not fit on the card")
+    home = card + ".home"
+    subprocess.run([sys.executable, os.path.join(VAR, "scripts/mkfs-f2fs-home.py"), "create", home, "--size", "2G"], check=True, stdout=subprocess.DEVNULL)
+    with open(card, "wb") as c:
+        c.truncate(CARD)
+        c.write(mbr())
+        for at in OUTSIDE:
+            c.seek(at)
+            c.write(b"\xa5" * 65536)
+        put_image(c, root, START)
+        put_image(c, home, HOME)
+    os.unlink(home)
 
 
 def marked(card):
@@ -165,7 +181,7 @@ def foreign(d, card):
 def outside_kept(card):
     with open(card, "rb") as c:
         head = c.read(512)
-        around = [c.seek(at) and c.read(65536) for at in (MIB, CARD - MIB)]
+        around = [c.seek(at) and c.read(65536) for at in OUTSIDE]
     return head == mbr() and all(b == b"\xa5" * 65536 for b in around)
 
 
@@ -212,20 +228,23 @@ def main():
             check("the driver is the module", re.search(r"^sdhci \d+ ", run("cat /proc/modules", 60)[1], re.M) is not None)
         o = run("cat /proc/leandros_sd", 60)[1]
         check("a read without DMA survives a lost Buffer Ready bit", "a Buffer Ready bit is thrown away" in dmesg and " pio_lost_ready=1" in o)
-        ok = run("dd if=/dev/urandom of=/home/sdS bs=1M count=8 && a=$(sha256sum </home/sdS) && sync && echo 3 >/proc/sys/vm/drop_caches && b=$(sha256sum </home/sdS) && [ \"$a\" = \"$b\" ]", 300)[0]
-        o = run("cat /proc/leandros_sd; dmesg | grep -a 'sdhci. ' | while read -r l; do echo \"D: $l\"; done; rm -f /home/sdS", 120)[1]
+        ok = run("dd if=/dev/urandom of=/root/sdS bs=1M count=8 && a=$(sha256sum </root/sdS) && sync && echo 3 >/proc/sys/vm/drop_caches && b=$(sha256sum </root/sdS) && [ \"$a\" = \"$b\" ]", 300)[0]
+        o = run("cat /proc/leandros_sd; dmesg | grep -a 'sdhci. ' | while read -r l; do echo \"D: $l\"; done; rm -f /root/sdS", 120)[1]
         check("a write the card reports an error for is done again", ok and "the card reports an error after a write" in o
               and re.search(r"multi-block write .* card status 0x[0-9a-f]+\), (is done again without DMA|single-sector redo ok)", o)
               and " card_errors=1" in o and " dma_fails=0 " in o and " flush_fails=0 " in o)
         ok, o = run("test -b /dev/vdb && test -b /dev/mmcblk0 && test -b /dev/mmcblk0p2; r=$?; cat /proc/partitions; test $r = 0", 60)
         check("the card is in the list of disks", ok)
+        ok, o = run("grep '^/dev/vdd /home f2fs rw' /proc/mounts && dd if=/dev/urandom of=/home/sdH bs=1M count=8 && a=$(sha256sum </home/sdH) && sync"
+                    " && echo 3 >/proc/sys/vm/drop_caches && b=$(sha256sum </home/sdH) && [ \"$a\" = \"$b\" ] && rm /home/sdH", 300)
+        check("the home partition of the own card is /home", ok)
         check("the own card is written only through a window", run("/bin/fpostest -C /dev/mmcblk0", 300)[0])
-        run("mkdir -p /home/sdL /home/sdM /home/sdT /tmp/sdL /tmp/sdM", 60)
-        check("file systems on loop devices", run("/bin/fpostest -M /home/sdM /tmp/sdM", 1200)[0])
-        check("a loop device loses its file", run("/bin/fpostest -L /home/sdL /tmp/sdL", 1200)[0])
+        run("mkdir -p /root/sdL /root/sdM /root/sdT /tmp/sdL /tmp/sdM", 60)
+        check("file systems on loop devices", run("/bin/fpostest -M /root/sdM /tmp/sdM", 1200)[0])
+        check("a loop device loses its file", run("/bin/fpostest -L /root/sdL /tmp/sdL", 1200)[0])
         if not MOD:  # the module has no discard (docs/servers/filesystems.md: "with the built-in driver")
-            check("fstrim under writes", run("/bin/fpostest -t /home/sdT", 1200)[0])
-            check("mount option discard on the root", run("mount -o remount,discard / && /bin/fpostest -T /home/sdT", 1200)[0])
+            check("fstrim under writes", run("/bin/fpostest -t /root/sdT", 1200)[0])
+            check("mount option discard on the root", run("mount -o remount,discard / && /bin/fpostest -T /root/sdT", 1200)[0])
         run("sync", 120)
     finally:
         log = ""

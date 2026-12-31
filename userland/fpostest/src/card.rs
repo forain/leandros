@@ -1,6 +1,6 @@
 //! The SD card as a whole, `/dev/mmcblk0`, which is read-only for everybody but an installer (suite sdcard).
 //! `fpostest -C <dir>`: LeandrOS's own card, the root file system is on it. BLKROSET does not open it; a window (BLKWRWIN) does, and
-//! nothing outside of the window is written. It leaves [`MARK`] at [`AT`] for the host to look at.
+//! nothing outside of the window is written, nor over the home partition (the fourth) within one. It leaves [`MARK`] at [`AT`] for the host to look at.
 //! As pid 1 (the test puts this program into an initrd as `init`): a card of another system. It is read-only until root says
 //! BLKROSET 0, then it can be written and its second partition, an f2fs volume, be mounted; BLKROSET 1 closes it again.
 
@@ -26,9 +26,9 @@ const MARK: u8 = 0x5A;
 #[repr(C)]
 struct WrWin { count: u32, flags: u32, r: [[u64; 2]; 16] }
 
-fn window(fd: i32) -> i32 {
+fn window(fd: i32, at: i64) -> i32 {
     let mut w = WrWin { count: 1, flags: 0, r: [[0; 2]; 16] };
-    w.r[0] = [AT as u64 / 512, 128];
+    w.r[0] = [at as u64 / 512, 128];
     call(unsafe { ioctl(fd, BLKWRWIN, &w) })
 }
 
@@ -81,10 +81,15 @@ pub fn own(o: &mut Out) {
     o.say(e != 0 && is_ro(fd), "card own", "BLKROSET 0 is refused", format!("errno {e}"));
     let e = put(AT, 1);
     o.say(e > 0, "card own", "no write without a window", format!("errno {e}"));
-    let e = window(fd);
+    let e = window(fd, AT);
     o.say(e == 0, "card own", "window", format!("errno {e}"));
     let (i, x) = (put(AT, MARK), put(AT + 65536, 2));
     o.say(i == 0 && x > 0, "card own", "writes in the window only", format!("inside {i}, outside {x}"));
+    let mut t = [0u8; 512];
+    let n = unsafe { pread(fd, t.as_mut_ptr(), t.len(), 0) };
+    let home = u32::from_le_bytes([t[502], t[503], t[504], t[505]]) as i64 * 512;
+    let (w, x) = (window(fd, home + (1 << 30)), put(home + (1 << 30), 5));
+    o.say(n == 512 && home > 0 && (w > 0 || x > 0), "card own", "no write over the home partition", format!("window {w}, write {x}"));
     unsafe { close(fd); }
     let e = put(AT, 3);
     o.say(e > 0, "card own", "no write after the window", format!("errno {e}"));
@@ -99,7 +104,7 @@ pub fn foreign() -> ! {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     o.say(fd >= 0 && is_ro(fd), "card foreign", "read-only", format!("fd {fd}"));
-    let (e, w, u) = (put(AT, 1), window(fd), user_opens(fd));
+    let (e, w, u) = (put(AT, 1), window(fd, AT), user_opens(fd));
     o.say(e > 0 && w > 0, "card foreign", "no write and no window", format!("errno {e}, {w}"));
     o.say(u == 13 && is_ro(fd), "card foreign", "a user may not open it", format!("errno {u}"));
     let e = mnt("f2fs");

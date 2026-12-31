@@ -1216,7 +1216,11 @@ fn fs_uuid_is(idx: usize, id: &str) -> bool {
 
 /// The whole disk an entry lives on (itself for a whole disk).
 fn disk_of(idx: usize) -> Option<usize> {
-    get(idx).map(|e| e.parent.map_or(idx, |p| p as usize))
+    get(idx).map(|e| match e.parent {
+        Some(p) => p as usize,
+        None if is_sd_home(&e) => lookup_name("vdb").unwrap_or(idx), // on the card of the root volume
+        None => idx,
+    })
 }
 
 /// The registry entry whose PARTUUID is `id`; two matches are `Ambiguous`.
@@ -1761,6 +1765,8 @@ pub fn busy_hits(idx: usize, off: u64, len: usize) -> bool {
     if let Some((s, l)) = root_busy_range(idx) {
         if off < s.saturating_add(l) && s < end { return true; }
     }
+    #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+    if get(idx).map_or(false, |e| e.class == "mmcblk" && e.parent.is_none()) && crate::sdhci::owned_hits(off, len as u64) { return true; }
     fence_hits(idx, off, len)
 }
 
@@ -1776,10 +1782,13 @@ pub fn root_override_restore(old: (usize, u64)) {
     ROOT_FS_BYTES.store(old.1, Ordering::Release);
 }
 
-/// Parts of an SD card that are never the root: the whole card, the boot FAT, and the root volume of a card whose write
-/// protection is on.
+/// The home partition of the SD card, a device of its own like the root volume.
+fn is_sd_home(e: &Entry) -> bool { e.class == "vd" && e.dev.disk_name() == Some("vdd") }
+
+/// Parts of an SD card that are never the root: the whole card, the boot FAT, the home partition, and the root volume of a card
+/// whose write protection is on.
 fn sd_no_root(e: &Entry) -> bool {
-    e.class == "mmcblk" || e.class == "vd" && e.dev.disk_name().is_some() && e.dev.read_only()
+    e.class == "mmcblk" || is_sd_home(e) || e.class == "vd" && e.dev.disk_name().is_some() && e.dev.read_only()
 }
 
 /// Does `PARTUUID=<id>` name the root partition of the SD card? It is no registry partition, but the device vdb.

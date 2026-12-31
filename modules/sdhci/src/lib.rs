@@ -1,6 +1,6 @@
 //! SDHCI SD card (Raspberry Pi 5 / BCM2712, QEMU raspi4b) as a loadable module: the SAME driver source as
 //! the built-in (`drivers/src/sdhci.rs`) with `kenv` pointing at the kmod-kapi shim. The card goes through
-//! `kapi_blk_register` under the names of the built-in driver: vdb the root volume, vdc the boot FAT, mmcblk0 the whole card.
+//! `kapi_blk_register` under the names of the built-in driver: vdb the root volume, vdc the boot FAT, mmcblk0 the whole card, vdd the home partition.
 //! The board is a build feature (`rpi5` / `raspi4b`, passed by kmod-build.sh). Autoload by DT compatible
 //! (the Pi 5 SD controller / the BCM2711 EMMC2) and listed in modules/BOOT for root-on-SD.
 #![no_std]
