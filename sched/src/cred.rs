@@ -221,6 +221,8 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
                 }
             }
         }
+        // A member that is a zombie whose slot is already recycled still counts, as in `kill_check_ns`: the signal is dropped.
+        if !found && crate::exit_logged_group(pgid) { return 0; }
     }
     if !found { return ESRCH; }
     if targets.is_empty() { return if dropped { 0 } else { EPERM }; }

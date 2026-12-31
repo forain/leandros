@@ -4,7 +4,7 @@
 # {"rep":N,"os":"<os>","case":"<case>",...}, the format scripts/ec2bench/aggregate.py reads.
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
-#   groups: micro (syscall..stream), net (loopback tcp/udp), vnet (to servers on the host, over virtio-net), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs), fuse (a passthrough FUSE file system over tmpfs), fsc (copies on a writable xfs); default: micro net blk
+#   groups: micro (syscall..stream), net (loopback tcp/udp), vnet (to servers on the host, over virtio-net), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs), fuse (a passthrough FUSE file system over tmpfs), fsc (copies on a writable xfs), fsx (creating, writing and fsync on a writable xfs); default: micro net blk
 # Env: VNETPORT (first of the three server ports on the host, set by perfab.sh) FSROWS (space separated fs rows, default all; `[ -z FSROWS ]` also skips the create/write rows when set) IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
@@ -54,7 +54,7 @@ fsrows() {
     if [ "$3" = rw ] && [ -z "$FSROWS" ]; then run1 "fs_$1" "$B" fs rename1 "$2" "$fsecs"; fi
     [ "$3" = rw ] || return 0
     [ -n "$FSROWS" ] && return 0
-    for c in create_unlink1 create_unlink4 write_fsync bigappend untar untar_tar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
+    for c in create_unlink1 create_unlink4 write_fsync write_fsync4 bigappend dwrite128k dwrite128k4 dwrite1m untar untar_tar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
 }
 
 for g in $GROUPS_; do
@@ -164,6 +164,11 @@ for g in $GROUPS_; do
         if fsmount xfs "" /mnt/pfb-xfs; then
             for c in copy copy_cfr reflink; do run1 fs_xfs "$B" fs $c /mnt/pfb-xfs "$fsecs"; done; umount /mnt/pfb-xfs
         else echo "perfab-guest: xfs mount failed, copy rows skipped" >&2; fi
+        ;;
+    fsx)
+        if fsmount xfs "" /mnt/pfb-xfs; then
+            for c in ${FSROWS:-create_unlink1 create_unlink4 write_fsync write_fsync4 bigappend overwrite4k overwrite4k4 overwrite64k dwrite128k untar}; do run1 fs_xfs "$B" fs $c /mnt/pfb-xfs "$fsecs"; done; umount /mnt/pfb-xfs
+        else echo "perfab-guest: xfs mount failed, xfs write rows skipped" >&2; fi
         ;;
     *) echo "perfab-guest: unknown group $g" >&2 ;;
     esac

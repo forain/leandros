@@ -748,6 +748,7 @@ ALONENEW = [
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
+                "host:macvlannictest.py",
                 "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:mkwritetest.py",
@@ -1250,6 +1251,8 @@ SUITES = {
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.
                 "host:podsmoketest.py",
+                # A virtio mouse beside keyboard and tablet: its own relative node (own boot).
+                "host:virtiomousetest.py",
                 # f2fs nid allocator never re-hands a live nid. Own boot: it
                 # stops this VM, so it must come after every suite that uses it.
                 "host:f2fsnidtest.py",
@@ -1655,6 +1658,7 @@ SUITES = {
     "espreset": [*PARTS["host:espresettest.py"]],
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
+    "vmouse": ["host:virtiomousetest.py"],  # virtio-mouse-pci: its own relative node, motion/buttons/wheel (own boot)
     "f2fscp": ["host:f2fscptest.py"],
     "f2fsdiozc": ["host:f2fscrashtest.py --diozc", "host:f2fscrashtest.py --diozc --linux --iters 4", "host:f2fsdiotest.py --dev nvme --zcwrite"],  # f2fs.diozc=1: direct writes from the program's pages
     "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
@@ -1842,6 +1846,8 @@ SUITES = {
                 # e1000e link monitor on ICR.LSC (set_link flaps, idle wake
                 # bound) + netcheck --put TX bulk (own boot): linkmontest.py.
                 "host:linkmontest.py",
+                # A MACVLAN link on e1000e, whose filter drops frames for other addresses (own boots).
+                "host:macvlannictest.py",
                 # Bulk upload over a Wi-Fi-like shaped link: no spinning on a
                 # full driver TX queue (own boot): nettxtest.py.
                 "host:nettxtest.py --tx --shape eth0:20000:20000:64:256:2",
@@ -1868,6 +1874,8 @@ SUITES = {
     "v6inject": ["host:v6injecttest.py"],
     # linkmontest.py alone.
     "linkmon": ["host:linkmontest.py"],
+    # macvlannictest.py alone (two boots with e1000e, without and with net.rxall=1).
+    "macvlannic": ["host:macvlannictest.py"],
     # netidletest.py alone.
     "netidle": ["host:netidletest.py"],
     "inload": ["host:inloadtest.py"],
@@ -1956,6 +1964,17 @@ SUITES = {
 # Guest commands that take longer than the base limit on a slow host: command text -> seconds before the factor of the machine.
 # fpostest: 70 s on a desktop, 270 to 290 s on a Pi that shares its 4 cores with two more guests, base limit 300 s.
 GUEST_TIMEOUTS = {"/bin/fpostest": 900, "umountbusy": 900, "selfhostpre": 900}  # umountbusy: waits of up to 60 s on a loaded machine
+
+
+# What a hang leaves behind, read once the ^C has given the console back. The second part says what a thread that uses no
+# processor time waits for: the place in the kernel, the system call with its arguments, and the connections of its
+# process with their states and queues (the inode in the socket's name is the one in /proc/net/tcp).
+STALL_DUMPS = (
+    ("processes", "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done"),
+    ("waits and connections",
+     "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; for p in /proc/[0-9]*; do echo STALLWAIT $p; "
+     "grep . $p/task/*/wchan $p/task/*/syscall /dev/null 2>/dev/null; ls -l $p/fd 2>/dev/null | grep socket:; done"),
+)
 
 
 def guest_timeout(c, timeout, scale):
@@ -3741,13 +3760,12 @@ def main(argv, _claimed=False):
                                 # nmflake): record every process left behind after
                                 # the ^C with its threads' states from /proc. Only
                                 # appended to the output; the verdict is unchanged.
-                                try:
-                                    d = driver.serial_run(
-                                        "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done",
-                                        timeout=120, arch=arch)
-                                    r["output"] += "\n--- processes after the timeout ---\n" + d["output"]
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                for what, dump in STALL_DUMPS:
+                                    try:
+                                        d = driver.serial_run(dump, timeout=120, arch=arch)
+                                        r["output"] += f"\n--- {what} after the timeout ---\n" + d["output"]
+                                    except Exception:  # noqa: BLE001
+                                        pass
                     except Exception as e:  # noqa: BLE001
                         r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
                     after = c

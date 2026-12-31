@@ -97,6 +97,11 @@ pub use crate::nvidia_probe::{cmdline, cmdline_known, cmdline_opt, cmdline_word}
 pub mod input {
     /// The built-in owns both nodes outright; the module build claims them through `kapi_input_register`.
     pub fn claim(_node: u32) -> bool { true }
+    /// A mouse gets a relative node of its own (/dev/input/eventN, N >= 2); None when none is free.
+    pub fn register_mouse(name: &str, bus: u16, vendor: u16, product: u16) -> Option<u32> {
+        ::evdev_server::register_input_device(::evdev_server::DEVKIND_MOUSE, name, bus, vendor, product)
+    }
+    pub fn unregister(node: u32) { ::evdev_server::unregister_input_device(node) }
     pub fn push_event(node: u32, ty: u16, code: u16, value: i32) { ::evdev_server::push_event(node, ty, code, value) }
     pub fn note_virtio_node(node: u32) { ::evdev_server::note_virtio_node(node) }
     pub fn set_device_caps(node: u32, rel: &[u8], key: &[u8]) { ::evdev_server::set_device_caps(node, rel, key) }

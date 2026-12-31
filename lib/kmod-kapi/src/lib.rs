@@ -639,6 +639,10 @@ pub mod input {
         unsafe { sys_input::kapi_input_register(owner(), kind, name.as_ptr(), name.len(), bus, vid, pid) }
     }
     pub fn claim(node: u32) -> bool { register(node, "virtio-input", 0x06, 0x1af4, 0x1052) >= 0 }
+    /// A mouse gets a relative node of its own (N >= 2); None when none is free.
+    pub fn register_mouse(name: &str, bus: u16, vendor: u16, product: u16) -> Option<u32> {
+        u32::try_from(register(INPUT_DEV_MOUSE, name, bus, vendor, product)).ok()
+    }
     pub fn push_event(node: u32, ty: u16, code: u16, value: i32) {
         unsafe { sys_input::kapi_input_event(node as i32, ty, code, value) }
     }

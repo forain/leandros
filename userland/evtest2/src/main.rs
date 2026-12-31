@@ -510,6 +510,41 @@ unsafe fn serial_main(ms: c_int) -> i32 {
     0
 }
 
+/// `evtest2 dump <node>`: print `DUMP-OPEN`, then every event of `node` but the frame ends, one
+/// `EV type code value` line each, until 3 s of silence after the first (30 s before it).
+unsafe fn dump_main(argc: isize, argv: *mut *mut u8) -> i32 {
+    let node = arg_bytes(argc, argv, 2);
+    with_path(node, |path| {
+        let mut o = Out::new();
+        let fd = open(path, O_RDONLY | O_NONBLOCK);
+        if fd < 0 { o.s(b"DUMP err="); o.dec(*__errno_location() as u64); o.flush(); return 1; }
+        o.s(b"DUMP-OPEN"); id_fields(&mut o, fd); o.flush();
+        let (mut waited, mut seen) = (0, false);
+        let mut buf = [0u8; 24 * 16];
+        while waited < (if seen { 3000 } else { 30000 }) {
+            let mut p = pollfd { fd, events: 1, revents: 0 };
+            if poll(&mut p, 1, 200) <= 0 { waited += 200; continue; }
+            waited = 0;
+            loop {
+                let r = read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+                if r <= 0 { break; }
+                for e in buf[..r as usize].chunks_exact(24) {
+                    let (t, c) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]));
+                    let v = i32::from_le_bytes([e[20], e[21], e[22], e[23]]);
+                    if t == EV_SYN { continue; }
+                    seen = true;
+                    o.s(b"EV "); o.dec(t as u64); o.s(b" "); o.dec(c as u64); o.s(b" ");
+                    if v < 0 { o.s(b"-"); }
+                    o.dec(v.unsigned_abs() as u64); o.flush();
+                }
+            }
+        }
+        close(fd);
+        o.s(b"DUMP-END"); o.flush();
+        0
+    })
+}
+
 // ── `evtest2 info <node>` / `evtest2 gone <node> <secs>`: per-device nodes ──
 
 struct Out { b: [u8; 160], n: usize }
@@ -716,6 +751,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc >= 2 {
         let a1 = *argv.add(1);
         match arg_bytes(argc, argv, 1) {
+            b"dump" => return dump_main(argc, argv),
             b"info" => return info_main(argc, argv),
             b"gone" => return gone_main(argc, argv),
             b"cap" => return cap_main(argc, argv),

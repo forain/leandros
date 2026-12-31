@@ -3,7 +3,9 @@
 
   windows-disk.py make IMG clean|hibernated   ESP with Windows' boot manager (a dummy), MSR, an NTFS volume, 26 GiB free
   windows-disk.py make IMG refused            the same with three volumes nobody may install next to: one Windows wants to check,
-                                              one in use by a hibernated Windows elsewhere, one encrypted with BitLocker
+                                              one in use by a hibernated Windows elsewhere, one encrypted with BitLocker;
+                                              and after them a swap partition with the mark of a hibernated Linux
+  windows-disk.py hibernate IMG               the Windows volume of a disk made before is now that of a hibernated Windows
   windows-disk.py check IMG BEFORE            after an install: Windows' partitions, their bytes and its ESP files are the
                                               same as in BEFORE, and only LeandrOS' own were added
   windows-disk.py boot IMG                    LeandrOS becomes what the firmware starts by itself (for a scratch copy)
@@ -16,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 VOLUMES = os.path.join(HERE, "..", "..", "userland", "leandros-install", "test")
 MIB = 2048  # sectors
 REFUSED = ("dirty", "other", "bitlocker")
+SWAP_TYPE = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"
 TOTAL = 28 * 1024 * MIB
 ESP, MSR, WIN = (2 * MIB, 300 * MIB), (302 * MIB, 16 * MIB), (318 * MIB, 1024 * MIB)
 TYPES = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
@@ -40,7 +43,10 @@ def make(img, state):
     volumes = REFUSED if state == "refused" else (state,)
     wins = [(WIN[0] + i * WIN[1], WIN[1]) for i in range(len(volumes))]
     more = len(volumes) - 1
-    for i, (t, n, (first, length)) in enumerate(zip(TYPES + TYPES[2:] * more, NAMES + NAMES[2:] * more, (ESP, MSR, *wins))):
+    swap = [(wins[-1][0] + WIN[1], 64 * MIB)] if state == "refused" else []
+    types = TYPES + TYPES[2:] * more + (SWAP_TYPE,) * len(swap)
+    names = NAMES + NAMES[2:] * more + ("swap",) * len(swap)
+    for i, (t, n, (first, length)) in enumerate(zip(types, names, (ESP, MSR, *wins, *swap))):
         ents[i * 128:(i + 1) * 128] = struct.pack("<16s16sQQQ72s", uuid.UUID(t).bytes_le, uuid.uuid4().bytes_le, first, first + length - 1,
                                                   0, n.encode("utf-16-le"))
     disk = uuid.uuid4().bytes_le
@@ -62,10 +68,10 @@ def make(img, state):
                 f.seek(first * 512)
                 f.write(b"\xeb\x58\x90-FVE-FS-".ljust(510, b"\0") + b"\x55\xaa")
                 continue
-            for line in open(os.path.join(VOLUMES, f"ntfs-{volume}.hex")):
-                off, data = line.split()
-                f.seek(first * 512 + int(off, 16))
-                f.write(bytes.fromhex(data))
+            ntfs(f, first, volume)
+        for first, _ in swap:
+            f.seek(first * 512 + 4086)
+            f.write(b"S1SUSPEND\0")
         with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(img))) as d:
             fat = os.path.join(d, "esp.img")
             run("mkfs.fat", "-C", fat, str(ESP[1] // 2), "-F", "32", "-n", "SYSTEM")
@@ -79,6 +85,21 @@ def make(img, state):
             with open(fat, "rb") as e:
                 while b := e.read(1 << 20):
                     f.seek(len(b), 1) if b.count(0) == len(b) else f.write(b)
+
+
+def ntfs(f, first, volume):
+    for line in open(os.path.join(VOLUMES, f"ntfs-{volume}.hex")):
+        off, data = line.split()
+        f.seek(first * 512 + int(off, 16))
+        f.write(bytes.fromhex(data))
+
+
+def hibernate(img):
+    with open(img, "r+b") as f:
+        # The rows of a volume are those that are not zero.
+        f.seek(WIN[0] * 512)
+        f.write(bytes(1 << 20))
+        ntfs(f, WIN[0], "hibernated")
 
 
 def table(img):
@@ -123,4 +144,4 @@ def boot(img):
             run("mcopy", "-i", esp(img), os.path.join(d, n), "::/EFI/BOOT/" + n)
 
 
-{"make": make, "check": check, "boot": boot}[sys.argv[1]](*sys.argv[2:])
+{"make": make, "hibernate": hibernate, "check": check, "boot": boot}[sys.argv[1]](*sys.argv[2:])

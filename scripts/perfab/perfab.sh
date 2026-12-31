@@ -8,7 +8,7 @@
 #                                  report    table: median (IQR), score = L vs A, EC2 score beside it
 #                                  down      stop both guests
 #                                  all       prepare, up, run, report, down (down also on failure)
-#   opts: --reps N (5)  --groups "micro net blk fs" (default: micro net blk; fs = file systems, fuse = FUSE passthrough, fsc = copies on xfs, vnet = guest to host)  --cases "syscall clock lo_tcp ..." (all)
+#   opts: --reps N (5)  --groups "micro net blk fs" (default: micro net blk; fs = file systems, fuse = FUSE passthrough, fsc = copies on xfs, fsx = create, write and fsync on xfs, vnet = guest to host)  --cases "syscall clock lo_tcp ..." (all)
 #         --run DIR (reuse a run dir)  --no-l / --no-a (boot only one guest)
 # Env: PERFAB_DIR (/data/perfab: work dir, must be on a real disk, never tmpfs)  PERFAB_VCPUS (2)  PERFAB_MEM (4G)
 #      PERFAB_DISK_GIB (4: size of each NVMe scratch image)  NETSECS DISKSECS MICROSECS (5 5 1)
@@ -142,7 +142,7 @@ INIT
 }
 
 XFS_UUID=70666278-6673-4000-8000-000000000001   # fixed: LeandrOS writes only to volumes that its command line names
-fs_groups() { [[ " $GROUPS_ " =~ \ (fs|fsw|fsc)\  ]]; }
+fs_groups() { [[ " $GROUPS_ " =~ \ (fs|fsw|fsc|fsx)\  ]]; }
 do_fsimg() {  # the two Linux-mkfs'd images both guests mount (f2fs rw, xfs ro on LeandrOS): built once per ec2bench change
     local f2="$W/fs-f2fs.img" xf="$W/fs-xfs-np.img" mnt
     [[ -f "$f2" && -f "$xf" && "$f2" -nt "$BIN" && "$xf" -nt "$BIN" ]] && return 0
@@ -151,14 +151,14 @@ do_fsimg() {  # the two Linux-mkfs'd images both guests mount (f2fs rw, xfs ro o
     rm -f "$f2" "$xf"; truncate -s 2G "$f2"; truncate -s 2G "$xf"
     mkfs.f2fs -q -f -l pfbf2fs "$f2" || die "mkfs.f2fs failed"
     # the xfs feature set of the real /data volume (tests/xfs/mkimg.sh), but without parent pointers: LeandrOS mounts a volume with them
-    # read-only, and the fsc group writes (hence the image's name: an older fs-xfs.img has them)
+    # read-only, and the fsc and fsx groups write (hence the image's name: an older fs-xfs.img has them)
     mkfs.xfs -q -f -L pfbxfs -m uuid=$XFS_UUID,crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 -i sparse=1,nrext64=1,exchange=1 -n parent=0,ftype=1 -d agcount=4 "$xf" || die "mkfs.xfs failed"
     # explicit fs type + our own loop device: `mount -o loop` autodetect (libblkid) sometimes fails on a fresh image and falls back to
     # probing f2fs first ("wrong fs type"), and a failed mount leaked the loop device. The device is always detached again.
-    local img ty lo rc
+    local img ty=f2fs lo rc
     sync
-    for ty in f2fs xfs; do
-        img="$W/fs-$ty.img"
+    for img in "$f2" "$xf"; do
+        [[ "$img" == "$f2" ]] || ty=xfs
         lo="$(sudo losetup -f --show "$img")" || die "losetup of $img failed"
         if ! sudo mount -t "$ty" "$lo" "$mnt"; then sudo losetup -d "$lo"; die "loop mount of $img failed"; fi
         sudo "$BIN" fsmkdata "$mnt" >/dev/null; rc=$?
@@ -201,8 +201,8 @@ start_l() {
     cp --reflink=auto "$img" "$RUN/L-boot.img"; cp --reflink=auto "$REPO/f2fs-data0-$ARCH.img" "$RUN/L-data0.img"; cp --reflink=auto "$REPO/f2fs-data1-$ARCH.img" "$RUN/L-data1.img"
     cp "$VARS" "$RUN/L-vars.fd"
     # NVMe is read-only by default in LeandrOS: nvme.rw=1 (as the EC2 images). PERFAB_L_CMDLINE adds more (e.g. nvme.msix=1).
-    # The copies of the fsc group go to the xfs image, which LeandrOS mounts read-only without these words.
-    local more="${PERFAB_L_CMDLINE:-}"; [[ " $GROUPS_ " != *" fsc "* ]] || more="xfs.rw=1 xfs.rw_data=1 xfs.rw_uuid=$XFS_UUID $more"
+    # The writes of the fsc and fsx groups go to the xfs image, which LeandrOS mounts read-only without these words.
+    local more="${PERFAB_L_CMDLINE:-}"; [[ ! " $GROUPS_ " =~ \ (fsc|fsx)\  ]] || more="xfs.rw=1 xfs.rw_data=1 xfs.rw_uuid=$XFS_UUID $more"
     local conf="$RUN/limine.conf" off="$RUN/L-boot.img@@1M"
     mtype -i "$off" ::/limine.conf | sed "s|^\([ \t]*cmdline: .*\)\r\?\$|\1 nvme.rw=1 $more|" > "$conf"
     grep -q 'nvme.rw=1' "$conf" || die "could not set nvme.rw=1 in the L boot image limine.conf"

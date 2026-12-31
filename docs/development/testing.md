@@ -150,7 +150,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 |---|---|
 | `nettest`, `udptest`, `tcpresv`, `tcpstream`, `tun`, `ip6` | IPv4 and IPv6 basics, UDP semantics, TCP streams, `tun` |
 | `net-e2e`, `netctltest`, `nmtest`, `wifisim`, `netroam` | The network daemon, the NetworkManager shim, simulated Wi-Fi, roaming |
-| `nettxtest.py`, `netidle`, `linkmon`, `netmetric`, `udppeer`, `inload`, `v6inject`, `leakdns` | The net daemon under load and idle, link changes, injected router advertisements |
+| `nettxtest.py`, `netidle`, `linkmon`, `macvlannic`, `netmetric`, `udppeer`, `inload`, `v6inject`, `leakdns` | The net daemon under load and idle, link changes, a MACVLAN link on e1000e, injected router advertisements |
 | `ssh`, `sshfull`, `sshwhole` | The guest sshd from the host's client, in parts and whole |
 | `podsmoke`, `podbridge`, `podpasta`, `podpause`, `podovl` | podman: root and rootless, bridge, pasta, overlay storage |
 | `bluetooth`, `mt7921sim`, `wifimod` | Bluetooth, the MT7921 simulator, the Wi-Fi stack as a module |
@@ -167,7 +167,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | `lockscreen` | The lock screen: Super+Escape, the panel, `loginctl` and idle lock; a wrong password and an unlock call from a sandbox are refused; a killed lock screen leaves the session locked. Needs a host GPU |
 | `lockbus` | The bus services behind it on private buses, without a GPU: the fingerprint relay, login1's unlock calls, services keep their names; and a fingerprint login on the system bus with a stand-in for fprintd |
 | `flatpak`, `appstream`, `cosmicapk`, `ffreq`, `pktest` | Packages: Flatpak, the app catalogue, the Alpine and LeandrOS package sets |
-| `v4l2comp`, `vdec`, `uvc`, `evtest2`, `hdmiaud` | V4L2, a fake camera, evdev, the Pi 5 HDMI audio logic |
+| `v4l2comp`, `vdec`, `uvc`, `evtest2`, `vmouse`, `hdmiaud` | V4L2, a fake camera, evdev, a virtio mouse, the Pi 5 HDMI audio logic |
 | `kexectest`, `kexecfdt`, `kexecblk`, `kexectryboot`, `kexecel2`, `el2boot` | kexec chains and the EL2 hand-down |
 | `kvm*`, `kvmx86`, `kvmx86opt`, `kvmqemu*` | KVM ([above](#the-kvm-gate)), including an unmodified QEMU with `-accel kvm` inside the guest |
 | `kmodbuild`, `kmodsuite`, `nvmod` | Every module builds; real `kmodctl` load and unload on a private `=m` kernel |

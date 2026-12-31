@@ -56,7 +56,7 @@ authority for what is installed, and the service itself never runs as root.
 |---|---|
 | `Resolve`, `GetPackages`, `GetUpdates`, `SearchNames`, `GetDetails` | `apk.static`, read-only, as the session user |
 | `InstallPackages`, `RemovePackages`, `UpdatePackages` | need root: the password dialog, then `sudo` runs `/usr/libexec/leandros-pk-helper`, which checks the package names and runs `/usr/sbin/apk`. A refusal is the PackageKit error `not-authorized` |
-| `RefreshCache` | the helper with `sudo -n`: `/etc/sudoers` allows exactly `leandros-pk-helper update` without a password, because the store refreshes the lists when it starts |
+| `RefreshCache` | the helper with `sudo -n`: `/etc/sudoers` allows exactly `leandros-pk-helper update` without a password, because the store refreshes the lists when it starts. An `apk update` that gets nowhere for 90 seconds is ended with the reason "the package server does not answer"; a change of packages never is |
 | `InstallFiles`, `GetDetailsLocal`, repository operations | `not-supported` |
 
 - A failed change reports apk's own error lines. A change that worked is reported as done

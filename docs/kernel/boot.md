@@ -308,7 +308,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | Option | Default | Effect | Page |
 |---|---|---|---|
 | `pci.scan=` | auto | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
-| `nvme.queues=N`, `nvme.spin=NS`, `nvme.lat=1`, `nvme.msix=1`, `nvme.irqaff=1` | auto, `0`, off, off, off | I/O queue pairs; how long an MSI-X waiter spins before parking; latency histograms in `/proc/nvme`; interrupts per queue and their CPU | [drivers](../hardware/drivers.md) |
+| `nvme.queues=N`, `nvme.spin=NS`, `nvme.lat=1`, `nvme.msix=1`, `nvme.irqaff=1`, `nvme.park=untimed` | auto, `0`, off, off, off, `timed` | I/O queue pairs; nanoseconds an MSI-X waiter spins before parking; latency histograms in `/proc/nvme`; interrupts per queue and their CPU; park without the 2 ms slice, with a watchdog thread for lost interrupts | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=`, `usb-storage.discard=` | `1`, `0` | SCSI FUA writes; UNMAP for discard | [drivers](../hardware/drivers.md), [block devices](../servers/block-devices.md#discard) |
 | `sdhci.discard=`, `sdhci.cmd23=`, `sdhci.verify=` | `0`, `1` (Pi 4: `0`), `0` | SD card: erase free blocks, announce multi-block requests, read back and compare | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `thermal.crit_action=` | `poweroff` | `log`: only log a critical temperature | [drivers](../hardware/drivers.md) |

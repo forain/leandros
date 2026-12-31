@@ -965,6 +965,12 @@ pub(crate) fn exit_logged_pgid(pgid: Pid, sid: Pid) -> bool {
     EXIT_LOG.lock().any_pending(|e| e.pgid == pgid && e.sid == sid)
 }
 
+/// [`exit_logged_pgid`] for a group of any session: kill(2) of a group whose
+/// last members are zombies succeeds. Call with RUN_QUEUE held.
+pub(crate) fn exit_logged_group(pgid: Pid) -> bool {
+    EXIT_LOG.lock().any_pending(|e| e.pgid == pgid)
+}
+
 /// The session of an exited, not yet waited-for process (getsid(2) on a
 /// zombie). Call with RUN_QUEUE held.
 pub(crate) fn exit_logged_sid(pid: Pid) -> Option<Pid> {

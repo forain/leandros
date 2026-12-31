@@ -342,12 +342,12 @@ int main(void)
 
 	/* The network may still be coming up: retry the token request. */
 	long deadline = now_ms() + wait_s * 1000L;
-	int rc;
-	for (;;) {
+	int rc, tries;
+	for (tries = 1;; tries++) {
 		rc = get_token();
 		if (rc == 0 || now_ms() >= deadline)
 			break;
-		usleep(1000 * 1000);
+		usleep(200 * 1000);
 	}
 	if (rc) {
 		say("IMDS %s:%d unreachable or refused the token (%d), giving up", ep_host, ep_port, rc);
@@ -370,7 +370,10 @@ int main(void)
 		say("instance %s already provisioned", id);
 		return 0;
 	}
-	say("first boot of instance %s (was '%s')", id, old);
+	/* The monotonic clock starts at boot: these times split the wait for the first ssh command. */
+	long t = now_ms();
+	say("first boot of instance %s (was '%s'), %ld.%03ld s after boot, token on try %d", id, old,
+	    t / 1000, t % 1000, tries);
 	int bad = 0;
 	char *key = NULL;
 	int st = meta("/latest/meta-data/public-keys/0/openssh-key", &key);
@@ -404,6 +407,7 @@ int main(void)
 	}
 	fprintf(f, "%s\n", id);
 	fclose(f);
-	say("done");
+	t = now_ms();
+	say("done, %ld.%03ld s after boot", t / 1000, t % 1000);
 	return 0;
 }

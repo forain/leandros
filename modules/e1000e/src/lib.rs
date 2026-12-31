@@ -119,6 +119,7 @@ extern "C" fn info(_: usize, buf: *mut u8, cap: usize) -> usize {
     e1000e::info_lines(&mut s);
     copy_out(&s, buf, cap)
 }
+extern "C" fn rx_all(_: usize, on: bool) -> bool { e1000e::rx_all(on) }
 extern "C" fn driver_name(_: usize, buf: *mut u8, cap: usize) -> usize { copy_out("e1000e", buf, cap) }
 
 static OPS: kmod_kapi::netdev::KNetifOps = kmod_kapi::netdev::KNetifOps {
@@ -151,7 +152,10 @@ fn init() -> i32 {
     e1000e::init(kmod_kapi::cmdline());
     if !e1000e::present() { return -19; }
     match kmod_kapi::netdev::register(kmod_kapi::netdev::Kind::Wired, "eth", &OPS, 0) {
-        Ok(id) => kmod_rt::kinfo!("registered netif {}", id),
+        Ok(id) => {
+            kmod_kapi::netdev::set_rx_all(id, rx_all);
+            kmod_rt::kinfo!("registered netif {}", id);
+        }
         Err(e) => { kmod_rt::kerr!("netdev_register failed: {}", e); return e; }
     }
     let ops = kmod_kapi::pm::KPmOps {

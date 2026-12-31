@@ -36,7 +36,7 @@ All are kernel command-line options, read once. [../kernel/boot.md](../kernel/bo
 | `net.lopoll=` | 1 | 0: the daemon polls loopback instead of the caller |
 | `net.loshard=` | 0 | Number of loopback shard stacks ([Loopback](#loopback)) |
 | `net.txresv=`, `net.rxresv=` | 4096 | Smallest TCP send or receive that is copied outside the stack lock; 0 turns it off, other values are at least 512 |
-| `net.rxall=1` | off | Lets e1000e, r8169 and macb receive frames for other addresses, for MACVLAN links |
+| `net.rxall=1` | off | Lets e1000e, r8169 and macb receive frames for other addresses, for MACVLAN links. Tested with e1000e in QEMU (suite `macvlannic`), not on hardware |
 | `net.nl80211=1` | off | The read-only `nl80211` netlink family |
 | `net.syndiag=1` | off | Traces SYN handling |
 | `net.bcastnet=1` | off | Wakes every socket waiter at most every 100 ms while the stack is active, instead of each socket waking only its own waiters. For comparisons, and as a way out if a wake is ever missed |
@@ -356,6 +356,8 @@ Tests from the host (`.claude/skills/run-leandros/`):
 | `netmetrictest.py`, `netwatchtest.py` | Route metrics; the `netwatch=` option |
 
 `userland/netcheck` measures a real network (`net.test=1` runs it at boot): the NIC, link speed, the lease, DNS, a gateway ping, HTTP and download throughput. `netcheck --get URL [--par N] [--secs S] [--mb M]`, `--if NAME`, `--via HOST PORT [HOLD_S]` (which interface a new flow leaves by) and `--udp-echo PORT [SECS]` are for use by hand. It prints `NETCHECK <step>: PASS|FAIL` lines.
+
+[`scripts/netpath-check.py`](../../scripts/netpath-check.py) measures why a page loads slowly, on LeandrOS and on Linux alike: lookups per name server, connections and pages per address family, lost frames, and with `--watch` the gaps between router advertisements. [`scripts/macvlan-hw-check.sh`](../../scripts/macvlan-hw-check.sh) checks a MACVLAN link on a real card.
 
 ## See also
 

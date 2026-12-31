@@ -167,13 +167,13 @@ LEANDROS_EC2_REAL=1 EC2_KEY_NAME=... EC2_KEY_FILE=... EC2_SG_ID=... EC2_MAX_MINU
 
 `ec2-bench.sh` commands: `build`, `up`, `run`, `report`, `down`, `all`. Options: `--arch`, `--type`,
 `--reps`, `--spot`, `--no-peer` (network tests on loopback, no second instance), `--roles`, `--out`,
-`--dry-run`. Write tests use an extra 8 GiB gp3 volume, never the root volume. After a run, call `down`
+`--only micro,mem,net,blk` (single groups of rows, or `boot` for none), `--dry-run`. Write tests use an extra 8 GiB gp3 volume, never the root volume. After a run, call `down`
 and check that its list of leftovers is empty.
 
 The two tables below are the baseline of 6 December 2026. `scripts/perfab/perfab-report.py` reads them
 for its EC2 column, so their headings and columns must keep their form. They were measured **before**
 the NVMe queue pairs and interrupt completion, the vDSO clock, and later scheduler and system call
-work, and have not been measured again on EC2. Read them as the starting point: at that time memory
+work. A later round has its own section below. Read them as the starting point: at that time memory
 bandwidth, `mmap`, page faults (x86_64) and timer accuracy were level with Linux or better, and system
 calls, process creation, context switches, the loopback network path and parallel disk I/O were
 several times slower. The network rows are loopback inside the instance, not ENA.
@@ -261,6 +261,32 @@ several times slower. The network rows are loopback inside the instance, not ENA
 | syscall_getppid | ns_per_op | 129.2 (128.8-130.2) | 1660 (1655-1708) | 0.08 |
 | udp_lo_rx/udp_rx | mpps | 0.52 (0.51-0.52) | 0.04 (0.04-0.04) | 0.07 |
 | udp_lo_tx/udp_tx | mpps | 0.52 (0.51-0.52) | 0.14 (0.14-0.15) | 0.27 |
+
+### Round of 25 December 2026
+
+Commit a4b7338d4, `--no-peer --reps 5`. Scores, except where a pair LeandrOS / AL2023 is given:
+
+| | t3a.micro | t4g.micro | c6id.large | c7gd.large |
+|---|---|---|---|---|
+| EBS gp3, throughput of all six rows | 0.98-1.00 | 0.99-1.00 | 0.99-1.00 | 0.99-1.00 |
+| EBS 4 KiB randread, 16 threads, p99 ms | 8.3 / 7.6 | 8.3 / 7.5 | 8.4 / 7.0 | 8.3 / 7.0 |
+| EBS 4 KiB randwrite, 16 threads, p99 ms | 8.3 / 7.7 | 8.3 / 7.7 | 8.2 / 6.4 | 8.0 / 6.7 |
+| Instance store, IOPS and MB/s | none | none | 0.87-1.04 | 0.95-1.04 |
+| NVMe interrupts | MSI-X | MSI-X | MSI-X | MSI-X |
+| ENA interrupts | MSI-X | MSI-X | polled | polled |
+| Loopback TCP, 4 streams | 0.82 | 0.46-0.48 | 0.58-0.59 | 0.41-0.49 |
+| Boot to ssh banner, s (one boot) | 15.9 / 21.7 | 12.2 / 14.0 | 15.9 / 12.1 | 9.8 / 11.5 |
+| Boot to first ssh command, s (one boot) | 20.3 / 24.0 | 19.5 / 16.1 | 25.8 / 14.0 | 11.8 / 13.6 |
+
+Three causes are open. The harness records what is needed to find them:
+
+- **Disk tail at 16 threads:** both systems reach the volume's limit of about 3500 IOPS, LeandrOS with a longer
+  tail. Run `--only blk` with images whose `LEANDROS_EC2_CMDLINE` adds `nvme.lat=1`, then also
+  `nvme.irqaff=1 sched.kwakelocal=1`, then `nvme.lat=1 nvme.park=untimed`. `diag-L.txt` holds the histograms.
+- **First ssh command:** run `--only boot` several times. `ssh-L.txt` lists every attempt with its error, and
+  the `EC2INIT` lines in `boot-L.txt` say when the metadata answered and when the key was in place.
+- **`memcpy` of 16 MiB on c6id.large** (score 0.64): run `--only mem`. The row `nothp_memcpy` is AL2023 without
+  transparent huge pages, which LeandrOS does not have.
 
 ## Limitations
 

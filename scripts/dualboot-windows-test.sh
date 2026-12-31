@@ -4,12 +4,13 @@
 #
 #  1. a hibernated Windows: check-windows and the install refuse, the disk stays the same byte for byte;
 #     Then the same for a disk with a volume that Windows wants to check, one of a hibernated Windows elsewhere and one
-#     encrypted with BitLocker; each is named with its reason;
+#     encrypted with BitLocker; each is named with its reason, and the install names the swap partition of a hibernated Linux;
 #  2. `shrink` refuses the Windows volume and says how Windows makes room: LeandrOS never changes a Windows volume.
 #     A Windows that is shut down: without --windows the install refuses and names the option; a dry run with it passes the
 #     gates for Windows and Secure Boot, prints the plan and writes nothing;
 #  3. the install into the free space: Windows' partitions, their bytes and its files on the ESP are the same afterwards, and
-#     the last lines say how to add the boot entry in Windows;
+#     the last lines say how to add the boot entry in Windows. Then that Windows is hibernated: --reinstall refuses, and
+#     the disk stays the same byte for byte;
 #  4. on a copy where the firmware starts LeandrOS: it boots from the new partition and cannot write to Windows' partitions.
 #
 # Env: LEANDROS_INSTALL_BIN: a freshly built leandros-install, pushed into the stick before use.
@@ -27,7 +28,7 @@ STATE="/tmp/leandros-$RUN_ID-ssh"
 export LEANDROS_REMOTE="qemu:$RUN_ID"
 REMOTE="python3 $ROOT/scripts/remote.py"
 DISK="python3 $ROOT/scripts/dualboot-fixture/windows-disk.py"
-IMAGES="stick hibernated hibernated-before refused refused-before windows windows-before scratch"
+IMAGES="stick hibernated hibernated-before refused refused-before windows windows-before again again-before scratch"
 QPID=""
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
@@ -97,6 +98,8 @@ for want in 'p3 [^;]*needs a check' 'p4 [^;]*another volume' 'p5[^;]*BitLocker';
 done
 li ref-install "$IN --windows --yes"
 gate ref-install W1 fail
+gate ref-install H1 fail
+grep -q 'p6 holds a hibernation image' "$WORK/ref-install.log" || fail "the hibernated swap partition is not named"
 if grep -q '^rc=0\|"ev":"done"' "$WORK/ref-install.log"; then fail "installed next to volumes that Windows has to look after"; fi
 stop_vm
 cmp "$WORK/refused.img" "$WORK/refused-before.img" || fail "the disk with the refused volumes changed"
@@ -118,6 +121,7 @@ li dry "$IN --windows --dry-run"
 gate dry W1 pass; gate dry G6 pass; gate dry G5 pass
 # The stick's loader is not signed and the firmware started it.
 gate dry SB pass
+gate dry H1 pass
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" && grep -q '^rc=0' "$WORK/dry.log" || { tail -3 "$WORK/dry.log"; fail "dry run"; }
 stop_vm
 cmp "$WORK/windows.img" "$WORK/windows-before.img" || fail "the dry run wrote to the disk"
@@ -132,6 +136,20 @@ grep '"ev":"info"' "$WORK/install.log" | grep -q bcdedit || fail "no word on the
 ROOT_PU="$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['root_partuuid'])" "$DONE")"
 stop_vm
 $DISK check "$WORK/windows.img" "$WORK/windows-before.img" || fail "Windows' part of the disk"
+
+echo "== reinstall while that Windows is hibernated"
+clone_cp "$WORK/windows.img" "$WORK/again.img"
+$DISK hibernate "$WORK/again.img"
+clone_cp "$WORK/again.img" "$WORK/again-before.img"
+LEANDROS_USB_IMAGE="$STICK" boot_vm stick-again --usb-stick=gpt --install-target="$WORK/again.img,nvme"
+new_bin
+li again "install --mode dualboot --reinstall --target /dev/nvme0n1 --yes --json"
+gate again W1 fail
+grep -q 'hibernated' "$WORK/again.log" || fail "the reinstall does not say that Windows is hibernated"
+if grep -q '^rc=0\|"ev":"done"' "$WORK/again.log"; then fail "reinstalled next to a hibernated Windows"; fi
+stop_vm
+cmp "$WORK/again.img" "$WORK/again-before.img" || fail "the disk of the hibernated Windows changed"
+ok "reinstall refused, disk unchanged"
 
 echo "== LeandrOS starts"
 clone_cp "$WORK/windows.img" "$WORK/scratch.img"
