@@ -9,7 +9,8 @@ table and the root file system in partition 2, as on a real one. The variant has
   discard  FITRIM under writes (`fpostest -t`), and the mount option `discard` on the root (`fpostest -T`). QEMU writes over what the card
            is told to erase, so a wrong block shows in the files these read back
   whole    no panic, no failed discard; the partition table and what is outside the partition are as they were
-With `mod` the driver is the module `sdhci` (CONFIG_SDHCI=m), loaded from the initrd before the root is mounted.
+With `mod` the driver is the module `sdhci` (CONFIG_SDHCI=m), loaded from the initrd before the root is mounted;
+it has no discard, so the two `discard` checks are left out.
 Always emulated (TCG), so it takes long. Not in the default list.
 Usage: sdcardtest.py [aarch64] [mod]
 """
@@ -156,8 +157,9 @@ def main():
         run("mkdir -p /home/sdL /home/sdM /home/sdT /tmp/sdL /tmp/sdM", 60)
         check("file systems on loop devices", run("/bin/fpostest -M /home/sdM /tmp/sdM", 1200)[0])
         check("a loop device loses its file", run("/bin/fpostest -L /home/sdL /tmp/sdL", 1200)[0])
-        check("fstrim under writes", run("/bin/fpostest -t /home/sdT", 1200)[0])
-        check("mount option discard on the root", run("mount -o remount,discard / && /bin/fpostest -T /home/sdT", 1200)[0])
+        if not MOD:  # the module has no discard (docs/servers/filesystems.md: "with the built-in driver")
+            check("fstrim under writes", run("/bin/fpostest -t /home/sdT", 1200)[0])
+            check("mount option discard on the root", run("mount -o remount,discard / && /bin/fpostest -T /home/sdT", 1200)[0])
         run("sync", 120)
     finally:
         log = ""
