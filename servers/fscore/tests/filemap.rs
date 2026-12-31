@@ -299,14 +299,14 @@ fn memory_writes_make_new_pages_in_runs() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
-/// `fscore.readpin` is one switch for all tests of this file: shared by those that turn it on, alone for the one that needs it off.
+/// `set_readpin` is one switch for all tests of this file: shared by those that turn it on, alone for the one that needs it off.
 static READPIN_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// Long cached reads of files in memory pin their pages (`fscore.readpin=2`), at least until the guard is dropped.
+/// Long cached reads pin their pages, at least until the guard is dropped.
 #[must_use]
 fn pinned_reads(e: &Env) -> std::sync::RwLockReadGuard<'static, ()> {
     let g = READPIN_USE.read().unwrap_or_else(|p| p.into_inner());
-    set_readpin(2);
+    set_readpin(true);
     e.st.cheap_pins.store(true, Relaxed);
     g
 }
@@ -315,7 +315,7 @@ fn pinned_reads(e: &Env) -> std::sync::RwLockReadGuard<'static, ()> {
 #[test]
 fn a_cached_read_takes_no_look_at_the_size() {
     let _alone = READPIN_USE.write().unwrap_or_else(|p| p.into_inner());
-    set_readpin(0);
+    set_readpin(false);
     for policy in [WritePolicy::Memory, WritePolicy::Back] {
         let e = env(4096);
         let fm = e.fm(policy);

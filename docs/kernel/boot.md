@@ -290,7 +290,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `fscore.fs=` | | no effect any more: every file system runs on fscore (xfs parses the word, f2fs logs it) | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast paths | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
-| `fscore.onecopy=`, `fscore.readpin=` | off | overwrites of cached pages with one copy; cached reads over 8 KiB with one lock hold | [fscore](../servers/fscore.md) |
+| `fscore.onecopy=` | off | overwrites of cached pages with one copy | [fscore](../servers/fscore.md) |
 | `fs.sharedmnt=1` | off | further mounts of one xfs, vfat, exfat or ext4/3/2 volume are handled as those of f2fs | [fscore mounts](../design/fscore-mount.md) |
 | `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
