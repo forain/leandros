@@ -38,6 +38,8 @@ ok() { echo "ok: $*"; }
 cleanup() { [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true; rm -f "$STATE"; }
 trap cleanup EXIT
 
+# Linux has sha256sum, macOS has shasum; unquoted on purpose (xargs needs a word list).
+SHA=sha256sum; command -v sha256sum >/dev/null || SHA="shasum -a 256"
 # The installer built in this tree; without one (a farm machine has only the images) the stick's own.
 LI=leandros-install
 new_bin() { [ ! -f "$BIN" ] || { $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'; LI=/tmp/leandros-install; }; }
@@ -71,10 +73,10 @@ while n:
     b = f.read(min(n, 1 << 24)); assert b; h.update(b); n -= len(b)
 print(h.hexdigest())' "$1" "$2" "$3"; }
 hpart() { local a b; a=$(pent "$1" "$2" "First sector"); b=$(pent "$1" "$2" "Last sector"); hrange "$1" "$a" $((b - a + 1)); }
-hgpt() { echo "$(dd if="$1" bs=1048576 count=1 2>/dev/null | shasum -a 256 | cut -d' ' -f1) $(dd if="$1" bs=1048576 skip=$(( $(file_size "$1") / 1048576 - 1 )) 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"; }
+hgpt() { echo "$(dd if="$1" bs=1048576 count=1 2>/dev/null | $SHA | cut -d' ' -f1) $(dd if="$1" bs=1048576 skip=$(( $(file_size "$1") / 1048576 - 1 )) 2>/dev/null | $SHA | cut -d' ' -f1)"; }
 esp_snap() { # foreign ESP files only: names + hashes
     local d="$WORK/espsnap"; rm -rf "$d"; mkdir -p "$d"; mcopy -s -n -i "$1@@2M" :: "$d" 2>/dev/null
-    (cd "$d" && find . -type f ! -path './EFI/leandros/*' ! -name leandros.conf ! -name NvVars | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256 | cut -d' ' -f1
+    (cd "$d" && find . -type f ! -path './EFI/leandros/*' ! -name leandros.conf ! -name NvVars | LC_ALL=C sort | xargs $SHA) | $SHA | cut -d' ' -f1
 }
 use_loader() { # <img> <default entry or orig>
     local ESP="$1@@2M"
@@ -165,7 +167,7 @@ ok "snapshots taken (gpt $G0)"
 # file content (OVMF writes its NvVars file and FAT bookkeeping on the first ESP it sees, so those are ignored).
 fullsnap() {
     local d="$WORK/fullsnap"; rm -rf "$d"; mkdir -p "$d"; mcopy -s -n -i "$1@@2M" :: "$d" 2>/dev/null
-    echo "$(hgpt "$1") $(for n in 2 3 4 5 6 7; do hpart "$1" "$n"; done | tr '\n' ' ') $(cd "$d" && find . -type f ! -name NvVars | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256)"
+    echo "$(hgpt "$1") $(for n in 2 3 4 5 6 7; do hpart "$1" "$n"; done | tr '\n' ' ') $(cd "$d" && find . -type f ! -name NvVars | LC_ALL=C sort | xargs $SHA | $SHA)"
 }
 neg() { # <name> <img> <gate>
     local n=$1 img=$2 gate=$3
@@ -222,7 +224,7 @@ echo "== phase 6: host asserts"
 BYTES=$(extract_root "$IMG" "$WORK/root.img")
 # The installer compared the copy with its source (step verify, above); after that it removed the stick's identity
 # from the copy, so the root must differ from done.root_sha256. The fsck and the comparison after the boot follow.
-[ "$(head -c "$BYTES" "$WORK/root.img" | shasum -a 256 | cut -d' ' -f1)" != "$RSHA" ] || fail "the installed root still equals the stick's root (step identity did nothing)"
+[ "$(head -c "$BYTES" "$WORK/root.img" | $SHA | cut -d' ' -f1)" != "$RSHA" ] || fail "the installed root still equals the stick's root (step identity did nothing)"
 ok "installed root: verified copy with an identity of its own"
 python3 "$ROOT/scripts/fsck-f2fs.py" "$WORK/root.img" > "$WORK/fsck.log" 2>&1 || { tail -8 "$WORK/fsck.log"; fail "fsck-f2fs.py on the reinstalled root"; }
 ok "fsck-f2fs.py: $(tail -1 "$WORK/fsck.log" | cut -c1-90)"
