@@ -71,7 +71,6 @@ A synthetic file system is a tree of attributes and providers declared in tables
 | `fscore.fillg=` | `1` | `0` turns off the guards that stop a racing lookup from caching a stale entry |
 | `fscore.pattr=` | `1` | changes of names return the parent's new attributes, which replace the cached ones; `0` drops and re-fetches, `2` compares |
 | `fscore.onecopy=` | `0` | overwriting cached pages: `1` copies straight into the pinned page, `2` under the page-cache lock |
-| `fscore.readpin=` | `0` | large cached reads copy from pinned pages: `1` all files, `2` files in memory only |
 | `fscore.fs=` | | no effect: every file system runs on fscore. xfs still parses the word (and the mount option `fscore=0\|1`), f2fs logs it |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close ([vfast](../development/perf/vfast.md#what-the-typed-paths-do)) |
 | `vfs.fast=` | `0` | `1` enables per-CPU stat and open routing memos, `2` verifies them |

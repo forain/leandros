@@ -1991,10 +1991,6 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::vmm::COPY_TRACK.store(cmdline_knob("mm.copytrack").map_or(true, |v| v != "0"), core::sync::atomic::Ordering::Relaxed);
     // `mm.shmmax_mb=N` (default 0, no limit): shared anonymous memory, System V segments, memfds and built-in tmpfs together.
     mm::shmem::set_limit(cmdline_knob("mm.shmmax_mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).saturating_mul((1 << 20) / mm::buddy::PAGE_SIZE));
-    let faadapt = cmdline_knob("mm.faadapt").map_or(false, |v| v != "0");
-    mm::vmm::set_fault_adapt(faadapt);
-    mm::vmm::set_fault_run(cmdline_knob("mm.farun").map_or(false, |v| v != "0"));
-    serial_print_str(if faadapt { "[mm] fault-around: adaptive growth on\n" } else { "[mm] fault-around: adaptive growth off\n" });
     mm::pageref::REFAUDIT.store(cmdline_knob("mm.refaudit").map_or(false, |v| v != "0"), Ordering::Relaxed);
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
     if cmdline_knob("mm.kshrink").map_or(false, |v| v == "1") { mm::shrink::PRESSURE_ON.store(true, core::sync::atomic::Ordering::Relaxed); }
