@@ -284,6 +284,9 @@ fn open_part(dev: &str) -> Result<Part, String> {
     let total = disk.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? / ss;
     let g = Gpt::read(&mut disk, ss, total)?;
     let e = g.entry(n - 1).ok_or_else(|| format!("{} is not in the GPT", dev))?;
+    if e.first > e.last || e.last >= total {
+        return Err(format!("{}: its GPT entry {}..{} does not fit the disk", dev, e.first, e.last));
+    }
     let (first, len) = (e.first * ss / 512, (e.last - e.first + 1) * ss / 512);
     not_windows(&mut disk, e.first * ss, dev)?;
     Ok(Part { disk, g, n, first, len, ss, dev: dev.to_string() })
@@ -753,6 +756,8 @@ pub fn shrink(o: &Opts) -> Result<(), String> {
         return Err("refusing to modify the disk without --yes".into());
     }
     let mut p = open_part(&dev)?;
+    // Not in `recover`: a table damaged meanwhile must not stand in the way of an undo.
+    p.g.check_ranges()?;
     let sb = p.read_sb()?;
     let root = o.root.clone().unwrap_or_else(|| BACKUP_ROOT.to_string());
     let mut fails: Vec<String> = vec![];
