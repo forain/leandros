@@ -1659,7 +1659,9 @@ fn self_test_setup() -> i32 {
 
     println!("== Only Windows on the disk");
     unsafe { std::env::set_var("FAKE_WINDOWS", "1") }; // single-threaded, as above
-    send(&mut app, Message::Change(Page::Confirm));
+    // The install above deleted the password hash; the way over the Account page writes it again.
+    send(&mut app, Message::Change(Page::Account));
+    send(&mut app, Message::Next);
     let _ = argv();
     send(&mut app, Message::Windows(false));
     check!(!app.dry_ok && app.needs_windows(), "refused, and the choice is offered (gates {:?})", app.gates.iter().filter(|g| g.2 == "fail").collect::<Vec<_>>());
