@@ -14,7 +14,7 @@ initrd and command line that stand on the FAT partition of the disk in question.
 
 Usage: LEANDROS_RUN_ID=<lane> python3 piinstalltest.py [aarch64]      (needs mtools; about 7 GB in the source tree)
 """
-import json, os, re, shutil, signal, struct, subprocess, sys, time
+import hashlib, json, os, re, shutil, signal, struct, subprocess, sys, time
 
 import imgclone
 from rootstricttest import REPO, copy_sparse, drv, serial, sha256_file
@@ -199,11 +199,14 @@ class T:
                 self.check(f"live: refused: {name}", rc == 1 and why in out, f"rc {rc}: {out[-400:]}")
             rc, out = self.run(env, feed + go + disk["dev"] + " --dry-run", 120)
             self.check("live: dry run", rc == 0 and '"dry_run":true' in out, out[-600:])
-            rc, out = self.run(env, f"cmp -n 4194304 {disk['dev']} /dev/zero", 120)
-            self.check("live: nothing written so far", rc == 0, out[-200:])
+            _, out = self.run(env, f"head -c {4 * MIB} {disk['dev']} | sha256sum", 120)
+            self.check("live: nothing written so far", hashlib.sha256(bytes(4 * MIB)).hexdigest() in out, out[-300:])
 
             t0 = time.time()
-            self.run(env, f"({feed}{go}{disk['dev']} > /tmp/pi.log 2>&1; echo $? > /tmp/pi.rc) > /dev/null 2>&1 &")
+            # in braces: the driver puts "; ..." behind the command, and "&;" is a syntax error
+            rc, out = self.run(env, f"{{ ({feed}{go}{disk['dev']} > /tmp/pi.log 2>&1; echo $? > /tmp/pi.rc) > /dev/null 2>&1 & }}; sleep 2; ls /tmp/pi.log")
+            if not self.check("live: the installer starts", rc == 0, out[-400:]):
+                return None
             rc, seen, moved = None, None, time.time()
             while rc is None and time.time() - t0 < INSTALL_SECS and time.time() - moved < STALL_SECS:
                 _, out = self.run(env, "n=0; while [ ! -s /tmp/pi.rc ] && [ $n -lt 15 ]; do sleep 2; n=$((n+1)); done; echo END=$(cat /tmp/pi.rc); tail -n 1 /tmp/pi.log; grep ' sd[a-z] ' /proc/diskstats", 90)
@@ -231,7 +234,7 @@ class T:
     def stuck(self, env):
         """The installer does not end: what it waits for, before the guest is stopped."""
         for cmd in ("tail -n 5 /tmp/pi.log; grep -E 'Mem|Dirty|Writeback|Cached' /proc/meminfo; cat /proc/diskstats",
-                    "for p in $(pidof leandros-install); do grep -E 'State|VmRSS' /proc/$p/status; cat /proc/$p/wchan /proc/$p/syscall /proc/$p/stack; done; ps",
+                    "for c in $(grep -l leandros-ins /proc/[0-9]*/comm); do p=$(echo $c | cut -d/ -f3); grep -E 'State|VmRSS' /proc/$p/status; cat /proc/$p/wchan /proc/$p/syscall /proc/$p/stack; done; ps -A | tail -n 30",
                     "dmesg | tail -n 40"):
             try:
                 rc, out = self.run(env, cmd, 30)
