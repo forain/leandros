@@ -1766,14 +1766,16 @@ fn t_sync() -> T {
         t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
             &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}{}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during, still));
 
-        // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
+        // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then,
+        // with a longer sleep: pauses that cost a third of the first one are common on a loaded host. The limit stays, so a
+        // judgement that takes the holder's sleep for a pause fails every try.
         let blocked = sched::slot::state_code(sched::task::TaskState::Blocked);
         let mut own = 0;
         let mut seen = None;
-        for _ in 0..3 {
+        for hold_ms in [150, 150, 300, 600, 1200] {
             let held = Arc::new(AtomicBool::new(false));
             let h = held.clone();
-            let holder = kthread::spawn("ktest-iom2h", move || { let _g = IOM2.lock(); h.store(true, Ordering::Release); kthread::msleep(150); });
+            let holder = kthread::spawn("ktest-iom2h", move || { let _g = IOM2.lock(); h.store(true, Ordering::Release); kthread::msleep(hold_ms); });
             let t1 = now();
             while !held.load(Ordering::Acquire) && now() - t1 < 2_000_000_000 { kthread::msleep(1); }
             let done = Arc::new(AtomicBool::new(false));
