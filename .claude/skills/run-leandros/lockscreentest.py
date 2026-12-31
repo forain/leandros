@@ -136,6 +136,10 @@ def main():
     if not listening:
         return
     ds.shot("desktop")
+    # Password questions of programs: the desktop's own agent (cosmic-osd) must be let in by the check of who registers.
+    agent = wait("agent", lambda: in_logs("agent registered: ") > 0, 60)
+    refused = in_logs("agent refused: ")
+    step("polkit_agent", agent and refused == 0, f"refused: {refused}")
 
     lock = Lock()
     ds.key("meta_l-esc")
@@ -216,5 +220,5 @@ if __name__ == "__main__":
             if ds.SER:
                 ds.SER.close()  # `stop` reads the session log over the serial line
             ds.drv("stop", t=120)
-    wanted = 12
+    wanted = 13
     sys.exit(0 if len(VERDICT) == wanted and all(VERDICT.values()) else 1)
