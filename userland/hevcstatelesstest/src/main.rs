@@ -19,7 +19,7 @@
 #![no_std]
 #![no_main]
 #![feature(c_variadic)]
-#![allow(non_camel_case_types, dead_code, static_mut_refs)]
+#![allow(non_camel_case_types, static_mut_refs)]
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
@@ -49,7 +49,6 @@ fn panic(_i: &core::panic::PanicInfo) -> ! { unsafe { _exit(134) } }
 
 // ---- uapi ------------------------------------------------------------------------------------
 const VIDIOC_QUERYCAP: usize = 0x8068_5600;
-const VIDIOC_ENUM_FMT: usize = 0xC040_5602;
 const VIDIOC_S_FMT: usize = 0xC0D0_5605;
 const VIDIOC_REQBUFS: usize = 0xC014_5608;
 const VIDIOC_QUERYBUF: usize = 0xC058_5609;
@@ -144,7 +143,7 @@ static mut UNESC: [u8; 1 << 19] = [0; 1 << 19];
 static mut POSBUF: [u32; 1 << 18] = [0; 1 << 18];
 
 // ---- V4L2 plumbing ----------------------------------------------------------------------------
-struct Dev { vid: c_int, media: c_int, req: c_int, out_map: *mut u8, out_len: usize, cap_map: [*mut u8; NCAP], cap_len: usize, cap_bpl: u32 }
+struct Dev { vid: c_int, req: c_int, out_map: *mut u8, out_len: usize, cap_map: [*mut u8; NCAP], cap_len: usize, cap_bpl: u32 }
 
 unsafe fn ioc<T>(fd: c_int, cmd: usize, arg: &mut T) -> c_int { ioctl(fd, cmd, arg as *mut T as usize) }
 
@@ -514,7 +513,7 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     let mut ctl: [(u32, &mut [u8]); 2] = [(CID_DECODE_MODE, &mut mode[..]), (CID_START_CODE, &mut sc[..])];
     if set_ctrls(vid, -1, &mut ctl) < 0 { return verdict(clip, fourcc, false, b"S_EXT_CTRLS decode mode/start code", 0); }
     if reqbufs(vid, T_OUT, 1) < 1 || reqbufs(vid, T_CAP, NCAP as u32) < NCAP as i32 { return verdict(clip, fourcc, false, b"REQBUFS", 0); }
-    let mut dev = Dev { vid, media, req: -1, out_map: core::ptr::null_mut(), out_len: 0, cap_map: [core::ptr::null_mut(); NCAP], cap_len: 0, cap_bpl };
+    let mut dev = Dev { vid, req: -1, out_map: core::ptr::null_mut(), out_len: 0, cap_map: [core::ptr::null_mut(); NCAP], cap_len: 0, cap_bpl };
     let (m, l) = map_buf(vid, T_OUT, 0);
     if m.is_null() { return verdict(clip, fourcc, false, b"mmap output", 0); }
     dev.out_map = m; dev.out_len = l;

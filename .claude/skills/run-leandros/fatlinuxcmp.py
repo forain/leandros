@@ -51,10 +51,6 @@ def b64script(name, text):
     return f"echo {base64.b64encode(text.encode()).decode()} | base64 -d > /tmp/{name}"
 
 
-def opts(o):
-    return ("iocharset=utf8," + o).rstrip(",") if "vfat" else o
-
-
 def linux_side():
     res, sp = {}, {}
     for n, ty, o in CASES:

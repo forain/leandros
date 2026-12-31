@@ -406,14 +406,27 @@ impl<T: BulkTransport> ScsiDisk<T> {
         if c.transferred < 1 {
             return Err(MscErr::ShortTransfer);
         }
-        // Qualifier != 0: no device on this LUN. Type: direct access / RBC.
-        if inq[0] >> 5 != 0 || !matches!(inq[0] & 0x1F, 0x00 | 0x0E) {
+        // Qualifier != 0: no device on this LUN. Type: direct access / RBC, or a CD/DVD drive, which is read
+        // as a read-only disk with 2048-byte sectors (READ(10) and READ CAPACITY(10) are the same commands).
+        if inq[0] >> 5 != 0 || !matches!(inq[0] & 0x1F, 0x00 | 0x05 | 0x0E) {
             return Err(MscErr::NoDevice);
         }
         self.removable = c.transferred >= 2 && inq[1] & 0x80 != 0;
+        let optical = inq[0] & 0x1F == 0x05;
 
         self.wait_ready()?;
         self.read_capacity()?;
+        if optical != (self.sector_size == 2048) {
+            return Err(MscErr::UnsupportedSectorSize(self.sector_size));
+        }
+        if optical {
+            // No mode pages are asked: nothing is ever written, so neither the cache nor the write protection matter.
+            self.read_only = true;
+            self.write_cache = false;
+            self.dpofua = false;
+            self.unmap = None;
+            return Ok(());
+        }
         // Reduced block commands: such a device is not asked for its cache (as in Linux usb-storage).
         self.probe_modes(inq[0] & 0x1F == 0x0E);
         // SPC-3 or later only: older devices have none of these pages.
@@ -478,7 +491,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
             bs = u32::from_be_bytes([r16[8], r16[9], r16[10], r16[11]]);
             sectors = l.checked_add(1).ok_or(MscErr::InvalidArg)?;
         }
-        if bs != 512 && bs != 4096 {
+        if bs != 512 && bs != 2048 && bs != 4096 {
             return Err(MscErr::UnsupportedSectorSize(bs));
         }
         self.sector_size = bs;

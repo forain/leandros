@@ -623,7 +623,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
     let mut eng = Engine { told: HashMap::new(), conn: conn.clone(), sh: sh.clone(), exported: HashSet::new(), adapter: false, last: HashMap::new() };
     eng.sync().await;
     // The name last: whoever got us activated sees a complete object tree.
-    conn.request_name(NAME).await?;
+    crate::own_name(&conn, NAME).await?;
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_millis(1500));
         loop {

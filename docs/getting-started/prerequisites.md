@@ -4,31 +4,34 @@ What a host needs before `./scripts/build-all.sh` can produce a bootable image a
 
 ## What a public checkout can build
 
-The scripts look for a staging directory, `~/code/leandros-artifacts`, and several of them have that path written in. Clone to `~/code/leandros` and create it:
+The full image, for x86_64 and aarch64, builds from public sources alone. On an x86_64 machine with Ubuntu 24.04:
 
 ```sh
-mkdir -p ~/code/leandros-artifacts && cd ~/code
-git clone https://github.com/forain/leandros.git
-```
-
-**The full image cannot be built from the public repositories alone yet.** These parts are not published:
-
-| Missing | Needed by |
-|---|---|
-| `~/code/leandros-artifacts/m3-gl-stack/sysroot-<arch>`, the dynamic musl sysroot (no script creates it from nothing) | The GPU test tools, `sudo-rs`, `pam_rundir` and greetd. `build-all.sh` stops at `build_gputests` |
-| `~/code/leandros-artifacts/m6-session-bins`, the recipe for libcosmic programs | The installer GUI; `LEANDROS_OPTIONAL_PORTS=leandros-installer` builds without it |
-| `../crossterm`, version 0.29.0 with a fix for cursor-position replies | `brush`, the shell; there is no root image without it |
-| The LeandrOS platform files of `../doomgeneric`, and `doom1.wad` | DOOM; leave the directory out and DOOM is skipped |
-
-What needs none of them is the kernel, the in-tree programs, the initrd and the boot image:
-
-```sh
-./scripts/build-userland.sh --target x86_64 --release    # --target aarch64 for AArch64
-KMOD_ONLY=1 ./scripts/build-all.sh --arch x86_64
+git clone https://github.com/forain/leandros.git && cd leandros
+./scripts/release/deps-ubuntu.sh        # apt packages, LLVM 21, rustup with the pinned toolchain
+./scripts/release/inputs.sh x86_64      # siblings, crossterm, Limine, fonts, musl sysroots; prints every input with its hash
+./scripts/build-all.sh --arch x86_64
 ./scripts/run-qemu.sh x86_64 --no-gpu
 ```
 
-This starts the kernel and `init`, but there is no root file system with a shell, so no login.
+For the other architecture write `aarch64` in the last three commands. The aarch64 build is a cross build; some of its steps run in emulated containers, so the machine needs the `qemu-aarch64` binfmt handler (`qemu-user-static`, which `deps-ubuntu.sh` installs). Building on an arm64 machine has not been tried.
+
+`inputs.sh` puts `brush`, `crossterm`, `coreutils`, `bottom-leandros` and `disks-rs` beside the checkout and uses `~/code/leandros-artifacts` for the sysroots. It keeps what is there and right, and stops at a checkout it did not make. It removes the package cache of the architecture you did not ask for; `LEANDROS_INPUTS_KEEP_CACHE=1` keeps it.
+
+Measured in an empty Ubuntu 24.04 container with 6 CPUs and 16 GB of memory:
+
+| | x86_64 | aarch64 |
+|---|---|---|
+| `deps-ubuntu.sh` | 1 min 6 s | 1 min 1 s |
+| `inputs.sh` | 3 min 55 s | 4 min 11 s |
+| `build-all.sh` | 15 min 21 s | 27 min 0 s |
+| disk in use at the peak | 14.3 GiB | 13.3 GiB |
+
+The disk figures include the installed tools and packages, for one architecture. Keep 20 GB free. About 3 GB are downloaded.
+
+Not in such an image: DOOM (its sources and data are not public) and the panel's Sound applet.
+
+The package locks in `ports/alpine` name exact Alpine edge versions, and Alpine keeps only the newest of each. When a pinned version is no longer served, `inputs.sh` moves the locks to the current versions and says so. The build then differs from the committed one and its version ends in `-dirty`. Set `LEANDROS_APK_LOCKED=1` to use the committed locks exactly, or fail.
 
 ## Rust toolchain
 
@@ -92,7 +95,7 @@ sudo pacman -S clang lld llvm base-devel python git curl zstd openssl           
 
 ## The clang/lld musl cross toolchain
 
-Third-party userspace (brush, coreutils, the ports) and every in-tree C program are built for `{x86_64,aarch64}-unknown-linux-musl` with **clang and lld**; **zig is not needed and must not be installed for this tree** (it used to provide `zig cc`; the migration finished on 2026-11-17 and a full build on both arches with a poisoned `zig` on `PATH`, which logs every call, recorded none). Why the change: `zig cc` always injected its own `compiler_rt`, whose hidden-local `memcpy`/`memset`/`libm` symbols poisoned musl's, and its sysroot could not be pinned to the one the image ships. The replacement links against the **same musl the image runs**.
+Third-party userspace (brush, coreutils, the ports) and every in-tree C program are built for `{x86_64,aarch64}-unknown-linux-musl` with **clang and lld**; zig is not used. The toolchain links against the **same musl the image runs**.
 
 The host needs LLVM 21 or newer: macOS `brew install llvm lld` (without `lld`, `mk-sysroot.sh` writes a `ld.lld` shim around Rust's bundled `rust-lld -flavor gnu` into `$LEANDROS_TOOLCHAIN/bin`, so the Rust toolchain alone is enough); Linux `clang lld llvm` from the distribution.
 
@@ -103,7 +106,7 @@ Two families of wrappers drive the cross-build:
 - **Static** - `scripts/toolchain/<arch>-linux-musl-{cc,c++}`: static non-PIE musl executables, no aarch64 outline atomics, `cc-rs`'s `--target=` spelling stripped; C++ is static libc++, libc++abi and libunwind. `-shared`, `-pie` and `-dynamic` links stay dynamic. The older `scripts/cc-<arch>-musl.sh`, `scripts/linker-<arch>-musl.sh` and `scripts/ar-musl.sh` are thin entry points into them; `ar-musl.sh` is `llvm-ar`, needed because `cc-rs` otherwise picks macOS `ar`, whose Mach-O archives `ld.lld` cannot read (the objects compile and every symbol comes back undefined at link time).
 - **Dynamic** - `scripts/toolchain/dyn/`: the wrappers for the COSMIC and GL stack, which links against a sysroot made for the tree's package locks (`dyn/sysroot.sh <arch>` prints where) and so produces the dynamic musl binaries the desktop needs. `dyn/install.sh` rewrites the forwarders under `<artifacts>/{m6-session-bins,m3-gl-stack}/toolchain`, so run it from the checkout that should be canonical.
 
-Without the toolchain, `build-all.sh` fails with a fix-it message instead of skipping the shims and C conformance tests.
+Without the toolchain, `build-all.sh` fails with a fix-it message instead of skipping the shims and the C programs.
 
 ## Container tooling
 

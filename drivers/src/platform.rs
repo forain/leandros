@@ -148,6 +148,9 @@ pub fn unregister_owner(owner: u16) -> Vec<usize> {
 /// Is the device with this `compatible` announced and claimed? (ktest)
 pub fn is_claimed(compat: &str) -> Option<bool> { DEVS.lock().iter().find(|e| e.compat == compat).map(|e| e.claimed) }
 
+/// The `compatible` of every announced device that no driver has claimed, in the order of the announcements.
+pub fn unclaimed() -> Vec<String> { DEVS.lock().iter().filter(|d| !d.claimed).map(|d| d.compat.clone()).collect() }
+
 /// Number of announced devices and of unclaimed ones (diagnostics, `kmodctl`).
 pub fn counts() -> (usize, usize) {
     let g = DEVS.lock();

@@ -14,13 +14,14 @@
 //! The agent's dialog is used all the same, by the PackageKit facade: `Current` of the interface
 //! org.leandros.AuthenticationAgents names the agent, and packagekit.rs calls it. Nothing is
 //! authorized by that: sudo checks the password (src/bin/polkit-agent-helper-1.rs). Only cosmic-osd
-//! can register, and the first one stays as long as it is on the bus.
+//! can register, from outside a sandbox and while it runs, and the first one stays as long as it is on the bus.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
 //! broker. fprintd's verify/enroll actions and mounting removable media are granted to a login user whose process belongs
 //! to the active local session, see `authorize`. init knows the sessions (`session <pid>` on `/run/user/initctl`).
 
 use std::collections::HashMap;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Mutex;
 
 use zbus::zvariant::OwnedValue;
@@ -211,6 +212,20 @@ struct Authority {
 /// The session's dialog, by either name of the directory.
 const AGENT_EXE: [&str; 2] = ["/usr/bin/cosmic-osd", "/bin/cosmic-osd"];
 
+/// Whether the process that `pid` and `pidfd` stand for is the session's dialog; if not, the answer it gets. In a mount
+/// namespace of its own any program can have that path.
+pub(crate) fn is_agent(pid: u32, pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+    let ours = crate::login1::in_our_namespaces(pid);
+    crate::login1::still_runs(pidfd)?;
+    match (exe, ours) {
+        (Ok(exe), Ok(true)) if AGENT_EXE.iter().any(|a| exe == std::path::Path::new(a)) => Ok(()),
+        (Ok(_), Ok(true)) => Err("only cosmic-osd is an authentication agent here"),
+        (Ok(_), Ok(false)) => Err("not from a sandbox"),
+        _ => Err("the calling process cannot be looked at"),
+    }
+}
+
 async fn on_the_bus(conn: &zbus::Connection, name: &str) -> bool {
     let Ok(name) = zbus::names::BusName::try_from(name) else { return false };
     match zbus::fdo::DBusProxy::new(conn).await {
@@ -224,11 +239,21 @@ impl Authority {
         let denied = |m: &str| Err(zbus::fdo::Error::AccessDenied(m.into()));
         let Some(sender) = sender else { return denied("no sender") };
         let name = zbus::names::BusName::try_from(sender.as_str()).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let pid = zbus::fdo::DBusProxy::new(conn).await?.get_connection_unix_process_id(name).await?;
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
-        if !AGENT_EXE.iter().any(|a| exe == std::path::Path::new(a)) {
-            log(format_args!("agent refused: {sender} pid {pid} {}", exe.display()));
-            return denied("only cosmic-osd is an authentication agent here");
+        // One answer for number and descriptor, so that it is about one process.
+        let creds = match zbus::fdo::DBusProxy::new(conn).await?.get_connection_credentials(name).await {
+            Ok(c) => c,
+            Err(e) => {
+                log(format_args!("agent refused: {sender}: {e}"));
+                return denied("the caller cannot be identified");
+            }
+        };
+        let (Some(pid), Some(pidfd)) = (creds.process_id(), creds.process_fd()) else {
+            log(format_args!("agent refused: {sender}: the bus does not say which process it is"));
+            return denied("the caller cannot be identified");
+        };
+        if let Err(why) = is_agent(pid, pidfd.as_fd()) {
+            log(format_args!("agent refused: {sender}, process {pid}: {why}"));
+            return denied(why);
         }
         let others: Vec<String> = self.agents.lock().unwrap().iter().map(|a| a.2.clone()).filter(|s| *s != sender).collect();
         let mut gone = Vec::new();

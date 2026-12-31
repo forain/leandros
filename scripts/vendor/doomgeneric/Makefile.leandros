@@ -91,19 +91,17 @@ SRCS = am_map.c d_event.c d_items.c d_iwad.c d_loop.c d_main.c d_mode.c d_net.c 
        v_video.c w_wad.c z_zone.c w_main.c w_file_leandros.c leandros_stubs.c
 
 # OBJDIR isolates one build's .o files from every other concurrent build in
-# this same shared, non-git sibling directory. build-all.sh passes a value
-# unique per worktree+arch (derived from the calling LEANDROS_ROOT), so two
-# worktrees — or two arches of the same worktree — never read or clobber each
-# other's .o files. The bare default ($(ARCH)) only matters for a manual,
+# this same shared, non-git sibling directory. build-all.sh passes a directory
+# inside the calling tree's target/, per arch, so two worktrees — or two arches
+# of the same worktree — never read or clobber each other's .o files. The bare default ($(ARCH)) only matters for a manual,
 # interactive `make` invoked directly in this directory, where there is
 # exactly one build in flight at a time.
 OBJDIR ?= $(ARCH)
 
 OBJS = $(addprefix $(OBJDIR)/, $(SRCS:.c=.o))
 
-# The final binary. build-all.sh passes DOOM_BIN inside its own OBJDIR and
-# copies the result into its worktree, so what an image ships is what THAT
-# worktree linked. The bare default (doom-$(ARCH) next to the sources) is the
+# The final binary. build-all.sh passes a path in its own worktree's
+# target/doom/, so what an image ships is what THAT worktree linked. The bare default (doom-$(ARCH) next to the sources) is the
 # historical shared path, kept for a manual `make` and for older trees.
 #
 # The shared default was a real hazard, not a theoretical one: when another
@@ -138,9 +136,6 @@ $(DOOM_BIN): $(OBJS) $(LIBC)
 
 # Scoped to the current OBJDIR/ARCH only — never wipes another worktree's or
 # another arch's in-flight object directory or finished binary. build-all.sh
-# no longer calls this (per-worktree OBJDIR isolation makes it unnecessary:
-# within one worktree the doomgeneric source never changes mid-build, so an
-# incremental rebuild is always safe and strictly faster); it remains for
-# manual use.
+# does not call this (it runs make with -B); it remains for manual use.
 clean:
 	rm -rf $(OBJDIR) $(DOOM_BIN)

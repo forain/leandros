@@ -1,22 +1,8 @@
 # `/dev/netctl`: the network control protocol
 
-`/dev/netctl` is the one control node for network interfaces and Wi-Fi. A client:
+`/dev/netctl` is the one control node for network interfaces and Wi-Fi. A client reads interface, IPv4, Wi-Fi, scan and saved-profile state from it and, if it is allowed to, scans, connects, disconnects, switches the radio and reloads profiles. Its clients are the [`netctl` command](#the-netctl-command), the NetworkManager shim in `ports/sysbus` that the COSMIC network applet talks to, and tests.
 
-- reads interface, IPv4, Wi-Fi, scan and saved-profile state from it, and
-- if it is allowed to, scans, connects, disconnects, switches the radio and reloads profiles.
-
-Clients include the `netctl` CLI, the NetworkManager shim in `ports/sysbus` that the COSMIC network applet talks to, and tests.
-
-**Status: frozen at ABI version 1 (2026-10-15, lane ncabi).** The byte-level definition is the `no_std` crate [`lib/netctl-abi`](../../lib/netctl-abi). The kernel and userland both use it, so the ABI cannot drift. This page specifies the semantics. Where this page and the crate disagree on a byte, the crate wins, and the disagreement is a documentation bug. Change the protocol only by appending (see [Versioning](#versioning)).
-
-Implementation lanes:
-
-| Lane | Part |
-|---|---|
-| L1 | The interface registry (`drivers/src/netdev.rs`) and one IP stack per interface (`servers/net`) |
-| L2 | The device itself (`servers/net/src/netctl/`) |
-| L3 | The Wi-Fi backends behind [`drivers/src/wifi_api.rs`](../../drivers/src/wifi_api.rs) |
-| L4 | The NM shim |
+The protocol is frozen at ABI version 1 and changes only by appending (see [Versioning](#versioning)). The bytes are defined by the `no_std` crate [`lib/netctl-abi`](../../lib/netctl-abi), which the kernel and userland both use; this page specifies the semantics. Where the two disagree on a byte, the crate wins and this page has a fault.
 
 ## Overview
 
@@ -28,7 +14,7 @@ Implementation lanes:
 | Overflow | Lossless. The queue is dropped, then `RESYNC` and a fresh snapshot follow |
 | Profiles | `/etc/leandros/network/profiles.{a,b}`, A/B slots, `seq` + CRC-32, newest valid wins. Userland writes them, the kernel reads them |
 | Interfaces | `lo` = ifindex 1. Wired NICs are `eth0`, `eth1`, …, and Wi-Fi is `wifi0`. Default route metric: wired 100, Wi-Fi 600 |
-| Security | WPA2-PSK and WPA3-Personal (SAE) with 802.11w management frame protection on radios that report `wifi_caps::SAE` / `PMF`: the simulated radio `wifi_sim`, the Intel driver (`iwlwifi.sae=0` forces WPA2) and, through host SAE with external auth, the Pi 5 Broadcom chip (see below) |
+| Security | WPA2-PSK and WPA3-Personal (SAE) with 802.11w management frame protection on radios that report `wifi_caps::SAE` / `PMF`: the simulated radio `wifi_sim`, the Intel driver (`iwlwifi.sae=0` forces WPA2) and the Pi 5 Broadcom chip, where the host does SAE (see [WPA3 and roaming](#wpa3-and-roaming)) |
 
 ## Permission model
 
@@ -68,6 +54,8 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
   | `ENODEV` | unknown ifindex, or the wrong kind of interface |
   | `EINVAL` | malformed struct or lengths |
   | `ENOTTY` | unknown ioctl |
+  | `ENOMEM` | no memory for the answer of a list query |
+  | `EMFILE` / `ENFILE` | too many opens (see [Snapshot on open](#snapshot-on-open)) |
   | `EOPNOTSUPP` | AKM or feature not available |
   | `ENETDOWN` | radio off or firmware not ready |
 - **Time.** `time_ms`/`since_ms`/`last_seen_ms` are boot-time milliseconds (CLOCK_BOOTTIME). The 32-bit ones wrap after 49 days. `NcScanInfo.time_ms` is 64-bit.
@@ -89,8 +77,10 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 | `NETCTL_DISCONNECT` | `_IOW('N',0x22)` | `0x40104E22` | `NcIfReq` | **W** |
 | `NETCTL_SET_RADIO` | `_IOW('N',0x23)` | `0x40104E23` | `NcRadio` | **W** |
 | `NETCTL_RELOAD_PROFILES` | `_IOWR('N',0x24)` | `0xC0104E24` | `NcReload` (out) | **W** |
-| `NETCTL_SET_METRIC` | `_IOW('N',0x25)` | — | `NcMetric` (`ifindex`, `metric`; 0 = default) | **W** |
-| `NETCTL_NETWATCH_DISARM` | `_IO('N',0x30)` | `0x00004E30` | none | **W** — stop the kernel trial watchdog (`netwatch=` knobs) for this boot; `espctl promote` issues it |
+| `NETCTL_SET_METRIC` | `_IOW('N',0x25)` | `0x40104E25` | `NcMetric` (`ifindex`, `metric`; 0 = default) | **W** |
+| `NETCTL_NETWATCH_DISARM` | `_IO('N',0x30)` | `0x00004E30` | none | **W** |
+
+`NETWATCH_DISARM` stops the kernel's trial watchdog (the `netwatch=` boot options) for this boot; `espctl promote` issues it.
 
 ### Queries (`NcQuery`, 32 bytes)
 
@@ -125,7 +115,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 - **Attempt ids strictly increase within a boot.** `CONNECT` ids are below 2^31. Attempts started by autoconnect get kernel-assigned ids with **bit 31 set** (`wifi_mgr::AUTO_ATTEMPT_BIT`), increasing among themselves. A client may therefore ignore a `WIFI_STATE` whose `attempt` is older than the one it is tracking (the NM shim does). A wired `CONNECT` returns attempt 0.
 - **Profile mode** (`INLINE` clear): `profile_uuid` must name a loaded profile (`ENOENT` otherwise). Its SSID, AKM, PMF and secret are used. `BSSID` + `bssid` may pin one AP.
 - **Inline mode** (`INLINE` set): `ssid`/`ssid_len` (1..32), `akm`, `pmf` and `secret`/`secret_len` (0..128) come from the struct.
-  - The secret is a passphrase (8..63), 64 hex digits (a raw PSK), or later an SAE password (≤ 128).
+  - The secret is a passphrase (8..63), 64 hex digits (a raw PSK), or an SAE password (≤ 128).
   - `profile_uuid` is optional here, and is only a label echoed in `NcWifiState`.
   - Nothing is persisted. To save a network, write the profile first, then `RELOAD_PROFILES`, then `CONNECT` by uuid. That is the NM shim's `AddAndActivateConnection` path.
 - `HIDDEN` probes the SSID directly.
@@ -141,7 +131,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 **`DISCONNECT` (`NcIfReq`: `ifindex`, `flags`)**
 
 - **Wi-Fi:** send a deauthentication and reach `DISCONNECTED` (reason `USER`) within **`DISCONNECT_DEADLINE_MS` (2 s)**.
-  - nmrs calls `Device.Disconnect` before every connect and waits at most 10 s for it.
+  - The applet's NetworkManager client calls `Device.Disconnect` before every connect and waits at most 10 s for it, hence the deadline.
   - Any firmware restart happens after the state is reported, not before.
   - Autoconnect on that interface stays suppressed until the next `CONNECT` or `RELOAD_PROFILES` (NM semantics), unless `KEEP_AUTOCONNECT` is set.
 - **Wired:** admin down. Stop DHCP, drop the address and routes at once (no carrier grace period; TCP on that interface is reset), and clear `ADMIN_UP` (oper `DOWN`). `IFACE_CHANGED` and `IPV4` (state `NONE`) follow within one net-daemon pass. A wired `CONNECT` sets `ADMIN_UP` again and restarts DHCP. Available when `features::WIRED_ADMIN` is set; without it, `DISCONNECT` on wired answers `EOPNOTSUPP`. The admin state is not persisted: every interface boots admin up.
@@ -151,7 +141,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 
 - Sets the interface's route metric (`IfRt.metric`); 0 restores the default. The default is wired 100 (+n), Wi-Fi 600, or the boot knob `net.metric.<ifname>=<n>` (`iface::default_metric`), so `default` restores the knob value. CLI: `netctl metric <if> <n>` and `netctl metric <if> default`.
 - The netctl views are kicked and `IFACE_CHANGED` is emitted. Only new flows follow a changed default route; existing sockets keep their stack. On-link routes still use longest prefix first, so `eth0`'s own subnet stays reachable when the default route moves to `wifi0` (`/proc/net/route` keeps the on-link entry).
-- The NetworkManager shim does not map `ipv4.route-metric` to it yet (open).
+- The NetworkManager shim does not map `ipv4.route-metric` to it.
 
 **`SET_RADIO` (`NcRadio`: `ifindex` (0 = all Wi-Fi), `on`)**
 
@@ -248,7 +238,7 @@ offset size field
 
 ### Snapshot on open
 
-The node has 64 opens in all; a user other than root gets at most 16 of them (`EMFILE`), and 8 are kept for root.
+The node has 64 opens in all (`ENFILE` beyond). A user other than root gets at most 16 of them (`EMFILE`), and 8 are kept for root.
 
 Every `open(2)` gets a complete snapshot before any delta, so a late opener has full state with no race against a separate query. This applies to read-only opens too. Every snapshot record carries the `SNAPSHOT` flag, and the block appears in this order:
 
@@ -327,7 +317,7 @@ any state ──SET_RADIO off / rfkill──▶ RADIO_OFF ──on──▶ DISC
 | `ASSOC_REJECTED` | 5 | as above | 120 reason 8 |
 | `TIMEOUT` | 6 | no auth/assoc response or EAPOL message | 120 reason 11 |
 | `FW_ERROR` | 7 | firmware error/restart | 120 reason 1 |
-| `UNSUPPORTED_SECURITY` | 8 | SAE-only before WPA3, TKIP pairwise, EAP, … | 120 reason 1 |
+| `UNSUPPORTED_SECURITY` | 8 | SAE-only on a radio without SAE, TKIP pairwise, EAP, … | 120 reason 1 |
 | `DEAUTH_BY_AP` | 9 | `ieee_reason` holds the 802.11 reason | 30 reason 8 |
 | `BEACON_LOSS` | 10 | | 30 reason 8 |
 | `USER` | 11 | `DISCONNECT` | 30 reason 39 |
@@ -340,8 +330,7 @@ Rules a client may rely on:
 - Autoconnect runs only while the interface is disconnected: a working connection is never left for autoconnect reasons.
 - Candidate order (NetworkManager's): highest `priority` (0 by default, the legacy profile too), then the most recently connected (this boot first, then the stored `timestamp_s`), then the legacy network, then the signal. After a failed activation — the user's or autoconnect's — autoconnect therefore returns to the network it was on last.
 - A profile that failed with `WRONG_KEY` is skipped by autoconnect (`BLOCKED_WRONG_KEY`) until `RELOAD_PROFILES` or an explicit `CONNECT`. The block is only set when several distinct access points agree (`wifi.wrongkey_bss=N`, default 2, 1 = block on the first) and the profile never worked, so one AP with a bad handshake does not lock out a good profile.
-- **WPA/WPA2 mixed mode** with a TKIP group key is joinable: pairwise CCMP, group TKIP receive-only (the log says `WPA/WPA2 mixed mode: pairwise CCMP, group TKIP (receive only)`); verified on the laptop against a mixed-mode AP. Group-key and TKIP counters appear in `/proc/net/wifi`. On the Pi 5 the 4-way handshake can also run in the host when the firmware has no supplicant: AKM 6 (PSK-SHA256) and MFP follow the AP's RSN element, with KDF-SHA256, AES-CMAC (descriptor version 3) and the IGTK in `wifi_crypto`.
-- A first join must carry the RSN element in the association info (the Pi's `assoc_info` buffer is 512 bytes, with the late `wpaie` read); without it the AP rejected the handshake.
+- **WPA/WPA2 mixed mode** with a TKIP group key is joinable: pairwise CCMP, group TKIP receive-only (the log says `WPA/WPA2 mixed mode: pairwise CCMP, group TKIP (receive only)`). Group-key and TKIP counters appear in `/proc/net/wifi`. On the Pi 5 the 4-way handshake can also run in the host when the firmware has no supplicant: AKM 6 (PSK-SHA256) and MFP follow the AP's RSN element, with KDF-SHA256, AES-CMAC (descriptor version 3) and the IGTK in `wifi_crypto`.
 - A failure of one access point — auth or association refused, deauthenticated during the handshake, no answer, or a second link it ended within 30 s of connecting (within 2 min) — backs that BSS off: 15 s, 60 s, 120 s, then 300 s (kept across `RELOAD_PROFILES`; cleared when it connects). Other failures back the profile off: 10 s, 30 s, then 60 s.
 - A BSS that is not `JOINABLE` gets one log line with its RSN element (group/pairwise ciphers, AKMs, MFPC/MFPR) and the cause; a `CONNECT` to it fails `UNSUPPORTED_SECURITY` with that cause as the message (TKIP group cipher, PSK-SHA256 or FT-PSK as the only AKM, MFP required, SAE-only, 802.1X, WPA1, WEP). The NM shim does not export non-`JOINABLE` BSSs.
 - One attempt is bounded by `CONNECT_DEADLINE_MS` (15 s) up to CONNECTED. DHCP comes on top of that.
@@ -349,7 +338,17 @@ Rules a client may rely on:
   - A transition AP falls back to PSK only for protocol reasons (status 77, H2E mismatch).
   - It never falls back on `WRONG_KEY`.
 
-WPA3 and roaming (`wifi_sae.rs`, `wifi_sim.rs`): a radio with `wifi_caps::SAE` + `PMF` joins SAE-only and MFPR networks. SAE runs on group 19 with hash-to-element (hunt-and-peck for APs without H2E), anti-clogging tokens and PMKSA caching per (BSS, secret); the 4-way handshake then uses key descriptor version 3 and installs the IGTK, and management frames are BIP-CMAC-128 protected: a deauthentication without a valid MIC or with a replayed packet number is ignored, SA Query requests are answered. A transition-mode AP (`PSK` + `SAE`) is joined with SAE, falling back to PSK if SAE fails for a reason other than the key. A radio with `wifi_caps::ROAM` (+ `SCAN_CONNECTED`) roams: the background scan (signal below -75 dBm, `wifi_pure::ROAM_SCAN_MS`) looks for a joinable BSS of the same SSID at least `ROAM_MARGIN_DB` (10 dB) stronger and reassociates to it, reusing the PMKSA when it has one. Real hardware: iwlwifi runs the same SAE code (`wifi_sae.rs`) against a real transition-mode AP, with the msg3 RSNE/RSNXE compared parsed against the beacon and the Transition Disable KDE honoured. The PSK fallback happens only when the AP never answers SAE; once SAE worked for a profile on a BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for it and that state is stored in the profile slot file (the `SAE_ONLY` flag and `sae_bss`), so it survives a reboot. `netctl forget-sae SSID|UUID` clears it, as does setting the profile's akm to `psk`. On the Pi 5 the CYW43455 firmware lists `sae_ext` and `mfp` but not `sae`, so [`brcmf`](../../drivers/src/brcmf/netdev.rs) does SAE on the host: the firmware asks for it with an external-auth event, the host runs the commit/confirm exchange (H2E when the AP's RSNXE asks for it), does the 4-way itself and authorizes the port afterwards. A host PMKSA cache backs reconnects, but the firmware requests external auth on every join, so a reconnect is still a full exchange. The SAE key derivation is checked against RFC 5903/9380 and hostapd vectors (`drivers/iwlwifi-tests`, `sae_selftest`) and the SAE point arithmetic is branch-free and constant-time.
+### WPA3 and roaming
+
+The code is `wifi_sae.rs` (shared by every radio) and the drivers.
+
+- **What is joined.** A radio with `wifi_caps::SAE` + `PMF` joins SAE-only networks and networks that require management frame protection. A transition-mode AP (`PSK` + `SAE`) is joined with SAE.
+- **SAE.** Group 19 with hash-to-element (hunt-and-peck for APs without H2E), anti-clogging tokens, and PMKSA caching per (BSS, secret). The 4-way handshake then uses key descriptor version 3 and installs the IGTK. The message 3 RSNE and RSNXE are compared, parsed, against the beacon.
+- **Protected management frames** use BIP-CMAC-128. A deauthentication without a valid MIC or with a replayed packet number is ignored, and SA Query requests are answered.
+- **No downgrade.** The PSK fallback on a transition AP happens only when the AP never answers SAE. Once SAE worked for a profile on a BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for it. That state is stored in the profile slot file (the `SAE_ONLY` flag and `sae_bss`), so it survives a reboot. `netctl forget-sae SSID|UUID` clears it, as does setting the profile's akm to `psk`.
+- **Roaming.** A radio with `wifi_caps::ROAM` (+ `SCAN_CONNECTED`) scans in the background when the signal is below -75 dBm (`wifi_pure::ROAM_SCAN_MS`). It reassociates to a joinable BSS of the same SSID that is at least `ROAM_MARGIN_DB` (10 dB) stronger, and reuses the PMKSA when it has one.
+- **Pi 5.** The CYW43455 firmware lists `sae_ext` and `mfp` but not `sae`, so [`brcmf`](../../drivers/src/brcmf/netdev.rs) does SAE on the host: the firmware asks for it with an external-auth event, the host runs the commit/confirm exchange (H2E when the AP's RSNXE asks for it), does the 4-way handshake itself and authorizes the port afterwards. A host PMKSA cache exists, but the firmware requests external auth on every join, so a reconnect is still a full exchange.
+- **Tests.** The key derivation is checked against RFC 5903/9380 and hostapd vectors (`drivers/iwlwifi-tests`, `sae_selftest`). The SAE point arithmetic is branch-free and constant-time.
 
 ## Profiles file
 
@@ -365,7 +364,7 @@ mkfs pre-creates both slots, empty. **A zero-length slot counts as absent:** wit
 The model has three parts:
 
 - **Writer:** a userland `netdev` member, normally the NM shim or the `netctl` CLI.
-- **Reader:** the kernel, at boot (when the root filesystem is up, where `wifi.conf` is read today) and on `RELOAD_PROFILES`.
+- **Reader:** the kernel, at boot (when the root filesystem is up, where `wifi.conf` is read too) and on `RELOAD_PROFILES`.
   - The boot load always publishes, even with no slot and no legacy network, so the first generation seen by clients and Wi-Fi backends is **1**. The legacy `wifi.conf` / `wifi.ssid=` network is merged into that same list (flag `LEGACY`). Generation 0 means "never published": until then a backend (`wifi_mgr`) autoconnects from its own legacy fallback.
 - **No secrets through the node:** the kernel republishes only secret-free metadata. A non-member can see saved networks but cannot read the slot files, which hold the secrets.
 
@@ -442,7 +441,7 @@ Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the 
 - flag `LEGACY`;
 - uuid = `util::derive_uuid(UUID_DOMAIN_LEGACY, ssid)`;
 - `akm::AUTO` (or `NONE` with no psk);
-- priority 0 (NetworkManager's default; it was −1000 until lane netroam);
+- priority 0 (NetworkManager's default);
 - autoconnect on.
 
 It is dropped when a stored profile has the same SSID. It cannot be edited through the slots. To take it over, save a profile for the same SSID.
@@ -457,12 +456,9 @@ It is dropped when a stored profile has the same SSID. It cannot be edited throu
   - Events: `emit(ifindex, WifiEvent::{State, Signal, ScanStarted, ScanDone, Bss, BssGone})` into the sink netctl installs with `set_event_sink`.
   - Profiles: `set_profiles`/`with_profiles`.
   - Lock order: a backend may emit while holding its own lock. netctl never calls a backend while holding its queue lock.
-- **Interfaces**: the netif registry of lane L1, `drivers/src/netdev.rs`. Its names and types are listed in the `wifi_api.rs` module docs:
-  - `Kind`
-  - `NetifOps`
-  - `register(kind, ops, idx, driver) -> ifindex`
-  - `get`
-  - `for_each`
+- **Interfaces**: the netif registry [`drivers/src/netdev.rs`](../../drivers/src/netdev.rs) (`Kind`, `NetifOps`, `register(kind, ops, idx, driver) -> ifindex`, `get`, `for_each`); its module docs are the API.
+- **The device**: [`servers/net/src/netctl/`](../../servers/net/src/netctl); the kernel passes the node's `'N'` ioctls to it.
+- **Wi-Fi radio class** ([`wifi_class.rs`](../../drivers/src/wifi_class.rs), [`wifi_radio.rs`](../../drivers/src/wifi_radio.rs)). A radio driver (iwlwifi, brcmf, the simulator) registers a `KWifiRadioOps` table. The kernel owns one connection manager (`wifi_mgr::Mgr`) for each radio and runs it on its own kthread through the `KRadio` adapter. The state machine, autoconnect, scan cache, profiles and backoff therefore exist once, and a driver supplies only radio operations. `/proc/net/wifi` and the netctl attach walk the class registry, so nothing outside a driver names a particular radio. iwlwifi can be a [loadable module](../kernel/modules.md) (`IWLWIFI` is a tristate); with a device present the radio thread pins the module, so an unload is only clean without a device.
 
 ## Versioning
 
@@ -475,15 +471,34 @@ It is dropped when a stored profile has the same SSID. It cannot be edited throu
 
 ## The `netctl` command
 
-[`userland/netctl`](../../userland/netctl/src/main.rs) takes `-h`/`--help` on every subcommand (usage on stdout, exit 0, no action), rejects an unknown option with exit 2, and accepts an SSID that starts with `-` after `--`. Besides the connection commands (`connect`, `save`, `forget`, `profiles`, `watch`, ...) it has `forget-sae SSID|UUID` (clear the stored WPA3 state of a profile) and `duid`, which init runs at boot to hand the persisted DHCPv6 DUID to the net server ([networking.md](networking.md)). A help request before any `--` never reaches the daemon, so `netctl connect --help` no longer tries to join an SSID named `--help`; `netctltest` has CLI cases for it.
+[`userland/netctl`](../../userland/netctl/src/main.rs) is the command-line client. Reading needs no rights; a change needs root or the `netdev` group.
+
+| Command | Does |
+|---|---|
+| `netctl status`, `netctl ifaces` | interfaces, addresses and Wi-Fi state |
+| `netctl scan [IF]`, `netctl bss [IF]` | scan, and list the networks seen |
+| `netctl connect [--] SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]` | join without saving (`A`: `auto`, `none`, `psk`, `psk-sha256`, `sae`) |
+| `netctl connect --uuid UUID` | join a saved profile |
+| `netctl disconnect [IF] [--keep-auto]` | disconnect; on a wired interface, admin down |
+| `netctl up IF` | admin up of a wired interface |
+| `netctl metric IF N\|default` | route metric of an interface |
+| `netctl radio on\|off [IF]` | soft rfkill |
+| `netctl profiles` | list saved profiles |
+| `netctl save [--] SSID [PASS] [--prio N] [--hidden] [--no-auto]` | save a profile |
+| `netctl forget [--] SSID\|UUID` | delete a profile |
+| `netctl forget-sae SSID\|UUID` | clear the stored WPA3-only state of a profile |
+| `netctl reload` | `RELOAD_PROFILES` |
+| `netctl watch [--no-snapshot] [--for S] [--stamp]` | print events; `--stamp` records successful connects in the profiles (the boot service `netctl-watch`) |
+| `netctl duid` | hand the saved DHCPv6 DUID to the net server; init runs it at boot ([networking.md](networking.md#dhcpv6)) |
+
+Every subcommand takes `-h`/`--help` (usage on stdout, exit 0, no action). An unknown option exits with 2. An SSID that starts with `-` goes after `--`.
 
 ## Code and tests
 
-- [`lib/netctl-abi`](../../lib/netctl-abi): types, ioctl numbers, event encoder and `Reassembler`, profile parser and serializer, CRC-32, helpers (NM quality, channel ↔ frequency, UUID text, deterministic UUIDs, secret validation).
-  - Run its host tests with `cargo test -p netctl-abi --target aarch64-apple-darwin`, or your host triple.
-  - The tests pin every offset and ioctl value, round-trip every event kind including the 32-byte-SSID split, and cover torn and corrupt slots, newest-wins selection, skipped entries and newer-geometry files.
-- [`drivers/src/wifi_api.rs`](../../drivers/src/wifi_api.rs): the backend seam.
-- **Wi-Fi radio class** ([`wifi_class.rs`](../../drivers/src/wifi_class.rs), [`wifi_radio.rs`](../../drivers/src/wifi_radio.rs)). A radio driver (iwlwifi, which can be a [loadable module](../kernel/modules.md), brcmf, the simulator) registers a `KWifiRadioOps` table; the kernel owns the connection manager (`wifi_mgr::Mgr`) for each radio and runs it on its own kthread through the `KRadio` adapter. The state machine, autoconnect, scan cache, profiles and backoff above therefore live once in the kernel and drivers only supply radio operations. `/proc/net/wifi` and the netctl attach walk the class registry, so nothing outside a driver names a particular radio. iwlwifi can be built as a loadable module (`IWLWIFI` is a tristate); with a device present the radio thread pins the module, so unload is only clean without a device.
+- [`lib/netctl-abi`](../../lib/netctl-abi): types, ioctl numbers, event encoder and `Reassembler`, profile parser and serializer, CRC-32, helpers (NM quality, channel ↔ frequency, UUID text, deterministic UUIDs, secret validation). Its host tests (`cargo test -p netctl-abi --target <host triple>`) pin every offset and ioctl value, round-trip every event kind including the 32-byte-SSID split, and cover torn and corrupt slots, newest-wins selection, skipped entries and newer-geometry files.
+- [`servers/net/src/netctl/`](../../servers/net/src/netctl): the device. [`drivers/src/wifi_api.rs`](../../drivers/src/wifi_api.rs): the backend seam. [`drivers/src/wifi_mgr.rs`](../../drivers/src/wifi_mgr.rs): the connection manager.
+- `netctltest` ([`userland/netctl/src/test.rs`](../../userland/netctl/src/test.rs), in the `regress` suite): conformance of the node, and the CLI cases.
+- `netroamtest.py` (`--suite netroam`): roaming, the autoconnect policy and the not-joinable diagnostics on `wifi_sim`. `netmetrictest.py`: metrics. Both are described in [networking.md](networking.md#code-and-tests).
 
 ## See also
 

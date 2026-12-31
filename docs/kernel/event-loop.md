@@ -1,189 +1,176 @@
-# The event-loop layer
+# The event loop: poll, select and epoll
 
-`poll`, `select` and `epoll` are what every event loop in the desktop sits in — tokio, calloop, mio, the `polling` crate, Wayland, D-Bus — so this layer decides both correctness (readiness that is real, edges that are never lost) and idleness (a parked loop must cost nothing). Readiness is always computed by the object that owns the fd; waiters park on one global poll wait-channel; servers publish readiness *edges* onto it with targeted, hash-tagged wakes; and every deadline is serviced by a one-shot timer. This page also covers the fd types that exist mainly to feed event loops: eventfd, timerfd, signalfd and inotify.
-
-## Overview
+`poll`, `select` and `epoll` are what every event loop of the desktop sleeps in (tokio, calloop, mio, Wayland, D-Bus). The kernel implements them itself, with Linux's semantics. Readiness is always computed by the object that owns the descriptor. Waiters sleep on one wait channel, producers announce changes with wakes that name the object, and a sleeping loop costs nothing. This page also covers the descriptors that exist to feed event loops: eventfd, timerfd, signalfd and inotify.
 
 | Piece | Where |
 |---|---|
-| `poll`/`ppoll`/`select`/`pselect6`, `epoll_create1`/`ctl`/`wait`/`pwait`/`pwait2`, readiness routing, deadline service | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
-| `POLL_WAIT_CHANNEL`, tags, `block_on_poll_*`, `wake_poll*`, `request_poll_wake`, deadline hint | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| VFS readiness (`VFS_POLL`): pipes, eventfd, timerfd, signalfd, inotify, ptys, DRM, evdev, VT | [servers/vfs/src/lib.rs](../../servers/vfs/src/lib.rs) |
-| Open file descriptions (epoll item lifetime) | [servers/vfs/src/ofd.rs](../../servers/vfs/src/ofd.rs) |
-| Socket readiness (`NET_POLL`): AF_UNIX, inet, listeners | [servers/net/src/lib.rs](../../servers/net/src/lib.rs) |
-| Original design record | [../design/k2-epoll-design.md](../design/k2-epoll-design.md) |
+| `poll`, `ppoll`, `select`, `pselect6`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, the ready list, deadlines | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
+| The wait channel, tags and keys, `PollSet`, `PollListen`, `WakeRing`, deferred wakes | [sched/src/lib.rs](../../sched/src/lib.rs) |
+| Readiness of files (`VFS_POLL`): pipes, eventfd, timerfd, signalfd, inotify, ptys, DRM, evdev, VT | [servers/vfs/src/lib.rs](../../servers/vfs/src/lib.rs), [pipe.rs](../../servers/vfs/src/pipe.rs) |
+| Open file descriptions | [servers/vfs/src/ofd.rs](../../servers/vfs/src/ofd.rs) |
+| Readiness of sockets (`NET_POLL`) | [servers/net/src/lib.rs](../../servers/net/src/lib.rs) |
+| Limit of registrations per user | [sched/src/share.rs](../../sched/src/share.rs) |
+| Counters (`/proc/wakestat`) | [sched/src/gdwake.rs](../../sched/src/gdwake.rs), [sched/src/idlestat.rs](../../sched/src/idlestat.rs) |
 
-**Who implements what.** The kernel implements `poll`, `ppoll`, `select`, `pselect6` and the `epoll` family natively; musl-linked programs (the whole desktop) call them directly. musl implements `poll` and `select` in userspace on top of `epoll_create1`/`epoll_ctl`/`epoll_pwait`; its `poll` registers each distinct fd once with the union of its entries' events, fans results out to duplicates, treats `EPERM` from `epoll_ctl(ADD)` (a regular file, a directory) as "always ready", and maps `EBADF` to `POLLNVAL` — Linux `poll` semantics, which an earlier version that returned -1 on any `ADD` error did not have (see [../userland/libc.md](../userland/libc.md)).
+## Options and files
 
-**Handles.** A descriptor is translated to what it names before routing: a VFS object is probed by its own number, a socket by its net-server handle (`0x0100_0000` + slot), an epoll fd by its epoll handle (`EPOLL_FD_BASE` = `0x0200_0000` + index). Readiness routing (`poll_fd_state`, `probe_fd_events_seq_inner`) resolves in the *probed* process's fd table (`vfs::resolve_fd`) and dispatches on the handle range; an interest on a socket or epoll fd stores the handle.
+| Name | Default | Effect |
+|---|---|---|
+| `epoll.ready=0` | on | `epoll_wait` asks every registration again after every wake (the reference implementation) |
+| `epoll.kids=0` | on | a nested epoll registration is asked as a whole instead of through its own snapshot |
+| `poll.ready=0` | on | `poll` and `ppoll` ask every descriptor again after every wake |
+| `vfs.inotify=0` | on | inotify off |
+| `sched.wakestat=1` | off | the table of wake outcomes in `/proc/wakestat` |
+| `/proc/sys/fs/epoll/max_user_watches` | 4 % of RAM | registrations of one user in all their instances (`ENOSPC` beyond) |
+| `/proc/pollfds` | | every task that sleeps in one of these calls, with its descriptors, wake tags and `revents` |
+| `/proc/wakestat` | | counters per wake site; lines `# epoll ...` and `# epollx ...` ([debugging.md](../development/debugging.md#procfs-counters)) |
 
 ## How it works
 
-### Real readiness, never fabricated
+### Readiness comes from the object
 
-Each probe asks the object that owns the fd and masks the answer against the requested events (`POLLERR`/`POLLHUP`/`POLLNVAL` are always reported, as Linux):
+A descriptor is first translated to what it names: a file is asked by its number, a socket by its net-server handle, an epoll descriptor by its epoll handle (`EPOLL_FD_BASE`). Each question goes to the owner and the answer is masked with the requested events; `POLLERR`, `POLLHUP` and `POLLNVAL` are always reported.
 
-- **VFS** (`VFS_POLL`): pipe ring occupancy and per-end reference counts, eventfd counter, timerfd expiry, signalfd pending set, pty buffers, DRM events, evdev queues, VT change edges.
-- **Net** (`NET_POLL`): socket peer occupancy and liveness, listener backlog, shutdown state, `SO_ERROR`.
-- **Console stdio**: fd 0 is readable when synthetic console input (a cursor-position reply), a key event or serial data is pending; fd 1/2 are always writable. A pty or `/dev/tty0` on 0/1/2 falls through to `VFS_POLL` instead — a shell under a terminal emulator would otherwise have polled the UART.
-- **Nested epoll fds** are readable exactly when their own interest list has a ready event (never writable), recursing at most `EPOLL_MAX_NEST` = 4 levels like Linux's `EP_MAX_NESTS`; at the limit they report not-ready, which can delay an event but never spin.
+- **Files** (`VFS_POLL`): pipe fill and the number of open ends, eventfd counter, timerfd expiry, signalfd pending set, pty buffers, DRM events, evdev queues, VT changes.
+- **Sockets** (`NET_POLL`): data and room, the peer, listener backlog, shutdown state, `SO_ERROR`.
+- **Console**: descriptor 0 is readable when a key, serial data or a reply of the terminal is pending; 1 and 2 are always writable. A pty or `/dev/tty0` on these numbers is asked as a file.
+- **Nested epoll descriptors** are readable when their own list has a ready event, and never writable. Nesting goes four deep (`EPOLL_MAX_NEST`); beyond that they report not ready.
 
-The pre-Phase-9 code reported whatever the caller *asked* for, unconditionally. Pipe write ends follow Linux's real `POLLOUT` contract: writable only when at least `PIPE_BUF` (4096) bytes are free, measured against a stock Linux pipe (free = 4095 not writable, 4096 writable). Pipe ends are reference-counted: an end held by several fds (via `dup`/`dup2` or inherited across `fork`) signals EOF/`POLLHUP`/`EPIPE` only when the *last* fd on that end closes, so shell pipelines stay correct across `fork`. An empty pipe without a writer is `POLLHUP` without `POLLIN`, as on Linux; `select` takes `POLLHUP` and `POLLERR` for readable, and `POLLERR` for writable. A pipe without a reader has `POLLERR` beside `POLLOUT`.
+Pipes follow Linux exactly. A write end is writable only when at least `PIPE_BUF` (4096) bytes are free. An end that several descriptors hold reports end of file, `POLLHUP` or `EPIPE` only when the last of them is closed. An empty pipe without a writer is `POLLHUP` without `POLLIN`; a pipe without a reader has `POLLERR` beside `POLLOUT`. `select` takes `POLLHUP` and `POLLERR` for readable and `POLLERR` for writable. A pty whose other side is closed reports a hangup.
 
 ### The wait loop
 
-`poll_wait`, `select_wait` and `epoll_wait_until` share one shape:
+`poll`, `select` and `epoll_wait` have one shape:
 
-1. **Probe** every interest. For epoll, each interest is copied out of `EPOLL_INSTANCES` under the lock and the lock dropped *before* the probe, which calls into vfs/net and must never run under a spinlock; results are written to user memory lock-free, then `last_seq`/`ONESHOT` state is committed under a brief re-lock, matched by `(fd, ofd)` since a sibling's `epoll_ctl` may have changed the slot meanwhile. The loop walks only up to the instance's high-water mark `hi`.
-2. Return on events, on deadline, or on a deliverable signal (`EINTR`, or a restart for poll/select — see [signals.md](signals.md#syscall-restart)).
-3. **Park** three-phase on `POLL_WAIT_CHANNEL`: `block_on_poll_prepare_masked(deadline, mask)` publishes Blocked plus the deadline plus the interest mask in one `RUN_QUEUE` hold; a read-only re-probe (and an `EPOLL_CTL_GEN` check) catches an edge that landed between the probe and the prepare; then commit. The re-probe is what closes the check-then-sleep lost wake.
+1. **Ask** every interest. For epoll each interest is copied out of the instance under its lock and the lock is released before the question, which calls into the VFS or the net server. Results are written to user memory without a lock; then the edge state is committed under the lock again, matched by descriptor and description, because another thread's `epoll_ctl` may have changed the entry meanwhile.
+2. **Return** on events, at the deadline, or for a signal that can be delivered (`EINTR`, or a restart for poll and select; [signals.md](signals.md#syscall-restart)).
+3. **Sleep** in three steps on `POLL_WAIT_CHANNEL`: publish the blocked state, the deadline and the wake filter in one hold of the run queue; ask once more; then give up the CPU. The second question catches a change that came between the first one and the sleep.
 
-A woken waiter simply loops: re-probe, and either return or re-park. Every blocking primitive in the kernel has that re-check-after-yield contract, which is what makes a spurious wake always safe — and what lets [job-control stops](signals.md#a-stopped-thread-loses-channel-wakes-on-purpose) drop wakes deliberately.
+A woken waiter asks again and returns or sleeps again. Every blocking primitive of the kernel checks again after it wakes, which is what makes a needless wake safe.
 
-### Readiness edges and targeted wakes
+### Wakes name their object
 
-Producers publish edges with `wake_poll_tagged(tag)`, where `tag = poll_tag(class, index)` hashes the object identity — `PIPE`, `PTY`, `EVENTFD`, `TIMERFD`, `UNIX`/`UNIX_RD`/`UNIX_WR` (per connection end), `INET`, `CONSOLE`, `DEVVT`, `DRM`, `EVDEV`, `WAIT` (a parent in `wait4`, by tgid), `PIDFD` (a process exit, by tgid), `INOTIFY`, `EPOLL` (an instance itself) — to a single bit of a 64-bit mask with a splitmix64 finaliser. A parked poller's `poll_mask` is the OR of its interests' tags, and `unblock_port_tagged` skips any parked task whose mask does not intersect the wake's tag. A hash collision only wakes an extra poller, which re-probes and re-parks; it can never suppress a needed wake.
+A lost wake is a hang, so the rules here are conservative.
 
-**Exact keys on top of the bloom.** Sixty-four bits saturate: a tokio reactor watching AF_UNIX sockets for `EPOLLIN|EPOLLOUT` contributes three tags per socket, so busd with ~45 clients set ~60 of the 64 bits and was woken by nearly every AF_UNIX, pipe and eventfd wake in the system — ten to eighteen tasks per send during video playback, where one was interested. `poll_key(class, index)` is the full 64-bit splitmix64 value whose low six bits are the old tag bit. The objects that are woken by key — connected AF_UNIX data edges (`unix_rd_key`/`unix_wr_key`), pipes (`pipe_key`), eventfds (`eventfd_key`), timerfds, inet sockets (`inet_key`, the net daemon's per-pass readiness wake), the net daemon's own kick (`NETD_KEY`), GPU syncobjs (`POLL_KEY_SYNCOBJ`) and evdev device nodes (`evdev_poll_key`, forwarded by the VFS for the `DynamicDevice` node) — report the same keys in their `VFS_POLL`/`NET_POLL` probe replies (`data[33]` = `0x4b`, count in `data[34]`, keys in `data[40..64]`), and wake with `wake_poll_key`/`try_wake_poll_key`. A waiter's `PollSet` holds the bloom mask, `poll_kbits` (bits that only keyed interests explain) and up to `POLL_FP_MAX` = 512 16-bit fingerprints; a keyed wake whose bit is in `kbits` reaches the task only on a fingerprint match. Refinement is conservative: an unkeyed contribution to a bit, fingerprint overflow, `widen_poll_masks` and legacy parks are never refined, and bit-only wakes ignore refinement.
+- **Tags.** A producer wakes with `wake_poll_tagged(poll_tag(class, index))`. The tag is one bit of a 64-bit mask, chosen by a hash of the object. A sleeper's mask is the OR of its interests' tags, and a wake skips every sleeper whose mask does not have the bit. A collision only wakes one sleeper too many.
+- **Keys.** 64 bits fill up: a D-Bus daemon with 45 clients had nearly all of them set and was woken by almost every wake of the system. `poll_key(class, index)` is the full 64-bit hash, whose low six bits choose the tag bit. Objects that wake by key (connected AF_UNIX sockets per direction, pipes per end, eventfds, timerfds, inet sockets, GPU syncobjs, evdev devices, DRM, process exits, signals, an epoll instance) report their keys in their answer (`POLL_REPLY_KEYS`). A sleeper's `PollSet` holds the mask, the bits that only keyed interests explain, and up to 512 fingerprints of 16 bits (`POLL_FP_MAX`). A keyed wake reaches such a sleeper only when a fingerprint matches.
+- **Foreign tags** (`POLL_REPLY_FOREIGN`). Objects that are only ever woken by bit or by broadcast (ptys, pidfds, inotify, `/dev/tty0`, device-server descriptors, AF_UNIX listeners) add their bit without making the whole mask unrefined. The kinds are listed; a new kind stays unrefined.
+- **Broadcast is the fallback.** `POLL_TAG_ALL` reaches every sleeper, and a sleeper with that mask is reached by every wake. A producer that has no tag and an interest that cannot be hashed must use it, never something narrower: a forgotten site then wakes too many, never too few. A sleep whose mask would be 0 uses it as well. A sleep that waits only for a deadline (`nanosleep`) uses `POLL_MASK_TIMED_ONLY`, which only broadcasts and the deadline service reach.
+- **Input** wakes the waiters of the device that the event came from, and for a key that goes to a text terminal those of its pty.
+- **Signals** wake the tag of the thread group; `sigsuspend`, `sigtimedwait` and signalfd use it.
+- **`epoll_ctl`** wakes the instance's own sleepers, by the instance's key, when the new descriptor is already ready. Otherwise it widens their filters by the new descriptor's tag and asks the descriptor once more, because a change between the first question and the widening reached nobody.
+- **A level change wakes at once; a change of the edge counter alone is deferred.** A pipe write that makes the pipe non-empty must wake now. A write that only advanced the counter matters only to an edge-triggered interest; it sets a pending bit (`request_poll_wake_tagged`, or with its key `request_poll_wake_key`) that the next tick pays, so a burst of writes becomes at most 100 wakes a second.
 
-**Foreign tags** (`POLL_REPLY_FOREIGN` = `0x4c`) keep objects that are never targeted by a keyed wake — signalfd, ptys, pidfds, inotify, `/dev/tty0`, device-server fds, AF_UNIX listeners, an epoll instance's own tag — from poisoning that refinement: their bits join the mask without counting as unkeyed (`PollSet::add_foreign_bits`). This is sound because a foreign object is only ever woken bit-only or by broadcast. The kinds are whitelisted; anything new stays unrefined. On the laptop this cut "unrefined" keyed wakes from 16.6 k/s to 4.7 k/s during YouTube playback and the desktop's total CPU from 527 % to 375 %.
-
-**Input wakes by device, not the channel.** An input event wakes, at the end of the drain, only the waiters on the device it arrived on (`evdev_server::wake_dev`, keyed, one per device with pending events), the broadcast-mask console readers the console tap feeds, and — for a key routed to a text VT — that session's pty tag (`tty_server::vt::kbd_wake_tags`). Until lane herd1 it was a broadcast: every input event woke every poller and epoll waiter in the system. `evtest2 herd` (driven by `run-leandros/evherdtest.py`, in `regress`) parks on the keyboard while the tablet moves and reads its own wake count from `/proc/sysstat` (`w` lines, column 8 `pwakes`; futex waiters append `fut= fval= rip= rsp=`).
-
-**Signals are tagged, not broadcast.** A signal post wakes `signal_wake_tag(tgid)` = `poll_tag(SIGNALFD, tgid)`; `sigsuspend`/`sigtimedwait` park with that tag, signalfd probes report it (for the *caller's* tgid, since the answer reads the caller's pending set), and the thread a signal is queued on is still made Ready directly. Before, every post was a broadcast to ~180 parked tasks on the desktop.
-
-**Deferred wakes keep their keys.** `request_poll_wake_key` stores exact keys in a 32-slot lock-free table (falling back to the bit when full); pipe/eventfd fallbacks, syncobj completions, the net daemon's IRQ kick and the timerfd tick use it. The deadline tick's timerfd-expiry wake is keyed too (`WakeKeys`, at most 16 per pass, else bit-only). Wake scans filter parked slots through a mirror in the run queue (`pk_port`, `pk_mask`, `pk_deadline`) instead of dereferencing every boxed `Task`.
-
-The safety rule, because a lost wake is a hang: `POLL_TAG_ALL` (all ones) is the broadcast. Every producer not converted to a tag, and every interest that cannot be hashed, **must** fall back to `POLL_TAG_ALL`, never to something narrower; a broadcast wake reaches every non-zero mask, and a broadcast mask is reached by every wake, so a forgotten site degrades to the old herd, never to a missed wake. A park whose computed mask is 0 (an empty nested epoll) parks with `POLL_TAG_ALL` instead, since mask 0 would be immune even to broadcasts. Parks that wait only for a deadline (`nanosleep`, kernel watchdog threads) use `POLL_MASK_TIMED_ONLY` = 0, reached only by broadcasts and the deadline service; `sigsuspend` and `sigtimedwait` park with the thread group's signal tag. They used to register `POLL_TAG_ALL` and were woken by every targeted wake in the system — about 55 wakes per second for one idle `sleep 60` on the greeter.
-
-`epoll_ctl` wakes the instance's own parked waiters (tag `EPOLL` + slot) only when the newly armed fd is already ready; otherwise it *widens* their park masks with the new fd's tag (`widen_poll_masks`) so that fd's later wake reaches them, which can only add wakes, never lose one. The fd is asked once more after the widening: an edge between the first question and the widening reached nobody. Widening applies to one sleep only; it never widens a ready-list listener's filter (see below).
-
-**Level changes wake now; edge-only changes are deferred and coalesced.** A pipe write that makes the ring non-empty, or a read that crosses the `PIPE_BUF` free-space line, flips a readiness *level*, and a poller parked with that level false has no other way to learn it — so those wake immediately. A write or read that only advanced the object's edge `seq` matters solely to an `EPOLLET` interest parked with `last_seq == seq`; those call `request_poll_wake_tagged`, which ORs the tag into `POLL_WAKE_PENDING` and is paid by the next tick (`service_deferred_poll_wake`), bounding the delay at ~10 ms while collapsing an unbounded burst of writes into at most 100 wakes per second. The swap happens *before* the wake, so a request published while a wake is in flight re-arms for the next tick instead of being cleared; a contended `try_wake_poll` re-arms too.
-
-There is no periodic safety wake (`POLL_SAFETY_WAKE = false`): `idletest` proves edge coverage is complete by checking that an idle system takes zero wakes per tick.
+There is no periodic safety wake (`POLL_SAFETY_WAKE` is false). `idletest` checks that an idle system takes no wake per tick, which proves that no producer is silent.
 
 ### The epoll ready list
 
-Like Linux's `ep_poll_callback` model, an `epoll_wait` re-probes only what a wake can concern, instead of every registration after every wake (lane epollready, 2026-10-17). It is on by default; `epoll.ready=0` on the kernel command line (`EPOLL_READY`) selects the old full re-probe loop, which remains the reference implementation.
+As with Linux's `ep_poll_callback`, an `epoll_wait` asks again only the registrations that a wake can concern.
 
-- **Poll-wake listener** (`sched::PollListen` in `Task::listen`, with a `listening` bitmap and `ls_mask` mirror in the run queue). From a thread's first `epoll_wait` on an instance until it parks on something else, every wake scan (`unblock_port_tagged_inner`, the keyed deadline service, `widen_port_masks` for a *parked* listener) records each wake that passes the thread's filter — the same mask/kbits/fingerprint rule as a parked poller — into a per-task `WakeRing` (8 exact keys; overflow and bit-only wakes OR into a tag word; a deadline flag). It records whether the thread is parked, running, in user space or blocked elsewhere. `poll_listen_park` parks only if the ring is empty, in the same `RUN_QUEUE` hold. `poll()` and `ppoll()` use a listener of their own for the time of one call: probe once, then re-probe only the descriptors a recorded wake names (`poll.ready=0` restores the loop that re-probes everything). Other parks end the epoll listener, because they reuse the fingerprints the filter shares.
-- **Per-thread snapshot** (`EpCache`, kernel/src/syscall.rs, stored in `Task::ep_cache`): per registration its fd, description, ctl sequence (`EpollInterest::mseq`), armed state, last probe tag and whether it was ready. Valid while the same instance (`EpollInstance::id`) and the same listener are in use.
-- **`epoll_wait_ready`**, per pass: diff the instance against the snapshot (a new or changed fd/description, or an `ADD`/`MOD`, makes a candidate); candidates are then everything if the wake reason is unknown, otherwise unknown-tag, broadcast-tag and nested entries, last call's ready entries, and entries a recorded key or bit names (`ep_hit`). Only candidates are probed, with the old loop's exact fire/`EPOLLET`/`ONESHOT` rules. If any entry's tag changed, the filter is rebuilt and installed, and entries whose tag changed under a narrow filter are re-probed once more under it (after two such rechecks, under a broadcast filter). A real sleep that ends with an empty ring means an unknown reason, so a full re-probe follows.
-- A cache miss (first call, another instance, a `poll()` in between) starts a record-everything listener *before* its full pass, so no second pass is needed.
-- **Nested instances get their own snapshot** (`EpKids`, lane epollcost, 2026-10-19). Once a registration's first probe shows it is an epoll fd, its inner instance's registrations ("kids") are diffed every pass like the outer ones and probed only when a recorded wake names one, when one fired at its last probe or its answer just changed, or when one has no per-object tag; the filter holds each kid's own tag with its keys (`ep_filter_add`), and the nested registration fires (`POLLIN`, level) when a kid does. Before, a nested registration was re-probed whole on every pass — every inner registration asked twice (readiness, then the OR of tags) plus once per filter build, and any `epoll_ctl` anywhere in the system forced a rebuild through the global ctl generation. That was cosmic-comp's case (calloop nests wayland-server's and libinput's instances): ~95 % of its epoll kernel time. `epoll.kids=0` on the kernel command line (`EPOLL_KIDS`) restores the whole-instance probe for A/B runs. A twice-nested kid is still probed whole.
+- **Listener** (`sched::PollListen`). From a thread's first `epoll_wait` on an instance until it sleeps in something else, every wake that passes the thread's filter is recorded in its `WakeRing` (8 exact keys; more, and wakes by bit, are ORed into a tag word), whether the thread sleeps, runs or is in user space. `poll_listen_park` sleeps only if the ring is empty, in the same hold of the run queue.
+- **Snapshot** (`EpCache`, kept per thread). For each registration: descriptor, description, change counter, armed state, last tag, and whether it was ready. It holds while the same instance and listener are in use.
+- **A pass** (`epoll_wait_ready`) compares the instance with the snapshot. Candidates are new or changed registrations, those that were ready last time, those without a tag or with the broadcast tag, and those that a recorded key or bit names. Only candidates are asked. When the reason of a wake is unknown (an empty ring after a real sleep), everything is asked.
+- **Nested instances** have a snapshot of their own (`EpKids`): the registrations of an inner instance are compared each pass and asked only when a wake names one. A compositor that nests the instances of its Wayland and input libraries spent most of its epoll time here before. An instance nested twice is asked as a whole.
+- **`poll` and `ppoll`** use a listener for the time of one call: ask once, then ask only what a recorded wake names.
 
-Invariants, because a lost wake is a hang: while a listener is on, every matching wake is in its ring; an entry is probed under a filter that covered it, re-probed after the new filter is installed, or probed under broadcast; events committed in a pass are always returned; of several threads that wait on one instance, one reports a one-shot event or an edge (`ep_fired`); and **a listener's filter is never widened by `epoll_ctl`** — a new or re-armed registration reaches it through the per-pass diff (a `MOD` of an entry the current filter does not hold is re-probed as new). An earlier cut widened listener filters, and one `ADD` of a broadcast-tagged fd anywhere (musl's `poll` `ADD`s every fd on every call) turned colliding listeners into broadcast for good; the desktop A/B caught it, and `epolltest foreign_add_does_not_widen` guards it.
+Invariants:
 
-The ready list depends on every readiness change being announced by a wake whose tag or key matches the object's probe — full re-probes no longer rescue a silent producer. Every pollable class was audited for this; the evdev VT-switch resync (now a broadcast at the end of `complete_switch`), pty `TCFLSH`/`TCSETSF` freeing queue space, and signalfd's tag were fixed on the way.
+- While a listener is on, every matching wake is in its ring.
+- A registration is asked under a filter that covered it, asked again after a new filter is installed, or asked under the broadcast filter.
+- Events committed in a pass are always returned.
+- Of several threads that wait on one instance, one reports a one-shot event or an edge (`ep_fired`). A thread that was held up after its question does not report an edge older than the last one reported, and an event of a registration that `epoll_ctl` replaced meanwhile is not reported.
+- **`epoll_ctl` never widens a listener's filter.** A new or re-armed registration reaches the listener through the comparison of the next pass. (Widening once turned listeners into broadcast for good; `epolltest foreign_add_does_not_widen` guards it.)
 
-Measured on a COSMIC + Firefox session (aarch64/HVF, 12 s): kernel CPU in syscalls 8.7 s → 4.2 s, `epoll_pwait` 256 → 100 µs per call, busd's kernel CPU 923 → 61 ms. `epolltest bench` (41 fds, one ready) goes from ~51 µs to ~9.6 µs of kernel time per round trip on aarch64. `/proc/wakestat` reports `# epoll calls N miss N probes N unknown N parks N` and, since lane epollcost, `# epollx inner N passes N recheck N gencancel N useless N probe_ns N filt_ns N` (inner-instance probes, probe passes, recheck-only passes, parks cancelled by a moving ctl generation, wakes after which the wait parked again with nothing to report, and the time spent probing and building filters). `epolltest costbench` (a cosmic-comp-shaped set: an outer instance with pings, a frame timerfd, a signalfd, a listening socket, a DRM-like fd, and two nested instances of 32 AF_UNIX clients and 4 input fds) went on aarch64/HVF from 36 to 5.2 µs of kernel time per epoll_wait unpaced, and from 150 to 11 µs with paced requests plus unrelated traffic and `epoll_ctl` churn from another process (inner probes per call 125 → 2.8); a stray wake into the nested set costs 9.9 instead of 87 µs. On a COSMIC + Firefox desktop (12 s) cosmic-comp's epoll went from 130 to 22 µs per call and cosmic-panel's from 387 to 3.5 ms in total (`artifacts/notes/lane-epollcost-2026-10-19.md`).
+The ready list depends on every change of readiness being announced by a wake whose tag or key matches the object's answer. No full pass saves a silent producer, so a new pollable object needs both: the wake, and a tag or key that matches its answer.
+
+Cost: `epolltest bench` (41 descriptors, one ready) takes about 10 µs of kernel time per round trip on AArch64, against about 51 µs with `epoll.ready=0`.
+
+### The epoll wait snapshot
+
+The snapshot belongs to one thread and is kept in a cell of its scheduler slot, outside the run-queue lock. Each one carries a magic number and an owner tag, checked on entry and after every sleep. A failure names its class in the log:
+
+| Line | Meaning |
+|---|---|
+| `[EPOLL] torn wait snapshot (magic)` | memory corruption or a use after free |
+| `[EPOLL] foreign wait snapshot owner slot ...` | a snapshot in the wrong thread's cell |
+| `[EPOLL] bad wait snapshot vectors` | implausible lengths |
+
+Such a snapshot is logged and leaked, not used. `epolltest churn` is the stress test.
 
 ### Deadlines
 
-A timed waiter's deadline lives in its own `Task::poll_deadline` (the authority) and is folded into the lock-free `NEXT_POLL_DEADLINE` hint, and `register_poll_deadline` arms the current CPU's one-shot timer for it. `poll_deadline_service` — from the one-shot interrupt or the 100 Hz tick — folds expired timerfds into single expiry edges (disarming one-shots, advancing periodics), wakes waiters whose deadline is due or whose mask names an expired timerfd, and recomputes the hint exactly under the same `RUN_QUEUE` hold. Folding matters: an armed one-shot timerfd whose owner was briefly descheduled used to sit with a past deadline, fire "due" every tick and mass-wake the system, starving the owner so it never consumed the expiry — the idle-desktop wake storm that kept `ext-idle-notify`'s `Idled` from ever firing. Details of the timer side are in [time.md](time.md#the-tick-and-one-shot-deadlines).
+A timed waiter's deadline is in its task (`Task::poll_deadline`) and in a min-heap index, and `register_poll_deadline` arms the CPU's one-shot timer for it. `poll_deadline_service`, from the one-shot interrupt or the tick, turns expired timerfds into edges, wakes the waiters whose deadline is due or who wait for an expired timerfd (by key, at most 16 per pass, else by bit), and computes the next deadline. The timer side is in [time.md](time.md#the-tick-and-one-shot-deadlines).
 
 ### epoll semantics
 
-- **Instances and limits**: the instance table, each instance's interest list and the epoll fd (handle) table are heap vectors that grow with use (ceilings 1 Mi instances, 1 Mi interests per instance, 16 Mi handles). One user has at most `/proc/sys/fs/epoll/max_user_watches` registration slots in all instances they created (4 % of RAM until it is set; then `ENOSPC`), counted by [`sched/src/share.rs`](../../sched/src/share.rs). Unlike Linux, which counts the registrations there are, a slot counts until its instance goes: the instance keeps the memory, and its next ADD takes the slot again without paying. Until lane fdmax they were fixed at 1024 / 512 / 2048 (~20 MB of `.bss`).
-- **Ownership is the thread group**: an epoll fd is usable from every thread of the process, plus its dups and fork copies. A per-task check once made crossterm's lazily created, shared event reader unusable from every thread but the one that created it — `EBADF`, which crossterm retries forever. The owner tgid is cached at create; if the creator leaves first, ownership is re-homed.
-- **Items are keyed by `(fd, open file description)`**, as Linux keys them by `(file, fd)`. An item lives until the description's last reference anywhere is gone — not until the fd is closed — via the `ofd` table's release hook (`epoll_ofd_released`). If the owner's fd no longer names the description, the probe finds a dup, a fork child or an `SCM_RIGHTS` receiver that still holds it (`vfs::ofd_holder`/`net_server::ofd_holder`) and caches where. A description held only by a *queued* `SCM_RIGHTS` message reports through `inflight_vfs`. `POLLNVAL` is never reported by epoll; a reused fd number gets its own item.
-- **Level vs edge**: level interests fire whenever a ready bit is set. `EPOLLET` interests fire only when the object's per-event `seq` has advanced since the last delivery (`last_seq`, `u64::MAX` = never delivered, so the first readiness always fires). That is what stops a permanently level-ready fd — a pipe at EOF, mio's never-drained eventfd waker, a level-writable socket — from pinning a tokio reactor in a zero-timeout spin, while never dropping a genuine edge. The console counts what arrives in its input. An epoll descriptor in another instance answers a value made of the counters in its own list (`sched::edge::EdgeFold`). An object with no edge source reports `seq = None` and stays level even under `EPOLLET`. Sockets have edge sources: connected TCP sockets bump their `seq` whenever the net daemon sees a socket's queue lengths or readiness change across an `Interface::poll`; UDP and ICMP sockets on every datagram received or sent (smoltcp's per-socket wakers) and on a `can_send` flip; listeners once per connection that becomes established. Until lane sshspin TCP sockets were level under `EPOLLET`, and an idle SSH session pinned tokio's sshd reactor at 100 % of a CPU on the permanently writable socket (`epolltest tcp_et_no_refire`, `udptest`).
-- **`EPOLLONESHOT`**: an `armed` flag cleared on fire and restored by `epoll_ctl(MOD)`.
-- **`epoll_ctl` errors follow Linux `do_epoll_ctl`'s order**: `EFAULT`, `EBADF` (either fd), `EPERM` (target not pollable: regular files, directories, `/dev/null`, `/dev/zero`, `/dev/fb0`, block devices — procfs/sysfs snapshots, dmabufs and memfds deliberately stay pollable because smithay polls dmabufs), `EINVAL` (not an epoll fd, or the instance itself), then `EEXIST`/`ENOENT`. A full interest table is `ENOSPC`. `EPERM` is checked up front only for `ADD`; `MOD`/`DEL` check it only when no item was found, so calloop's hot `MOD` re-arm path pays nothing extra. The first 32 refusals are logged as `[EPOLL] ctl err=N op= fd= tgid= <exe>`.
-- **Lifetime**: epoll fds are shared across `fork` (each holder with its own `FD_CLOEXEC`), honour `EPOLL_CLOEXEC`/`F_DUPFD_CLOEXEC`/`F_SETFD`, follow Linux's `ELOOP` (a cycle, or nesting that is too deep) and `EPOLLEXCLUSIVE` `EINVAL` rules, are closed by `execve`'s close-on-exec sweep and by `close_range` (which also implements `CLOSE_RANGE_CLOEXEC`), and an instance is freed when its last number goes. An `epoll_wait` that sleeps keeps its instance until it returns (`EpHold`), as on Linux; any other call on an instance that is freed meanwhile finds no registrations in it any more (`ep_at`). Socket calls on an epoll fd return `ENOTSOCK`, not `EBADF`.
-- **`struct epoll_event` layout** matches Linux exactly: 12-byte `#[repr(C, packed)]` with the data word at offset 4 on x86-64 only (glibc's `EPOLL_PACKED`), the natural 16-byte layout with data at offset 8 on AArch64. The kernel uses arch-conditional offsets with `read_unaligned`/`write_unaligned`, so libc and kernel agree on both.
+- **Limits.** The tables of instances, of interests per instance and of epoll descriptors grow with use (ceilings: 1 Mi instances, 1 Mi interests in an instance, 16 Mi descriptors). One user has at most `max_user_watches` registrations. Unlike on Linux a slot counts until its instance goes: the instance keeps the memory, and its next `ADD` takes the slot again.
+- **An instance belongs to the thread group.** Every thread of the process can use the descriptor, and so can its duplicates and fork copies.
+- **A registration is keyed by descriptor and open file description**, as on Linux. It lives until the last reference to the description anywhere is gone, not until the descriptor is closed (`epoll_ofd_released`). If the owner's descriptor no longer names the description, the question goes to a duplicate, a fork child or the receiver of an `SCM_RIGHTS` message that still holds it. epoll never reports `POLLNVAL`.
+- **Level and edge.** A level interest fires whenever a ready bit is set. An `EPOLLET` interest fires only when the object's event counter (`seq`) has advanced since the last delivery; the first readiness always fires. Every pollable object has a counter: pipes, eventfds (each write), timerfds (each expiry; an interval timer that nobody reads is one edge), pidfds, sockets (TCP when queue lengths or readiness change, UDP and ICMP per datagram, listeners per connection), the console, and a nested epoll instance (what becomes ready in it). An object without a counter stays level also under `EPOLLET`.
+- **`EPOLLONESHOT`** disarms the interest when it fires; `epoll_ctl(MOD)` arms it again.
+- **Errors of `epoll_ctl`** come in Linux's order: `EFAULT`, `EBADF`, `EPERM` (regular files, directories, `/dev/null`, `/dev/zero`, `/dev/fb0`, block devices; procfs and sysfs files, dmabufs and memfds stay pollable), `EINVAL` (not an epoll descriptor, or the instance itself), `ELOOP` (a cycle, or nesting too deep), then `EEXIST` or `ENOENT`; `ENOSPC` at the limit. `EPOLLEXCLUSIVE` follows Linux's `EINVAL` rules. The first 32 refusals are logged as `[EPOLL] ctl err=...`.
+- **Lifetime.** Epoll descriptors are shared across `fork`, honour close-on-exec, and are closed by `execve` and `close_range`. An instance is freed with its last descriptor; an `epoll_wait` that sleeps keeps its instance until it returns (`EpHold`). A nested registration follows the instance: when the inner descriptor's number is closed but the instance lives on through a duplicate, the registration moves to a surviving number. Socket calls on an epoll descriptor answer `ENOTSOCK`.
+- **`struct epoll_event`** is 12 bytes and packed on x86-64, 16 bytes on AArch64, as on Linux.
 
 ### poll and select
 
-`poll_wait`/`select_wait` probe each fd through the same `probe_fd_events` and park through the same `poll_block`. Negative `pollfd.fd` entries are skipped with `revents = 0`; `poll(NULL, 0, ms)` is a real sleep. `ppoll` and `pselect6` honour their signal mask (installed for the wait, restored on return, with the sigsuspend mechanism when a handler runs; `sigsetsize` must be 8), and `ppoll`/`pselect6`/`select` write the remaining time back, except for a zero timeout. With nothing ready, a deliverable signal wins over an expired deadline, as in Linux's `do_poll`/`do_select`. Timeouts: `NULL` blocks forever, `{0,0}` checks once. `select`'s `exceptfds` bit is `POLLPRI`: an fd in it is ready when it reports a priority event, which in practice only V4L2 memory-to-memory and media nodes do (their events), so a decoder client that waits for V4L2 events in `exceptfds` is woken, and every other fd type never fires there.
+A negative `pollfd.fd` is skipped with `revents = 0`, and `poll(NULL, 0, ms)` is a sleep. `ppoll` and `pselect6` install their signal mask for the wait (`sigsetsize` must be 8). `ppoll`, `pselect6` and `select` write the remaining time back, except for a zero timeout. With nothing ready, a signal wins over a deadline that has passed, as on Linux. A regular file is always ready and a closed descriptor is `POLLNVAL`. `select`'s `exceptfds` means `POLLPRI`, which only V4L2 decoder and media nodes report (their events).
 
 ### eventfd, timerfd, signalfd, inotify
 
-All four are VFS objects in global, refcounted pools (refcounted so a `dup`'d fd cannot alias another fd's slot after a close — that aliasing once killed cosmic-comp's calloop when a ping eventfd's drain emptied an unrelated source's counter). All honour `O_NONBLOCK` and `*_CLOEXEC` at creation.
+All four are VFS objects in pools whose names are never given twice, so a duplicated descriptor cannot come to name another object after a close. All honour `O_NONBLOCK` and close-on-exec at creation.
 
-- **eventfd** (a table that grows on demand, up to 262144): a counter plus a per-slot `seq` bumped on every write, which is what lets mio's never-drained `EPOLLET` waker re-fire once per `wake()`. `EFD_SEMAPHORE` reads take one off the counter at a time.
-- **timerfd** (grows on demand, up to 65536): see [time.md](time.md#timerfd).
-- **signalfd**: reports `POLLIN` while a masked signal is pending (thread or process level); a read dequeues each pending masked signal as a 128-byte `signalfd_siginfo` with `ssi_signo`, `ssi_code`, `ssi_pid`, `ssi_uid` and `ssi_status` taken from the same `SigInfo` a handler would get, so reaping children through a signalfd and through a `SIGCHLD` handler see the same death. `ufd == -1` creates; otherwise the named signalfd's mask is replaced — on its open file description (`SIGFD_MASKS`, keyed by the ofd id the vnode carries), so dup'd, forked and SCM_RIGHTS copies all read with the new mask, as on Linux. Process-directed signals queue on the leader's shared set, so a signalfd read on any thread sees them (lane epollsig).
-- **inotify**: real since the `vfs.inotify` work and on by default (`vfs.inotify=0` disables it); tmpfs directory events wake a keyed poll tag per instance. See [../servers/vfs.md](../servers/vfs.md#inotify). `IN_CLOEXEC` matters: dropping it leaked every config-watch inotify fd across `execve` and filled late children's fd tables (the cosmic-greeter `EMFILE` crash loop).
-
-Dropping `O_NONBLOCK` on any of these is not a cosmetic bug: a read that would return `EAGAIN` on a fd the kernel thinks is blocking yield-spins in the kernel's generic blocking read loop, pinning the caller's thread there instead of letting its event loop poll other fds.
-
-Pool sizes are session-wide budgets, and every one of them was raised after a measured exhaustion: each event loop (tokio, calloop, `polling`) allocates an eventfd waker and often a timerfd, a full COSMIC session runs about 20 processes with several loops each, and one `cosmic-term` adds about 17 eventfds (tokio + calloop + wgpu). At 256 eventfds the second terminal died at startup on calloop's `Ping` ("TooManyOpenFiles") with no leak anywhere.
-
-### Wake keys and the epoll wait snapshot, after October 2026
-
-Laptop playback censuses (lanes deskplay, playcost, panelwake, percpu, epnameless; 2026-10-23..24) found most CPU in useless wakes, and the fixes narrowed *who is woken* without changing readiness semantics:
-
-- **Separate keys per direction and per instance.** The two ends of a pipe have separate poll keys, so draining a pipe does not wake its own writer (`panelpipe`); `epoll_ctl` wakes and widens by a per-instance key instead of a shared bloom bit, which took the wakes of a nameless epoll from about 1000 to about 10 per 10 s (`epnameless`); DRM, exit and signal poll wakes are keyed, and a discarded signal no longer wakes the sleeper (`panelwake`); a keyed-wake and widen index (`ux_row`/`kx_row`) replaced a table scan, and `widen_port_masks` has a mirror prefilter (`playcost4`, `playcost`).
-- **Deadlines without scans.** The poll-deadline pass uses a min-heap index and a timerfd index, and `wait4` filters by parent tgid (`playcost3`, `playcost5`), counted in `dlscan`/`w4scan`. Futex empty-wakes and woken-waiter skips no longer take `RUN_QUEUE` (`playcost`, `playcost6`, with a lost-wake stress guard in `futextest`). A lost-wake guard on poll stays even though the "pwskip" shortcut was refuted by census (`pwskip2`).
-- **The epoll snapshot is owner-only.** The kept wait snapshot (`EpCache`) lives in an owner-only `SchedSlot` cell (`ep_cache_swap_current`, IRQs masked, off `RUN_QUEUE`; lane percpu2), and the listener wake ring is handed over in a slot mailbox (`percpu4`). Each snapshot carries a `magic` and an `owner` tag (`sched::current_slot_tag()`), checked on entry and after every park; a failure names its class: `[EPOLL] torn wait snapshot (magic)` (heap corruption or use-after-free), `foreign wait snapshot owner slot a/g here b/h` (ownership bug) or `bad wait snapshot vectors`. A snapshot whose vectors are implausible is logged and leaked instead of used.
-- **`epoll_wait` copy-out failures answer `EFAULT`.** `epoll_wait_ready` once ignored a failed `write_user` and returned n events with nothing written; it now stops and answers `EFAULT` (or the events already delivered), leaving the entry ready.
-- **The Pi 5 wedge that started it** (lane piepollnull): an EL1 data abort in `ep_diff`'s `memset` on a torn snapshot was classified as a user-pointer fault, the task was killed, and the exit path re-took `EPOLL_INSTANCES` while the faulting CPU still held it, so all four CPUs spun. The first fix is general: see [the invariants page](invariants.md#a-fault-kill-and-a-forgotten-guard-must-leave-the-lock-accounting-balanced). The corruption source was found separately: a bus master left running across a kexec ([boot.md](boot.md#kexec-leandros-to-leandros)). `epolltest churn [secs] [tfork]` is the stress, in regress.
-- **Idle cost.** The scheduler consistency checker is `sched.check=N` (once a second at 1; lane taskshot), `tgid_of` misses are lock-free, and the idle QEMU `TASKS` hold fell from 3.1 to 0.5 ms/s. `/proc/lockstat` has `spin_held`, and the poll/epoll counters are described in [debugging.md](../development/debugging.md#procfs-counters).
+- **eventfd** (up to 262144): a counter, and an event counter that every write advances, so that an edge-triggered waker that is never read still fires once per write. `EFD_SEMAPHORE` reads take one at a time.
+- **timerfd** (up to 65536): see [time.md](time.md#timerfd).
+- **signalfd** is readable while a signal of its mask is pending for the thread or the process. A read takes each such signal as a 128-byte `signalfd_siginfo` with the fields a handler would get. The mask belongs to the open file description, so duplicates and fork copies see a change.
+- **inotify**: see [../servers/vfs.md](../servers/vfs.md#inotify).
 
 ## Design decisions
 
-### One global wait-channel, made cheap, instead of per-object wait queues
+### One wait channel with targeted wakes, not wait queues per object
 
-**Choice.** `poll`, `select` and `epoll_wait` (and generic timed parks: `wait4`, `nanosleep`, the net daemon's cadence) share one `POLL_WAIT_CHANNEL`, and every woken poller re-probes its interest set.
+All of these calls, and the plain timed sleeps (`wait4`, `nanosleep`), sleep on `POLL_WAIT_CHANNEL`, and a woken sleeper asks its interests again. This reuses the kernel's three-step blocking protocol unchanged, and needs no registration of each waiter with each object at every `epoll_ctl` and every sleep, with the lifetime problems that brings. The channel id is outside the range of real ports, so IPC wakes never touch pollers.
 
-**Why.** It reuses the proven three-phase `block_on_port` protocol verbatim, and for a workload of a few hundred tasks a wake that each parked poller re-checks is cheaper than the register/deregister bookkeeping a per-fd wait-queue model needs on every `epoll_ctl` and every park. The sentinel channel id is outside the real port range, so IPC wakes never touch pollers and poll wakes never touch IPC waiters.
+A wait queue per epoll instance was measured and dropped. When the desktop was slow, the herd of woken pollers looked like the cause; the real costs were a scan of all interest slots under a global lock per woken task and a task lookup under the run-queue lock. With those gone the wakes themselves cost under 1 % of the CPU. What did become necessary later, with thousands of small pipe writes a second on four CPUs, was to wake fewer tasks. That was done as tags and keys on the same channel, and then as the ready list, so that a woken task asks less.
 
-**The per-instance wait-channel plan was refuted by measurement — do not build it.** When the COSMIC desktop managed 0.20 fps on x86_64/KVM, 74% of running guest CPU was in the kernel, and the obvious culprit was the thundering herd: `wake_poll` made every parked poller Ready. After the two real costs were removed — the epoll probe loops walked all 512 interest slots taking the global `EPOLL_INSTANCES` lock once per slot (22.3% of guest CPU, fixed with the per-instance high-water mark `hi`), and `tgid_of` took `RUN_QUEUE` and scanned every task on each `epoll_wait` (10.6%) — `unblock_port` measured 0.7% and the nested readiness probe 0.7%. The herd's cost had never been the wakeups; it was the 512-slot rescan each woken task did. Per-instance channels would have touched every readiness publisher in vfs and net and risked exactly the lost-wake races the design avoids, for about 1%. The fix took the desktop from 0.20 to 1.00 fps (the content ceiling of an idle desktop with a 1 Hz clock) and idle headroom from 22% to 41% (`f7c4577`, `eb9422e`). Coalescing evdev's per-event wakes ~8.75× later made the input path no faster either — the same result in the input-storm regime.
+### Edge-triggered epoll by event counters
 
-**What did change: targeted wakes on the same channel.** The herd did become the problem in a different regime. With tokio pools four wide on four vCPUs, cosmic-comp's unbuffered stderr — thousands of tiny pipe writes, one per tracing fragment — woke every parked poller in the system per write, each re-probing under the global `FD_TABLES`/`PIPE_RINGS` locks; cosmic-comp's handshake with cosmic-session took a constant 40.2 s on `-smp 4` versus 1.6 s on `-smp 1`. The decisive discriminator was redirecting the compositor's stdout to a file (2.9 s), which isolated the child-stdio pipe path. Two changes fixed it while keeping one channel: edge gating (wake only on a level change, defer seq-only changes to the tick), and hash-tagged targeted wakes (`daaf2cc`), 40.2 s → 1.6 s. This does not contradict the refutation above: per-object filtering became worth it only once the woken set was large *and* the wake rate was thousands per second; it was done as a 64-bit mask on the existing channel, not as per-object queues.
+Several runtimes register descriptors edge-triggered and never read them (mio's eventfd waker), and some objects are always ready (a pipe at end of file, a writable socket). A model of transitions either misses a second wake on an eventfd that is already readable, or spins. A counter that the producer advances on every event fires exactly once per event.
 
-### Edge-triggered epoll on per-object sequence numbers
+### Registrations follow open file descriptions
 
-**Choice.** `EPOLLET` compares a per-object `seq` to the interest's `last_seq`, instead of tracking readiness transitions.
-
-**Why.** Several runtimes register fds edge-triggered and never drain them (mio's eventfd waker), and some objects are permanently level-ready (a pipe at EOF). A transition model either misses re-arms (a second `wake()` on an already-readable eventfd is no level transition) or spins. A sequence number bumped on every write fires exactly once per producer event. The earlier code force-edged every VFS fd regardless of what was registered; that was wrong for calloop, whose interests are level by default.
-
-### Linux epoll item lifetime (open file descriptions)
-
-**Choice.** An open-file-description table (grows on demand, up to 1 Mi entries; ids carry a 12-bit generation above the slot number) in the VFS, referenced by every fd and socket entry; epoll items key on it.
-
-**Why.** Number-keyed items broke the moment a description outlived its number: a registration made before `fork`, `dup` or `SCM_RIGHTS` either vanished with the original fd or reported a stale `POLLNVAL` forever, and with fd-number reuse a new fd inherited someone else's registration. Before the change, `polltest`'s Linux-derived expectations failed four ways on the base kernel (fork `0 1 0 0 0 0` instead of `1 2 0 0 1 0`, SCM `0 0` instead of `n1=1 n2=0`, and both `close_range` cases). Each new expectation was first run on a Linux host, and both architectures now print the Linux numbers exactly.
-
-### Nested epoll follows the instance, not the number
-
-**Choice.** When an epoll descriptor that is itself registered in another instance (a nested registration) loses its number while the instance lives on (the number was closed after a `dup`, or only a fork child's copy survives), the registration moves to a surviving number of the same instance; with the instance's last reference it is removed, as Linux's `eventpoll_release` does.
-
-**Why.** The registration used to stay on the dead number, so the outer instance never reported the inner one again (a tokio runtime that duplicates its reactor fd lost every wakeup). `epolltest` has twelve nested-wake variants (threads and processes), in regress (lanes epref, nestep).
-
-**Diagnosing a hang.** `/proc/pollfds` lists every poll-family parker with its descriptors, wake tags and `revents`, plus the virtio-gpu fence and out-fence state; the session harnesses dump it when a desktop wait gives up.
+Registrations keyed by descriptor number broke when a description outlived its number: after `fork`, `dup` or `SCM_RIGHTS` the registration vanished with the first descriptor or reported a stale state for ever, and a reused number inherited another's registration. The table of descriptions (up to 1 Mi; an id carries a generation above the slot number) is referenced by every descriptor and socket entry. The expectations of `polltest` were first run on a Linux host.
 
 ### Blocking, not spinning
 
-`ppoll`, `epoll_wait`, `select`, `wait4`/`waitid`, `nanosleep` and the net daemon all park rather than yield-spin, so an idle system is genuinely idle (`48e38c6`, `2c924ea`). Before that, init's getty-loop `usleep(1 s)` alone kept PID 1 at 100% CPU churning the scheduler run loop. `idletest` guards it.
+Every call here sleeps instead of yielding in a loop, so an idle system is idle. Dropping `O_NONBLOCK` at the creation of an eventfd or the like would undo that for its reader: a read that should return `EAGAIN` would wait in the kernel instead of letting the loop look at its other descriptors.
 
-## Limitations and open work
+## Limitations
 
-- A queued `SCM_RIGHTS` *socket* (as opposed to a VFS description) reports nothing until received; its probe contributes the broadcast tag meanwhile, so no wake is lost.
-- Pipes have a 16 KiB ring (Linux: 64 KiB).
-- musl's `poll()` builds a fresh epoll instance per call, so it always misses the ready-list cache (it still gets the in-call savings).
+- A socket that is in flight in an `SCM_RIGHTS` message reports nothing until it is received. Its question adds the broadcast tag meanwhile, so no wake is lost.
+- A pipe holds 16 KiB (Linux: 64 KiB).
 
-## Code and tests
+## Tests
 
-| What | Where |
+| Test | What it covers |
 |---|---|
-| Wait loops, `poll_block`, `probe_fd_events`, `poll_fd_state`, `epoll_*`, `poll_deadline_service`, `close_range` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
-| Poll channel, tags, deferred wakes, deadline hint | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| Ready list: `epoll_wait_ready`, `EpCache`, `EPOLL_READY` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
-| `poll_key`, `PollSet`, `PollListen`, `WakeRing` | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| Wake attribution census (`/proc/wakestat`, outcome table with `sched.wakestat=1`) | [sched/src/gdwake.rs](../../sched/src/gdwake.rs), [sched/src/idlestat.rs](../../sched/src/idlestat.rs) |
-| Pipes, eventfd, timerfd, signalfd, inotify, `handle_poll`, `fd_epoll_eperm` | [servers/vfs/src/lib.rs](../../servers/vfs/src/lib.rs) |
-| Open file descriptions | [servers/vfs/src/ofd.rs](../../servers/vfs/src/ofd.rs) |
-| Socket readiness, in-flight `SCM_RIGHTS` | [servers/net/src/lib.rs](../../servers/net/src/lib.rs) |
+| `polltest` | real readiness for all three calls, timeouts, pipe rules, Linux's `poll` semantics for regular files, duplicates, negative and closed descriptors, `epoll_ctl` errors, sharing across `fork`, `close_range`, descriptors in flight |
+| `epolltest` | level and edge, `EPOLLONESHOT`, signalfd, inotify, nested instances (twelve variants with threads and processes), TCP edges, that unrelated traffic does not wake, the ready list (bursts, ring overflow, `DEL` while asleep); run it also with `epoll.ready=0` |
+| `epolltest cost` (suite `epollcost`), `epolltest bench`, `costbench` | questions per call and per stray wake for a compositor-shaped set; kernel time per round trip |
+| suite `epolledge` | no edge of any kind of descriptor is lost |
+| `epolltest race` (suite `epollracerep`, by hand), `epolltest churn` | a wake that is lost now and then; the snapshot under stress |
+| `udptest` | edges of UDP, ICMP and TCP listeners |
+| `wakepolltest`, `smpwaketest` | re-arming eventfds, blocking wakes of pipes and sockets, a herd of pollers |
+| `idletest` | an idle system takes no wakes |
+| `evtest2 herd` | an input event wakes only the waiters of its device |
 
-Regression suites: `polltest` (real fd readiness for `poll`/`select`/`epoll`, `epoll_wait` timeout, pipe `POLLHUP` writer refcount across `dup`, `PIPE_BUF` `POLLOUT` rule, Linux `poll` semantics for regular files/duplicates/negative and closed fds, `epoll_ctl` errnos, fork sharing and last-reference, `close_range`, in-flight SCM, `poll_timeout_wake_latency`); `epolltest` (level re-fire, `EPOLLONESHOT`, signalfd, inotify, nested epoll, TCP `EPOLLET` no-refire, wake isolation — `unrelated_unix_traffic_no_wake`, `timerfd_set_not_woken_by_unix_traffic`, `own_timerfd_among_many_wakes`, `foreign_add_does_not_widen` — and ready-list cases: LT stays reported, ET once, keyed and unkeyed bursts, ring overflow, nested warm, DEL while parked, ONESHOT re-arm; run it with and without `epoll.ready=0`; `epolltest bench` prints kernel ns per round trip and per spurious push; `epolltest cost`, in `regress` and the `epollcost` suite, checks nested sets under the ready list — LT, ET, ONESHOT re-arm, an inner fd closed, a dup'd inner fd, an ADD while parked — and asserts probes per call and per stray wake of the cosmic-comp-shaped set; `epolltest costbench` prints the numbers); `udptest` (`EPOLLET` edges of UDP, ICMP and TCP listeners); `wakepolltest` (same-thread `EPOLLET`/level eventfd re-arm, pipe and AF_UNIX blocking wakes, `FUTEX_WAIT_BITSET` deadlines); `smpwaketest` (pipe-`EPOLLET` under a poller herd, forked-child stdout); `idletest`; `scmtest` (`send_on_epoll_enotsock`, fd passing). Ctrl-T prints the epoll census (`[EPOLL] … ofds=live/16384 forkcopies=`).
+Ctrl-T on the console prints a census of the epoll tables (`[EPOLL] ...`).
 
 ## See also
 
-- [time.md](time.md) — clocks, one-shot deadlines, timerfd
-- [signals.md](signals.md) — how signals wake parked pollers and restart poll/select
-- [threads-and-futex.md](threads-and-futex.md) — the other wait primitive
-- [scheduler.md](scheduler.md) — `RUN_QUEUE`, `block_on_port`, idle
-- [../servers/vfs.md](../servers/vfs.md) — fd tables, pipes, open file descriptions
-- [../servers/networking.md](../servers/networking.md) — AF_UNIX readiness and `SCM_RIGHTS`
-- [../design/k2-epoll-design.md](../design/k2-epoll-design.md) — the original event-loop design
+- [time.md](time.md): clocks, one-shot deadlines, timerfd
+- [signals.md](signals.md): how signals wake sleepers and restart poll and select
+- [threads-and-futex.md](threads-and-futex.md): the other wait primitive
+- [scheduler.md](scheduler.md): the run queue and the blocking protocol
+- [../servers/vfs.md](../servers/vfs.md): descriptor tables, pipes, open file descriptions
+- [../servers/networking.md](../servers/networking.md): readiness of sockets

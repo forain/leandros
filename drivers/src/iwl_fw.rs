@@ -184,9 +184,6 @@ impl FwInfo {
     pub fn cmd_ver(&self, group: u8, cmd: u8) -> Option<u8> {
         self.cmd_versions.iter().find(|v| v[0] == cmd && v[1] == group).map(|v| v[2])
     }
-    pub fn notif_ver(&self, group: u8, cmd: u8) -> Option<u8> {
-        self.cmd_versions.iter().find(|v| v[0] == cmd && v[1] == group).map(|v| v[3])
-    }
 }
 
 fn le32(d: &[u8], o: usize) -> u32 { u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) }

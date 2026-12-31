@@ -9,8 +9,7 @@ path = "src/main.rs"
 
 [features]
 # Target Raspberry Pi 5 (BCM2712 + RP1).
-# Propagates to arch-aarch64 (MMIO addresses) and drivers/f2fs-server
-# (selects the sdhci SD-card driver as drivers::blkdev instead of virtio_blk).
+# Propagates to arch-aarch64 (MMIO addresses) and drivers/f2fs-server.
 rpi5 = ["arch-aarch64/rpi5", "drivers/rpi5", "f2fs-server?/rpi5"]
 # Target QEMU's -M raspi4b machine — testable stepping stone for the sdhci
 # driver (see drivers/src/sdhci.rs). Not a hardware target.
@@ -23,9 +22,7 @@ usb-debug = ["drivers/usb-debug"]
 nvidia = ["dep:nvidia-rm"]
 # GPU / display drivers (Kconfig I915, VIRTIO_GPU, V3D). Feature on == today's code.
 drv-i915 = ["drivers/i915"]
-mod-i915 = []
 drv-amdgpu = ["drivers/amdgpu"]
-mod-amdgpu = []
 mod-nvidia = []
 drv-virtio-gpu = ["drivers/virtio-gpu"]
 # CONFIG_VIRTIO_GPU=m: the kernel keeps the facade + DRM/KMS; the driver is modules/virtio-gpu (VG3).
@@ -36,7 +33,6 @@ drv-v3d = ["drivers/v3d", "drivers/v3d-core"]
 mod-v3d = ["drivers/v3d-core"]
 # Kconfig-gated network drivers (kmod L1a).
 drv-usb-video-class = ["usb/uvc"]
-mod-usb-video-class = []
 mod-usb-hid = ["usb/hid-module", "drivers/usb-hid-module"]
 drv-e1000e = ["drivers/e1000e"]
 # CONFIG_ACPI_THERMAL (lane acpitz): =y registers acpitz zones in the kernel; =m builds modules/acpi-thermal (autoloaded by the platform announcement).
@@ -50,14 +46,12 @@ drv-sensors-k10temp = ["drivers/k10temp"]
 drv-r8169 = ["drivers/r8169"]
 drv-ena = ["drivers/ena"]
 drv-macb = ["drivers/macb"]
-mod-macb = []
 drv-virtio-net = ["drivers/virtio-net"]
 drv-wifi-stack = ["drivers/wifi-stack"]
 mod-wifi-stack = ["drivers/wifi-stack-api"]
 drv-iwlwifi = ["drivers/iwlwifi"]
 drv-wifi-sim = ["drivers/wifi-sim"]
 drv-brcmf = ["drivers/brcmf"]
-mod-brcmf = []
 # kmod L1c misc driver gates.
 drv-virtio-rng = ["drivers/drv-virtio-rng"]
 drv-bcm2711-thermal = ["drivers/drv-bcm2711-thermal"]
@@ -67,9 +61,8 @@ drv-lapinv = ["drivers/drv-lapinv"]
 drv-i2c-hid = ["drivers/drv-i2c-hid"]
 # CONFIG_I2C_I801: =y is drivers/src/i2c_i801.rs; =m builds modules/i2c-i801 (same i2c_i801_hw.rs source).
 drv-i2c-i801 = ["drivers/drv-i2c-i801"]
-# CONFIG_I2C / CONFIG_I2C_CHARDEV: the core is always present; I2C_CHARDEV gates /dev/i2c-N (drv-i2c is declared for the symbol).
-drv-i2c = []
-drv-i2c-chardev = ["drv-i2c"]
+# CONFIG_I2C / CONFIG_I2C_CHARDEV: the core is always present; I2C_CHARDEV gates /dev/i2c-N.
+drv-i2c-chardev = []
 # kmodW2: gates for drivers that become tristate in later lanes (declared now so
 # every lane edits only its own driver). Y-only: the features do not gate code yet.
 # KVM (modsplit2 K1): drv-kvm-host is the substrate that stays built in whenever KVM != n (aarch64 EL2/VHE
@@ -80,34 +73,27 @@ mod-kvm = ["drv-kvm-host"]
 # Never enabled in the kernel: the loadable kvm module (modules/kvm) sets it to swap the body's kenv seam.
 kmod-body = []
 drv-nvme = ["drivers/drv-nvme"]
+drv-ahci = ["drivers/drv-ahci"]
 drv-sdhci = ["drivers/drv-sdhci"]
 drv-sensors-coretemp = ["drivers/drv-coretemp"]
 mod-sensors-coretemp = []
-mod-sdhci = []
 drv-virtio-blk = ["drivers/drv-virtio-blk"]
 drv-virtio-keyboard = ["drivers/drv-virtio-keyboard"]
 drv-usb-storage = ["drivers/drv-usb-storage"]
 mod-usb-storage = ["usb/msc-module", "drivers/usb-storage-module"]
-drv-usb-hid = []
 # CONFIG_USB_DEVIO=y: usbfs (modules/usbfs/src/devio.rs) built into the kernel; =m builds modules/usbfs.
 drv-usb-devio = ["dep:kmod-kapi"]
-mod-usb-devio = []
 drv-virtio-snd = ["drivers/virtio-snd"]
-drv-bt = []
 mod-bt = ["usb/bt-module"]
 drv-hdmi-audio = ["drivers/hdmi-audio"]
-# F2FS. CONFIG_F2FS_FS=y; the rest of the kernel reaches it through src/f2fsfs.rs; =m builds modules/f2fs instead (mod-f2fs-fs).
+# F2FS. CONFIG_F2FS_FS=y; the rest of the kernel reaches it through src/f2fsfs.rs; =m builds modules/f2fs instead.
 drv-f2fs-fs = ["dep:f2fs-server", "sysfs-server/f2fs"]
-mod-f2fs-fs = []
-# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
+# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead.
 drv-xfs-fs = ["dep:xfs-server"]
-mod-xfs-fs = []
-# FAT12/16/32 (vfat) and exFAT; read-write with fat.rw=1. CONFIG_FAT_FS=y; =m builds modules/fat instead (mod-fat-fs).
+# FAT12/16/32 (vfat) and exFAT; read-write with fat.rw=1. CONFIG_FAT_FS=y; =m builds modules/fat instead.
 drv-fat-fs = ["dep:fat-server"]
-mod-fat-fs = []
-# ext4, ext3 and ext2, read-only unless ext4.rw=1 is on the command line. CONFIG_EXT4_FS=y; =m builds modules/ext4 instead (mod-ext4-fs).
+# ext4, ext3 and ext2, read-only unless ext4.rw=1 is on the command line. CONFIG_EXT4_FS=y; =m builds modules/ext4 instead.
 drv-ext4-fs = ["dep:ext4-server"]
-mod-ext4-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
 drv-fuse-fs = ["dep:fuse-server"]
 # NFS 4.2 client (CONFIG_NFS_FS, off by default).
@@ -116,7 +102,6 @@ mod-fuse-fs = []
 # Overlay (lane ovlmod). CONFIG_OVERLAY_FS=y; =m builds modules/overlay instead (mod-overlay-fs): no built-in overlay type, the kernel stages the layers for the module.
 drv-overlay-fs = []
 mod-overlay-fs = []
-mod-hdmi-audio = []
 # Thermal/hwmon core (lane thermcore). CONFIG_THERMAL=y built in; =m builds modules/thermal. thermal_sim likewise.
 drv-thermal = ["drivers/thermal-core"]
 drv-thermal-sim = ["drivers/thermal-sim"]
@@ -154,7 +139,6 @@ xattr       = { path = "../servers/xattr" }
 net-server  = { path = "../servers/net" }
 tty-server  = { path = "../servers/tty" }
 usb     = { path = "../drivers/usb" }
-wifi    = { path = "../drivers/wifi" }
 leandros-lib = { path = "../lib" }
 limine = "0.6.3"
 miniz_oxide = { version = "0.7", default-features = false, features = ["with-alloc"] }

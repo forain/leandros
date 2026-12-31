@@ -188,15 +188,13 @@ fn mcfg_truncated_table_is_safe() {
 }
 
 #[test]
-fn mcfg_two_extra_segments_enumerate_and_address_per_segment() {
+fn mcfg_two_extra_segments_address_per_segment() {
     let r = regions(&mcfg(&[
         (0xB000_0000, 0, 0, 0x1F),
         (0xD000_0000, 1, 0x00, 0x7F),
         (0xE000_0000, 2, 0x10, 0x1F),
         (0xF000_0000, 1, 0x80, 0xFF),
     ]));
-    let extra: Vec<_> = extra_segment_regions(&r).map(|x| (x.segment, x.start_bus, x.end_bus)).collect();
-    assert_eq!(extra, vec![(1, 0, 0x7F), (2, 0x10, 0x1F), (1, 0x80, 0xFF)]);
     // Same bus/devfn, three segments: three different config pages.
     assert_eq!(ecam_config_phys(&r, 0, 0x10, 0x08), Some(0xB000_0000 + (0x10 << 20) + (0x08 << 12)));
     assert_eq!(ecam_config_phys(&r, 1, 0x10, 0x08), Some(0xD000_0000 + (0x10 << 20) + (0x08 << 12)));

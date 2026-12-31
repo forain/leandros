@@ -137,9 +137,11 @@ pub struct DiskOps {
     pub discard_info: fn(usize) -> Option<[u64; 3]>,
     /// Changes whenever a backend entry appears or goes away.
     pub registry_gen: fn() -> usize,
-    /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
+    /// Enable writes on whole disk `idx` (an NVMe disk, or an SD card of another system) until the next boot.
     pub set_rw: fn(usize) -> bool,
-    /// Make whole disk `idx` (an NVMe disk) read-only again.
+    /// May a BLKWRWIN window be opened on whole SD card `idx`, which stays read-only outside of it?
+    pub window: fn(usize) -> bool,
+    /// Make whole disk `idx` (one that `set_rw` takes) read-only again.
     pub set_ro: fn(usize) -> bool,
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
@@ -199,6 +201,8 @@ pub struct DiskInfo {
     pub removable: bool,
     /// SCSI-class (`sd*`, Linux major 8) rather than virtio (`vd*`, 254).
     pub scsi: bool,
+    /// CD/DVD drive (`sr0`, Linux major 11, one minor) or a partition of its disc (`sr0p1`, major 259).
+    pub cdrom: bool,
     /// NVMe namespace (`nvme0n1`, Linux major 259, "blkext").
     pub nvme: bool,
     /// SD/MMC card (`mmcblk0`, Linux major 179). Its partition table is
@@ -606,12 +610,22 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
 }
 
+/// Linux SCSI_CDROM_MAJOR.
+const SR_MAJOR: u32 = 11;
+
+/// Partitions of a disc: "blkext" as for every Linux partition without a minor in its disk's major, behind
+/// the numbers of the NVMe disks. A GPT has at most 1024 entries here. (`blkdev::uevent` has the same formula.)
+const fn sr_part_minor(ordinal: u32, pno: u32) -> u32 { 0x1000 + ordinal * 0x800 + pno }
+
+/// CD drives take no partitions from user space (Linux GENHD_FL_NO_PART); those of a GPT come from the registry.
+fn no_parts(dev: u16) -> bool { BDEVS.lock().get(dev as usize).map_or(false, |e| e.in_use && e.major == SR_MAJOR) }
+
 /// Add the node of backend entry `id`. False when the registry is full.
 fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
     // 254 is what QEMU/Linux hands virtio-blk, 8 is SCSI/USB disks; 16
     // minors per disk leaves room for its partition nodes.
-    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.mmc { 179 } else { 254 };
-    let base_minor = d.ordinal as u32 * 16;
+    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.cdrom { SR_MAJOR } else if d.mmc { 179 } else { 254 };
+    let base_minor = d.ordinal as u32 * if d.cdrom { 1 } else { 16 };
     let (backing, minor) = match d.parent {
         None => (Backing::Disk(id as u32), base_minor),
         Some(p) => {
@@ -621,9 +635,10 @@ fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
             // A BLKPG/BLKRRPART node already made for this partition (the registry entry follows
             // it) is not mirrored twice.
             if b.iter().any(|e| e.in_use && e.backing == part) { return true; }
-            (part, base_minor + d.pno)
+            (part, if d.cdrom { sr_part_minor(d.ordinal as u32, d.pno) } else { base_minor + d.pno })
         }
     };
+    let major = if d.cdrom && d.parent.is_some() { 259 } else { major };
     let entry = BDev {
         in_use: true, seq: 0, name: d.name, nlen: d.nlen, backing, start: d.start, size: d.bytes, lbs: d.lbs,
         major, minor, removable: d.removable, ro: d.ro, special: d.special, private: d.private, ident: d.ident,
@@ -724,16 +739,6 @@ fn find_by_id(b: &[BDev; MAX_BDEV], link: &[u8]) -> Option<u16> {
     b.iter().position(|e| e.in_use && !e.special && by_id_link(e).map_or(false, |l| l == link)).map(|i| i as u16)
 }
 
-/// `/dev/<name>` of the block device numbered `major:minor`, appended to `out`.
-pub fn path_for_rdev(major: u32, minor: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
-    if (major, minor) == (10, 237) { out.extend_from_slice(b"/dev/loop-control"); return true; }
-    let b = synced();
-    match b.iter().find(|e| e.in_use && e.major == major && e.minor == minor) {
-        Some(e) => { out.extend_from_slice(b"/dev/"); out.extend_from_slice(e.name()); true }
-        None => false,
-    }
-}
-
 /// Registry slot of the device numbered `major:minor` (`/dev/loop-control` is the char 10:237).
 pub fn dev_for_rdev(major: u32, minor: u32) -> Option<u16> {
     if (major, minor) == (10, 237) { return Some(LOOP_CONTROL); }
@@ -776,12 +781,6 @@ pub fn family_slots(roots: &[u16]) -> alloc::vec::Vec<(u16, alloc::string::Strin
         if hit { out.push((i as u16, alloc::string::String::from_utf8_lossy(e.name()).into_owned())); }
     }
     out
-}
-
-/// Every visible block node as `(name, major, minor, private)` (devtmpfs population).
-pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)> {
-    let b = synced();
-    b.iter().filter(|e| e.in_use && !e.special).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
 }
 
 /// Nodes devtmpfs creates: every registered device, including the hidden/special boot-FAT
@@ -1268,9 +1267,6 @@ pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
     if h.try_reserve(1).is_ok() { h.push(HungPins { idx: idx as u32, epoch, pages: v }); }
 }
 
-/// Pages still pinned for timed-out zero-copy requests (diagnostics).
-pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
-
 /// `want` bytes for a transfer, or half of it and so on down to one page when memory is fragmented or short (the caller then
 /// moves less and comes back). None: not even that (ENOMEM). Contents unspecified.
 fn bounce(want: usize) -> Option<alloc::vec::Vec<u8>> {
@@ -1540,11 +1536,12 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         // Implied runtime write enable, unless the boot policy (blk.rw=) forbids it.
         match ops() {
             Some(o) => {
-                if !(o.set_rw)(i as usize) { return -13; }
-                // The SD whole-card node (mmc) stays read-only by design:
-                // set_rw above is true only on the own, granted card and the window
-                // itself is the grant. Every other disk must be writable now.
-                if (o.describe)(i as usize).map_or(true, |d| d.ro && !d.mmc) { return -1; } // EPERM
+                // The SD whole-card node (mmc) stays read-only by design, the
+                // window itself is the grant, and it never unlocks another
+                // system's card (BLKROSET does). Every other disk must be writable now.
+                let mmc = (o.describe)(i as usize).map_or(false, |d| d.mmc);
+                if !(if mmc { o.window } else { o.set_rw })(i as usize) { return -13; }
+                if !mmc && (o.describe)(i as usize).map_or(true, |d| d.ro) { return -1; } // EPERM
             }
             None => return -6,
         }
@@ -1638,27 +1635,6 @@ pub fn is_sysfs_path(path: &[u8]) -> bool {
     path == SYS_BLOCK || path.starts_with(b"/sys/class/block/")
 }
 
-/// Path of sysfs directory `(dev, level)` (the inverse of `sysfs_dir`), for the
-/// path an O_PATH fd of it reports.
-pub fn sysfs_dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
-    let mut p = SYS_BLOCK.to_vec();
-    if level == LVL_BLOCK { return Some(p); }
-    let b = BDEVS.lock();
-    let d = dev as usize;
-    if d >= MAX_BDEV || !b[d].in_use { return None; }
-    p.push(b'/');
-    p.extend_from_slice(b[d].name());
-    drop(b);
-    let sub: &[u8] = match level {
-        LVL_DEV => return Some(p),
-        LVL_QUEUE => b"queue", LVL_DEVICE => b"device", LVL_LOOP => b"loop",
-        _ => return None,
-    };
-    p.push(b'/');
-    p.extend_from_slice(sub);
-    Some(p)
-}
-
 /// Place of disk or partition `name` in the device tree, from /sys: `devices/platform/disks/block/vda/vda1`. The sysfs server
 /// builds the tree from this; the attributes stay with the functions below, which know the device as
 /// `/sys/class/block/<name>`. `drivers::blkdev` sends uevents with the same path.
@@ -1743,14 +1719,8 @@ pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
 
 pub const SYS_DIR_BASE: u64 = 0x5100_0000;
 pub const SYS_ATTR_BASE: u64 = 0x5200_0000;
-const SYS_ATTR_END: u64 = SYS_ATTR_BASE + (MAX_BDEV as u64 * 8 + 8) * 32;
 
 pub fn sysfs_dir_ino(dev: u16, level: u8) -> u64 { SYS_DIR_BASE + (dev as u64) * 8 + level as u64 }
-
-/// Is `ino` in the id range of block sysfs nodes?
-pub fn is_sysfs_ino(ino: u64) -> bool {
-    (SYS_DIR_BASE..SYS_DIR_BASE + (MAX_BDEV as u64 * 8 + 8)).contains(&ino) || (SYS_ATTR_BASE..SYS_ATTR_END).contains(&ino)
-}
 
 /// Registration generation of the live directory `(dev, level)`.
 fn dir_gen(dev: u16, level: u8) -> Option<u32> {
@@ -1781,31 +1751,6 @@ pub fn sysfs_node_id(path: &[u8]) -> Option<(u64, u32)> {
         }
     }
     None
-}
-
-/// Inverse of `sysfs_node_id`: the path and generation of the live node `id`.
-pub fn sysfs_node_by_id(id: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
-    if !is_sysfs_ino(id) { return None; }
-    if id < SYS_ATTR_BASE {
-        let r = id - SYS_DIR_BASE;
-        let (dev, level) = ((r / 8) as u16, (r % 8) as u8);
-        let p = sysfs_dir_path(dev, level)?;
-        if sysfs_dir(&p) != Some((dev, level)) { return None; }
-        return Some((p, dir_gen(dev, level)?));
-    }
-    let r = id - SYS_ATTR_BASE;
-    let idx = (r % 32) as usize;
-    let (dev, level) = ((r / 32 / 8) as u16, ((r / 32) % 8) as u8);
-    let g = dir_gen(dev, level)?;
-    let mut p = sysfs_dir_path(dev, level)?;
-    let mut n = [0u8; DIRENT_MAX];
-    let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
-    if d { return None; }
-    p.push(b'/');
-    p.extend_from_slice(&n[..l]);
-    let mut tmp = [0u8; 256];
-    sysfs_attr(&p, &mut tmp)?;
-    Some((p, g))
 }
 
 // ── sysfs attribute generation ───────────────────────────────────────────────
@@ -1890,7 +1835,9 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
             b"model" => Some(put(out, 0, match e.backing {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
-                _ if e.major == 259 => b"NVMe SSD\n".as_slice(),
+                _ if e.major == SR_MAJOR => b"CD/DVD Drive\n".as_slice(),
+                _ if e.major == 259 && e.name().starts_with(b"nvme") => b"NVMe SSD\n".as_slice(),
+                _ if e.major == 259 => b"CD/DVD Drive\n".as_slice(),
                 _ => b"VirtIO Block Device\n".as_slice(),
             })),
             b"vendor" => Some(put(out, 0, b"LeandrOS\n")),
@@ -2264,7 +2211,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
         }
         // Read-only-ness is the driver's (an NVMe disk without nvme.rw=1).
         // "Make it writable" succeeds only where the driver allows it;
-        // "make it read-only" works only on a whole NVMe disk (root), to undo a
+        // "make it read-only" works only on a whole NVMe disk or SD card (root), to undo a
         // runtime write enable; anything else is EINVAL rather than a lie.
         BLKROSET => {
             if arg == 0 { return -14; }
@@ -2292,7 +2239,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
                 };
             }
             if !ro { return 0; }
-            // Runtime write enable: root only, whole NVMe disk only, this boot only.
+            // Runtime write enable: root only, whole NVMe disk or SD card of another system only, this boot only.
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return -13; }
             match backing {
                 Backing::Disk(i) => match ops() {
@@ -2647,7 +2594,7 @@ fn rrpart(dev: u16) -> isize {
         let b = BDEVS.lock();
         (b[dev as usize].lbs.max(512), matches!(b[dev as usize].backing, Backing::Part { .. }))
     };
-    if part { return -22; }
+    if part || no_parts(dev) { return -22; }
     // Linux blk_drop_partitions: a rescan fails with EBUSY while any
     // partition of the disk is open.
     if any_partition_open(dev) { return -16; }
@@ -2713,7 +2660,7 @@ fn blkpg(dev: u16, arg: usize) -> isize {
     let start = match read_user::<i64>(data) { Some(v) => v, None => return -14 };
     let length = match read_user::<i64>(data + 8) { Some(v) => v, None => return -14 };
     let pno = match read_user::<i32>(data + 16) { Some(v) => v, None => return -14 };
-    if pno <= 0 { return -22; }
+    if pno <= 0 || no_parts(dev) { return -22; }
 
     match op {
         BLKPG_ADD => {

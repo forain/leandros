@@ -5,8 +5,6 @@
 
 use super::{stash_cmdline, BootInfo, MemoryRegion, MemoryType};
 
-/// Multiboot2 magic passed in EAX by the bootloader.
-pub const MULTIBOOT2_BOOTLOADER_MAGIC: u32 = 0x36d76289;
 
 /// Tag type codes (§3.1.8).
 #[repr(u32)]

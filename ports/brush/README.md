@@ -26,10 +26,14 @@ work): the Mac checkout once lagged without patch 0003, so only the aarch64
 images had a `/bin/sh` whose `cmd & exec other` could drop `cmd` (PipeWire
 missing from COSMIC sessions, lane pwrace 2026-10-02).
 
-brush also needs the sibling `../crossterm` (the 0.29.0 fork with the CPR
-desync fix, 2 commits: unmodified import + fix); patch 0001 wires it in
-through `[patch.crates-io]`. A missing `../crossterm` fails the build
-outright.
+brush also needs the sibling `../crossterm`: crossterm 0.29.0 as crates.io
+serves it (MIT, sha256 `d8b9f2e4…` as in brush's `Cargo.lock`) plus
+`crossterm/0001-cursor-position-reply-desync.patch`, the fix for cursor
+position replies that lose step with their queries. Patch 0001 of brush wires
+the folder in through `[patch.crates-io]`. `scripts/release/inputs.sh` makes
+it (download, hash check, `patch -p1`); a missing `../crossterm` fails the
+build outright. To change the fix, edit the unpacked folder, then
+`diff -u` the file against the crate's into the patch file.
 
 ## The LeandrOS deltas
 

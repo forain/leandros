@@ -827,6 +827,36 @@ pub mod sdmbr {
         let len = entry_bytes(mbr, start);
         Ok(Some((RootGuard { start_lba: start, bytes: if len == 0 { u64::MAX / 2 } else { len }, from_sb: false }, pick)))
     }
+
+    /// The volume label of the `/home` of an installed system.
+    pub const HOME_LABEL: &str = "leandros-home";
+
+    /// The home partition next to the root partition `root` on a card of `card_blocks` 4 KiB blocks: `(first, length)` in such
+    /// blocks. It gets a device that can be written, so there is none unless everything fits: exactly one partition of type 0x83 with
+    /// an f2fs volume labelled `leandros-home` that is no larger than the partition; aligned, within the card, and not over any
+    /// other entry of the table. A failed read is None as well. `read_blk` reads a block of the whole card.
+    pub fn home_part(mbr: &[u8], root: &Pick, card_blocks: u64, mut read_blk: impl FnMut(u64, &mut [u8; 4096]) -> bool) -> Option<(u64, u64)> {
+        if mbr.len() < 512 || mbr[510] != 0x55 || mbr[511] != 0xAA { return None; }
+        let entry = |i: usize| {
+            let e = &mbr[446 + i * 16..462 + i * 16];
+            (e[4], u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64, u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64)
+        };
+        let mut buf = [0u8; 4096];
+        let mut found = None;
+        for i in 0..4usize {
+            let (ty, lba, len) = entry(i);
+            if ty != 0x83 || i + 1 == root.pno as usize || lba == 0 || lba % 8 != 0 || len < 8 { continue; }
+            if !read_blk(lba / 8, &mut buf) { return None; }
+            let sb = &buf[F2FS_SB_OFFSET as usize..];
+            let Some(bytes) = f2fs_bytes(sb) else { continue };
+            if sb_label(sb).as_str() != HOME_LABEL { continue; }
+            let alone = (0..4usize).filter(|&k| k != i).map(entry)
+                .all(|(t, l, n)| t == 0 && l == 0 && n == 0 || l >= lba + len || l + n.max(1) <= lba);
+            if found.is_some() || !alone || bytes > len / 8 * 4096 || lba / 8 + len / 8 > card_blocks { return None; }
+            found = Some((lba / 8, len / 8));
+        }
+        found
+    }
 }
 
 // ── SD write grant: LeandrOS writes only a card that is its own ──────────────
@@ -937,6 +967,12 @@ pub mod sdgrant {
             None if c.require_root => (false, R_BAD_CMDLINE),
             None => (true, R_OK),
         }
+    }
+
+    /// May root open a locked card for writing (states as in the driver: 2 = locked)? Never with `sdhci.rw=0`, never one that could not
+    /// be read, and never after a change: the card in the slot is then not the one that was looked at.
+    pub fn unlock_allowed(state: u8, reason: u8, rw: bool, changed: bool) -> bool {
+        state == 2 && rw && !changed && !matches!(reason, R_RW_OFF | R_READ_ERROR | R_CARD_CHANGED)
     }
 
     /// Revoke the grant? Only on a CHANGE of the card-detect bit from the value

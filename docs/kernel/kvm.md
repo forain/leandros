@@ -1,183 +1,207 @@
 # KVM
 
-LeandrOS can host virtual machines on AArch64 and, since December 2026, on x86-64 with AMD SVM, through `/dev/kvm`, with the Linux KVM ioctl ABI. The point is compatibility: an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host, on the QEMU `virt` machine under TCG and on a real Raspberry Pi 5. On x86-64 the default kernel is built with it (`x86_64_defconfig`). On AArch64 it is **off by default**: the shipped kernels are not built with it, they drop to EL1 at boot, and there is no `/dev/kvm` in them. The sections below describe AArch64 unless they name x86-64.
+LeandrOS hosts virtual machines through `/dev/kvm` with the Linux KVM ioctl ABI, so that an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host. There are two backends: AArch64 (the host runs at EL2 with VHE; tested on the QEMU `virt` machine under TCG and on a Raspberry Pi 5) and x86-64 with AMD SVM and nested paging (no Intel VMX).
 
-## Overview
+**State.** The default x86-64 kernel is built with it (`CONFIG_KVM=y` in `x86_64_defconfig`). On AArch64 it is off by default: the shipped kernels drop to EL1 at boot and have no `/dev/kvm`.
 
 | Piece | Where |
 |---|---|
-| Kconfig `KVM` (tristate, default `n`; AArch64 and x86-64), Cargo feature `drv-kvm`; the hidden `KVM_HOST` is set for `y` or `m` and keeps the EL2/VHE substrate built in | [Kconfig](../../Kconfig), [configs/kvm.config](../../configs/kvm.config) |
-| `/dev/kvm`, VM and vCPU fds, memslots, stage-2 faults, dirty logging, MTE, irqfd/ioeventfd, the `KVM_RUN` loop | [kernel/src/kvm/](../../kernel/src/kvm) |
-| ABI constants and capability answers, stage-2 tables, VMID allocator, ESR decode, PSCI, MMIO, dirty ring logic, Spectre-BHB choice (pure, host-tested) | [kvm/src/](../../kvm/src) |
-| In-kernel vGIC: GICv3 distributor/redistributor/CPU interface, ITS, and the GICv2 distributor | [kvm/src/vgic/](../../kvm/src/vgic) |
-| World switch, EL2 vectors, vCPU context, physical vGIC (ICH/GICH) access, TLBI | [arch/aarch64/src/kvm/](../../arch/aarch64/src/kvm) |
-| EL2 hypervisor stub (kexec hand-over of EL2) | [arch/aarch64/src/el2stub.s](../../arch/aarch64/src/el2stub.s), [arch/aarch64/src/hyp.rs](../../arch/aarch64/src/hyp.rs) |
+| Kconfig `KVM` (tristate, default `n`), Cargo feature `drv-kvm`; the hidden `KVM_HOST` is set for `y` and `m` | [Kconfig](../../Kconfig), [configs/kvm.config](../../configs/kvm.config), [configs/kvmmod.config](../../configs/kvmmod.config) |
+| `/dev/kvm`, VM and vCPU descriptors, memslots, dirty logging, irqfd and ioeventfd | [kernel/src/kvm/](../../kernel/src/kvm) |
+| AArch64 run loop, timer, vGIC device, MTE | [kernel/src/kvm/aarch64/](../../kernel/src/kvm/aarch64) |
+| x86-64 run loop, ioctls, in-kernel interrupt controllers, clock, SMM | [kernel/src/kvm/x86/](../../kernel/src/kvm/x86) |
+| Pure logic with host tests: ABI constants, capability answers, stage-2 tables, VMIDs, ESR decode, PSCI, MMIO, dirty ring, vGIC and ITS, the x86 models (CPUID, MSRs, LAPIC, PIC, IOAPIC, PIT, emulator, SMM) | [kvm/src/](../../kvm/src) |
+| World switch: AArch64 EL2 vectors, vCPU context, physical vGIC access, TLB; x86 VMRUN | [arch/aarch64/src/kvm/](../../arch/aarch64/src/kvm), [arch/x86_64/src/kvm/](../../arch/x86_64/src/kvm) |
+| EL2 stub for kexec | [arch/aarch64/src/el2stub.s](../../arch/aarch64/src/el2stub.s), [arch/aarch64/src/hyp.rs](../../arch/aarch64/src/hyp.rs) |
 | Test guest and ioctl exerciser | [userland/kvmtest](../../userland/kvmtest) |
 
-**The host runs at EL2.** With `KVM=y` the BSP and every AP stay at EL2 with `HCR_EL2 = RW|TGE|E2H` (VHE) instead of dropping to EL1; the kernel's own code is unchanged, E2H redirects its EL1 system-register accesses to the EL2 registers. The details of the entry paths (Limine at EL2 with E2H already set, direct boot with the MMU off, a CPU without VHE falling back to the EL1 drop) are in [boot.md](boot.md#el2--vhe-kvm-builds-only). The boot log prints `[el] running at EL2 (VHE)` and then `[KVM] /dev/kvm registered (EL2/VHE host)`. The host tick moves from the virtual timer to the EL2 physical timer (CNTHP, INTID 26).
+## Using it
 
-## How it works
+**Build.** x86-64: nothing to do. AArch64: `./scripts/build-all.sh --arch aarch64 --kconfig kvm` (on the farm `fleet run --kcfg kvm`). `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one, so that a test can kexec between them. `--kconfig kvmmod` builds KVM as a module ([modules.md](modules.md#6-which-drivers-are-modules)).
 
-### Objects and fds
+**Under QEMU (AArch64)** the outer machine is `virt,virtualization=on`; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 
-`/dev/kvm` answers `KVM_GET_API_VERSION`, `KVM_CHECK_EXTENSION`, `KVM_GET_VCPU_MMAP_SIZE` and `KVM_CREATE_VM`. A VM, a vCPU and an in-kernel device (`KVM_CREATE_DEVICE`) are each an fd whose id is registered in a table (`OBJS` in `kernel/src/kvm/mod.rs`); `dup` and close adjust a reference count through VFS hooks and the last close drops the object. Limits: 8 vCPUs per VM (`KVM_MAX_VCPUS`), 32 memslots (`KVM_NR_MEMSLOTS`), 4096 GSI routes, an IPA space of `min(PARange, 44)` bits (`KVM_CAP_ARM_VM_IPA_SIZE`). `KVM_GET_STATS_FD` answers `ENOTTY`, which QEMU tolerates.
+**On the Pi 5** the firmware enters the kernel at EL2. A kernel without KVM drops to EL1 and installs an EL2 stub at that drop ([boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels)), and a kexec into a `KVM=y` kernel gets EL2 back through it. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` asks the stub and falls back to an EL1 hand-over otherwise. Alpine's QEMU then runs Linux guests with `-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`.
 
-The kernel glue is split behind small traits (`kernel/src/kvm/iface.rs`: `ArchBackend`, `VgicBackend`, the run and kick functions) so the pure logic in the `kvm` crate can be tested on the host: `cd kvm/host-tests && cargo test --target x86_64-unknown-linux-gnu`.
+**On x86-64** QEMU's default `kernel-irqchip=on` needs the boot option `kvm.irqchip=on`; `kernel-irqchip=split` works without it.
 
-### Guest memory and stage 2
+An AArch64 kernel with KVM logs `[el] running at EL2 (VHE)` and `[KVM] /dev/kvm registered (EL2/VHE host)`. A missing `/dev/kvm` means that the kernel was built without `CONFIG_KVM`, or on x86-64 that the CPU has no SVM with nested paging.
 
-`KVM_SET_USER_MEMORY_REGION` registers a host virtual range as a memslot (`KVM_MEM_READONLY` and `KVM_MEM_LOG_DIRTY_PAGES` are supported). The stage-2 tables are built lazily on faults: a guest access that faults to EL2 is resolved by `AddressSpace::pin_user_page` on the backing host page and mapped as a 4 KiB stage-2 leaf (there are no stage-2 block mappings, so nothing is split later). A range-invalidate hook in `mm` (`memslot::invalidate`) drops the stage-2 entries when the host range is unmapped, protected or zapped; `MADV_DONTFORK` on the guest RAM keeps it out of a `fork` child ([memory.md](memory.md#copy-on-write-fork)). VMIDs are allocated per vCPU entry with Linux-style generations: there is no limit on live VMs, and a running VMID survives any number of rollovers.
+### Kernel command line
 
-**Large pages (x86_64, `kvm.large_pages=on`, default off).** A fault in a slot whose guest and host addresses agree modulo 2 MiB tries to map the whole 2 MiB with one nested-table entry (`Vm::fault_block`). The host side is `AddressSpace::pin_user_block`: private anonymous memory of the VMM, either untouched, which then gets one order-9 block, or already lying in one. The host's own page table keeps 4 KiB entries. Everything else (shared or file memory, a process that forked, spread pages, little free memory) is mapped page by page as without the option. A block is never split: when the host takes back one page of it, or the guest writes to it under a dirty log, the entry is dropped and the guest faults again for what it uses. Slots that are read-only or have a dirty log get no blocks, and a range that already has pages mapped gets none until they are unmapped. The cost is memory: the first touch takes 2 MiB. `kvmtest largepages` tests both settings.
+| Option | Default | Effect |
+|---|---|---|
+| `kvm.srso=ibpb_exit\|off` | `ibpb_exit` | x86-64: an IBPB on every exit from a guest. `off` is for trusted guests only (see [Trust model](#trust-model)). |
+| `kvm.irqchip=on` | off | x86-64: PIC, IOAPIC and PIT in the kernel (`KVM_CREATE_IRQCHIP`, `KVM_CREATE_PIT2`). |
+| `kvm.tsc_scaling=on` | off | x86-64: a guest TSC at another rate than the host's. |
+| `kvm.smm=on` | off | x86-64: system management mode. |
+| `kvm.large_pages=on` | off | x86-64: guest memory in 2 MiB entries. |
+| `kvm.debug_dump=1` | off | AArch64: a `[KVM] dump` line per vCPU every 20 s with PC, PSTATE, timer and vGIC state. |
+| `kvm.wfi_cap_ms=N` | none | AArch64: a blocking WFI ends after N ms at the latest. |
 
-**System management mode (x86_64, `kvm.smm=on`, default off).** With the option `KVM_CAP_X86_SMM` is 1 and `KVM_CAP_MULTI_ADDRESS_SPACE` is 2, so QEMU's `smm=on` machines keep their SMRAM in address space 1. An SMI (`KVM_SMI`, or a LAPIC message) writes the AMD64 save area at `SMBASE + 0xFE00` of that address space and starts the handler at `SMBASE + 0x8000`; `RSM` reads it back (`kvm/src/x86/smm.rs`). The save area is guest memory: a state no CPU can be in is a shutdown. Address space 1 is a second `Vm` object behind the VM (`kernel/src/kvm/x86/smm.rs`) with its own slots, nested tables and dirty log, and a vCPU uses it only while it is in SMM. The kvmclock record always goes to the normal address space. INIT and NMIs wait until `RSM`. The 32-bit save-area layout is not offered, and a VM with SMM has no dirty ring. Without the option SMIs are dropped, as by a Linux kernel without `CONFIG_KVM_SMM`.
+### Limits
 
-**Stage-2 faults.** A permission fault on a mapped leaf either upgrades it in place or, for a read-only leaf whose frame may be CoW-shared, drops it and pins the page again for writing. The faulting IPA of a stage-2 permission fault is taken from `AT S1E1R` in `switch.s`, not from `HPFAR_EL2`: on Cortex-A76 (the Pi 5) `HPFAR_EL2` is stale for a permission fault outside a stage-1 walk, as Linux `__get_fault_info` handles it.
+8 vCPUs in a VM, 32 memslots, 4096 GSI routes. AArch64: a guest address space of `min(PARange, 44)` bits, one ITS, no GICv4. x86-64: 48 bits of guest-physical address.
 
-**Faults during the guest's own stage-1 walk (S1PTW).** The hardware walker may update the descriptor (access flag, dirty state), so such a fault counts as a **write** and never as an instruction fetch (`kvm::esr::fault_access`). The rules for a `KVM_MEM_READONLY` slot follow Linux: a translation fault during a walk maps the page read-only, a permission fault (the walker's write-back into a table the guest placed in read-only memory) injects a synchronous external data abort into the guest (`FaultErr::RoS1ptw`, `inject::dabt_esr`, as `kvm_inject_dabt`). `ID_AA64MMFR1.HAFDBS` is shown to guests as the host reports it, so a guest may turn on `TCR.HA/HD`; keep the S1PTW-as-write rule in mind for any new stage-2 fault path.
+## How it works: common parts
 
-### The run loop
+### Objects and descriptors
 
-`KVM_RUN` (`kernel/src/kvm/aarch64/run.rs`) enters the guest with the world switch and handles exits in the calling task: MMIO (`KVM_EXIT_MMIO`, with the `kvm_run` page mapped from the vCPU fd), WFI (the vCPU blocks until an interrupt), PSCI calls (CPU_ON, CPU_OFF, SYSTEM_OFF/RESET reach userspace as `KVM_EXIT_SYSTEM_EVENT`), system-register traps, and stage-2 faults. `KVM_CAP_IMMEDIATE_EXIT` and a signal kick (`kick.rs`) bring a blocked or running vCPU back to userspace with `KVM_EXIT_INTR`; `KVM_SET_SIGNAL_MASK` is accepted and ignored because QEMU kicks with `immediate_exit`. Registers are exposed through `KVM_GET/SET_ONE_REG` and `KVM_GET_REG_LIST`; `KVM_ARM_PREFERRED_TARGET` is the generic ARMv8 target. Exits are counted per vCPU for tests (private `KVM_LEANDROS_VCPU_EXITS`).
+`/dev/kvm` answers `KVM_GET_API_VERSION`, `KVM_CHECK_EXTENSION`, `KVM_GET_VCPU_MMAP_SIZE` and `KVM_CREATE_VM`. A VM, a vCPU and an in-kernel device are each a descriptor whose object is in a table (`OBJS` in `kernel/src/kvm/mod.rs`); the last close drops the object. `KVM_GET_STATS_FD` answers `ENOTTY`, which QEMU accepts.
 
-**What the guest never reaches.** The PMU, SPE, trace, AMU, RAS error records, LORegions and the PAuth keys belong to the host: `HCR_EL2`, `MDCR_EL2` and `CPTR_EL2` (constants in `kvm/src/hw.rs`, repeated in `switch.s`; a host test compares them) trap the registers, the ID registers hide them, and an access is an UNDEFINED exception in the guest. An exception class the exit code does not know is also UNDEFINED in the guest, not an error of `KVM_RUN`. A stage-2 abort with an external or an unsupported status code never reaches the memslot code. When a different vCPU of the same VM runs on a CPU, the VM's stage-1 TLB entries of that CPU are flushed first, because the vCPUs share the VMID but not their ASIDs.
+Every ioctl on a VM, vCPU or device is a `must_finish` section: a kill of the process waits until the thread has let go of its references. A group stop waits as well, so the run loop returns `EINTR` for both.
 
-**The virtual timer.** The guest's CNTV is multiplexed on the host's. While its output is already delivered and the timer interrupt (PPI 27) is masked, `timer::load` arms a 1 ms host one-shot, so a re-expiry that happens mid-run exits within about 1 ms instead of waiting for the next 10 ms host tick. `CNTVOFF` is VM-wide: setting `TIMER_CNT` moves every vCPU. `TIMER_CTL` reports `ISTATUS` computed on read and masks it on write.
+### The seam to the kernel
 
-**Debug knobs** (boot command line, off by default): `kvm.debug_dump=1` prints a `[KVM] dump` line per vCPU every 20 s with PC, PSTATE and the vtimer/vGIC state, and `kvm.wfi_cap_ms=N` caps a blocking WFI at N ms.
+The architecture-independent core and the x86 backend reach the rest of the kernel only through the forwards in `kernel/src/kvm/kenv.rs`, and the AArch64 body through `kenv::a64`. A check in the build enforces this. The same source therefore builds as a module, where the forwards are `kapi_kvm_*` calls. The glue is also split behind small traits (`kernel/src/kvm/iface.rs`), so that the logic in the `kvm` crate is tested on the host: `cd kvm/host-tests && cargo test --target x86_64-unknown-linux-gnu`.
 
-**Spectre-BHB on guest exit** is chosen per CPU, like Linux, from that CPU's own MIDR and ID registers on its first guest entry (`kvm::bhb::select`, `PerCpu`): nothing when `ECBHB` or `CSV2 = 3`, `CLRBHB` when present, a branch-history loop (k = 24, 32, 38 or 132 by core) otherwise, or the SMCCC `WORKAROUND_3` call. The choice is logged once as `[KVM] Spectre-BHB: ...`.
+### Guest memory
 
-### Interrupts: the in-kernel vGIC
-
-`KVM_CREATE_DEVICE` creates an in-kernel interrupt controller: **GICv3** (distributor, redistributors, CPU interface, optionally an **ITS**) or **GICv2** (on hardware with a GIC-400: the GICH, GICV and maintenance interrupt come from the ACPI MADT or the device tree, with the Pi 5 values as a fallback, and the GICV frame is mapped into stage 2). `KVM_IRQ_LINE`, `KVM_IRQFD` (with `resamplefd`, level-triggered resample) and `KVM_IOEVENTFD` are supported, as are `KVM_SET_GSI_ROUTING` and `KVM_SIGNAL_MSI`/MSI irqfds when the vGIC has an ITS. The SGI registers (`ICC_SGI1R` and friends) trap through `HCR_EL2.IMO`. The vGIC is sized by the highest vCPU id at `KVM_DEV_ARM_VGIC_CTRL_INIT`; creating a vCPU afterwards is `EBUSY`, as on Linux.
-
-**ITS.** The ITS keeps the Linux behaviour for the corner cases: an MSI to an unmapped collection does not latch, `KVM_SIGNAL_MSI` returns `EBUSY` when the ITS is disabled or LPIs are off at the redistributor, translation-frame reads return 0, a CPU write to `GITS_TRANSLATER` is RAZ/WI, `GITS_TYPER.PTA` is 0 and there is no vLPI/GICv4. A write to the ITS tables made by the kernel on behalf of a running vCPU (command processing after a `GITS_CWRITER` write) is recorded in that vCPU's dirty ring, not only in the bitmap.
-
-Guest memory for the vGIC can fault and wait for a disk, so it is never touched with the vGIC spin lock held. The ITS operations work on a `VgicCell` (`kvm::vgic::its`): one `with` call is one critical section, and memory is read or written only between two of them. A sleeping lock (`VmArch::its_lock`, Linux `its_lock` and `cmd_lock`) serializes register writes, queue passes, table save and restore, and the read of the pending tables after `GICR_CTLR.EnableLPIs`; the order is `its_lock`, then the vGIC lock.
-
-The work on the command queue is limited: a pass over the queue ends after `ITS_PASS_WORK` units (an `INVALL` costs one unit per mapped LPI) and the run loop starts the next pass after a signal and reschedule check; at most `MAX_ITES` events can be mapped (further `MAPTI` commands are ignored); a queue that cannot be read stops until the next `GITS_CWRITER` write; `GITS_CREADR` is read-only for the guest; and `RESTORE_TABLES` gives up with `EINVAL` after `RESTORE_MAX_ITES_READ` entries.
-
-**Save and restore (migration).** The vGIC device implements the register-attribute interface QEMU uses, including `KVM_DEV_ARM_ITS_SAVE_TABLES`/`RESTORE_TABLES` (ABI revision 0, flat and two-level tables), `SAVE_PENDING_TABLES`, and the CPU-interface state (`ICC_PMR/BPR/IGRPEN/CTLR/AP*R`, GICv2 `GICC_*`) which is read from and written to the real `ICH_VMCR`/`AP0R`/`AP1R` (`GICH_VMCR`/`APR`) registers, not a shadow. A `GITS_IIDR` write from userspace is ignored (it used to alias `GITS_CTLR` and enabled the ITS during a restore, after which every MSI failed with `ENOENT`). Guard: the `kvmqemumig` suite migrates a nested Alpine guest to a file and back with a fresh QEMU `-incoming`.
-
-### Cache maintenance by set and way
-
-`DC ISW`, `CSW` and `CISW` trap. The first one cleans and invalidates all mapped guest memory; after that, writes of the stage 1 control registers trap (`HCR_EL2.TVM`) until the guest has MMU and caches on, and each change of the cache state cleans once more, as in Linux (`kvm_set_way_flush`, `kvm_toggle_cache`). Guard: `kvmtest setway`.
+`KVM_SET_USER_MEMORY_REGION` registers a range of the VMM's memory as a memslot (`KVM_MEM_READONLY` and `KVM_MEM_LOG_DIRTY_PAGES` are supported). Both backends share one table walker over a `PteFormat` (AArch64 stage 2, or 4-level nested page tables). The tables are filled on faults: `AddressSpace::pin_user_page` pins the host page and it is mapped as a 4 KiB entry. `mm` tells KVM about every change of a host mapping (`memslot::invalidate`), which drops the guest entries; the flush is a generation plus a kick of the vCPUs and a wait, before the pages are unpinned. `MADV_DONTFORK` on the guest memory keeps it out of a `fork` child ([memory.md](memory.md#copy-on-write-fork)).
 
 ### Dirty logging and the dirty ring
 
-`KVM_GET_DIRTY_LOG`, `KVM_CLEAR_DIRTY_LOG` and `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` follow the Linux order (snapshot and clear, write-protect, TLBI, copy). A page that dirty logging write-protected is made writable again **in place** on the write fault (stage-2 software bit 55, one TLBI, no unmap and re-pin); a leaf that was mapped read-only is still re-pinned, because its frame may be CoW-shared. GET/CLEAR and ring resets write-protect through one table walk that skips unmapped subtrees, with one TLBI per batch.
+`KVM_GET_DIRTY_LOG`, `KVM_CLEAR_DIRTY_LOG` and `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` follow Linux's order (snapshot and clear, write-protect, flush, copy). A page that dirty logging write-protected becomes writable again in place on the write fault. A page that was mapped read-only is pinned again instead, because its frame may be shared copy-on-write.
 
-The **dirty ring** is `KVM_CAP_DIRTY_LOG_RING` (and `_ACQ_REL`; the answer is the largest ring in bytes, 1 MiB) with `KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP`. It is enabled once with `KVM_ENABLE_CAP` on the VM fd, before any vCPU, with a power-of-two size of at least 4 KiB. Each vCPU's ring is mapped from its fd at `KVM_DIRTY_LOG_PAGE_OFFSET`; a write fault pushes `(slot, page)` with a release store, `KVM_RESET_DIRTY_RINGS` consumes the entries userspace flagged and re-protects those pages, and when only `size - 64` entries are free `KVM_RUN` returns `KVM_EXIT_DIRTY_RING_FULL` until a reset. Writes the kernel makes on the guest's behalf (vGIC and ITS tables) go to the bitmap, which is why `_WITH_BITMAP` exists; a ring that is hard full falls back to the bitmap bit. Next to a ring, `GET/CLEAR_DIRTY_LOG` return `ENXIO` unless `_WITH_BITMAP` was enabled (it must be enabled while no memslot exists). Private counters for tests: `KVM_LEANDROS_DIRTY_STATS` (upgrades, re-pins, ring pushes and resets, write-protected pages and batches).
+The dirty ring is `KVM_CAP_DIRTY_LOG_RING` (and `_ACQ_REL`; the largest ring is 1 MiB) with `KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP`. It is enabled once on the VM descriptor, before any vCPU, with a power-of-two size of at least 4 KiB. Each vCPU's ring is mapped from its descriptor at `KVM_DIRTY_LOG_PAGE_OFFSET`. `KVM_RESET_DIRTY_RINGS` takes the entries that userspace has marked and protects those pages again. When only 64 entries are free, `KVM_RUN` returns `KVM_EXIT_DIRTY_RING_FULL` until a reset. Writes that the kernel makes for the guest without a running vCPU go to the bitmap, which is what `_WITH_BITMAP` is for; it must be enabled while no memslot exists. Next to a ring without it, `GET/CLEAR_DIRTY_LOG` answer `ENXIO`.
+
+### Private interfaces for tests
+
+`KVM_LEANDROS_VCPU_EXITS` (exit counts of a vCPU) and `KVM_LEANDROS_DIRTY_STATS` (dirty-logging counters) are private ioctls. On x86-64 `KVM_CHECK_EXTENSION` also answers `0x7ff00001` (1 with `ibpb_exit`, 0 with `off`), `0x7ff00002` (exit IBPBs since boot) and `0x7ff00003` (VMs that exist now; 0 for everybody but root).
+
+## AArch64
+
+### The host at EL2
+
+With KVM the boot CPU and every other CPU stay at EL2 with `HCR_EL2 = RW|TGE|E2H` (VHE) instead of dropping to EL1. The kernel's code is unchanged: E2H redirects its EL1 system-register accesses to the EL2 registers. The host tick moves from the virtual timer to the EL2 physical timer (INTID 26). The entry paths, and the fallback for a CPU without VHE, are in [boot.md](boot.md#el2--vhe-kvm-builds-only).
+
+### Stage-2 faults
+
+- VMIDs are given out at guest entry with generations, as on Linux: any number of VMs can exist.
+- A permission fault on a mapped page upgrades it in place, or pins the page again for writing when its frame may be shared.
+- The address of a permission fault is taken with `AT S1E1R`, not from `HPFAR_EL2`, which is stale on Cortex-A76 for a permission fault outside a stage-1 walk.
+- **A fault during the guest's own page-table walk counts as a write**, never as an instruction fetch, because the hardware walker may update the entry (`kvm::esr::fault_access`). In a read-only slot a translation fault during a walk maps the page read-only, and a permission fault injects a synchronous external abort into the guest, as Linux does. `ID_AA64MMFR1.HAFDBS` is shown to guests as the host has it. Keep this rule in mind for any new fault path.
+- A guest page is synchronized for instruction fetch before the guest may execute it.
+
+### The run loop
+
+`KVM_RUN` (`kernel/src/kvm/aarch64/run.rs`) enters the guest and handles its exits in the calling task: MMIO (`KVM_EXIT_MMIO`), WFI (the vCPU blocks until an interrupt), PSCI calls (`SYSTEM_OFF` and `SYSTEM_RESET` reach userspace as `KVM_EXIT_SYSTEM_EVENT`), trapped system registers and stage-2 faults. `KVM_CAP_IMMEDIATE_EXIT` and a signal bring a vCPU back with `KVM_EXIT_INTR`; `KVM_SET_SIGNAL_MASK` is accepted and ignored. Registers are read and written with `KVM_GET/SET_ONE_REG` and listed by `KVM_GET_REG_LIST`; `KVM_ARM_PREFERRED_TARGET` is the generic ARMv8 target.
+
+**What the guest never reaches.** The PMU, SPE, trace, activity monitors, RAS error records, LORegions and the pointer-authentication keys belong to the host. `HCR_EL2`, `MDCR_EL2` and `CPTR_EL2` (constants in `kvm/src/hw.rs`, repeated in `switch.s`; a host test compares them) trap the registers, the ID registers hide the features, and an access is an undefined-instruction exception in the guest. So is an exception class that the exit code does not know. When another vCPU of the same VM runs on a CPU, the VM's stage-1 TLB entries of that CPU are flushed first: the vCPUs share the VMID but not their ASIDs.
+
+**The virtual timer.** The guest's timer is multiplexed on the host's. While its interrupt (PPI 27) is delivered and masked, a 1 ms host one-shot is armed, so that a new expiry exits within about 1 ms. `CNTVOFF` is one for the VM.
+
+**Spectre-BHB** on guest exit is chosen per CPU from its own ID registers at its first guest entry, as on Linux (`kvm::bhb::select`): nothing, `CLRBHB`, a loop of 24, 32, 38 or 132 branches by core, or the firmware call. The choice is logged once as `[KVM] Spectre-BHB: ...`.
+
+**Cache maintenance by set and way** (`DC ISW`, `CSW`, `CISW`) traps. The first one cleans all mapped guest memory; after that the stage-1 control registers trap until the guest has its MMU and caches on, and each change of the cache state cleans once more, as in Linux.
+
+### The in-kernel vGIC
+
+`KVM_CREATE_DEVICE` makes a **GICv3** (distributor, redistributors, CPU interface, optionally an **ITS**) or a **GICv2** (on hardware with a GIC-400; its frames come from the ACPI MADT or the device tree, with the Pi 5's values as a fallback). `KVM_IRQ_LINE`, `KVM_IRQFD` (also with a `resamplefd`) and `KVM_IOEVENTFD` are supported, and with an ITS also `KVM_SET_GSI_ROUTING`, `KVM_SIGNAL_MSI` and MSI irqfds. The vGIC is sized at `KVM_DEV_ARM_VGIC_CTRL_INIT`; a vCPU created afterwards is `EBUSY`.
+
+**ITS.** Corner cases follow Linux: an MSI to an unmapped collection is not kept, `KVM_SIGNAL_MSI` answers `EBUSY` while the ITS or LPIs are off, and there are no virtual LPIs. Guest memory can fault and wait for a disk, so it is never touched under the vGIC spin lock: the ITS works in short critical sections (`VgicCell`) and reads or writes guest memory between them, serialized by a sleeping lock (`VmArch::its_lock`; order: `its_lock`, then the vGIC lock). The work is bounded: a pass over the command queue ends after `ITS_PASS_WORK` units and the run loop checks for signals before the next one; at most `MAX_ITES` events can be mapped.
+
+**Save and restore.** The vGIC device has the register interface that QEMU uses for migration, including `KVM_DEV_ARM_ITS_SAVE_TABLES` and `RESTORE_TABLES`, `SAVE_PENDING_TABLES` and the CPU-interface state, which is read from and written to the real hardware registers. Suite `kvmqemumig` migrates a nested guest to a file and back.
 
 ### Guest MTE
 
-`KVM_CAP_ARM_MTE` reports whether the host has MTE2 or later ([kernel/src/kvm/aarch64/mte.rs](../../kernel/src/kvm/aarch64/mte.rs)). Enabling it on the VM fd before any vCPU exists (`EINVAL` afterwards, and `EINVAL` without host MTE) sets `HCR_EL2.ATA` for the VM, shows `ID_AA64PFR1.MTE` to the guest, switches `GCR_EL1`, `RGSR_EL1`, `TFSR_EL1` and `TFSRE0_EL1` on world switches, with the host's values put back on exit (the guest's are also in `KVM_GET_REG_LIST` of an MTE VM, and valid `ONE_REG` ids only with the capability) and sets `PSTATE.TCO` on every exception the kernel injects.
+`KVM_CAP_ARM_MTE` says whether the host has MTE2 or later ([mte.rs](../../kernel/src/kvm/aarch64/mte.rs)). It is enabled on the VM before any vCPU exists. The guest then sees `ID_AA64PFR1.MTE`, and its tag registers are switched with it.
 
-A host frame must not carry stale tags into a guest, so each frame is stripped once before stage 2 maps it (an `STGM` through a Tagged alias, MAIR index 4, with `SCTLR_EL2.ATA` toggled around the stores). The "already cleared" mark is per physical frame (`mm::mtetag`, Linux `PG_mte_tagged`, dropped when the frame is freed), so a re-pin of the same frame after a write upgrade, `mprotect` or `madvise` keeps the guest's tags. When the host replaces the frame by a copy-on-write break, `mm::mtetag::copy_tags` copies the tags to the new frame and marks it, as Linux `copy_highpage` does. `KVM_ARM_MTE_COPY_TAGS` is implemented with Linux semantics (one tag byte per granule; `TO_GUEST` marks the frame tagged; `EBUSY` for `TO_GUEST` under dirty logging). A file-backed memslot is `EINVAL` for an MTE VM (Linux `VM_MTE_ALLOWED`). The host kernel itself does not use MTE.
+- A host frame is stripped of old tags once before the guest gets it. The mark is per physical frame (`mm::mtetag`), so pinning the same frame again keeps the guest's tags, and a copy-on-write break copies them.
+- `KVM_ARM_MTE_COPY_TAGS` works as on Linux (`EBUSY` towards the guest under dirty logging).
+- A file-backed memslot is `EINVAL` for an MTE VM.
+- The host kernel itself does not use MTE, and no test machine has MTE hardware: guest MTE is proven under TCG only.
 
-## Running on hardware and in QEMU
+## x86-64 (AMD SVM)
 
-- **Build.** `./scripts/build-all.sh --arch aarch64 --kconfig kvm` appends `configs/kvm.config` (`CONFIG_KVM=y`) to the kernel config; on the merge farm it is the kernel variant `fleet run --kcfg kvm`. `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one so a test can kexec between them.
-- **Under QEMU** the outer machine is `virt,virtualization=on` (TCG), or the Mac/farm equivalents; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
-- **On the Pi 5** the firmware enters the kernel at EL1 unless an EL2 hand-over is arranged. The kernel installs the EL2 stub described in [boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels) at its own EL2 -> EL1 drop, and a kexec into a `KVM=y` kernel gets EL2 back through it. A `KVM=y` kernel logs `[el] running at EL2 (VHE)` and offers `/dev/kvm` with the GICv2 vGIC; Alpine's QEMU runs nested Linux guests (`-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`, virtio-blk and virtio-net over GICv2m MSI) and live migration with the dirty ring completes. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to an EL1 hand-over otherwise.
+The x86 side has the VMCB set-up and run loop, a CPUID filter, MSR handling (EFER and PAT are validated), floating-point state swap, and an instruction emulator for accesses to devices. Only nested paging is required: a CPU without next-RIP save (TCG) has its instruction lengths decoded.
 
-## x86-64 backend (AMD SVM)
+### Interrupt controllers
 
-`kernel/src/kvm` is split into an architecture-neutral core and `aarch64`/`x86` backends (`KVM` depends on `ARCH_ARM64 || ARCH_X86_64`; `CONFIG_KVM=y` in the x86-64 default config). Both share one stage-2 walker over a `PteFormat` (AArch64 stage 2, or 4-level NPT with a 48-bit guest-physical cap) and one flush protocol (a generation plus a kick and wait before unpinning). The x86 side has the VMCB set-up and run loop with the exit set, a CPUID filter (supported-CPUID hide/expose table) and MSR routes (EFER and PAT validation, MTRR/MCE/HWCR/DE_CFG/OSVW/SPEC_CTRL), FP state swap, and three interrupt-controller modes: userspace irqchip, the full **in-kernel irqchip** (next section), and the **split irqchip** (an in-kernel LAPIC with MSI routing, `KVM_SIGNAL_MSI`, `irqfd` with resample, IOAPIC EOI exits, `GET/SET_LAPIC`) with which an **unmodified QEMU** boots a guest (`kvmqemux86`). Guest TSCs are aligned from the pvclock records so the guest's vDSO fast path is on when the host clock is stable. A CPU without next-RIP save (TCG) decodes intercept lengths; only NPT is required. The speculation mitigations are in the next section; `kvm.srso=ibpb_exit|off` (default `ibpb_exit`) is the knob.
+| Mode | QEMU | Needs |
+|---|---|---|
+| All in userspace | `kernel-irqchip=off` | |
+| Split: LAPIC in the kernel, with MSI routing, `KVM_SIGNAL_MSI`, irqfd with resample, IOAPIC EOI exits, `GET/SET_LAPIC` | `kernel-irqchip=split` | |
+| Full: also PIC, IOAPIC and PIT in the kernel | `kernel-irqchip=on` (QEMU's default) | `kvm.irqchip=on` |
 
-### In-kernel irqchip (`KVM_CREATE_IRQCHIP`, `KVM_CREATE_PIT2`)
-
-**Kernel option `kvm.irqchip=on`, default off.** Without it these ioctls are `ENOTTY`, `KVM_CAP_PIT2` and the caps next to it are 0, and QEMU needs `kernel-irqchip=split`, which works without the option.
-
-This is what QEMU uses by default (`kernel-irqchip=on`). The PIC pair with ELCR, the IOAPIC (24 pins, version 0x11, no EOI register, so the LAPIC does not offer directed EOI) and the PIT are pure models in `kvm/src/x86/{pic,ioapic,pit}.rs`; the glue is `kernel/src/kvm/x86/apic.rs`.
+Without `kvm.irqchip=on`, `KVM_CREATE_IRQCHIP` and `KVM_CREATE_PIT2` are `ENOTTY` and their capabilities are 0. The PIC pair, the IOAPIC (24 pins, version 0x11) and the PIT are pure models in `kvm/src/x86/{pic,ioapic,pit}.rs`; the glue is `kernel/src/kvm/x86/apic.rs`.
 
 - One spin lock per VM guards the three models. They only compute: messages are delivered and vCPUs kicked after the unlock.
-- A GSI may go to one pin of each controller, or to one MSI. After `KVM_CREATE_IRQCHIP` GSI n is pin n of the PIC and of the IOAPIC. The level of a pin is the OR of its sources (userspace, PIT, irqfd with resample).
-- An EOI goes from the LAPIC to the IOAPIC without an exit. It first lowers the line of a resampling irqfd and signals its resamplefd; a level pin that is still up is then sent once more.
-- The PIT has no host timer. The vCPU with the lowest number polls it and its next tick bounds the guest entry and the sleep. The shortest period is 200 us. Lost ticks are made up for, one after each EOI, unless `KVM_REINJECT_CONTROL` turns that off.
-- `KVM_INTERRUPT` is refused (`ENXIO`): the PIC is the only source of external interrupts.
-- `KVM_SET_IRQCHIP` and `KVM_SET_PIT2` take any bytes and make a valid state of them.
+- A GSI goes to one pin of each controller, or to one MSI. The level of a pin is the OR of its sources (userspace, PIT, irqfd with resample).
+- An EOI goes from the LAPIC to the IOAPIC without an exit. It lowers the line of a resampling irqfd and signals its `resamplefd`; a level pin that is still up is sent once more.
+- The PIT has no host timer. The vCPU with the lowest number polls it. The shortest period is 200 µs. Lost ticks are made up for, one after each EOI, unless `KVM_REINJECT_CONTROL` turns that off.
+- `KVM_INTERRUPT` is `ENXIO` in this mode.
 - Not there: the NMI watchdog through LINT0, the RTC's coalesced-interrupt report, `KVM_CAP_SET_BOOT_CPU_ID`.
 
-## x86 (AMD SVM): speculation mitigations and the trust model
+### Clock and TSC
 
-The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{svm.rs,vmrun.s}`) treats the guest as a source of branch predictor poison against the host and against other guests. What the world switch does, from the AMD APM (vol. 2 ch. 15, the Speculation Control white paper and the SRSO guidance) and observed behaviour:
+The kvmclock record and `KVM_GET_CLOCK` carry the stable flag only when the host's TSCs are one clock and all vCPUs of the VM have the same TSC rate and offset. Otherwise the time comes from the host's monotonic clock and a vCPU gets a new record whenever it moves to another CPU. With a stable clock the guest's vDSO answers without a system call.
 
-- **RSB fill** on every exit: 32 benign return targets before any host `ret` runs.
-- **IBPB when a CPU switches to a different VMCB** (another vCPU or another VM), unless the per-exit IBPB below already ran at the previous exit.
-- **AutoIBRS** for the host (`EFER.AIBRSE`) whenever CPUID Fn8000_0021 reports it; the host never writes `SPEC_CTRL` itself.
-- **`SPEC_CTRL` for the guest**: intercepted until the guest's first non-zero write, then the MSRPM bits are cleared and the guest owns it. The value is swapped around VMRUN (by `V_SPEC_CTRL` in the VMCB where the CPU has it, else by `rdmsr`/`wrmsr` in `vmrun.s`), and read back after each exit so `KVM_GET_MSRS` stays right. Until then, and while the value is 0, the swap is skipped.
-- **`VIRT_SPEC_CTRL` / VIRT_SSBD** (Fn8000_0008 EBX[25], offered when the host has `SPEC_CTRL.SSBD`): bit 2 of MSR `0xC001011F` is ORed into the `SPEC_CTRL` the guest runs with, and is never visible in the guest's own `SPEC_CTRL`. A guest that uses both at once loses its own SSBD bit if it clears VIRT_SSBD later (Linux guests pick one).
-- **`kvm.srso=ibpb_exit|off`** (kernel command line, **default `ibpb_exit`**): IBPB on every #VMEXIT, issued in `vmrun.s` right after the host state is back and before any host return can run on guest-trained predictors. Zen 3/4 are SRSO-affected and this kernel has no safe-RET return thunks, so the per-exit IBPB is what protects the host.
+`KVM_SET_TSC_KHZ` takes the host's rate within 250 ppm (0 is the host's rate). With `kvm.tsc_scaling=on` and a CPU that has TSC ratio support, `KVM_CAP_TSC_CONTROL` is 1 and any rate is taken: RDTSC, the TSC MSR, the TSC-deadline timer and kvmclock then follow the scaled TSC.
 
-### Values the host loads for a guest
+A guest's steal time is reported to the guest and is not counted as run time of the vCPU's task (`steal` in `/proc/stat`).
 
-The kvmclock record and `KVM_GET_CLOCK` carry the TSC-stable flag only when the host's TSCs are one clock (invariant, or aligned through the host's own pvclock). Otherwise the time comes from the host's monotonic clock and a vCPU gets a new record whenever it moves to another CPU.
+### Large pages (`kvm.large_pages=on`)
 
-`KVM_SET_TSC_KHZ` takes the host's rate within 250 ppm. 0 is the host's rate. With `kvm.tsc_scaling=on` (kernel command line, **default off**) and a CPU with TSC_RATIO `KVM_CAP_TSC_CONTROL` is 1 and it takes any other rate as well: RDTSC, the TSC MSR, the TSC-deadline timer and kvmclock then follow the scaled TSC. While the vCPUs of a VM have different rates their clock records are not marked as one clock.
+A fault in a slot whose guest and host addresses agree modulo 2 MiB tries to map 2 MiB with one nested-table entry (`Vm::fault_block`). The host side must be private anonymous memory of the VMM that is untouched (it then gets one 2 MiB block) or already lies in one. Everything else is mapped page by page. A block is never split: when the host takes back one page of it, the entry is dropped and the guest faults again. Read-only slots and slots with a dirty log get no blocks. The cost is memory: the first touch takes 2 MiB.
 
-Values of the guest and the VMM that the host loads into registers are checked first: an FP image (`KVM_SET_XSAVE`, `KVM_SET_FPU`) must have an MXCSR and an XSTATE_BV this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has, whatever `KVM_SET_CPUID2` says; `TSC_AUX` keeps 32 bits. XCR0 (`XSETBV` and `KVM_SET_XCRS`) may hold only components the host itself has enabled, and `XSETBV` works at CPL 0 only.
+### System management mode (`kvm.smm=on`)
 
-DR0-3, which VMRUN does not switch, are intercepted: the first access opens them for one entry, and they are loaded for every entry while DR7 has a breakpoint enabled. `RDPMC` is `#GP` (the PMU is the host's) and `INVLPGA` is `#UD`.
+With the option `KVM_CAP_X86_SMM` is 1 and `KVM_CAP_MULTI_ADDRESS_SPACE` is 2, so QEMU's `smm=on` machines keep their SMRAM in address space 1. An SMI (`KVM_SMI`, or a LAPIC message) writes the AMD64 save area at `SMBASE + 0xFE00` and starts the handler at `SMBASE + 0x8000`; `RSM` reads it back (`kvm/src/x86/smm.rs`). Address space 1 is a second `Vm` object with its own slots, tables and dirty log, and a vCPU uses it only while it is in SMM. INIT and NMIs wait until `RSM`. The 32-bit save-area layout is not offered, and a VM with SMM has no dirty ring. Without the option SMIs are dropped.
 
-A REP string instruction on a device inside the kernel (LAPIC page, ioeventfd) goes back to the run loop after 64 device accesses, reads and writes together (one more if the 64th was the read of a `MOVS` or `OUTS`), and after 1024 iterations on RAM. The registers then stand between two iterations. So the longest work between two checks for a signal does not depend on the guest's count (`emul::KernelBudget`).
+### What the host checks
 
-A vCPU's state is behind a sleeping lock that KVM_RUN holds (`RunLock`), so the timer tick can take the CPU from a guest that only computes. The switch happens at the top of the run loop only: `svm::run` ends without a reschedule, because until the loop has cleared the vCPU's "in guest" marks an NPT flush waits for it with interrupts off.
+Values of the guest and the VMM that the host loads into registers are checked first: a floating-point image must have an MXCSR and an XSTATE_BV that this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has; XCR0 may hold only components the host has enabled, and `XSETBV` works at CPL 0 only. DR0 to DR3 are switched with the vCPU while DR7 has a breakpoint enabled. `RDPMC` is `#GP` and `INVLPGA` is `#UD`.
 
-- An ioctl of another thread on the same vCPU sleeps until KVM_RUN returns. Only the death of the process ends that wait (`EINTR`); a second KVM_RUN returns `EINTR` for any signal. A waiter that gets another signal (`SIGSTOP`, say) makes the running KVM_RUN return `EINTR`, takes its turn and then handles the signal. The lock is not fair: a thread that calls KVM_RUN in a loop can keep the others waiting, so kick it out first.
-- Every ioctl on a VM, vCPU or device is a `must_finish` section: a kill of the process waits until the thread has let go of its references. A group stop waits as well, so the run loop returns `EINTR` for both, and a halted vCPU wakes at least every 100 ms to look.
+A REP string instruction on a device in the kernel goes back to the run loop after 64 device accesses, and after 1024 iterations on RAM, so the work between two checks for a signal does not depend on the guest's count.
 
-Guest tests: `kvmtest pinslot` (a memslot is replaced while the vCPU waits for one of its pages: both architectures), `hostregs`, `hostinsn`, `drswitch`, `xsetbvcpl`, `repdev`, `vcpushare`, `flushshare` (memory changes from a thread on the CPU of a spinning guest), `vmkill` (kill -9 and exit_group leave no VM, no KVM object and no pinned page behind, counted by `/proc/kobjcount`), `vmstop` (SIGSTOP and SIGCONT with a spinning and a halted guest, and with a thread that waits for the vCPU).
+A vCPU's state is behind a sleeping lock that `KVM_RUN` holds (`RunLock`), so the tick can take the CPU from a guest that only computes. An ioctl of another thread on the same vCPU sleeps until `KVM_RUN` returns; a signal to the waiter makes the running `KVM_RUN` return `EINTR`. The lock is not fair: kick a thread that calls `KVM_RUN` in a loop before you ask something of its vCPU. A halted vCPU wakes at least every 100 ms to look for a stop or a kill.
+
+### Speculation mitigations
+
+The guest is treated as a source of branch-predictor poison against the host and other guests. The world switch (`arch/x86_64/src/kvm/{svm.rs,vmrun.s}`) does this:
+
+- **RSB fill** on every exit, before any host `ret` runs.
+- **IBPB when a CPU switches to another VMCB**, unless the per-exit IBPB already ran.
+- **AutoIBRS** for the host where the CPU has it.
+- **`SPEC_CTRL` of the guest** is intercepted until the guest's first non-zero write; then the guest owns it, and the value is swapped around VMRUN.
+- **`VIRT_SPEC_CTRL`** (virtual SSBD) is offered when the host has `SPEC_CTRL.SSBD`.
+- **An IBPB on every exit** (`kvm.srso=ibpb_exit`, the default), right after the host state is back. Zen 3 and Zen 4 are affected by SRSO and this kernel has no safe return thunks, so this is what protects the host.
 
 ### Trust model
 
-- **Default (`ibpb_exit`)**: guests are treated as untrusted. A guest cannot steer the host's or another guest's indirect branches or returns through predictor state it trained. Use this for anything that runs code you do not control.
-- **`kvm.srso=off`**: the per-exit IBPB is dropped. Do this **only when every guest is trusted** (a build farm running images you made, benchmarking): a hostile guest can then attempt SRSO-style host attacks. The other mitigations above (RSB fill, IBPB on VMCB switch, AutoIBRS) stay on.
-- The knob is boot-time only. There is no runtime switch, so a user with `/dev/kvm` cannot turn the protection off.
-- LeandrOS private, read-only `KVM_CHECK_EXTENSION` answers for tests: `0x7ff00001` = 1 with `ibpb_exit`, 0 with `off`; `0x7ff00002` = exit IBPBs issued since boot (low 31 bits); `0x7ff00003` = VMs that exist now, 0 for everybody but root.
-
-### Cost of the default
-
-Measured with `kvmtest specctrl` (a guest loop of 4000 CPUID exits handled in the kernel, TSC at 4000 loop iterations; `KVMTEST specctrl INFO` line), 10 runs per mode, median, AMD Ryzen 9 7950X desktop, LeandrOS x86_64 **nested** under Linux KVM (`-cpu host,+svm`), boot with `kvm.srso=off` and with the default:
-
-| `kvm.srso` | CPUID exit round trip (median of 10) | range |
-|---|---|---|
-| `off` | 60.1k cycles (13.4 us) | 57.9k - 68.7k |
-| `ibpb_exit` (default) | 77.5k cycles (17.3 us) | 75.9k - 79.8k |
-
-So the per-exit IBPB adds about 17k cycles (3.9 us, +29 %) to an exit that costs 60k cycles nested. The nested figure is inflated by the outer hypervisor (an L1 exit is an L0 exit plus emulation and L0 does its own barrier work on the `PRED_CMD` write), so treat it as an upper bound; the bare-metal number (an IBPB is a few thousand cycles on Zen 4) is measured by the svmperf lane (L14) in an AMD window with `kvmtest specctrl` and the `[KVM] kvm.srso=...` boot line. Under TCG `-cpu max` the host has no IBPB and the knob is a no-op.
+- **Default:** guests are untrusted. A guest cannot steer the host's or another guest's indirect branches or returns through predictor state it trained.
+- **`kvm.srso=off`** drops the per-exit IBPB; the other mitigations stay. Use it only when every guest is trusted (a build farm that runs your own images, a benchmark).
+- The option is boot-time only, so a user with `/dev/kvm` cannot turn the protection off.
+- Cost: the per-exit IBPB added about 29 % to a CPUID exit, measured nested under Linux KVM on a Ryzen 9 7950X with `kvmtest specctrl` (an upper bound: the outer hypervisor makes it dearer).
 
 ## Tests
 
 | Suite | What it covers |
 |---|---|
-| `kvm` / `kvmv2` | `/bin/kvmtest all` in a `virtualization=on` TCG guest, GICv3 / GICv2 machine: ioctls, memslots, MMIO/WFI/PSCI exits, vtimer, SGI, signal kick, dirty logging and ring, ITS, S1PTW (read-only tables and hardware dirty state), VMIDs, two vCPUs with one ASID on one CPU, host-owned registers, vCPU ids against the vGIC size, `fork` with `MADV_DONTFORK` guest RAM |
-| `kvmmte` | `kvmtest excmte`: guest tags, tag-check fault, `TCO`, `COPY_TAGS`, CoW tag follow; `kvmtest mteslots`: enabling MTE while slot memory is unmapped (`-cpu max`, `mte=on`) |
-| `kvmvhe` | boots a `KVM=y` kernel on the Limine and direct paths and checks `[el] running at EL2 (VHE)` |
-| `kvmgen` | `KVM=m` only (`--kcfg kvmmod`), both architectures: the module's hooks called from inside another module, as in write-back of a file system that is a module, while a guest loses its RAM and closes its VM; no call of the module may be refused |
-| `kvmgate` | meta-suite: `kvm`, `kvmv2`, `kvmmte`, `kvmvhe`, each in its own `runtests` process; it fails fast when the kernel was built without `CONFIG_KVM` |
-| `kvmqemu`, `kvmqemuv2`, `kvmqemumig` | Alpine's QEMU `-accel kvm` boots a nested guest (GICv3 / GICv2), and the migration case saves it to a file and restores it; these need network for `apk` and are opt-in, not in `regress` |
-| `kexecel2` | EL2 hand-over across kexec chains (see boot.md) |
+| `kvm`, `kvmv2` | AArch64, `/bin/kvmtest all` under TCG with a GICv3 or GICv2 machine: ioctls, memslots, exits, timer, interrupts, dirty logging and ring, ITS, faults during page-table walks, VMIDs, host-owned registers, `fork` with `MADV_DONTFORK` |
+| `kvmmte` | AArch64 guest MTE (`-cpu max`, `mte=on`) |
+| `kvmvhe` | boots a KVM kernel on the Limine and direct paths and checks for EL2 |
+| `kvmgate` | `kvm`, `kvmv2`, `kvmmte`, `kvmvhe`, each in its own run; AArch64 with `KVM=y` only |
+| `kvmx86` | x86-64, `/bin/kvmtest all` |
+| `kvmx86opt` | x86-64 with `kvm.irqchip`, `kvm.tsc_scaling`, `kvm.smm` and `kvm.large_pages` on; a phase that cannot be tested fails |
+| `kvmqemu`, `kvmqemuv2`, `kvmqemumig`, `kvmqemux86` | Alpine's QEMU with `-accel kvm` boots a nested guest; `kvmqemumig` saves and restores it. They need the network and are not in `regress` |
+| `kvmgen` | `KVM=m` (`--kcfg kvmmod`), both architectures: the module's hooks called from inside another module while a guest loses its memory and closes its VM |
+| `kexecel2` | EL2 hand-over across kexec ([boot.md](boot.md)) |
 
-The merge-queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` change (`KVM_KERNEL_SUITES` and `KVMGATE` in the `run-leandros` skill's `runtests.py`). x86-64 skips all of these but `kvmgen`.
+The merge queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` change. `kvmtest` phases worth knowing: `pinslot` (a memslot is replaced while a vCPU waits for one of its pages), `vmkill` (a kill leaves no VM and no pinned page, counted by `/proc/kobjcount`), `vmstop` (stop and continue), `largepages`, `specctrl`, `exitbench`.
 
-## Kernel seam and steal time (December 2026)
+## Limitations
 
-The architecture-independent core and the x86 backend reach the rest of the kernel only through inline forwards in `kernel/src/kvm/kenv.rs`, and the aarch64 body does so through `kenv::a64`; a seam check in the build enforces it, so the same code also builds as a module (`KVM=m`, [modules.md](modules.md#6-which-drivers-are-modules)) without changing the hot paths. A module publishes its ops table only after its init succeeds. On x86 a guest's steal time is reported to the guest and excluded from task run time (`/proc/stat` steal). The `kvmtest` suite gained an `exitbench` phase.
-
-## Limitations and open work
-
-- **x86-64 hosts need AMD SVM with NPT** (no Intel VMX). The x86 backend is newer than the AArch64 one: see the section above; the suites are `kvmx86` (`kvmtest` x86 phases) and `kvmx86opt` (the same with `kvm.irqchip`, `kvm.tsc_scaling`, `kvm.smm` and `kvm.large_pages` on; there a phase that cannot be tested fails).
-- **Host MTE is not used by the kernel**, and there is no real MTE hardware in the test set (the Pi 5's Cortex-A76 has none), so guest MTE is proven on TCG only.
-- **No GICv4/vLPI, one ITS, 8 vCPUs, 32 memslots.**
-- **Spectre-BHB:** only the loop path ran on real hardware (A76, k = 24); `CLRBHB`, the SMC variant and the k = 132 loop are unexercised, and no big.LITTLE machine has run the per-CPU choice.
-- **A rare migration hang** after a restore (vCPUs idle in WFI with the timer never waking them, or looping at one address) was seen in a few soak runs of `kvmqemumig` and is not root-caused; ten runs with `kvm.debug_dump=1` and a farm KVM run did not reproduce it, and the real Pi ran 16 of 16 clean. The two debug knobs above exist for the next occurrence.
-- A farm KVM run needs a kernel built with `CONFIG_KVM`; a missing `/dev/kvm` in a guest means the kernel was not built that way.
+- x86-64 hosts need AMD SVM with nested paging. There is no Intel VMX.
+- No GICv4, one ITS, 8 vCPUs, 32 memslots.
+- Guest MTE is tested under TCG only.
+- Spectre-BHB: only the loop of 24 has run on real hardware (Cortex-A76). The other choices, and machines with different cores, are untested.
+- A migration restore under `kvmqemumig` has hung a few times in long runs (vCPUs idle in WFI, or looping at one address) and the cause is not known. The debug options `kvm.debug_dump=1` and `kvm.wfi_cap_ms=N` are there to investigate it.
 
 ## See also
 
-- [boot.md](boot.md) — EL2/VHE entry, the EL2 stub, kexec
-- [arch-aarch64.md](arch-aarch64.md) — GIC, timers, PSCI on the host side
-- [memory.md](memory.md) — `pin_user_page`, `MADV_DONTFORK`, copy-on-write
-- [hardware/virtual-machines.md](../hardware/virtual-machines.md) — running LeandrOS itself under QEMU
+- [boot.md](boot.md): EL2 entry, the EL2 stub, kexec
+- [arch-aarch64.md](arch-aarch64.md): GIC, timers and PSCI on the host
+- [memory.md](memory.md): `pin_user_page`, `MADV_DONTFORK`, copy-on-write
+- [../hardware/virtual-machines.md](../hardware/virtual-machines.md): LeandrOS itself as a guest

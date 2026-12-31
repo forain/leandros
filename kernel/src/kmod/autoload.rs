@@ -175,6 +175,17 @@ fn with_aliases<R>(f: impl FnOnce(&[Alias]) -> R) -> Option<R> {
     Some(f(g.as_ref().unwrap()))
 }
 
+/// A file of this kernel's module directory in the initrd.
+pub(super) fn initrd_file(name: &str) -> Option<&'static [u8]> {
+    let bi = crate::BOOT_INFO_PTR.load(core::sync::atomic::Ordering::SeqCst);
+    if bi == 0 { return None; }
+    let bi = unsafe { &*(bi as *const boot::BootInfo) };
+    crate::init::extract_binary_from_initrd(&alloc::format!("lib/modules/{}/{}", super::buildid::build_id_hex(), name), bi)
+}
+
+/// This kernel has modules: its initrd carries some, or says that the root file system does.
+pub(super) fn has_modules() -> bool { with_aliases(|al| !al.is_empty()) == Some(true) || super::coldplug::root_modules() }
+
 /// True when the module is (now) loaded, false when it was refused or failed.
 fn load_logged(what: &str, name: &str) -> bool {
     match load_by_name(name, Source::Initrd) {
@@ -199,6 +210,32 @@ fn autoload_aliases() {
     }
 }
 
+/// The disk that `root=` names is not there (yet). With modules on the root file system, say once which disk controllers have
+/// no driver from the initrd: their module may lie on the disk that is missing.
+pub fn root_missing() {
+    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !super::coldplug::root_modules() || SAID.swap(true, core::sync::atomic::Ordering::Relaxed) { return; }
+    for d in drivers::pci::scan() {
+        let class = (d.class as u32) << 16 | (d.subclass as u32) << 8 | d.prog_if as u32;
+        if !kmod_abi::helper::disk_controller(class) { continue; }
+        let name = with_aliases(|al| match_pci(al, d.vendor_id, d.device_id, class).map(String::from)).flatten();
+        let why = match &name {
+            None => String::from("the initrd has no module for it (it needs a built-in driver, or a name in CONFIG_INITRD_MODULES)"),
+            Some(n) if super::disabled() => alloc::format!("its module {n} is not loaded: modules are turned off"),
+            Some(n) if blacklisted(n) => alloc::format!("its module {n} is not loaded: blacklisted"),
+            Some(n) => {
+                let mut nm = [0u8; 32];
+                let l = n.len().min(32);
+                nm[..l].copy_from_slice(&n.as_bytes()[..l]);
+                if super::registry::find_by_name(&nm).map_or(false, |m| m.state == super::registry::State::Live) { continue; }
+                alloc::format!("its module {n} is not loaded")
+            }
+        };
+        log(&alloc::format!("[kmod] root disk not found yet: disk controller {:02x}:{:02x}.{} {:04x}:{:04x} class {:06x}: {}\n",
+                            d.bus, d.dev, d.func, d.vendor_id, d.device_id, class, why));
+    }
+}
+
 /// USB alias autoload, called by the xhci enumerator for a device with an interface that no specific driver wants yet
 /// (task context, before the device is configured). `ifs`: class, subclass, protocol of each interface.
 /// Without the modprobe helper the modules are loaded here: they register their class drivers from `init`, so the
@@ -209,8 +246,15 @@ pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     // The hook can fire before `boot()` has parsed kmod=0, so honour it here too.
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !helper::on() {
-        for &i in ifs { usb_direct(vid, pid, i); }
-        return false;
+        let mut all = true;
+        for &i in ifs { all &= usb_direct(vid, pid, i); }
+        // Modules on the root file system: an interface that the initrd has no module for is kept until modprobe can be asked.
+        if all { return false; }
+        match super::coldplug::usb_defer(vid, pid, ifs, ticket) {
+            super::coldplug::Defer::Kept => return true,
+            super::coldplug::Defer::No => return false,
+            super::coldplug::Defer::Late => {} // the root came meanwhile: ask now
+        }
     }
     let say = |what: &str| log(&alloc::format!("[kmod] usb {:04x}:{:04x}: not asked for: {}\n", vid, pid, what));
     let Some(kind) = UsbKind::new(vid, pid, ifs).map(Arc::new) else { say("no memory"); return false };
@@ -229,11 +273,11 @@ pub fn usb_hook(vid: u16, pid: u16, ifs: &[(u8, u8, u8)], ticket: u32) -> bool {
     false
 }
 
-static USB_ASKED: spin::Mutex<UsbRequests> = spin::Mutex::new(UsbRequests::new());
+pub(super) static USB_ASKED: spin::Mutex<UsbRequests> = spin::Mutex::new(UsbRequests::new());
 /// So long the functions of a device are kept for its modules (udev gives its programs the same time).
-const USB_LIMIT_NS: u64 = 180_000_000_000;
+pub(super) const USB_LIMIT_NS: u64 = 180_000_000_000;
 
-fn usb_report(tickets: Vec<u32>) { for t in tickets { usb::class::request_done(t); } }
+pub(super) fn usb_report(tickets: Vec<u32>) { for t in tickets { usb::class::request_done(t); } }
 
 /// Ask modprobe for the modules of a kind of device, and stay until its helpers have ended: while one runs, no other is started
 /// for such a device.
@@ -254,7 +298,7 @@ fn usb_ask(k: &UsbKind) {
     }
     for (i, r) in late {
         let a = match r.answer_by(limit) { Ok(a) => a, Err(r) => { over(); r.answer() } };
-        if let Answer::Direct = a { usb_direct(k.vid, k.pid, i); }
+        if let Answer::Direct = a { let _ = usb_direct(k.vid, k.pid, i); }
     }
     let t = USB_ASKED.lock().end(k);
     usb_report(t);
@@ -264,13 +308,13 @@ fn usb_ask(k: &UsbKind) {
 fn usb_interface(vid: u16, pid: u16, i: (u8, u8, u8)) -> Option<helper::Request> {
     match helper::usb(vid, pid, i.0, i.1, i.2) {
         Ok(Answer::Asked(_)) => None,
-        Ok(Answer::Direct) => { usb_direct(vid, pid, i); None }
+        Ok(Answer::Direct) => { let _ = usb_direct(vid, pid, i); None }
         Err(late) => Some(late),
     }
 }
 
-/// Load the module for an interface without modprobe.
-fn usb_direct(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
+/// Load the module for an interface without modprobe. true: one of its modules is loaded.
+pub(super) fn usb_direct(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) -> bool {
     let intf = (class as u32) << 16 | (sub as u32) << 8 | proto as u32;
     // Every matching alias in order, specific ones first; a module that is blacklisted or fails to load
     // hands the interface to the next one (the catch-all usbfs comes last).
@@ -284,8 +328,9 @@ fn usb_direct(vid: u16, pid: u16, (class, sub, proto): (u8, u8, u8)) {
     }).unwrap_or_default();
     let what = alloc::format!("usb {:04x}:{:04x} {:02x}{:02x}{:02x}", vid, pid, class, sub, proto);
     for name in names {
-        if load_logged(&what, &name) { break; }
+        if load_logged(&what, &name) { return true; }
     }
+    false
 }
 
 /// Platform-registry hook: an announced device with this `compatible` found no built-in driver.
@@ -323,10 +368,11 @@ fn plat_selftest() {
 pub fn fs_hook(fstype: &str) -> bool {
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !kmod_abi::alias::valid_fstype(fstype) { return false; }
+    // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type, which modprobe,
+    // that knows module names, would not see.
+    if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
     if let Answer::Asked(r) = helper::fs(fstype) { return r; }
     let Some(Some(name)) = with_aliases(|al| match_fs(al, fstype).map(String::from)) else { return false };
-    // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type.
-    if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
     match load_by_name(&name, Source::Initrd) {
         Ok(_) => { log(&alloc::format!("[kmod] fs {} -> {}\n", fstype, name)); true }
         Err(KmodErr::Exists) => true,

@@ -63,26 +63,6 @@ impl NalHeader {
     pub fn is_idr(&self) -> bool {
         self.nal_type == 19 || self.nal_type == 20
     }
-    /// BLA picture.
-    pub fn is_bla(&self) -> bool {
-        (16..=18).contains(&self.nal_type)
-    }
-    /// CRA picture.
-    pub fn is_cra(&self) -> bool {
-        self.nal_type == 21
-    }
-    /// RASL picture.
-    pub fn is_rasl(&self) -> bool {
-        self.nal_type == 8 || self.nal_type == 9
-    }
-    /// RADL picture.
-    pub fn is_radl(&self) -> bool {
-        self.nal_type == 6 || self.nal_type == 7
-    }
-    /// Sub-layer non-reference picture (even types below 16).
-    pub fn is_sub_layer_non_ref(&self) -> bool {
-        self.nal_type < 16 && self.nal_type & 1 == 0
-    }
 }
 
 /// Iterator over the NAL units (start code stripped, trailing zeros trimmed)

@@ -156,7 +156,6 @@ pub fn pinned_closed(port: u32, ino: u64) {
     unsafe { core::mem::transmute::<usize, fn(u32, u64)>(f)(port, ino) }
 }
 #[cfg(any(feature = "kernel", test))]
-#[cfg_attr(not(feature = "kernel"), allow(dead_code))]
 mod slots;
 #[cfg(feature = "kernel")]
 mod table;

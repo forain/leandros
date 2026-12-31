@@ -74,13 +74,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
-name = "capability"
-version = "0.1.0"
-dependencies = [
- "spin",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -155,9 +148,7 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "ipc",
- "mm",
  "sched",
- "spin",
  "vfs-server",
 ]
 
@@ -350,7 +341,6 @@ dependencies = [
  "tty-server",
  "usb",
  "vfs-server",
- "wifi",
  "xattr",
  "xfs-server",
 ]
@@ -366,6 +356,17 @@ dependencies = [
  "kmod-abi",
  "kmod-kapi",
  "kmod-rt",
+ "spin",
+]
+
+[[package]]
+name = "kmod-ahci"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "kmod-rt",
+ "leandros-lib",
  "spin",
 ]
 
@@ -985,13 +986,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leandros-libc-shim"
-version = "0.1.0"
-dependencies = [
- "leandros-lib",
-]
-
-[[package]]
 name = "limine"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1129,7 +1123,6 @@ dependencies = [
  "kmod-abi",
  "net-server",
  "sched",
- "spin",
  "vfs-server",
 ]
 
@@ -1323,16 +1316,6 @@ dependencies = [
  "spin",
  "tty-server",
  "xattr",
-]
-
-[[package]]
-name = "wifi"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.11.1",
- "ipc",
- "leandros-lib",
- "spin",
 ]
 
 [[package]]

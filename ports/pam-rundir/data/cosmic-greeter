@@ -1,0 +1,6 @@
+# /etc/pam.d/cosmic-greeter -- the lock screen (cosmic-greeter run inside a session, as its user).
+# Finger first when `fprint-login enable` is on, else the password; the password is checked by
+# Linux-PAM's set-user-ID helper unix_chkpwd (linux-pam-leandros).
+auth        include        leandros-fprint
+auth        include        base-auth
+account     include        base-account

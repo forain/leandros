@@ -62,7 +62,6 @@ const PT_INTERP:     u32     = 3;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
-const _PF_R: u32 = 4; // unused directly; read permission implied
 
 /// Expected `e_machine` value for the current compilation target.
 #[cfg(target_arch = "aarch64")]

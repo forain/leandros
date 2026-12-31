@@ -47,18 +47,6 @@ fn be64(p: *const u8) -> u64 {
     }
 }
 
-extern "C" {
-    #[allow(dead_code)]
-    fn serial_write_byte(b: u8);
-}
-
-#[allow(dead_code)]
-fn serial_print(msg: &str) {
-    for &b in msg.as_bytes() {
-        unsafe { serial_write_byte(b); }
-    }
-}
-
 // ── /chosen/rng-seed ────────────────────────────────────────────────────────
 //
 // QEMU `virt` writes 32 bytes of host entropy to `/chosen/rng-seed` (and

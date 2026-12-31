@@ -1,5 +1,5 @@
-//! Per-device I/O accounting for `/proc/diskstats`, shared by the runtime
-//! registry (`blkdev.rs`) and the SD-card facade (`blkdev_sdhci.rs`), so every
+//! Per-device I/O accounting for `/proc/diskstats`, kept by the disk
+//! registry (`blkdev.rs`), so every
 //! backend (virtio-blk, NVMe, USB storage, SD) goes through the same counters.
 //!
 //! Lock-free: one set of relaxed atomics per device, no allocation. A request

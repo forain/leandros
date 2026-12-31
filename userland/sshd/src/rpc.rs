@@ -39,7 +39,6 @@ pub const FWD_FD: u8 = 35;
 pub const FWD_LISTEN: u8 = 36;
 pub const SESSION_EXIT: u8 = 37; // req_id 0: monitor event
 pub const SHUTDOWN: u8 = 38; // req_id 0: monitor event
-pub const OK: u8 = 39;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {

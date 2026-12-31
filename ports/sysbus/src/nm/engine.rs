@@ -133,7 +133,7 @@ impl Engine {
             if !self.named && (self.sh.lock().snapshot_done || started.elapsed() > Duration::from_secs(3)) {
                 // Objects first, then the name (see mod.rs).
                 self.sync().await;
-                match self.conn.request_name(NAME).await {
+                match crate::own_name(&self.conn, NAME).await {
                     Ok(_) => super::log(format_args!("serving {NAME}")),
                     Err(e) => super::log(format_args!("cannot own {NAME}: {e}")),
                 }

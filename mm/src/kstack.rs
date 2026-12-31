@@ -506,7 +506,7 @@ pub fn drain(wait: bool) {
             release_done(&mut p, false);
             if !wait { return; }
             match p.b.iter().filter(|b| b.n != 0 && !b.reserved).min_by_key(|b| b.seq) {
-                Some(b) => crate::paging::FlushTicket { mask: b.t.mask, root: b.t.root, gens: b.t.gens },
+                Some(b) => b.t.copy(),
                 None => break,
             }
         };
@@ -582,7 +582,7 @@ fn evict() {
     // or reaping on the kernel CR3 may have probed these stacks). Acked is decided from THIS flush's
     // own ticket, never from a global counter.
     let t = crate::paging::tlb_shootdown_kernel_start();
-    let mut mine = crate::paging::FlushTicket { mask: t.mask, root: t.root, gens: t.gens };
+    let mut mine = t.copy();
     {
         let mut p = PARK.lock();
         p.seq += 1;

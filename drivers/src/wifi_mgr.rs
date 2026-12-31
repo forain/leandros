@@ -810,11 +810,6 @@ impl Mgr {
         self.st.lock().used.iter().find(|u| u.0 == *uuid).map(|u| now_ms().saturating_sub(u.1))
     }
 
-    fn has_auto_profiles(&self) -> bool {
-        let st_blocked = self.st.lock().auto_blocked;
-        !st_blocked && self.profiles().iter().any(|p| p.kind == if_kind::WIFI && p.autoconnect)
-    }
-
     /// One failure of the access point `bssid` (see `BSS_BACKOFF_MS`).
     fn note_bss_failure(&self, bssid: [u8; 6]) {
         let now = now_ms();

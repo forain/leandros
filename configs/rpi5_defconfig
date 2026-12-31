@@ -2,3 +2,7 @@
 # All applicable drivers are y (symbol defaults). NVIDIA stays n (build-all --nvidia).
 CONFIG_BOARD_RPI5=y
 CONFIG_RPI_HEVC=y
+# The SD card and USB disks side by side in the disk registry, either one as root. Never =m on this board.
+CONFIG_SDHCI=y
+CONFIG_USB_STORAGE=y
+# CONFIG_VIRTIO_BLK is not set

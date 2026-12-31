@@ -76,7 +76,6 @@ extern "C" {
     fn sched_setaffinity(pid: i32, sz: usize, mask: *const u64) -> i32;
     fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     fn alarm(s: u32) -> u32;
-    fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn open(path: *const u8, flags: i32, ...) -> i32;
     fn fsync(fd: i32) -> i32;
     fn unlink(path: *const u8) -> i32;
@@ -147,14 +146,6 @@ fn pipe2() -> (i32, i32) {
     let mut f = [0i32; 2];
     unsafe { pipe(f.as_mut_ptr()) };
     (f[0], f[1])
-}
-
-#[allow(dead_code)]
-fn shared_u64s(n: usize) -> &'static [AtomicU64] {
-    // PROT_READ|WRITE, MAP_SHARED|MAP_ANONYMOUS
-    let p = unsafe { mmap(core::ptr::null_mut(), n * 8, 3, 0x01 | 0x20, -1, 0) };
-    assert!(!p.is_null() && p as isize != -1, "mmap");
-    unsafe { core::slice::from_raw_parts(p as *const AtomicU64, n) }
 }
 
 extern "C" fn noop_handler(_s: i32) {}

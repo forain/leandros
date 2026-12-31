@@ -62,18 +62,6 @@ impl BtKind {
             BtKind::Rmap => 40,
         }
     }
-    /// Tree identified by a block magic number.
-    fn from_magic(m: u32) -> Option<BtKind> {
-        Some(match m {
-            MAGIC_BNOBT => BtKind::Bno,
-            MAGIC_CNTBT => BtKind::Cnt,
-            MAGIC_INOBT => BtKind::Ino,
-            MAGIC_FINOBT => BtKind::Fino,
-            MAGIC_RMAPBT => BtKind::Rmap,
-            MAGIC_REFCBT => BtKind::Refc,
-            _ => return None,
-        })
-    }
 }
 
 /// Header of a short format block.
@@ -149,11 +137,6 @@ impl<'a> SBlock<'a> {
             }
         }
         Ok(b)
-    }
-
-    /// Identify which tree a block belongs to from its magic number.
-    pub fn kind_of(buf: &[u8]) -> Option<BtKind> {
-        BtKind::from_magic(be32(buf, 0))
     }
 
     pub fn is_leaf(&self) -> bool {

@@ -287,9 +287,6 @@ pub fn vhangup() {
     }
 }
 
-/// The console's current foreground process group (0 = unset).
-pub fn console_fg_pgid() -> u32 { *CONSOLE_FG_PGID.lock() }
-
 /// Does session `sid` hold the console as its controlling terminal?
 pub fn console_is_ctty_of(sid: u32) -> bool { sid != 0 && *CONSOLE_SID.lock() == sid }
 
@@ -1253,11 +1250,6 @@ pub fn get_itimer(pid: u32, which: u32) -> Option<(u64, u64)> {
 /// `setitimer(ITIMER_REAL)` / `alarm()`.
 pub fn set_real_itimer(pid: u32, interval_ns: u64, value_ns: u64) -> (u64, u64) {
     set_itimer(pid, 0, interval_ns, value_ns).unwrap_or((0, 0))
-}
-
-/// `getitimer(ITIMER_REAL)` / `alarm()`'s "previous value" query.
-pub fn get_real_itimer(pid: u32) -> (u64, u64) {
-    get_itimer(pid, 0).unwrap_or((0, 0))
 }
 
 /// Fire the due CPU-clock timers (CLOCK_PROCESS_CPUTIME_ID /

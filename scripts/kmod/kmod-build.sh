@@ -8,6 +8,8 @@
 #   autoload: $KMOD_AUTOLOAD (space separated names) is appended to lib/modules/<id>/modules.load
 # Needs target/final-<arch>/{kernel,kernel-direct} (the build-id directories, one per variant).
 # Output: target/kmod/<arch>/{initrd,rootfs}/lib/modules/<build-id>/{<name>.kmod,modules.alias}
+#   CONFIG_MODULES_ON_ROOT=y (target/kconfig-<arch>/.config): the initrd tree keeps only the modules of the start, the
+#     root tree has all, both with modules.dep (scripts/kmod/split.py; CONFIG_INITRD_MODULES adds names to the initrd).
 # A no-op (before any cargo work) when there is nothing to build.
 set -euo pipefail
 export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true   # sources by content, not by time (see scripts/build-all.sh)
@@ -145,6 +147,19 @@ PY
     done
 }
 
+# CONFIG_MODULES_ON_ROOT: which modules the initrd keeps is decided after all are staged (split.py).
+kcfg="$ROOT/target/kconfig-$arch/.config"
+on_root=n; initrd_extra=""
+if [[ -f "$kcfg" ]] && grep -q '^CONFIG_MODULES_ON_ROOT=y' "$kcfg"; then
+    on_root=y
+    initrd_extra="$(sed -n 's/^CONFIG_INITRD_MODULES="\(.*\)"$/\1/p' "$kcfg")"
+fi
+
+# The names of modules/BOOT that count for this build (split.py knows the words that may follow a name).
+bootf="${LEANDROS_BOOT_FILE:-$ROOT/modules/BOOT}"
+boot=""
+[[ ! -f "$bootf" ]] || boot="$(python3 "$HERE/split.py" boot "$arch" "$on_root" "$bootf")"
+
 failed=""
 covers=()   # dep-info of the modules compiled now (a kept tree also has those of modules it no longer builds)
 for name in $names; do
@@ -159,12 +174,9 @@ for v in "${variants[@]}"; do
     # duplicates dropped WITHOUT sorting (the order is the root-disk probe order).
     load="$OUT/initrd/lib/modules/$id/modules.load"
     : > "$load"
-    bootf="${LEANDROS_BOOT_FILE:-$ROOT/modules/BOOT}"
-    if [[ -f "$bootf" ]]; then
-        for m in $(sed 's/#.*//' "$bootf"); do
-            case " $names " in *" ${m//-/_} "*) echo "${m//-/_}" >> "$load";; esac
-        done
-    fi
+    for m in $boot; do
+        case " $names " in *" $m "*) echo "$m" >> "$load";; esac
+    done
     for m in ${KMOD_AUTOLOAD:-}; do echo "$m" >> "$load"; done
     # KMOD_TEST: testblob.sh staged kmodtest.kmod here and listed it; keep it autoloaded (kmodctltest needs it).
     [[ "${KMOD_TEST:-}" == "1" && -f "$OUT/initrd/lib/modules/$id/kmodtest.kmod" ]] && echo kmodtest >> "$load"
@@ -176,6 +188,10 @@ for v in "${variants[@]}"; do
         cp "$OUT/initrd/lib/modules/$id/modules.softdep" "$OUT/rootfs/lib/modules/$id/modules.softdep"
     fi
     rm -f "$OUT/softdep-$v"
+    if [[ "$on_root" == y ]]; then
+        python3 "$HERE/split.py" apply "$OUT/initrd/lib/modules/$id" "$OUT/rootfs/lib/modules/$id" --names "$names" \
+            --boot "$boot" --load "${KMOD_AUTOLOAD:-}" --extra "$initrd_extra" || failed="$failed (split)"
+    fi
 done
 # Every source the compiler read has to be in the digest that names the modules' directory (digest.sh).
 if [[ ${#covers[@]} -gt 0 ]] && ! "$HERE/digest.sh" "$arch" "${covers[@]}"; then failed="$failed (undeclared module inputs)"; fi

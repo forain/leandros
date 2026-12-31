@@ -12,6 +12,7 @@ initrd it ships with (and in the staged f2fs root).
 """
 import os, struct, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
@@ -109,12 +110,18 @@ def cpio_files(path, prefix="lib/modules/"):
     return out
 
 
-def boot_names():
-    """Names in modules/BOOT, in order."""
-    p = os.environ.get("LEANDROS_BOOT_FILE") or os.path.join(ROOT, "modules", "BOOT")
-    if not os.path.isfile(p):
-        return []
-    return [w for ln in open(p) for w in ln.split("#")[0].split()]
+def boot_names(arch):
+    """Names in modules/BOOT that count for this build of `arch`, in order."""
+    import split
+    p = split.boot_file()
+    return split.boot_names(p, arch, split.on_root(arch)) if os.path.isfile(p) else []
+
+
+def boot_optional():
+    """Names in modules/BOOT whose crate may be missing."""
+    import split
+    p = split.boot_file()
+    return {n for n, w in split.boot_list(p) if "optional" in w} if os.path.isfile(p) else set()
 
 
 def initrd_ids(path):
@@ -154,7 +161,8 @@ def bootcheck(arch, boot=None, initrd=None):
     """Every =m module named in modules/BOOT must be in the initrd, listed in modules.load
     (BOOT order) and have an alias row. Names that are =y (a crate exists, not in kmod-list)
     are skipped; names with no crate at all fail. Returns the problem list."""
-    boot = boot_names() if boot is None else boot
+    boot = boot_names(arch) if boot is None else boot
+    optional = boot_optional()
     if not boot:
         return []
     kl = os.path.join(ROOT, "target", f"kconfig-{arch}", "kmod-list")
@@ -167,7 +175,7 @@ def bootcheck(arch, boot=None, initrd=None):
     bad = []
     for m in boot:
         if m.replace("_", "-") and not os.path.isfile(os.path.join(ROOT, "modules", m.replace("_", "-"), "Cargo.toml")) \
-                and m not in built:
+                and m not in built and m not in optional:
             bad.append(f"modules/BOOT names {m}: no module crate modules/{m.replace('_', '-')}")
     want = [m for m in boot if m in built]
     if not want:

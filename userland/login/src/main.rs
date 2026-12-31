@@ -37,6 +37,10 @@ const EAGAIN: i32 = 11;
 
 const MAX_ATTEMPTS: u32 = 3;
 
+/// In images that are published with a known password (the Raspberry Pi 5 text image): a login with that password
+/// first asks for a new one.
+const ASK_NEW_PASSWORD: &[u8] = b"/etc/leandros/ask-new-password\0";
+
 struct UserRec {
     name: [u8; 64],
     name_len: usize,
@@ -81,10 +85,59 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
         };
 
         match authenticate(username, &pass_buf[..pass_len]) {
-            Some(rec) => do_login(&rec),
+            Some(rec) => {
+                if acct::is_published_password(username, &pass_buf[..pass_len]) && exists(ASK_NEW_PASSWORD) {
+                    ask_new_password(username);
+                }
+                do_login(&rec)
+            }
             None => { fail_delay(); write_str("\nLogin incorrect\n\n") }
         }
     }
+}
+
+unsafe fn exists(path: &[u8]) -> bool {
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
+    if fd >= 0 {
+        close(fd);
+    }
+    fd >= 0
+}
+
+/// Let busybox passwd (run as root, so it does not ask for the old one) set a new password. Without one the login
+/// still goes on, or a card whose /etc cannot be written would lock its owner out; the next login asks again.
+unsafe fn ask_new_password(username: &str) {
+    let mut name = [0u8; 64];
+    if username.len() >= name.len() {
+        return;
+    }
+    name[..username.len()].copy_from_slice(username.as_bytes());
+    write_str("This password is the published one of the image. Set your own now.\n");
+    for _ in 0..MAX_ATTEMPTS {
+        let pid = leandros_libc::fork();
+        if pid == 0 {
+            let prog = b"/bin/busybox.static\0";
+            let argv = [prog.as_ptr(), b"passwd\0".as_ptr(), name.as_ptr(), core::ptr::null()];
+            let envp = [b"PATH=/usr/bin:/bin\0".as_ptr(), core::ptr::null()];
+            execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            exit(127);
+        }
+        if pid < 0 {
+            break;
+        }
+        let mut status = 0i32;
+        while leandros_libc::wait4(pid, &mut status, 0, core::ptr::null_mut()) < 0 {
+            if leandros_libc::errno::get_errno() != EINTR {
+                break;
+            }
+        }
+        // The account file decides, not the exit status: the old password must no longer open the account.
+        match lookup_shadow(username) {
+            Some((h, n)) if !core::str::from_utf8(&h[..n]).is_ok_and(|f| verify_password(f, username.as_bytes())) => return,
+            _ => write_str("The published password is still set.\n"),
+        }
+    }
+    write_str("No new password was set. Set one with: passwd\n");
 }
 
 /// Stall after a failed attempt (rate limit), matching pam-leandros' default

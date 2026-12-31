@@ -40,13 +40,6 @@ def serial_log(run_id):
     return log
 
 
-def cpu_ticks(text):
-    m = re.search(r"cpu\s+([\d ]+)", text)
-    if not m: return None
-    v = [int(x) for x in m.group(1).split()]
-    return sum(v) - v[3] - (v[4] if len(v) > 4 else 0)   # all but idle / iowait
-
-
 def no_its(arch, run_id):
     """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
     about an ITS then; one that is there but did not start is a failure, not a reason to skip."""

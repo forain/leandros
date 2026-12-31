@@ -242,6 +242,8 @@ except Exception as e:  # noqa: BLE001
     ok = False
     log("FAIL exception", repr(e))
 finally:
+    if ser:
+        ser.close()  # `stop` reads the session log over the serial line
     log("stop", cb.drv("stop")[-60:].strip())
     if reason and not ok:
         log("REASON", reason)

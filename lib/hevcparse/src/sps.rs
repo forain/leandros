@@ -329,17 +329,9 @@ impl Sps {
     pub fn pic_size_in_ctbs(&self) -> u32 {
         self.pic_width_in_ctbs() * self.pic_height_in_ctbs()
     }
-    /// MaxPicOrderCntLsb.
-    pub fn max_poc_lsb(&self) -> u32 {
-        1 << self.log2_max_poc_lsb
-    }
     /// QpBdOffsetY.
     pub fn qp_bd_offset_y(&self) -> i32 {
         6 * (i32::from(self.bit_depth_luma) - 8)
-    }
-    /// QpBdOffsetC.
-    pub fn qp_bd_offset_c(&self) -> i32 {
-        6 * (i32::from(self.bit_depth_chroma) - 8)
     }
     /// Short-term RPS candidate `i`.
     pub fn st_rps_at(&self, i: usize) -> Option<&StRps> {

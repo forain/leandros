@@ -54,7 +54,6 @@ struct Plan {
 }
 
 static mut PLAN: Plan = Plan { purgatory: 0, ttbr0: 0, tcr: 0, head: 0, entry: 0, fdt: 0, ranges: 0, nranges: 0, park: 0, cpu_off: 1, el2: 0 };
-static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Per-CPU stage words in the park page (8 B per dense CPU, 16 CPUs):
 /// 1 divert entry, 2 after gic/timer off, 3 just before the `br`, 4 park page entry.
@@ -455,7 +454,6 @@ fn test_straggler() -> Option<usize> {
 /// Interrupts masked, devices quiesced, `prepare` done. Never returns.
 pub fn stop_and_jump() -> ! {
     unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)); }
-    ARMED.store(true, Ordering::Release);
     let me = unsafe { arch_aarch64::smp::arch_cpu_id() };
     let n = arch_aarch64::smp::assigned();
     // Not this CPU: it parks below without a look at the divert, and the test would not happen.
@@ -643,8 +641,6 @@ fn final_cpu0() -> ! {
     enter_idmap(p.purgatory, [p.head, p.entry, p.fdt, p.ranges, p.nranges], el2, vhe_vbar)
 }
 
-#[allow(dead_code)]
-pub fn armed() -> bool { ARMED.load(Ordering::Acquire) }
 
 /// `kexec.el2dump=1`: print the EL2/timer/PMU/GICH state of each CPU around
 /// `kexec_reset_el2` (diagnostic for leftover KVM state, lane pireset).

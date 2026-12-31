@@ -318,17 +318,13 @@ pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
     true
 }
 
-fn copy_ticket(t: &crate::paging::FlushTicket) -> crate::paging::FlushTicket {
-    crate::paging::FlushTicket { mask: t.mask, root: t.root, gens: t.gens }
-}
-
 fn wait_long(t: &mut crate::paging::FlushTicket) -> bool { (0..64).any(|_| crate::paging::flush_wait(t)) }
 
 /// Put a started flush and what it protects on the list; `unmapped` pages leave the count of mapped ones. Gives back
 /// a copy of the ticket to wait on, or the ticket itself when there is no memory for the entry (nothing changed then).
 fn park(t: crate::paging::FlushTicket, range: Option<(usize, usize)>, frames: Vec<(usize, usize, FreeFn)>, unmapped: usize)
     -> Result<crate::paging::FlushTicket, crate::paging::FlushTicket> {
-    let mine = copy_ticket(&t);
+    let mine = t.copy();
     let mut st = STATE.lock();
     if st.parked.try_reserve(1).is_err() { return Err(t); }
     st.mapped_pages -= unmapped;
@@ -402,7 +398,7 @@ pub fn drain(wait: bool) {
         }
         if !wait { return; }
         let Some(p) = st.parked.first() else { return };
-        let mut t = copy_ticket(&p.t);
+        let mut t = p.t.copy();
         drop(st);
         if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) || !crate::paging::flush_wait(&mut t) { return; }
     }
@@ -421,7 +417,7 @@ pub fn free_frames(phys: usize, order: usize, f: FreeFn) {
         } else if let Some(p) = st.parked.last_mut() {
             if p.frames.try_reserve(1).is_ok() { p.frames.push((phys, order, f)); return; }
             // No memory to remember it: wait for everything that is parked now (that ticket covers it all).
-            let mut t = copy_ticket(&p.t);
+            let mut t = p.t.copy();
             drop(st);
             if !wait_long(&mut t) { LOST_FRAMES.fetch_add(1 << order, core::sync::atomic::Ordering::Relaxed); return; }
         }

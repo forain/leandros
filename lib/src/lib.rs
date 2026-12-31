@@ -2,8 +2,6 @@
 
 #![no_std]
 
-pub mod ring_buffer;
-pub mod bitmap;
 pub mod mmio;
 pub mod virtio_state;
 

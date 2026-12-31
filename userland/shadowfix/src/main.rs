@@ -42,7 +42,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-#[allow(dead_code)]
 #[path = "../../../lib/shadowhash/shadowhash.rs"]
 mod shadowhash;
 

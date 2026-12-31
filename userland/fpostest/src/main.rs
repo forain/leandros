@@ -95,6 +95,7 @@
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
+mod card;
 mod dup;
 mod lock;
 mod lockwait;
@@ -1552,11 +1553,12 @@ fn bench(dir: &str) {
 const CASES: [&str; 55] = ["pipename", "sendwait", "lockwaits", "splicewait", "splicekill", "lockdb", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
+    if std::env::var_os("CARD_FOREIGN").is_some() { card::foreign(); }
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Out { bad: 0, once: true, again: false };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-T" | "-L" | "-M" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-T" | "-L" | "-M" | "-C" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1598,7 +1600,7 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -M dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -M dir... | -C dir | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
@@ -1606,6 +1608,7 @@ fn main() {
         if mode == "-T" { trim::online(&mut o, d); continue; }
         if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
         if mode == "-L" { loops::all(&mut o, d); continue; }
+        if mode == "-C" { card::own(&mut o); continue; }
         if mode == "-M" { loopmnt::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {

@@ -1,97 +1,69 @@
-# vfast: per-CPU routing memo for plain stat (lane vfaststat, vp3 of docs vfspath)
+# Fast stat and open paths
 
-> **Historical numbers** (December 2026). The design description is current; the numbers are from that day.
+A plain `stat`, `open` or `close` of a file on a mounted file system does not go through a VFS message. The kernel calls typed entries of the VFS, which call the file system's `Serve` directly. These typed paths are on by default. On top of them a per-CPU routing memo (`fscore::vfast`) can remember which mount a path belongs to; it is off by default (`vfs.fast=0`) until the verify runs below have been done.
 
-`fscore::vfast` (servers/fscore/src/vfast.rs) remembers only the ROUTING decision of a plain `stat`/`lstat`/`statx` path:
-normalised namespace path -> (port, `Serve`, volume-relative path <= 31 B, `st_dev`, ENOENT-definitive). The file state
-comes from the `Serve`'s own per-CPU path cache through `Serve::stat_peek` (the `lc_get(PC_KEY)` that `walk_fast` already
-does), so attribute changes need no new invalidation rule.
+## What the typed paths do
 
-## Where it sits
+| Call | Kernel entry | VFS entry | Falls back to the general path for |
+|---|---|---|---|
+| `stat`, `lstat`, `fstatat`, `statx` | `stat_fast` in `kernel/src/syscall.rs` | `vfs::op::stat`, then `Serve::stat_direct` | a chroot or a mount namespace other than the first, a path relative to a descriptor, a path of 255 bytes or more, a trailing slash or a `..` walk, `/proc` `/sys` `/dev`, the tmpfs pool, RAMFS and initrd names, armed inotify, pending `/dev` changes, link redirects |
+| `open`, `openat` | `open_fast` | `vfs::op::open`, then `Serve::open_direct` | all of the above, and: any flag other than the access mode, `O_CLOEXEC`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`, `O_NOCTTY`, `O_APPEND`, `O_LARGEFILE`; anything that is not an existing regular file or directory; armed fanotify and device hooks of a cgroup; every error |
+| `close` | | `vfs::op::close` | armed inotify |
 
-* Hit: `kernel/src/syscall.rs::stat_fast` after `normalize_stack` and the `/proc` turn-away calls `vfs::op::vfast_stat`
-  (cheap gates: devtmpfs pending, inotify armed, ORPHAN_DIRTY, orphans) and `fscore::vfast::lookup`.
-* Fill: only `vfs::op::stat` (the plain chain: not /dev, not the tmpfs pool, `reaches_mount_table`, a served mount, the
-  `Serve` answered from its path cache or a definitive walk). /proc, /sys, mqueue, RAMFS, legacy tmpfs, initrd, magic links
-  never get there. Fill uses the generation read BEFORE the route was computed.
-* Gates that stay in `stat_fast`: initial mount namespace, not chrooted, absolute or AT_FDCWD, path < 256 B, no trailing slash / `..` walk.
+The path is copied once into a 256-byte buffer on the stack and normalised there (`normalize_stack`). A fall-back happens before any side effect, and the general path then does the whole call. Permission checks are the ones `stat_direct` and `open_direct` already make.
 
-## Invalidation
+`ENOENT`, `ENOTDIR` and `EACCES` from a mount below `/` are final: the kernel returns them without trying other ways to resolve the path. Other errors take the general path.
 
-`VFAST_GEN` (fscore::vfast::bump) is bumped after every writer of a routing input: `Registry::publish` (mount, umount,
-remount, rename, set_flags, claim), `Serve::{register,unregister,set_prefix,set_ro,set_owner_only,set_direct}`, the alias
-table and self binds (`mnt::{add,remove,set_flags}` through the ACTIVE/SELF_N stores), pivot_root (`OLD_ROOT_SET`), initrd base,
-nested tmpfs mount count, devtmpfs coming on. An entry is usable only with `gen == VFAST_GEN`. `serve::unregister` removes the Serve from the registry first, bumps,
-then `vfast::purge_port` (bounded spin, then scheduler yield) takes every CPU's busy flag in turn, so no hit is still using the `Serve` when it goes. A hit holds
-its CPU's busy flag across `stat_peek` (kernel buffer only, no fault, no block).
+An open takes its slot in the table of open file descriptions from the shard of its CPU (8 shards with a lock each, `servers/vfs/src/ofd.rs`), and `Serve.files` has 8 shards as well, so threads that open files at the same time do not share one lock.
 
-## Knob
+## The routing memo (`vfs.fast=1`)
 
-`vfs.fast=0|1|2` on the kernel command line (default 0 = off): 1 serves hits, 2 = verify: every hit is answered by the
-general (message) path, the two return values and all stat bytes are compared; a difference counts only if it survives two
-repeats and no routing input changed meanwhile (another task may change the tree between the two calls). Counters in
-`/proc/lockstat`: `vfast mode M hit H miss X mismatch N fills F neg_fills G peek_nopc P open_hit O`. The first mismatch logs
-`[vfast] MISMATCH <path>` on the serial console.
+The memo remembers only the routing decision, never the state of a file.
 
-Limits of mode 2: the reference answer is the general path (`vfs::op::stat` -> `Serve::stat_direct`), which uses the SAME per-CPU
-path cache (`lc_get(PC_KEY)`) as the hit. Mode 2 therefore verifies routing (port, relative path, `st_dev`, ENOENT-definitive,
-gates) and not the file state held by the path cache; stale attributes there would pass both ways. The vfstest cases
-(`vfast_*`) cover the file-state side.
+- **stat**: normalised path → (port, `Serve`, path inside the volume up to 63 bytes, `st_dev`, whether `ENOENT` is final). The attributes come from the `Serve`'s own per-CPU path cache through `Serve::stat_peek`, so a change of attributes needs no new invalidation rule. Only `vfs::op::stat` fills the memo, after the path has passed every test of the general path.
+- **open**: normalised path → (port, backing path up to 96 bytes, mount id), 32 entries for each CPU, filled by `vfs::op::open` after an open that worked. A hit skips the alias table, the mount-table test and the route lookup. The tests that are not about the path (inotify, device hooks, pending `/dev` changes) run on every open.
+- **Missing names**: with the memo on, `ENOENT`, `ENOTDIR` and `EACCES` from the root file system are final too for a path that reaches the mount table, and `access` and `faccessat` ask `stat_fast` first (a final errno is the answer, and a hit with `F_OK` is 0). A negative entry is cached only when the walk needed no credential, so a missing name below a directory with mode 0700 stays `EACCES` for other users. The path cache keeps names up to 31 bytes (`LC_NAME`); a longer name has no cached negative, because a wider entry made the default `stat_hot_t1` 3 to 16% slower.
 
-Mode 0 costs one `mode()` load in `stat_fast` and `vfs::op::stat` (no `rel_of`, no fill, no generation read).
+**Invalidation.** One generation counter, `VFAST_GEN`, is bumped after every change of something a route depends on: the mount registry (mount, umount, remount, rename, flags), the `Serve` settings (register, unregister, prefix, read-only, owner-only, direct), the alias table and self binds, `pivot_root`, the initrd base, the count of nested tmpfs mounts, and devtmpfs coming up. An entry is used only if its generation is the current one; a fill uses the generation read before the route was computed. `Serve::unregister` removes the `Serve` from the registry, bumps, and then `vfast::purge_port` takes the busy flag of every CPU in turn, so no hit still uses the `Serve` when it goes. A stat hit holds its CPU's busy flag across `stat_peek`, which touches kernel memory only. An open can sleep in the file system, so the open memo keeps no `Serve` pointer.
 
-## Found on the way
+Opens below `/dev` have a memo of their own (`vfast::dev_open`) that does not depend on `vfs.fast`; see [devtmpfs](../../design/devtmpfs.md).
 
-* Latent pcache bug (fix active only with vfs.fast on): a never-expiring NEGATIVE path-cache entry was never filled, because `lookup_child_l` builds the
-  credential for the filesystem call even when a cached dentry answers, and the fill rule tested `!lc.is_built()` afterwards.
-  stat_missing therefore walked the dentry cache on every call. The test is now taken before the lookup (only the directory
-  permission checks decide).
-* pwrite through the `fscore::fast` path vs stale `stat` size/mtime (design risk 4): not reproducible. `vfstest vfast_tmpfs` and
-  `vfast_f2fs` stat a file repeatedly, pwrite (extend, overwrite), stat again: size and mtime are current on both
-  filesystems with the knob off and in verify mode.
+## Switches and counters
 
-## Open
+| Option | Default | Meaning |
+|---|---|---|
+| `vfs.fastopen=` | `1` | `0` turns the typed open off |
+| `vfs.fast=` | `0` | `1` serves hits from the memo. `2` (verify) also answers every hit through the general path and compares the return values and all stat bytes, or for an open the kind of file, mount, flags and `fstat` bytes. A difference counts only if it survives two repeats while no routing input changed. |
 
-`open`/`openat` of an existing file (`open_fast`) remembers the way to the mount in a table of its own (32 entries per CPU):
-namespace path -> (port, backing path up to 96 bytes, ns-0 mount id), valid under the same `VFAST_GEN`. It is filled by
-`vfs::op::open` after an open that worked, so every test about the path (reserved trees, alias table, bind mounts, mount flags,
-RAMFS and initrd names, the mount table) has been passed; the tests that are not about the path (inotify, device cgroups, pending
-/dev changes) run on every open. An open may sleep in the file system, so the table keeps no `Serve` pointer and nothing is called
-with its busy flag held. What a hit saves: `alias::translate_plain` (lock, scan, one or two `Vec`s for a path on a tmpfs mount),
-`reaches_mount_table` (two tree lookups for /home and /mnt) and `route_port`. `vfs.fast=2` compares every such open with the
-general path. Not measured yet:
+With `vfs.fast=0` the memo costs one load in `stat_fast` and in `vfs::op::stat`.
 
-    scripts/perfab/perfab.sh --groups fs   # with FSROWS="stat_hot1 open_close1 open_close4", vfs.fast=0 against 1
+`grep ^vfast /proc/lockstat` prints `vfast mode M hit H miss X mismatch N fills F neg_fills G peek_nopc P open_hit O`. The first mismatch also logs `[vfast] MISMATCH <path>`, `[vfast] OPEN MISMATCH <path>` or `[vfast] MISMATCH access <path>` on the serial console.
 
-## Before the default can be 1
-
-Read again 2026-12-23: no writer of a routing input without a bump was found. Still to run: the suites `vfs mnt ns inotify memfsall romap`
-with `--cmdline vfs.fast=2` on both architectures, then the perfab rows above. `runtests.py` reads the counters after every command
-of such a run and fails it at the first `mismatch` that is not 0 (`vfast guard`); host scripts that boot VMs of their own are not
-covered by that.
+Verify mode compares routing, not file state: its reference answer uses the same per-CPU path cache as the hit, so stale attributes there would pass. The `vfast_*` cases of `vfstest` cover the file state.
 
 ## Tests
 
-`vfstest`: `vfast_tmpfs`, `vfast_f2fs` (pwrite size/mtime, chmod, create/unlink over a cached negative, rename, mkdir over a
-negative) and `vfast_storm_f2fs`, `vfast_storm_mnt` (a child stats `<dir>/x` 30000 times while the parent mounts and unmounts
-a tmpfs on `<dir>` 80 times, checking its own stat after every step). Run the lot with `--cmdline vfs.fast=2` and look for
-`mismatch 0` in `grep ^vfast /proc/lockstat`.
+`vfstest` has the cases `vfast_tmpfs` and `vfast_f2fs` (size and mtime after `pwrite`, `chmod`, create and unlink over a cached negative, rename, `mkdir` over a negative), `vfast_storm_f2fs` and `vfast_storm_mnt` (a child stats a name 30000 times while the parent mounts and unmounts a tmpfs on its directory 80 times), `vfast_neg_tmpfs`, `vfast_neg_f2fs`, `vfast_neg_root`, `vfast_neg_perm_root`, `vfast_neg_storm_f2fs` and `vfast_neg_storm_root` (a missing name through create, link, rename, symlink, `mkdir` and unlink; never `ENOENT` while the file exists), and `vfast_open_*` and `vfast_perm_*`.
 
-## vp4 `vfastneg`: definitive ENOENT on the root mount, long keys, access
+`runtests.py` reads the counters after every command of a run with `--cmdline vfs.fast=2` and fails the run at the first `mismatch` that is not 0. Host scripts that boot their own VMs are not covered by that.
 
-* `ENOENT`/`ENOTDIR`/`EACCES` from the root mount (`plen == 1`) is now definitive for a plain path (one that
-  `reaches_mount_table`, not under /proc /sys /dev) when `vfs.fast` is on. The comment in `stat_common` ("the root's ENOENT is
-  not final, `open` synthesises files") concerns names the VFS owns (/etc/mtab, /run, RAMFS, initrd, tmpfs roots, /dev);
-  `reaches_mount_table` already excludes every one of them, so the kernel wrapper's fallbacks (`is_directory`, `VFS_OPEN`)
-  could only answer ENOENT again. A redirect is not an errno and stays on the chain. With the knob off nothing changes.
-* The memo's `REL_MAX` went from 31 to 63 bytes (the fscore path cache key `LC_NAME` stays 31: 63 grew the per-CPU entry and made the DEFAULT stat_hot_t1 3-16 % slower in perfab, so names over 31 bytes keep no cached negative): `/usr/lib/<arch>/libfoo.so` style
-  PATH/lib probes now fit. No new invalidation scheme: negative entries are the existing `PC_NEG` entries (cgen/epoch) and
-  the memo's ENOENT flag is covered by `VFAST_GEN`.
-* `access`/`faccessat`: with the knob on, `sys_faccessat` first asks `stat_fast`: a definitive errno is the answer, and a
-  hit with `F_OK` is 0. Other modes and misses take the unchanged general path. `vfs.fast=2` compares the general answer
-  with the memo's refusal (`[vfast] MISMATCH access <path>`).
-* Credentials: a negative is only ever put in the path cache when the walk needed no credential build (vp3), so a missing
-  name below a 0700 directory stays `EACCES` for other uids even after root primed it.
-* vfstest: `vfast_neg_{tmpfs,f2fs,root}` (stat/lstat/access of a missing name, then create / link / rename / symlink / mkdir
-  / unlink, long names), `vfast_neg_perm_root`, `vfast_neg_storm_{f2fs,root}` (a child stat/access-loops while the parent
-  creates and unlinks 1000 times: never ENOENT while the file exists).
+## Before the default can be 1
+
+1. Run the suites `vfs mnt ns inotify memfsall romap` with `--cmdline vfs.fast=2` on both architectures.
+2. Measure `FSROWS="stat_hot1 open_close1 open_close4" scripts/perfab/perfab.sh --groups fs --reps 5 all` with `PERFAB_L_CMDLINE=vfs.fast=0` against `vfs.fast=1`.
+
+A reading of the code on 2026-12-23 found no change of a routing input without a bump.
+
+## What the typed paths bought
+
+Measured 2026-12-12 in an x86_64 KVM guest with 4 vCPUs (`ec2bench fs ROW DIR 2`, median of 3, ns for each operation, busy host). The typed stat has no switch; its effect is the difference between the build before it and the build with it. The typed open is `vfs.fastopen=0` against `1` on one kernel.
+
+| Row | tmpfs | f2fs |
+|---|---|---|
+| `stat_hot_t1`, typed stat | 1226 → 492 | 1182 → 513 |
+| `stat_hot_t4`, typed stat | 1644 → 769 | 1434 → 682 |
+| `stat_missing_t1`, typed stat | 1645 → 766 | 1376 → 771 |
+| `open_close_t1`, typed open | 1843 → 1232 | 2044 → 1579 |
+| `open_close_t4`, typed open | 4111 → 3038 | no change outside the noise |
+
+`vfs.fast=1` has not been measured. What is left in `open_close_t4` is the f2fs mount lock and the one lock of a memfs mount; see the slow spots in [File-system baseline](fs-baseline.md#known-slow-spots).

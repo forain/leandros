@@ -4,7 +4,7 @@
 Boots --virgl, logs in as leandro on the greeter, opens cosmic-term with Super+T and types
 everything through the virtual keyboard. btm runs under `script -q -c btm FILE`, so FILE holds the
 raw escape stream btm draws into the terminal's own pty. Verdicts come from that file and /proc
-(no screenshots):
+(screenshots only for align):
 
   version   `btm --version` exits 0 and prints a version
   render    the stream carries the widget titles CPU, Memory, Network, Disk, Temperatures, Processes
@@ -12,6 +12,8 @@ raw escape stream btm draws into the terminal's own pty. Verdicts come from that
             table lists real processes (cosmic-comp or cosmic-term), the CPU widget shows one row
             per online CPU (as /proc/stat counts them) and the disk widget a row with a /dev name
   update    the stream keeps growing while btm runs (>= 1.5x bytes 8 s later, a redraw per tick)
+  align     letters, braille, box drawing, blocks and arrows keep their columns in cosmic-term: the bars behind
+            them stand below each other in two pictures of the screen (termalign.py)
   exit      `q` typed in the terminal ends btm, the shell answers again and cosmic-term is alive
 
   version   `claude --version` run in the terminal exits 0 and prints a version
@@ -26,6 +28,7 @@ raw escape stream btm draws into the terminal's own pty. Verdicts come from that
 
 Exit 0 iff every verdict passes. Output: $BTTEST_OUT (default /tmp/ccterm)/run-<tag>/.
 """
+import base64
 import os
 import re
 import subprocess
@@ -40,6 +43,7 @@ DRV = os.path.join(HERE, "driver.py")
 sys.path.insert(0, HERE)
 os.chdir(REPO)
 import driver  # noqa: E402
+import termalign  # noqa: E402
 
 ARCH = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 TAG = sys.argv[2] if len(sys.argv) > 2 else f"cct-{ARCH}"
@@ -137,6 +141,25 @@ def wcb():
     return int(m[-1]) if m else 0
 
 
+def align():
+    """The glyphs of btm in cosmic-term itself: tmux's idea of the screen says nothing about where they are drawn."""
+    b64 = base64.b64encode(termalign.script().encode()).decode()
+    sh(f"echo {b64} | base64 -d > /tmp/al.sh; chmod 644 /tmp/al.sh; rm -f /tmp/al.m /tmp/al.g", 60)
+    pics = []
+    for c in "mg":
+        secs = int(30 * SCALE)
+        typ(f"sh /tmp/al.sh {c} {secs} ; echo al_done > /tmp/al.{c}"); key("ret")
+        SER.pump(6 * SCALE)
+        pics.append(f"{OUT}/align-{c}.ppm")
+        drv("screenshot", pics[-1], t=90)
+        if "al_done" not in wait_text(f"/tmp/al.{c}", r"al_done", 90 * SCALE):
+            return False, "the pattern script did not run in the terminal"
+    try:
+        return termalign.judge(*(termalign.read_ppm(p) for p in pics))
+    except (OSError, ValueError, IndexError) as e:
+        return False, f"no usable picture: {e}"
+
+
 def main():
     global SER
     log(f"bttest arch={ARCH} scale={SCALE}")
@@ -220,13 +243,16 @@ def main():
     gone = not have("btm")()
     alive = have("cosmic-term")()
     verdict("exit", "bt_back" in back and gone and alive, f"btm gone={gone} term alive={alive}")
+    verdict("align", *align())
 
 
 try:
     main()
 finally:
+    if SER:
+        SER.close()  # `stop` reads the session log over the serial line
     drv("stop", t=120)
-ok = bool(VERDICT) and all(VERDICT.values()) and len(VERDICT) >= 5
+ok = bool(VERDICT) and all(VERDICT.values()) and len(VERDICT) >= 6
 log("RESULT", VERDICT)
 print(f"bttest {ARCH}: {'PASS' if ok else 'FAIL'} {sum(VERDICT.values())}/{len(VERDICT)}")
 sys.exit(0 if ok else 1)

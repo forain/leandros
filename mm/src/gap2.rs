@@ -16,11 +16,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// Master switch. Flip to `true` to trace, rebuild release, run the session.
 pub const ON: bool = false;
 
-/// Also trace `AddressSpace::map_shared_frames`. That site runs with the
-/// address space `busy` flag held; the information is redundant with `[G2MAP]`.
-/// Leave `false` unless `[G2MAP]` comes back inconclusive.
-pub const MAP_SHARED_FRAMES_TRACE: bool = false;
-
 /// Hard ceiling on event lines, so a mis-aimed filter cannot flood a session.
 /// The 0.5 Hz `[G2SUM]` sampler does NOT draw from this budget.
 static BUDGET: AtomicUsize = AtomicUsize::new(400);

@@ -8,6 +8,8 @@ extern crate alloc;
 mod coretemp_logic;
 #[path = "../../src/thermal/acpi.rs"]
 mod acpi;
+#[path = "../../src/thermal_records.rs"]
+mod records;
 #[path = "../../src/thermal_core/policy.rs"]
 mod policy;
 #[path = "../../src/thermal_core/text.rs"]

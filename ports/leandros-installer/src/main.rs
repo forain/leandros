@@ -21,6 +21,11 @@ const SHRINK_MARGIN_GIB: u64 = 2;
 const FIXED_OVERHEAD: u64 = (512 << 20) + (64 << 20) + 2 * GIB;
 const MIN_ROOT_GIB: u64 = 16;
 
+/// The last page on a Raspberry Pi. The installer does not change the boot order in the board's EEPROM.
+const PI_DONE: &str = "Shut down and remove the USB stick, then power on. With the stick in place the board may start from it again. \
+     A card in the SD slot starts before a USB disk: if you installed to a USB disk, take the card out too. \
+     The boot order of the board was not changed.";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Keyboard,
@@ -154,7 +159,7 @@ pub struct App {
     pct: u32,
     installing: bool,
     finished: bool,
-    /// Phase of an interrupted shrink found on startup (None = nothing to recover).
+    /// Phase of an interrupted shrink, asked for when the user leaves the unlock page (None = nothing to recover).
     interrupted: Option<String>,
     kb: Keyboard,
     tz: Tz,
@@ -246,6 +251,11 @@ impl App {
 
     fn disk(&self) -> Option<Disk> {
         self.selected.and_then(|i| self.disks.get(i)).cloned()
+    }
+
+    /// The chosen disk belongs to a Raspberry Pi: the whole disk is erased, there is nothing to choose on the Mode page.
+    fn pi(&self) -> bool {
+        self.disk().is_some_and(|d| d.is_pi())
     }
 
     fn gates_view(&self) -> Element<'_, Message> {
@@ -408,7 +418,10 @@ impl App {
     }
 
     fn prev_page(&self) -> Page {
-        let f = flow(self.mode);
+        let mut f = flow(self.mode);
+        if self.pi() {
+            f.retain(|p| *p != Page::Mode);
+        }
         match f.iter().position(|p| *p == self.page) {
             Some(i) if i > 0 => f[i - 1],
             _ => self.page,
@@ -418,7 +431,7 @@ impl App {
     fn focus_task(&self) -> Task<Message> {
         let id = match self.page {
             Page::Keyboard => self.kb.search_id.clone(),
-            Page::Unlock if !backend::is_root() && self.interrupted.is_none() => self.pw_id.clone(),
+            Page::Unlock if backend::needs_password() && self.interrupted.is_none() => self.pw_id.clone(),
             Page::TimeZone => self.tz.search_id.clone(),
             Page::Account if self.acct.keep() => self.acct.pw_id.clone(),
             Page::Account => self.acct.name_id.clone(),
@@ -518,7 +531,6 @@ impl Application for App {
         log("window init");
         let max = core.maximize(None, true);
         let app = App::new(core);
-        let t = if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() };
         let f = app.focus_task();
         // The maximize task from init runs before the toplevel exists and is dropped
         // (no xdg_toplevel.set_maximized on the wire), so ask again shortly after.
@@ -531,7 +543,7 @@ impl Application for App {
             let _ = rx.await;
             cosmic::Action::App(Message::Maximize)
         });
-        (app, Task::batch([t, f, max, again]))
+        (app, Task::batch([f, max, again]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -590,7 +602,7 @@ impl Application for App {
                          fsck, GParted or other disk tools on it first. Installing and shrinking are disabled until recovery succeeds.",
                         self.interrupted.clone().unwrap_or_default()
                     )));
-                if !backend::is_root() {
+                if backend::needs_password() {
                     col = col
                         .push(widget::text::body("Enter your password to allow disk access:"))
                         .push(widget::secure_input("Password", &self.password, None, true).id(self.pw_id.clone()).on_input(Message::Password));
@@ -602,12 +614,15 @@ impl Application for App {
             }
             Page::Unlock => {
                 col = col
-                    .push(widget::text::title1("Unlock the installer"))
+                    .push(widget::text::title1(if backend::needs_password() { "Unlock the installer" } else { "Install LeandrOS" }))
                     .push(widget::text::body(
                         "This will install LeandrOS onto a disk in this computer, next to your \
                          existing system when there is room, or by erasing the disk.",
                     ));
-                if !backend::is_root() {
+                if cfg!(target_arch = "aarch64") {
+                    col = col.push(widget::text::body("On a Raspberry Pi it is always a whole SD card or USB disk, which is erased."));
+                }
+                if backend::needs_password() {
                     col = col
                         .push(widget::text::body("Enter your password to allow disk access:"))
                         .push(
@@ -629,6 +644,12 @@ impl Application for App {
             }
             Page::Disk => {
                 col = col.push(widget::text::title2("Choose the disk to install to"));
+                if self.disks.iter().any(|d| d.is_pi()) {
+                    col = col.push(widget::text::body(
+                        "On a Raspberry Pi, LeandrOS takes a whole SD card or USB disk and erases everything on it. \
+                         The stick this system runs from cannot be chosen.",
+                    ));
+                }
                 for (i, d) in self.disks.iter().enumerate() {
                     let mut line = format!("{}  -  {}", d.label(), d.size_human());
                     if !d.eligible {
@@ -895,7 +916,9 @@ impl Application for App {
             }
             Page::Done => {
                 col = col.push(widget::text::title2("Installation complete"));
-                if self.mode == Mode::Erase {
+                if self.pi() {
+                    col = col.push(widget::text::body(PI_DONE));
+                } else if self.mode == Mode::Erase {
                     col = col.push(widget::text::body("Shut down, remove the USB stick, then power on."));
                 } else if self.windows && matches!(self.mode, Mode::Free | Mode::Finish) {
                     col = col.push(widget::text::body("Write this down or take a picture before you power off:"));
@@ -1011,7 +1034,7 @@ impl App {
                 }
                 self.page = match self.page {
                     Page::Progress if !self.installing && self.op == Op::Recover => Page::Unlock,
-                    Page::Progress if !self.installing => Page::Mode,
+                    Page::Progress if !self.installing => if self.pi() { Page::Disk } else { Page::Mode },
                     Page::Keyboard | Page::Progress | Page::Done | Page::ShrinkDone => self.page,
                     _ => self.prev_page(),
                 };
@@ -1033,6 +1056,10 @@ impl App {
                             _ => Mode::Erase,
                         };
                         self.page = Page::Mode;
+                        if self.pi() {
+                            self.mode = Mode::Erase;
+                            return self.forward();
+                        }
                     }
                     Page::Mode | Page::Size | Page::TimeZone | Page::Account => return self.forward(),
                     Page::Confirm => {
@@ -1645,8 +1672,7 @@ fn self_test_setup() -> i32 {
 
     println!("== Only Windows on the disk");
     unsafe { std::env::set_var("FAKE_WINDOWS", "1") }; // single-threaded, as above
-    // Through a page of the wizard: the installation above removed the file with the password's hash, and entering the
-    // confirmation page writes it again. No button leads from the last page straight to this one.
+    // The install above deleted the password hash; the way over the Account page writes it again.
     send(&mut app, Message::Change(Page::Account));
     send(&mut app, Message::Next);
     let _ = argv();
@@ -1729,6 +1755,58 @@ fn self_test_setup() -> i32 {
     mode(0o700);
     check!(setup::write_hash_file("x").is_ok(), "hash written to the private directory");
     setup::remove_hash_file();
+
+    println!("== Raspberry Pi");
+    unsafe { std::env::set_var("FAKE_BOARD", "rpi5") }; // single-threaded, as above
+    let mut pi = App::new(Core::default());
+    send(&mut pi, Message::Next);
+    pi.password = "leandro".into();
+    send(&mut pi, Message::Next);
+    check!(pi.page == Page::Disk && pi.disks.iter().all(|d| d.is_pi()), "disks of the board listed ({})", pi.disks.len());
+    let at = |a: &App, dev: &str| a.disks.iter().position(|d| d.dev == dev).unwrap_or(99);
+    let (stick, card) = (at(&pi, "/dev/sda"), at(&pi, "/dev/mmcblk0"));
+    send(&mut pi, Message::Select(stick));
+    check!(pi.selected.is_none() && pi.blocked().is_some(), "the stick it runs from cannot be chosen");
+    send(&mut pi, Message::Select(card));
+    check!(pi.disk().is_some_and(|d| d.label().starts_with("SD card")), "the card is named: {:?}", pi.disk().map(|d| d.label()));
+    send(&mut pi, Message::Next);
+    check!(pi.page == Page::TimeZone && pi.mode == Mode::Erase, "Disk -> Time zone, no Mode page (page {:?}, {:?})", pi.page, pi.mode);
+    send(&mut pi, Message::Back);
+    check!(pi.page == Page::Disk, "Back from Time zone -> Disk (page {:?})", pi.page);
+    send(&mut pi, Message::Next);
+    send(&mut pi, Message::TzPick("Europe/Berlin".into()));
+    send(&mut pi, Message::Next);
+    send(&mut pi, Message::AcUser("alice".into()));
+    send(&mut pi, Message::AcPw("correct horse".into()));
+    send(&mut pi, Message::AcConfirm("correct horse".into()));
+    let _ = argv();
+    send(&mut pi, Message::Next);
+    check!(pi.page == Page::Confirm && pi.dry_ok && !pi.needs_windows(), "Account -> Confirm, dry run ok (page {:?}, error {:?})", pi.page, pi.error);
+    let l = argv();
+    check!(l.iter().any(|x| x.starts_with("install|--target|/dev/mmcblk0|--user|alice|") && x.ends_with("|--yes|--json|--dry-run")), "dry-run argv: {l:?}");
+    send(&mut pi, Message::Typed("/dev/mmcblk0".into()));
+    send(&mut pi, Message::Backup(true));
+    send(&mut pi, Message::Ack(true));
+    check!(pi.confirm_reason().is_some(), "Erase disabled without ERASE: {:?}", pi.confirm_reason());
+    send(&mut pi, Message::TypedErase("ERASE".into()));
+    check!(pi.confirm_reason().is_none(), "Erase enabled once confirmed");
+    unsafe { std::env::set_var("FAKE_FAIL", "1") };
+    send(&mut pi, Message::Next);
+    check!(pi.page == Page::Progress && !pi.error.is_empty(), "a failure stays on Progress ({:?})", pi.error);
+    unsafe { std::env::remove_var("FAKE_FAIL") };
+    send(&mut pi, Message::Back);
+    check!(pi.page == Page::Disk, "Back from a failure -> Disk (page {:?})", pi.page);
+    for _ in 0..3 {
+        send(&mut pi, Message::Next);
+    }
+    check!(pi.page == Page::Confirm && pi.confirm_reason().is_some(), "the confirmations are asked for again");
+    send(&mut pi, Message::Typed("/dev/mmcblk0".into()));
+    send(&mut pi, Message::TypedErase("ERASE".into()));
+    send(&mut pi, Message::Backup(true));
+    send(&mut pi, Message::Ack(true));
+    send(&mut pi, Message::Next);
+    check!(pi.page == Page::Done && pi.pi(), "install reaches Done (page {:?}, error {:?})", pi.page, pi.error);
+    unsafe { std::env::remove_var("FAKE_BOARD") };
 
     println!("self-test-setup: {pass}/{total} passed");
     let _ = std::fs::remove_dir_all(&tmp);

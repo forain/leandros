@@ -5,6 +5,7 @@
 //! it. Until a core is registered every call answers -ENODEV (-19) / empty, like a kernel without THERMAL.
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::perm_table::PermTable;
+use crate::thermal_records::Records;
 use kmod_abi::thermal::*;
 use sched::kmodgen::Entered;
 
@@ -77,16 +78,23 @@ extern "C" fn hw_label(ctx: usize, chan: u32, buf: *mut u8, cap: usize) -> usize
     (p.ops.label)(p.ops.ctx, chan, buf, cap)
 }
 
-type Records<T> = spin::Mutex<alloc::vec::Vec<(u32, alloc::boxed::Box<Prov<T>>)>>;
-/// The records of the registered zones and chips, by id, in the order of their registration.
-static ZONES: Records<KTzOps> = spin::Mutex::new(alloc::vec::Vec::new());
-static CHIPS: Records<KHwmonOps> = spin::Mutex::new(alloc::vec::Vec::new());
+type ProvList<T> = spin::Mutex<Records<alloc::boxed::Box<Prov<T>>>>;
+/// The records of the registered zones and chips.
+static ZONES: ProvList<KTzOps> = spin::Mutex::new(Records::new());
+static CHIPS: ProvList<KHwmonOps> = spin::Mutex::new(Records::new());
 
-/// Drop the record of an object the core has withdrawn. The core may have given its id to a new object already:
-/// the older record is the one that is gone.
-fn forget<T>(l: &Records<T>, id: u32) {
-    let old = { let mut v = l.lock(); v.iter().position(|e| e.0 == id).map(|i| v.remove(i)) };
-    drop(old);
+/// Ask the core to withdraw object `id`, with its record out of the list meanwhile. The record is dropped only after the core
+/// has withdrawn the object and waited for its running callbacks.
+fn withdraw<T>(l: &ProvList<T>, owner: u32, id: u32, ask: impl FnOnce() -> i32) -> i32 {
+    let held = l.lock().take(id, owner);
+    let r = ask();
+    if r == 0 {
+        drop(held);
+        changed();
+    } else if let Some(h) = held {
+        l.lock().put_back(h);
+    }
+    r
 }
 
 /// Zone id or -errno (-19 no core, -22 short table). `owner`: the module generation of the provider, 0 = built in.
@@ -95,26 +103,22 @@ pub fn zone_register(owner: u32, t: &KTzOps) -> i32 {
     let p = alloc::boxed::Box::new(Prov { gen: owner as u16, ops: *t });
     let c = KTzOps { ctx: &*p as *const Prov<KTzOps> as usize, get_temp: tz_get_temp, get_trips: tz_get_trips, ..*t };
     let r = match OPS.enter() { Some((o, _in)) => (o.zone_register)(o.ctx, owner, &c), None => -19 };
-    if r >= 0 { ZONES.lock().push((r as u32, p)); changed(); }
+    if r >= 0 { ZONES.lock().push(r as u32, owner, p); changed(); }
     r
 }
 pub fn zone_unregister(owner: u32, id: u32) -> i32 {
-    let r = match OPS.enter() { Some((o, _in)) => (o.zone_unregister)(o.ctx, owner, id), None => -19 };
-    if r == 0 { forget(&ZONES, id); changed(); }
-    r
+    withdraw(&ZONES, owner, id, || match OPS.enter() { Some((o, _in)) => (o.zone_unregister)(o.ctx, owner, id), None => -19 })
 }
 pub fn hwmon_register(owner: u32, t: &KHwmonOps) -> i32 {
     if (t.size as usize) < core::mem::size_of::<KHwmonOps>() { return -22; }
     let p = alloc::boxed::Box::new(Prov { gen: owner as u16, ops: *t });
     let c = KHwmonOps { ctx: &*p as *const Prov<KHwmonOps> as usize, attrs: hw_attrs, read: hw_read, label: hw_label, ..*t };
     let r = match OPS.enter() { Some((o, _in)) => (o.hwmon_register)(o.ctx, owner, &c), None => -19 };
-    if r >= 0 { CHIPS.lock().push((r as u32, p)); changed(); }
+    if r >= 0 { CHIPS.lock().push(r as u32, owner, p); changed(); }
     r
 }
 pub fn hwmon_unregister(owner: u32, id: u32) -> i32 {
-    let r = match OPS.enter() { Some((o, _in)) => (o.hwmon_unregister)(o.ctx, owner, id), None => -19 };
-    if r == 0 { forget(&CHIPS, id); changed(); }
-    r
+    withdraw(&CHIPS, owner, id, || match OPS.enter() { Some((o, _in)) => (o.hwmon_unregister)(o.ctx, owner, id), None => -19 })
 }
 pub fn update(id: u32) { if let Some((o, _in)) = OPS.enter() { (o.update)(o.ctx, id) } }
 pub fn trips_changed(id: u32) { if let Some((o, _in)) = OPS.enter() { (o.trips_changed)(o.ctx, id); changed(); } }

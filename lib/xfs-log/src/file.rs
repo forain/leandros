@@ -147,21 +147,6 @@ impl Files {
         *s = (*s).max(fb + 1);
     }
 
-    /// Content of block `fb` as a reader sees it: page cache, else the device through the fork.
-    pub fn read_block<D: LogDev>(&self, xl: &XLog<D>, ino: u64, fb: u64) -> Result<Vec<u8>> {
-        if let Some((_, d)) = self.pages.get(&(ino, fb)) {
-            return Ok(d.clone());
-        }
-        let (fk, _) = load_ro(xl, ino)?;
-        let mut out = vec![0u8; self.bs];
-        if let Some(e) = fk.lookup(fb) {
-            if !e.unw {
-                xl.dev.read(xl.sb.fsb_daddr(e.fsb + (fb - e.off)), &mut out)?;
-            }
-        }
-        Ok(out)
-    }
-
     fn step_alloc<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
         let res = res_for(xl, ino, rs.len())?;
         // the blocks of every hole in the ranges: the most this transaction can take (see resv.rs)

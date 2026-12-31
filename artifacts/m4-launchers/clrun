@@ -1,3 +1,0 @@
-export XDG_RUNTIME_DIR=/run/user/0
-export WAYLAND_DISPLAY=wayland-1
-wlclient >/tmp/wl.log 2>&1

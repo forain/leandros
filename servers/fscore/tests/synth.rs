@@ -444,6 +444,42 @@ fn seq_reads_equal_the_whole_text_for_every_read_size() {
 }
 
 #[test]
+fn window_file_is_computed_for_what_is_read() {
+    let s = Synth::new("proc");
+    // 5000 words, each its own index; whole words only.
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gone = Arc::new(AtomicU64::new(0));
+    let (c, g) = (calls.clone(), gone.clone());
+    let read: fscore::synth::WinRead = Arc::new(move |off, len, out, _cx, tok| {
+        c.lock().unwrap().push((off, len, tok));
+        if off % 8 != 0 || len % 8 != 0 { return Err(fscore::errno::EINVAL); }
+        if g.load(Ordering::SeqCst) != 0 && off >= 4096 { return Err(ENOMEM); }
+        for i in (off / 8..5000).take(len.min(4096) / 8) { out.extend_from_slice(&i.to_ne_bytes()); }
+        Ok(())
+    });
+    let ino = s.add(ROOT, b"pagemap", Spec::window(read).gated(Arc::new(|_a, _cx: &Cx| Ok(77)))).unwrap();
+    let all: Vec<u8> = (0..5000u64).flat_map(|i| i.to_ne_bytes()).collect();
+    let (fh, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    // The first read may be anywhere, and costs only its own window.
+    assert_eq!(rd(&s, ino, fh, 39_000, 8).unwrap(), &all[39_000..39_008]);
+    assert_eq!(*calls.lock().unwrap(), [(39_000, 8, 77)]);
+    assert!(rd(&s, ino, fh, 0, 1 << 20).unwrap() == all);
+    assert_eq!(rd(&s, ino, fh, 32, 8192).unwrap(), &all[32..8224]);
+    for off in [40_000u64, 48_000, 1 << 40] { assert!(rd(&s, ino, fh, off, 64).unwrap().is_empty()); }
+    assert!(rd(&s, ino, fh, 16, 0).unwrap().is_empty());
+    for (off, len) in [(4, 8), (0, 12), (8, 4097)] { assert!(matches!(rd(&s, ino, fh, off, len), Err(e) if e == fscore::errno::EINVAL)); }
+    // An error behind the first piece ends the read there; the next read reports it.
+    gone.store(1, Ordering::SeqCst);
+    assert_eq!(rd(&s, ino, fh, 0, 8192).unwrap().len(), 4096);
+    assert!(matches!(rd(&s, ino, fh, 4096, 8), Err(e) if e == ENOMEM));
+    assert_eq!(s.getattr(Ino(ino)).unwrap().size, 0);
+    // Without a handle there is no token: refused.
+    let mut b = [0u8; 8];
+    assert!(s.read_user(Ino(ino), 0, b.as_mut_ptr(), 8).is_err());
+    s.release(Ino(ino), fh);
+}
+
+#[test]
 fn seq_errors_and_changes_during_the_read() {
     let s = Synth::new("proc");
     // Keys that come and go; the position is the next key wanted.

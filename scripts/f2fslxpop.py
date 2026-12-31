@@ -15,6 +15,7 @@ accepts it (mirrors scripts/mkfs-f2fs-home.py):
 * two checkpoint packs with the six current-segment summaries in the pack tail
   and a CRC, plus the servers/f2fs own-state words.
 """
+import hashlib
 import os
 import struct
 import uuid
@@ -38,6 +39,14 @@ APB = f2fslx.ADDRS_PER_BLOCK
 def w16(b, o, v): struct.pack_into("<H", b, o, v & 0xFFFF)
 def w32(b, o, v): struct.pack_into("<I", b, o, v & 0xFFFFFFFF)
 def w64(b, o, v): struct.pack_into("<Q", b, o, v)
+
+
+def volume_uuid(total_segs, build_time, label, inodes):
+    """The UUID of a reproducible volume: from the build time and the file list, the same for two builds of one tree."""
+    h = hashlib.sha256(repr((total_segs, int(build_time), label)).encode())
+    for i in inodes:
+        h.update(repr((i["nid"], i["pino"], i["name"], i["mode"], i["uid"], i["gid"])).encode())
+    return uuid.UUID(bytes=h.digest()[:16], version=4).bytes
 
 
 class Pop:
@@ -158,6 +167,9 @@ class Pop:
             dir_blocks[ino] = f2fslx.place_dentries(dent[ino])
 
         # ---- layout run: dry (count nodes/data) then real ----
+        # With SOURCE_DATE_EPOCH no file is newer than build_time: what the build itself wrote (programs, generated
+        # files) would carry the moment of the build, and two builds of one commit would differ.
+        fixed = bool(os.environ.get("SOURCE_DATE_EPOCH"))
         # Inode records: (nid, mode, uid, gid, links, pino, name, mtime, kind, payload)
         inodes = []
         for ino in sorted(dir_nodes):
@@ -299,6 +311,8 @@ class Pop:
                 w64(ib, f2fslx.I_SIZE, size)
                 w64(ib, f2fslx.I_BLOCKS, 1 + nodes_extra + nonhole)
                 m = int(build_time if ino_rec["mtime"] is None else ino_rec["mtime"])
+                if fixed:
+                    m = min(m, int(build_time))
                 w64(ib, f2fslx.I_ATIME, m)
                 w64(ib, f2fslx.I_MTIME, m)
                 w64(ib, f2fslx.I_CTIME, max(m, build_time))
@@ -334,7 +348,7 @@ class Pop:
                 return meta[n]
 
             # Superblock (both copies).
-            vol_uuid = uuid.uuid4().bytes
+            vol_uuid = volume_uuid(total_segs, build_time, label, inodes) if fixed else uuid.uuid4().bytes
             for base in (0, 1):
                 b = blk(base)
                 s = 1024

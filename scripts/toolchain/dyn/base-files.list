@@ -1,6 +1,7 @@
-# Files of the dynamic cross sysroot that no Alpine -dev package of ports/alpine/devworld brings: musl, and the libraries
-# built by hand for the first desktop. scripts/alpine-dev.py copies exactly these from the hand-built folder
+# Files of the dynamic cross sysroot that no Alpine -dev package of ports/alpine/devworld brings: musl with the unwinder,
+# and the libseat and libudev of this tree. scripts/alpine-dev.py copies exactly these from the base folder
 # $LEANDROS_ARTIFACTS/m3-gl-stack/sysroot-<arch> into each sysroot it makes; whatever else lies there is left behind.
+# scripts/release/inputs.sh makes that folder from the locked toolchain packages and ports/input-stack.
 # One path or pattern per line, relative to the sysroot; a trailing / takes the whole folder. A line that matches nothing
 # is an error. A package that brings one of these files wins, so a line can go when its package is added to devworld.
 
@@ -120,39 +121,10 @@ usr/include/wchar.h
 usr/include/wctype.h
 usr/include/wordexp.h
 
-# libdrm, expat, libffi, zlib
-usr/include/libdrm/
-usr/include/libsync.h
-usr/include/xf86drm.h
-usr/include/xf86drmMode.h
-usr/lib/libdrm.so*
-usr/lib/pkgconfig/libdrm.pc
-usr/include/expat*.h
-usr/lib/libexpat.so*
-usr/lib/pkgconfig/expat.pc
-usr/include/ffi.h
-usr/include/ffitarget.h
-usr/lib/libffi.a
-usr/lib/libffi.so*
-usr/lib/pkgconfig/libffi.pc
-usr/include/zconf.h
-usr/include/zlib.h
-usr/lib/libz.so*
-usr/lib/pkgconfig/zlib.pc
-
-# wayland and its protocols
-usr/include/wayland-*.h
-usr/lib/libwayland-*.so*
-usr/lib/pkgconfig/wayland-*.pc
-usr/include/wayland-protocols/
-usr/share/wayland-protocols/
-usr/share/pkgconfig/wayland-protocols.pc
-
-# libseat and libudev (ports/input-stack), PAM headers (the library comes from the locked linux-pam: scripts/lib/realpam.sh)
+# libseat and libudev (ports/input-stack)
 usr/include/libseat.h
 usr/include/libudev.h
 usr/lib/libseat.so*
 usr/lib/libudev.so*
 usr/lib/pkgconfig/libseat.pc
 usr/lib/pkgconfig/libudev.pc
-usr/include/security/

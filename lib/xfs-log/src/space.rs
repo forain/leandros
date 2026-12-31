@@ -833,8 +833,6 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             let lv = self.levels(agno)?;
             let need = agfl_min_free(&self.xl.sb, lv);
             let have = self.agf_get(agno, AGF_FLCOUNT)? as usize;
-            #[cfg(feature = "dbg")]
-            std::eprintln!("agfl_fix ag {} have {} need {} levels {:?}", agno, have, need, lv);
             if have < need {
                 let (r, b) = self.take_free_block(agno)?;
                 self.carve(agno, &r, b, 1)?;

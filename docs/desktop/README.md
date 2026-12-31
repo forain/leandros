@@ -1,27 +1,25 @@
 # The COSMIC desktop
 
 LeandrOS boots, on both architectures, to a graphical login that hands off to a full
-[COSMIC](https://github.com/pop-os/cosmic-epoch) desktop: wallpaper, a panel bar and a
-dock with real applets, a launcher, Settings, a terminal emulator on a kernel PTY, D-Bus
-activation, an xdg-desktop-portal, PipeWire audio, and Shut Down / Restart that really
-power the machine off. COSMIC itself comes from Alpine edge packages (a few rebuilt in
-[forain/leandros-apk](https://github.com/forain/leandros-apk) with GPU rendering or small patches); everything beneath it — kernel, servers, libc
-choices, shims, launchers and system services — is LeandrOS.
-
-This section describes how the desktop is put together and why. The pages below it go
-into the login path, the running session, and what still does not work.
+[COSMIC](https://github.com/pop-os/cosmic-epoch) desktop: compositor, panel and dock with
+applets, launcher, Settings, terminal, file manager, store, D-Bus activation, a desktop
+portal, PipeWire audio, and Shut Down / Restart that power the machine off. COSMIC comes
+from Alpine edge packages, a few of them rebuilt in
+[forain/leandros-apk](https://github.com/forain/leandros-apk); everything beneath it
+(kernel, servers, shims, launchers and system services) is LeandrOS. It runs in QEMU
+(virtio-gpu), on Intel and NVIDIA PCs and on the Raspberry Pi 5.
 
 | Page | What it covers |
 |---|---|
-| [login.md](login.md) | greetd + cosmic-greeter, `greeter-launch`, real Linux-PAM, `vt = "none"`, the socket directories, the renderer gate |
-| [flatpak.md](flatpak.md) | libflatpak in cosmic-store, the apk-backed PackageKit facade, busd service activation |
-| [session.md](session.md) | `cosmic-session`, busd and D-Bus activation, `ServiceUnknown`, the system services, applets, pop-launcher, the portal, power-off |
-| [limitations.md](limitations.md) | What the desktop still cannot do, and which gaps are recorded rather than designed |
+| [login.md](login.md) | greetd and cosmic-greeter, `greeter-launch`, PAM, autologin, the greeter's log |
+| [session.md](session.md) | the session launcher, `cosmic-session`, busd, the system services (`leandros-sysbus`), the panel, the portal, power-off |
+| [flatpak.md](flatpak.md) | cosmic-store: Flatpak through libflatpak, packages through the PackageKit facade over `apk` |
+| [limitations.md](limitations.md) | what the desktop cannot do yet, and why |
 
-## Overview
+## The process tree
 
 ```
-init (PID 1)
+init
  ├─ serial getty (ttyS0) and text logins on VT 2..6
  └─ /bin/greeter-real ── greetd                                       [VT 1]
      ├─ greeter session (root):
@@ -29,205 +27,130 @@ init (PID 1)
      │                                               ↓ authenticates over greetd IPC
      └─ user session (the account that logged in):
           sh -c '. /etc/profile; exec start-cosmic'  →  dbus-run-session
-            ├─ busd                D-Bus broker (pure Rust, from the zbus authors)
-            │    └─ activated on demand: leandros-sysbus (login1, locale1, UPower,
-            │       power-profiles, PolicyKit1, RealtimeKit1), xdg-desktop-portal
+            ├─ busd                the session D-Bus broker
+            │    └─ started on demand: leandros-sysbus (login1, UPower, PolicyKit1,
+            │       NetworkManager, BlueZ, PackageKit, …), xdg-desktop-portal
             │       + xdg-desktop-portal-cosmic + xdg-permission-store
-            ├─ pipewire (+ WirePlumber, the virtio-snd sink, pipewire-pulse)
-            └─ cosmic-session      launch-pad supervisor
-                 ├─ cosmic-comp           Wayland compositor (Zink on Venus, or virgl)
+            ├─ pipewire (+ WirePlumber, the LeandrOS sink, pipewire-pulse)
+            └─ cosmic-session      supervisor
+                 ├─ cosmic-comp           Wayland compositor
                  ├─ cosmic-settings-daemon, cosmic-notifications
-                 ├─ cosmic-panel          Panel + Dock, 8 applet processes
+                 ├─ cosmic-panel          Panel + Dock and their applets
                  ├─ cosmic-bg, cosmic-osd, cosmic-launcher (+ pop-launcher),
                  │  cosmic-app-library, cosmic-workspaces, cosmic-files-applet, cosmic-idle
-                 └─ on demand: cosmic-term, cosmic-settings, cosmic-randr, Firefox, …
+                 └─ on demand: cosmic-term, cosmic-settings, cosmic-files, Firefox, …
 ```
 
-The session processes run as the logged-in account: a login as `leandro` produces a
-session where every `cosmic-*` process, the compositor included, reports `Uid: 1000` in
-`/proc/<pid>/status`. Only the *greeter's* compositor stays root (see
-[login.md](login.md#limitations--open-work)).
-
-## How it works
-
-### Committed architecture: dynamic musl
-
-COSMIC is built for `*-unknown-linux-musl` and **dynamically linked** against a real
-`ld-musl` shipped in the image (`/lib/ld-musl-<arch>.so.1`). `dlopen` sits on the critical
-path in three separate places — cosmic-comp's EGL loading, Mesa's GBM/DRI loader, and
-cosmic-panel's `use_system_lib` — so static linking was never an option. Supporting this
-is what made the ELF loader grow real dynamic-linking support (`ET_DYN` loaded at a bias,
-`PT_INTERP` honoured), VMA splitting at range boundaries for `munmap`/`mprotect`, an 8 MB
-user stack matching the Linux default, and shared tmpfs/memfd pages for `wl_shm` pools
-(see [../kernel/processes.md](../kernel/processes.md) and
-[../kernel/memory.md](../kernel/memory.md)). The C-library side of that decision is in
-[../userland/libc.md](../userland/libc.md#musl).
-
-The COSMIC programs are packages named in `ports/alpine/<arch>.lock`. The meta package
-`cosmic-leandros` in `ports/alpine/world` pins the whole set at one version: vanilla Alpine
-packages, plus `-leandros` rebuilds of cosmic-comp, cosmic-idle and the programs Alpine builds
-without GPU rendering, always at the version of their Alpine counterpart.
-`scripts/alpine-lock.py match` stops the build when the lock mixes versions.
-`scripts/mkfs-f2fs-populated.py` installs them where the packages put them (`/usr/bin`) and adds
-`/bin` symlinks for the LeandrOS launch scripts. The LeandrOS installer is still cross-built
-in this tree. `LEANDROS_COSMIC_FROM_SOURCE=1` selects the old way, cross-building COSMIC from the
-`../cosmic-epoch` checkout with the toolkit in the artifacts tree; it is kept for one release cycle.
-
-### Rendering: the GPU, verified, never a silent software fallback
-
-The renderer is chosen per boot by `/bin/gpu-env`
-([ports/greetd/data/gpu-env](../../ports/greetd/data/gpu-env)), which every launcher
-sources: `/etc/profile` (both greetd sessions), `/bin/greeter-real` and
-`start-cosmic-leandros`. It asks `/bin/gpuprobe` which virtio-gpu capsets card0 offers,
-then creates a real GBM + EGL context exactly the way cosmic-comp will and reads
-`GL_RENDERER` back. The order of preference is:
-
-| Path | What it is | When |
-|---|---|---|
-| `zink` | OpenGL on Vulkan over the Venus capset: cosmic-comp's GLES becomes Vulkan work on the host GPU | `virtio-gpu` with `venus=on` and the Venus ICD + `libvulkan.so.1` in the image |
-| `virgl` | OpenGL passthrough over the virgl capset | a host with GL but no Vulkan, the Mac's ANGLE/Metal path, UTM |
-| `refused` | no hardware renderer | the launcher exits 78 (`EX_CONFIG`); init prints the reason once and stops respawning |
-
-softpipe is reachable only by explicit opt-in (`LEANDROS_RENDERER=software`, a
-`/etc/leandros/renderer` file containing `software`, or the marker
-`/etc/leandros/allow-software-render`), and even then a banner says so in the log.
-`LEANDROS_RENDERER=zink|virgl` forces one path, still verified.
-
-The clients render on the GPU too. The libcosmic applications are built with libcosmic's
-`wgpu` feature (by Alpine, or by the `-leandros` rebuild where Alpine leaves it out), and `gpu-env` exports `ICED_BACKEND=wgpu` plus
-`WGPU_BACKEND=vulkan` (Zink path) or `gl` (virgl path). The CPU fallback (`wgpu,tiny-skia`)
-is used only where wgpu cannot get a context — a host GL below GLES 3.1 or without four
-SSBO blocks per stage, where `gpuprobe` reports `GL_WGPU=0` and a banner explains it.
-
-The graphics side of this (Venus, virgl, Zink, Mesa, KMS) is documented in
-[../graphics/README.md](../graphics/README.md).
-
-### The process tree, and who starts what
-
-- **init** supervises the graphical login next to the serial getty and the VT 2..6
-  logins ([../userland/programs.md](../userland/programs.md#init)). greetd's whole
-  chain writes to `/var/log/greetd.log` through a rotating logger (four
-  boots kept, 4 MiB each), not to the framebuffer console the compositor is about to draw over.
-- **greetd** runs the greeter session (cosmic-comp in kiosk mode with
-  `greeter-launch` as its child) and, after a successful login, the user's session
+- **init** supervises the graphical login next to the serial getty and the VT logins
+  ([../userland/programs.md](../userland/programs.md#init)). The output of greetd's whole
+  chain goes to `/var/log/greetd.log`.
+- **greetd** runs the greeter session and, after a login, the user's session
   ([login.md](login.md)).
-- **cosmic-session** is a [launch-pad](https://github.com/pop-os/launch-pad)
-  `ProcessManager`, an in-process supervisor rather than systemd. It starts
-  cosmic-comp first, blocks on a `socketpair` rendezvous until the compositor reports
-  `WAYLAND_DISPLAY`, then starts the rest of the session by bare name through `PATH`
-  ([session.md](session.md)).
+- **cosmic-session** starts cosmic-comp first, waits until the compositor reports
+  `WAYLAND_DISPLAY`, then starts the rest ([session.md](session.md)).
+
+Every process of the user's session, the compositor included, runs as the user. The
+greeter's compositor runs as root unless the kernel command line has `seat=1 greeter=user`
+([login.md](login.md#limitations--open-work)).
+
+## Where COSMIC comes from
+
+The COSMIC programs are packages named in `ports/alpine/<arch>.lock`
+([../userland/ports.md](../userland/ports.md#how-ports-are-built)). The meta package
+`cosmic-leandros` in `ports/alpine/world` pins the whole set at one version (COSMIC 1.12):
+vanilla Alpine packages, plus `-leandros` rebuilds of cosmic-comp, cosmic-idle and the
+programs that Alpine builds without GPU rendering, always at the version of their Alpine
+counterpart. `scripts/alpine-lock.py match` stops the build when the lock mixes versions.
+`scripts/mkfs-f2fs-populated.py` installs them where the packages put them (`/usr/bin`)
+and adds `/bin` symlinks for the LeandrOS launch scripts.
+
+`LEANDROS_COSMIC_FROM_SOURCE=1` cross-builds COSMIC from the `../cosmic-epoch` checkout
+instead (recipes in `ports/cosmic-*`); it is kept for one release cycle.
+
+COSMIC is dynamically linked against the image's `ld-musl`, because `dlopen` is on its
+critical path (EGL in cosmic-comp, Mesa's driver loader, cosmic-panel)
+([../userland/libc.md](../userland/libc.md#dynamic-musl)).
+
+## Rendering
+
+COSMIC renders on the GPU and never falls back to software silently.
+[`/bin/gpu-env`](../../ports/greetd/data/gpu-env) chooses the renderer once per boot; every
+launcher sources it (`/etc/profile`, `/bin/greeter-real`, `start-cosmic-leandros`). It asks
+`/bin/gpuprobe` what card0 is, creates a GBM + EGL context the way cosmic-comp does and
+reads `GL_RENDERER` back. Order of preference:
+
+| `LEANDROS_RENDERER_PATH` | What it is | When |
+|---|---|---|
+| `zink` | OpenGL on Vulkan over the Venus capset | virtio-gpu with `venus=on` |
+| `zink` | OpenGL on Mesa's NVK | an NVIDIA card (driver name `nouveau`); `nvrm.desktop=0` turns it off |
+| `iris` | Mesa's Intel driver | Intel graphics (i915) |
+| `v3d` | Mesa's v3d, clients on Vulkan (v3dv) | Raspberry Pi 5 |
+| `virgl` | OpenGL passthrough over the virgl capset | a host with GL but no Vulkan, UTM on macOS |
+| `refused` | no hardware renderer | the launcher exits 78; init prints the reason once and stops respawning |
+
+- `LEANDROS_RENDERER=zink|iris|virgl` forces one path, still verified.
+- Software rendering (softpipe) needs an explicit opt-in: `LEANDROS_RENDERER=software`, a
+  file `/etc/leandros/renderer` that contains `software`, or the marker
+  `/etc/leandros/allow-software-render`. A banner in the log says so.
+- The clients render on the GPU too: the libcosmic programs have the `wgpu` feature, and
+  `gpu-env` exports `ICED_BACKEND=wgpu` and `WGPU_BACKEND=vulkan` or `gl`. Where wgpu cannot
+  get a context (a host GL below GLES 3.1 or with fewer than four storage-buffer blocks per
+  stage) the clients use `wgpu,tiny-skia` and a banner explains it.
+  `LEANDROS_ICED_BACKEND` or `/etc/leandros/iced-backend` overrides the choice.
+- On the Raspberry Pi 5 the frosted glass (blur) of the theme is off by default, because
+  it costs more than half of the frame rate ([../graphics/pi-kms.md](../graphics/pi-kms.md)).
+
+The graphics stack itself is in [../graphics/README.md](../graphics/README.md).
 
 ## Design decisions
 
 ### Few COSMIC source patches
 
-The project rule is that temporary debug edits to COSMIC are fine and permanent ones are
-not: every permanent fix belongs on the LeandrOS side — kernel, shims, launchers or
-staging. A COSMIC symptom is treated as evidence about LeandrOS until proved otherwise,
-and that has been right far more often than not.
+Temporary debug edits to COSMIC are fine; permanent fixes belong on the LeandrOS side
+(kernel, shims, launchers, staging). A COSMIC symptom is evidence about LeandrOS until
+proved otherwise. Patches are accepted only for upstream bugs, and they live in the
+`forain/leandros-apk` recipes; the other `-leandros` rebuilds only change build features.
 
-The patches that remain (three in cosmic-comp, one in cosmic-idle) live in the
-`forain/leandros-apk` recipes; the other `-leandros` rebuilds only change build features. Two others once existed and both are retired:
+| Patch | What it fixes |
+|---|---|
+| [cosmic-comp 0001](../../ports/cosmic-comp/0001-toplevel-info-weak-window.patch) | each closed window left one GL texture alive, because a toplevel handle held a strong reference to its window (a port of Smithay#1562 / cosmic-comp#2084; remove when upstream merges it) |
+| [cosmic-comp 0002](../../ports/cosmic-comp/0002-kms-frame-callbacks-while-dpms-off.patch) | clients stalled while an output was powered off, because nothing drove frame callbacks; a throttled timer sends them |
+| [cosmic-comp 0003](../../ports/cosmic-comp/0003-idle-inhibit-ignores-powered-off-outputs.patch) | an idle inhibitor on a powered-off output no longer switches the outputs back on |
+| [cosmic-idle 0001](../../ports/cosmic-idle/0001-screen-off-inhibit-no-wake.patch) | cosmic-idle no longer powers the outputs on when Firefox takes its screensaver inhibitor after screen-off |
 
-- **cosmic-greeter** carried `0001-locker-idle-without-logind.patch`. It went by a
-  staging decision instead: the binary is staged as `/bin/cosmic-greeter-login`, so
-  `cosmic-session` cannot find it under the name it would spawn in the lock-screen role
-  ([ports/cosmic-greeter/README.md](../../ports/cosmic-greeter/README.md)).
-- **cosmic-session** carried `0001-env_rx-timeout-fallback.patch`, which raced the
-  compositor handshake against a 5 s timeout. It worked around the kernel's `shutdown(2)`
-  ignoring `how` (`2d9f0c8`) and poll wakes being broadcast to every poller (`daaf2cc`).
-  With both kernel bugs fixed, the patch was deleted, the vendored source restored
-  byte-identical to upstream, and `SetEnv` re-verified arriving on every boot. Measured
-  payoff: the component cascade used to start 5.022 s after `Starting cosmic-session`
-  (the 5 s timeout expiring, to within 22 ms) and now starts at 2.186 s
-  ([ports/cosmic-session/README.md](../../ports/cosmic-session/README.md)).
+The packages also carry the patches that lower the cost of a frame on the Pi 5
+([../graphics/pi-kms.md](../graphics/pi-kms.md#what-a-cosmic-frame-costs)).
 
-Four patches remain, all in the compositor and idle daemon. The first is
-[ports/cosmic-comp/0001-toplevel-info-weak-window.patch](../../ports/cosmic-comp/0001-toplevel-info-weak-window.patch),
-approved on 2026-09-27 for one leak only. Each closed window left one GL texture alive in
-cosmic-comp, because every `ZcosmicToplevelHandleV1` held a *strong* clone of its window
-that `remove_toplevel()` never cleared. The patch is a port of the community `weak_window`
-fix (Smithay#1562, cosmic-comp#2084): the handle stores `Window::Weak` and upgrades it on
-use. Smithay's draft PR #1921 was tried first and refuted for this leak — the same ~1
-texture per closed window persisted with it. Remove the port when upstream merges the fix.
+Two patches were avoided by other means. `cosmic-session` would start `cosmic-greeter` as a
+screen locker that locks at once without logind; the greeter binary is therefore staged as
+`cosmic-greeter-login`, so that spawn fails once and harmlessly
+([ports/cosmic-greeter/README.md](../../ports/cosmic-greeter/README.md)). A
+cosmic-session timeout patch went when the kernel's `shutdown(2)` and poll wake-ups were
+fixed ([ports/cosmic-session/README.md](../../ports/cosmic-session/README.md)).
 
-The other three came from lane blankplay (2026-10-18), which fixed Firefox misbehaving
-while the panel is blanked. They are upstream COSMIC bugs, not LeandrOS ones, so a patch is
-the only place to fix them (`artifacts/notes/lane-blankplay-2026-10-18.md`):
-
-- [ports/cosmic-comp/0002-kms-frame-callbacks-while-dpms-off.patch](../../ports/cosmic-comp/0002-kms-frame-callbacks-while-dpms-off.patch):
-  while an output is powered off nothing is submitted to KMS and no vblank drives frame
-  callbacks, so clients stalled; a throttled timer keeps sending them without waking the display.
-- [ports/cosmic-comp/0003-idle-inhibit-ignores-powered-off-outputs.patch](../../ports/cosmic-comp/0003-idle-inhibit-ignores-powered-off-outputs.patch):
-  an idle-inhibit-protocol inhibitor on a powered-off output no longer counts, so it cannot resume the outputs.
-- [ports/cosmic-idle/0001-screen-off-inhibit-no-wake.patch](../../ports/cosmic-idle/0001-screen-off-inhibit-no-wake.patch):
-  cosmic-idle no longer powers the outputs back on when Firefox takes its D-Bus screensaver inhibitor after screen-off.
-
-Patches to software that is *not* COSMIC are a different matter and are made freely when
-they are the right fix: busd (ours to ship, [session.md](session.md#busd)), greetd
-([login.md](login.md#the-greetd-deltas)), brush, sudo-rs, the portal frontend and Mesa.
+Software that is not COSMIC is patched where that is the right fix: busd
+([session.md](session.md#busd)), greetd ([login.md](login.md#the-greetd-deltas)), brush,
+sudo-rs, the portal frontend and Mesa.
 
 ### GPU rendering only
 
-COSMIC must render on the GPU; software rendering is never an acceptable target and never a
-reason to patch COSMIC. The rule was set on 2026-09-25 after the greeter's keystroke lag was
-fixed partly with a cosmic-greeter "blur off under softpipe" patch; the patch was reverted
-the same day (`d16c563`) and the lag fixed properly instead: an f2fs block cache of 4 slots
-(raised to 192) plus GPU rendering by default took per-key latency from a 35.5 s median to
-0.168 s on x86_64/KVM ([lane-greeterlag](../../artifacts/notes/lane-greeterlag-2026-09-24.md)).
-softpipe numbers are informational only; COSMIC performance is measured on the GPU path.
+Software rendering is never a target and never a reason to patch COSMIC: a softpipe
+desktop composites one frame every few seconds and hides a broken GPU path. Performance is
+measured on the GPU path only.
 
-Before that, softpipe through gallium `kms_swrast` over dumb buffers was the default, and
-the desktop composited at one frame every few seconds; Zink was opt-in behind `--venus`.
-The history of that path, including the measurement that the early sluggishness was the
-kernel and not softpipe, is in [../overview/history.md](../overview/history.md).
+### Match Linux exactly
 
-### Match Linux exactly, and let the desktop find the gaps
+Most kernel work for the desktop was not a new feature but exact Linux behaviour: a
+multithreaded GPU desktop finds compatibility gaps that no test suite had found (signal
+reset and de-threading in `execve`, per-process tables keyed by thread id, dropped socket
+flags, futex keys and deadlines, `mincore`). Each fix has a regression test in `userland/`
+([../development/testing.md](../development/testing.md)).
 
-Most of the kernel work in this area was not "add a feature" but "match Linux exactly": a
-full multithreaded GPU desktop is an extremely effective probe for compatibility gaps that
-no test suite had surfaced. Roughly thirty real kernel bugs were found and fixed this way
-during bring-up, and the desktop has kept finding them since. Among them:
+### A blank screen is one of four states
 
-- the `execve` signal-reset / de-thread trio (caught handlers surviving exec, sibling
-  threads running against the new address space);
-- TGID-keying of per-process tables — fd tables, `mmap` device detection, memfd ownership —
-  looked up by thread id from worker threads (the softpipe `FAR=0x10` crash was one line in
-  `vfs_get_node_kind`);
-- dropped `eventfd` / `accept4` / `socketpair` / `F_SETFD` flags;
-- a poll-deadline lost wake and a cross-thread timed-futex wake race;
-- `AF_UNIX` refcounting, writes on connected-but-unaccepted sockets, and a full ring
-  returning `EAGAIN` rather than 0;
-- a `mincore` stub that returned success for unmapped pages, which made Mesa's
-  `_eglPointerIsDereferenceable` accept `(void*)3` and fault the panel deep inside
-  `eglCreatePlatformWindowSurfaceEXT`;
-- private futexes keyed by address alone, so five instances of `cosmic-panel-button`
-  starting in lockstep stole each other's wakes (`a19267d`, now keyed by tgid + address);
-- `FUTEX_WAIT_BITSET`'s absolute deadline read as an interval, which stalled a compositor
-  started after a greeter login for minutes per backoff step.
-
-Each of these has a regression test in `userland/` (see
-[../development/testing.md](../development/testing.md)).
-
-### A COSMIC symptom is four different states
-
-Four states look identical on a blank screen and imply completely different work: **absent
-from the image**, **staged but never launched**, **launched but crashes**, and **runs but
-renders nothing**. The desktop bring-up was misled repeatedly by conflating them — an
-"applet-count ceiling" that was really one listening socket failing to `dup`, a "frozen
-panel" that had no content to draw, "libcosmic cannot render" that was a D-Bus probe
-blocking before the first frame. Investigations here start by establishing which of the
-four a component is in.
-
-## Limitations & open work
-
-Summarised here; the full list with causes is [limitations.md](limitations.md).
-
-- The greeter's own compositor runs as root, and its session is not recorded in utmpx.
-- No document portal.
-- Not everything behind the applets is real yet: Lock and Suspend in the power applet do nothing. Power off and restart work from the greeter and as a regular user, and the Bluetooth applet runs over the `org.bluez` shim ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)).
-- A use-after-free in iced's SCTK thread can crash `cosmic-term` on exit (upstream; Linux
-  has it too).
+A component that shows nothing is **absent from the image**, **staged but never started**,
+**started but crashing**, or **running but drawing nothing**. They look the same and need
+different work, so an investigation starts by finding out which one it is.
 
 ## Code & tests
 
@@ -235,18 +158,20 @@ Summarised here; the full list with causes is [limitations.md](limitations.md).
 |---|---|
 | [ports/greetd/](../../ports/greetd/) | greetd recipe, patches, PAM stack, `greetd.conf`, `/etc/profile`, `gpu-env`, the greeter launchers |
 | [userland/greeter-launch/](../../userland/greeter-launch/) | the greeter's privilege drop |
-| [artifacts/m6-session-data/start-cosmic-leandros](../../artifacts/m6-session-data/start-cosmic-leandros) | the session launcher (POSIX sh, brush-safe) |
-| [ports/busd/](../../ports/busd/), [ports/dbus/session-pkg/](../../ports/dbus/session-pkg/) | the broker, its patches, `session.conf`, the `.service` files |
-| [ports/sysbus/](../../ports/sysbus/) | login1, locale1, timedate1, UPower, power-profiles, PolicyKit1, RealtimeKit1, PackageKit, NetworkManager, BlueZ, SwitcherooControl, the a11y bus |
-| [ports/portal/](../../ports/portal/) | xdg-desktop-portal + the COSMIC backend |
-| [ports/cosmic-comp/](../../ports/cosmic-comp/), [ports/cosmic-session/](../../ports/cosmic-session/), [ports/cosmic-greeter/](../../ports/cosmic-greeter/), [ports/cosmic-wgpu/](../../ports/cosmic-wgpu/), [ports/pop-launcher/](../../ports/pop-launcher/) | COSMIC build recipes |
-| [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py) | what lands in the image, and the long comments on why |
+| [artifacts/m6-session-data/start-cosmic-leandros](../../artifacts/m6-session-data/start-cosmic-leandros) | the session launcher |
+| [ports/busd/](../../ports/busd/), [ports/dbus/](../../ports/dbus/) | the broker and its patches, `session.conf`, the `.service` files, the system bus's configuration |
+| [ports/sysbus/](../../ports/sysbus/) | `leandros-sysbus`: the system services, the seat process, `busctl`, the PackageKit helper |
+| [ports/portal/](../../ports/portal/), [ports/udev/](../../ports/udev/) | portal configuration; udev rules, udisks2 and gvfs configuration |
+| [ports/cosmic-comp/](../../ports/cosmic-comp/), [ports/cosmic-idle/](../../ports/cosmic-idle/), [ports/cosmic-session/](../../ports/cosmic-session/), [ports/cosmic-greeter/](../../ports/cosmic-greeter/), [ports/cosmic-wgpu/](../../ports/cosmic-wgpu/), [ports/pop-launcher/](../../ports/pop-launcher/) | COSMIC patches, notes and source builds |
+| [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py) | what lands in the image |
+
+The session tests are listed on the pages of the parts they check.
 
 ## See also
 
-- [../graphics/README.md](../graphics/README.md) — the GPU paths the desktop renders on
-- [../input.md](../input.md) — evdev, libinput, the libseat/libudev shims
-- [../servers/tty-and-vt.md](../servers/tty-and-vt.md) — virtual terminals and per-VT DRM master
-- [../audio.md](../audio.md) — PipeWire in the session
-- [../getting-started/logging-in.md](../getting-started/logging-in.md) — accounts and how to log in
-- [../userland/ports.md](../userland/ports.md) — every port and its recipe
+- [../graphics/README.md](../graphics/README.md): the GPU paths the desktop renders on
+- [../input.md](../input.md): evdev, libinput, the libseat and libudev shims
+- [../servers/tty-and-vt.md](../servers/tty-and-vt.md): virtual terminals, DRM master per VT, the seat process
+- [../audio.md](../audio.md): PipeWire in the session
+- [../getting-started/logging-in.md](../getting-started/logging-in.md): accounts and how to log in
+- [../userland/ports.md](../userland/ports.md): packages and ports

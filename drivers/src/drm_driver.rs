@@ -2,7 +2,6 @@
 
 use alloc::{vec::Vec, vec, string::{String, ToString}};
 use ::core::cmp;
-use spin::Mutex;
 use super::{Driver, DriverError};
 use super::drm::*;
 
@@ -450,16 +449,3 @@ impl DrmSerialize for DrmPlane {
     }
 }
 
-/// Global DRM driver instance
-static DRM_DRIVER: Mutex<DrmDriver> = Mutex::new(DrmDriver::new());
-
-/// Initialize DRM driver
-pub fn init_drm_driver() -> Result<(), DriverError> {
-    let mut driver = DRM_DRIVER.lock();
-    driver.probe()
-}
-
-/// Get reference to DRM driver
-pub fn get_drm_driver() -> &'static Mutex<DrmDriver> {
-    &DRM_DRIVER
-}

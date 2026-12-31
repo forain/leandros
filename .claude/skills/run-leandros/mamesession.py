@@ -20,6 +20,11 @@ window never got the keyboard saves the lines about it from MAME's start on to
 focus-trace.txt, names the last ones in the result and says at which step the
 keyboard was lost ("lost_at"). Opt-in: it adds load.
 
+With --repeat N MAME is started up to N times in the same session, which finds a
+rare lost focus without a boot for each try: the first run whose window gets no
+keyboard ends the series and is the one judged, else the last one is.
+"focus_runs" says how many runs there were.
+
 Exit code != 0 when either fails. Output: $MAMESESSION_OUT
 (default /tmp/mamesession)/run-<tag>/{mame.log,analysis.json}.
 """
@@ -49,6 +54,7 @@ SECS = opt("--secs", 30, int)
 # serial bytes (EV_KEY value 2 on event0) as held keys, and MAME hard-reset the
 # machine on every serial poll and never reached -str (openbugs L12 #65).
 EXTRA = opt("--args", "")
+REPEAT = opt("--repeat", 1, int)
 MIN_SPEED = float(os.environ.get("MAME_MIN_SPEED", "90"))
 OUT = os.path.join(os.environ.get("MAMESESSION_OUT", "/tmp/mamesession"), f"run-{TAG}")
 os.makedirs(OUT, exist_ok=True)
@@ -150,13 +156,21 @@ def main():
     ds.key("meta_l-t")
     ds.wait_for("terminal", ds.have("cosmic-term"), 60 * ds.SCALE)
     ds.SER.pump(4 * ds.SCALE)
-    if WLTRACE:
-        ds.sh(f"wc -c < {COMP_LOG} > /tmp/comp-mark")
-    a0 = ds.wav_mark()
-    ds.typ(f"LEANDROS_MAME_KEYLOG=1 {os.environ.get("MAME_ENV", "")} mame {ROM} -rompath / -str {SECS}{' ' + EXTRA if EXTRA else ''} 2>&1 | tee /tmp/mame.log"); ds.key("ret")
-    ds.wait_for("mame-start", lambda: ds.count("mame") >= 1, 60 * ds.SCALE)
-    # MAME's output is unbuffered, so the log shows wl_keyboard.enter at once. A key sent before it goes to the terminal.
-    focus = ds.wait_for("mame-focus", lambda: FOCUS in ds.sh("cat /tmp/mame.log", 30), min(SECS, 20) * ds.SCALE, every=1)
+    for run in range(1, max(1, REPEAT) + 1):
+        if WLTRACE:
+            ds.sh(f"wc -c < {COMP_LOG} > /tmp/comp-mark")
+        ds.sh("rm -f /tmp/mame.log")  # an earlier run's lines must not answer for this one
+        a0 = ds.wav_mark()
+        ds.typ(f"LEANDROS_MAME_KEYLOG=1 {os.environ.get("MAME_ENV", "")} mame {ROM} -rompath / -str {SECS}{' ' + EXTRA if EXTRA else ''} 2>&1 | tee /tmp/mame.log"); ds.key("ret")
+        ds.wait_for("mame-start", lambda: ds.count("mame") >= 1, 60 * ds.SCALE)
+        # MAME's output is unbuffered, so the log shows wl_keyboard.enter at once. A key sent before it goes to the terminal.
+        focus = ds.wait_for("mame-focus", lambda: FOCUS in ds.sh("cat /tmp/mame.log", 30), min(SECS, 20) * ds.SCALE, every=1)
+        if not focus or run >= REPEAT:
+            break
+        ds.log(f"focus run {run}: the window got the keyboard")
+        if not ds.wait_for("mame-exit", lambda: ds.count("mame") == 0, (SECS + 120) * ds.SCALE, every=5):
+            break
+        ds.SER.pump(2 * ds.SCALE)  # the terminal gets the keyboard back
     if not focus:
         ds.shot("mame-no-focus")  # which window is in front?
         if WLTRACE:  # the filter runs in the guest too: the serial line is slow
@@ -194,6 +208,7 @@ def main():
         ds.sh("killall mame; true", 30)
         ds.sh(f"/bin/vttest chvt {desk}", 30)
     res["steps"] = ds.STEPS
+    res["focus_runs"] = run
     res["mame-single-run"]["pass"] &= ds.STEPS.get("mame-exit") is not None
     json.dump(res, open(f"{OUT}/analysis.json", "w"), indent=1)
     gates = ["mame-wayland", "mame-speed", "mame-single-run", "mame-wl-key", "mame-audio"] + (["mame-vt-audio", "mame-vt-setmode"] if "--vt" in A else [])

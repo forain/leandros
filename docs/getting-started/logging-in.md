@@ -11,6 +11,8 @@ Two accounts are provisioned by the image builder, usable from every login:
 | `root` | `root` | 0 | `/root` | `/bin/brush` |
 | `leandro` | `leandro` | 1000 | `/home/leandro` | `/bin/brush` |
 
+Change a password with `passwd`. The text-only Raspberry Pi 5 image asks for a new one at the first console login (`/bin/login`, where `/etc/leandros/ask-new-password` exists). The other [release images](../development/releases.md) start a live desktop without a login, or keep these defaults.
+
 Passwords are stored as SHA-512 crypt entries (`$6$rounds=65536$<salt>$<hash>`). Non-root sessions are fully supported, including a complete COSMIC desktop as `leandro`. Some regression suites exercise root-only behaviour and must be run as root; see [testing](../development/testing.md). Account and credential handling is described in [security](../servers/security.md).
 
 ## The graphical login (default)
@@ -26,7 +28,7 @@ Things worth knowing:
   ```
 
   The serial and VT logins are unaffected. See [Running](running.md#gpu-paths) for how to get a GPU path; software rendering is opt-in with `touch /etc/leandros/allow-software-render`.
-- **Logs.** The chain's stdout and stderr — `cosmic-comp`, `cosmic-greeter`, `cosmic-session` and every applet — go to `/var/log/greetd.log`, rotated at 4 MiB to `/var/log/greetd.log.1` … `.3`. They do not go to the console on purpose: the framebuffer console is what the compositor draws over, and a panel spinning on a dead Wayland connection once wrote over a gigabyte of log before the guest died.
+- **Logs.** The chain's stdout and stderr — `cosmic-comp`, `cosmic-greeter`, `cosmic-session` and every applet — go to `/var/log/greetd.log`. The three earlier boots are kept as `/var/log/greetd.log.1` … `.3`, and a file that reaches 4 MiB starts again. They do not go to the console on purpose: the framebuffer console is what the compositor draws over.
 - **Respawn back-off.** A chain that dies quickly is restarted after 3, 6, 12, 24, then 30 s, and given up on after 20 consecutive short runs; one that ran for at least a minute is restarted promptly. When the chain dies, init also kills its orphaned clients, which would otherwise spin on a broken Wayland socket at a full CPU each.
 - **Memory guard.** When available memory stays below a floor (the larger of 96 MiB and a tenth of RAM), init kills the largest process (resident memory and page tables) outside the console logins, as `systemd-oomd` would. When the kernel has just ended a program for memory, init waits for that memory to come back first. Programs started over SSH count too; sshd and the login's shell are spared. Firefox therefore needs the default 4 GiB of guest RAM.
 - **Runtime directories.** The VFS seeds `/run/user/0` at boot so the greeter and root sessions have a runtime directory from the first syscall; each login session gets its own `/run/user/<uid>` (mode 0700) created the same way. Console logins set `XDG_RUNTIME_DIR` too.
@@ -37,7 +39,7 @@ Things worth knowing:
 
 ### Why it is arranged this way
 
-The greeter's role comes from its *account*, not its file name; greetd must run with `vt = "none"`; its control socket cannot live in `/run` (F2FS has no socket nodes); since 2026-11-24 greetd, `su` and `sudo` authenticate through the real Linux-PAM (Alpine's `libpam`, with a setuid `unix_chkpwd`) rather than the earlier in-tree libpam ABI stand-in, and a boot-time repair of `/etc/shadow` migrates the old development hashes without ever adding or locking root; and `cosmic-comp` itself still runs as root. These constraints, and the reasons for each, are in [the desktop login design](../desktop/login.md).
+The greeter's role comes from its *account*, not its file name; greetd must run with `vt = "none"`; its control socket is upstream's `/run/greetd-<pid>.sock` on the tmpfs `/run`; greetd, `su` and `sudo` authenticate through the real Linux-PAM (with a setuid `unix_chkpwd`); and `cosmic-comp` itself runs as root by default (`seat=1 greeter=user` on the kernel command line runs it as the greeter's account). These constraints, and the reasons for each, are in [the desktop login design](../desktop/login.md).
 
 ## Opting out: text login only
 
@@ -81,6 +83,8 @@ sudo -u leandro env WAYLAND_DISPLAY=wayland-1 firefox https://example.com
 ## Shutting down
 
 `poweroff`, `reboot` and `halt` (one binary, chosen by its name) ask init for an orderly shutdown: every process gets SIGTERM, then SIGKILL, the file systems are synced and remounted read-only, then `reboot(2)`. The COSMIC power menu's Shut Down and Restart go through the same path. Under `run-qemu.sh` a power-off ends QEMU and a reboot restarts the VM through the firmware; the next boot finds both volumes cleanly unmounted.
+
+**Ctrl+Alt+Del** on a text console restarts the machine the same way (`/proc/sys/kernel/ctrl-alt-del` set to 1 lets the kernel sync and restart by itself). Init also powers the machine off at a critical temperature and when a battery that is not charging falls to 5 %; it warns from 10 %.
 
 ## See also
 

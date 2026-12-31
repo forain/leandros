@@ -12,7 +12,7 @@ use ipc::{port, Message};
 use spin::Mutex;
 
 use alloc::borrow::Cow;
-use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth, num_text};
+use fscore::synth::{DirEnt, Gate, LinkTry, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth, WinRead, num_text};
 use fscore::text::Text;
 use fscore::errno::{EINVAL, EIO};
 
@@ -61,7 +61,8 @@ impl fscore::synth::DirProvider for TaskProv {
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_pid_ino(&self.vname, &[b"/task/", name].concat()) }
     // The names are the numbers of the threads in the namespace of `vname`, whoever reads.
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A thread directory: gone, or a reused tid (new start token), or another owner all rebuild it.
         if !vfs_server::proc_family_fresh(&self.vname, Some(name), tok, uid, gid) { return Some(false); }
@@ -112,9 +113,11 @@ impl fscore::synth::DirProvider for NetProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
-/// `/proc/<pid>[/task/<tid>]/fdinfo` with `procfs.fdinfo=1`: a file per open descriptor. Going through the directory, listing it
+/// `/proc/<pid>[/task/<tid>]/fdinfo`: a file per open descriptor. Going through the directory, listing it
 /// and opening a file in it ask the rule of `ptrace_may_access`, as on Linux.
 struct FdinfoProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
+/// Moves when a task or thread comes or goes.
+fn task_key() -> Option<u64> { Some(sched::task_gen() << 20) }
 /// The descriptor number a name stands for: decimal digits without a zero in front.
 fn fd_name(n: &[u8]) -> Option<usize> {
     if n.is_empty() || n.len() > 7 || (n.len() > 1 && n[0] == b'0') || !n.iter().all(|d| d.is_ascii_digit()) { return None; }
@@ -135,7 +138,7 @@ impl FdinfoProv {
         let v = Nm::new(&self.vname)?;
         let t = match self.tname.as_deref() { Some(n) => Some(Nm::new(n)?), None => None };
         let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_fdinfo_show(v.s(), t.as_ref().map(Nm::s), fd, tok, o).map_err(errno));
-        Some(Spec::attr_tok(show).gated(may_look(v, t)).owned(u, g).mute(EINVAL).per_caller())
+        Some(Spec::attr_tok(show).gated(may_look(v, t)).gate_of_dir().owned(u, g).mute(EINVAL).per_caller())
     }
 }
 impl fscore::synth::DirProvider for FdinfoProv {
@@ -175,6 +178,7 @@ impl fscore::synth::DirProvider for FdinfoProv {
         Some(fd_name(name).map_or(false, |fd| vfs_server::proc_fdinfo_has(&self.vname, tn, fd)) && vfs_server::proc_family_fresh(&self.vname, tn, 0, uid, gid))
     }
     fn full_batches(&self) -> bool { true }
+    fn watch(&self) -> Option<fscore::synth::Watch> { vfs_server::proc_fd_watch(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?) }
     fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> {
         Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out)))
     }
@@ -217,12 +221,11 @@ fn link_spec(vname: &[u8], tname: Option<&[u8]>, what: vfs_server::ProcLink) -> 
     let f: LinkTry = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| vfs_server::proc_link_show(v.s(), t.as_ref().map(Nm::s), what, o).map_err(errno));
     Some(Spec::link_try(f, what.size()))
 }
-/// The link of a process directory called `name`, when it is on the tree.
+/// The link of a process directory called `name`.
 fn pid_link(name: &[u8]) -> Option<vfs_server::ProcLink> {
-    let what = match name { b"exe" => vfs_server::ProcLink::Exe, b"cwd" => vfs_server::ProcLink::Cwd, b"root" => vfs_server::ProcLink::Root, _ => return None };
-    if vfs_server::proc_links_synth(what.bit()) { Some(what) } else { None }
+    match name { b"exe" => Some(vfs_server::ProcLink::Exe), b"cwd" => Some(vfs_server::ProcLink::Cwd), b"root" => Some(vfs_server::ProcLink::Root), _ => None }
 }
-/// `/proc/<pid>[/task/<tid>]/fd` with `procfs.fd=1`: a link per open descriptor. Who may list it may look up the names in it.
+/// `/proc/<pid>[/task/<tid>]/fd`: a link per open descriptor. Who may list it may look up the names in it.
 struct FdProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 impl FdProv {
     fn dir(vname: &[u8], tname: Option<&[u8]>) -> Option<Spec> {
@@ -266,6 +269,7 @@ impl fscore::synth::DirProvider for FdProv {
     }
     // No `fresh`: the mode of a link is that of the descriptor, which may be another one the next moment.
     fn full_batches(&self) -> bool { true }
+    fn watch(&self) -> Option<fscore::synth::Watch> { vfs_server::proc_fd_watch(self.tid()?) }
     fn numbers(&self, cursor: u64, out: &mut [usize; 64]) -> Option<usize> { Some(self.tid().map_or(0, |tid| vfs_server::proc_fd_nums(tid, cursor as usize, out))) }
     // A listing shows name, number and kind only, and every descriptor is a link: a child the tree has is not built again. Whoever
     // looks at it asks for it anew (`lookup`, `fresh`).
@@ -297,7 +301,7 @@ impl fscore::synth::DirProvider for FdProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
-/// `/proc/<pid>[/task/<tid>]/ns` with `procfs.ns=1`: a link per kind of namespace. The names are the same for every process, so whoever
+/// `/proc/<pid>[/task/<tid>]/ns`: a link per kind of namespace. The names are the same for every process, so whoever
 /// knows them finds them; the text needs the right to look into the process.
 struct NsProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 impl NsProv {
@@ -323,7 +327,8 @@ impl fscore::synth::DirProvider for NsProv {
     fn fresh(&self, _name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> { Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)) }
     fn lasting(&self) -> bool { true }
     // The names never change; the key moves when the task goes.
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn full_batches(&self) -> bool { true }
     fn dir_ents(&self, cursor: u64, max: usize, known: &dyn Fn(&[u8]) -> Option<u64>, out: &mut Vec<DirEnt>) {
         if cursor as usize >= sched::ns::NS_NAMES.len() || self.tid().is_none() { return; }
@@ -360,9 +365,9 @@ impl fscore::synth::DirProvider for PidProv {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(Spec::dir_with(Arc::new(NetProv { vname: self.vname.clone(), tname: self.tname.clone() })).with_mode(0o555).owned(u, g));
         }
-        if name == b"fdinfo" && vfs_server::proc_fdinfo_synth() { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
-        if name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD) { return FdProv::dir(&self.vname, self.tname.as_deref()); }
-        if name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS) { return NsProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"fdinfo" { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"fd" { return FdProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"ns" { return NsProv::dir(&self.vname, self.tname.as_deref()); }
         if let Some(what) = pid_link(name) {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(link_spec(&self.vname, self.tname.as_deref(), what)?.owned(u, g));
@@ -384,15 +389,24 @@ impl fscore::synth::DirProvider for PidProv {
             });
             return Some(Spec::pages(show).gated(gate).with_mode(0o444).owned(ou, og).mute(EINVAL));
         }
+        if file == b"pagemap" {
+            // Gated like the maps; the token also says whether the opener may see frame numbers.
+            let read: WinRead = Arc::new(|off, len, o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_pagemap_read(tok, off, len, o).map_err(errno));
+            let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_pagemap_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
+                _ => Ok(0),
+            });
+            return Some(Spec::window(read).gated(gate).with_mode(0o400).owned(ou, og).mute(EINVAL));
+        }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
-            // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
+            // environ, auxv, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
             let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_gated_next(file, tok, c, o).map_err(errno));
             let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
                 _ => Ok(0),
             });
-            return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
+            return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" || file == b"auxv" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
         }
         if file == b"mem" { return Some(mem_spec(v, t).owned(ou, og)); }
         if file == b"cmdline" {
@@ -436,14 +450,15 @@ impl fscore::synth::DirProvider for PidProv {
         let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
         Some((n.to_vec(), sp))
     }
-    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
+    fn listing_key(&self) -> Option<u64> { task_key() }
+    fn listing_now(&self) -> Option<fn() -> Option<u64>> { Some(task_key) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A synthesized file: still the same task and the owner a fresh lookup would give (the dump owner changes with setuid / exec).
         if vfs_server::proc_pid_synth(name).is_some() {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
-        if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD))
-            || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+        if name == b"net" || name == b"fdinfo" || name == b"fd"
+            || name == b"ns" || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

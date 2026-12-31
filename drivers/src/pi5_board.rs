@@ -1,6 +1,6 @@
 //! Raspberry Pi 5 board glue: the gpio-leds and gpio-keys DTB nodes.
 //! - ACT LED (green): `gio_aon` 9, active low, DTB trigger `mmc0`; lit
-//!   while the SD card does I/O (`act_activity`, called by blkdev_sdhci).
+//!   while the SD card does I/O (`act_activity`, called through `kenv::sd_activity`).
 //! - PWR LED (red): RP1 GPIO 44, active low, DTB `default-state = "off"`;
 //!   set once RP1 is up (`rp1_ready`).
 //! - Power button: `gio` 20, active low, KEY_POWER, 50 ms debounce; pushed

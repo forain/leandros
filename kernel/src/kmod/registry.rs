@@ -151,17 +151,17 @@ pub fn registrations(owner: KmodId, f: &mut dyn FnMut(RegKind, u64)) {
     for (k, h) in snap { f(k, h); }
 }
 
-/// A thread's body runs inside the Lower gate: tell it to stop and wait until it has left the module's code. A thread
-/// that has not started yet finds the gate closed. After an unload the gate is closed and empty already.
-/// False = the thread did not stop in time (or there is no gate to tell).
-fn release_kthreads(owner: KmodId) -> bool {
+/// A thread's body runs inside the Lower gate: tell the module's threads to stop and wait until all of them have left its
+/// code. One wait for all, however many there are. A thread that has not started yet finds the gate closed. After an unload
+/// the gate is closed and empty already. False = a thread did not stop in time (or there is no gate to tell).
+fn stop_threads(owner: KmodId) -> bool {
     let Some(g) = super::gate::get(owner) else { return false };
     g.stopping.store(true, core::sync::atomic::Ordering::SeqCst);
     g.close_and_drain(super::gate::Class::Lower, 5000)
 }
 
 /// Release one registration whose callback can be taken back. False = the kind has no unregister
-/// path (the permanent tables), or a kernel thread is still in the module's code: the slot must then stay mapped.
+/// path (the permanent tables): the slot must then stay mapped. Threads are ended before, by [`release_all`].
 fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
     match kind {
         RegKind::TICK => {
@@ -175,7 +175,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::DMAQ => { super::exports::dma_quiesce_unregister_owner(owner); true }
         RegKind::V4L2 => { crate::syscall::v4l2::unregister_camera(handle as usize); true }
         RegKind::IRQ => super::lower::release_irq(owner, handle),
-        RegKind::KTHREAD => release_kthreads(owner),
+        RegKind::KTHREAD => true, // `release_all` has waited for them
         RegKind::HRTIMER => super::lower::release_hrtimer(handle),
         RegKind::HWRNG => super::exports::hwrng_release(handle),
         RegKind::USB_CLASS => true, // torn down by `pre_exit`; the record is leaked (a snapshot may still point at it)
@@ -267,17 +267,33 @@ pub fn unbind_upper(owner: KmodId) {
     for (k, h) in recs { if k == RegKind::NETDEV { super::exports::netdev_unregister(h); } }
 }
 
-/// Failed init: unregister every registration that can be taken back, dropping its record.
-/// True when none is left, i.e. nothing can call into the module and its slot may be freed.
+/// Failed init, and the rest of an unload: unregister every registration that can be taken back, dropping its record.
+/// Threads go first, as in `sys_delete_module`: an object a thread uses must not be taken from under it. When a thread does
+/// not stop, everything it may use stays; only the module's devices are silenced and its interrupts given back.
+/// True when no record is left, i.e. nothing can call into the module and its slot may be freed.
 pub fn release_all(owner: KmodId) -> bool {
-    let recs: Vec<(RegKind, u64)> = REGS.lock().iter().filter(|r| r.0 == owner).map(|r| (r.1, r.2)).collect();
+    if registrations_of_kind(owner, RegKind::KTHREAD) != 0 {
+        unbind_upper(owner);
+        if !stop_threads(owner) {
+            super::lower::quiesce_pci(owner);
+            release_kinds(owner, |k| k == RegKind::IRQ);
+            return false;
+        }
+        REGS.lock().retain(|r| !(r.0 == owner && r.1 == RegKind::KTHREAD));
+    }
+    release_kinds(owner, |_| true);
+    reg_count(owner) == 0
+}
+
+/// Release the registrations of the kinds `wanted`, in the order they were made.
+fn release_kinds(owner: KmodId, wanted: impl Fn(RegKind) -> bool) {
+    let recs: Vec<(RegKind, u64)> = REGS.lock().iter().filter(|r| r.0 == owner && wanted(r.1)).map(|r| (r.1, r.2)).collect();
     for (k, h) in recs {
         if release_one(owner, k, h) {
             let mut r = REGS.lock();
             if let Some(i) = r.iter().position(|x| x.0 == owner && x.1 == k && x.2 == h) { r.remove(i); }
         }
     }
-    reg_count(owner) == 0
 }
 
 /// D9 last gate for file-system types: a lookup bypasses the Upper gate and could pin a type between the busy check and the

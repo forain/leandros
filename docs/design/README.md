@@ -1,22 +1,31 @@
 # Design records
 
-Design records are the working documents written *before* (or while) a subsystem was built: surveys, option analyses, and implementation plans. They are kept as historical evidence of why the code looks the way it does; the note under each title says whether it was built and where the current description is. Line numbers and "current state" claims inside them describe the tree at the time they were written — the handbook chapters linked below describe the system as it is now.
+A design record explains why one part of the system is built the way it is: the decision, the alternatives that were dropped, and the rules the code must keep. How the part works and how to use it is on the handbook page named in the last column. A record whose plan the code has overtaken is folded into that page and removed.
 
-| Record | Written for | Current description |
+| Record | Decision it records | Current description |
 |---|---|---|
-| [K2 — event-loop layer](k2-epoll-design.md) | Making `epoll`/`poll`/`select` block on a wait queue instead of yield-spinning; `signalfd4`, `inotify`, `/proc/self/exe` | [Kernel › Event loop](../kernel/event-loop.md) |
-| [K3 — dynamic binaries in the ELF loader](k3-elf-design.md) | `PT_INTERP`, `ET_DYN` at a load bias, and the auxiliary vector musl's dynamic linker needs | [Kernel › Processes](../kernel/processes.md) |
-| [K4 — DRM, synthetic sysfs, evdev tablet](k4-drm-design.md) | The DRM ioctl surface Mesa `kms_swrast` and GBM need, a read-only `/sys` skeleton, and an absolute pointer | [Graphics › DRM and KMS](../graphics/drm-kms.md), [Input](../input.md) |
-| [AArch64 boot investigation](aarch64-boot-investigation.md) | Getting the AArch64 target from Limine hand-off to a shell: virtual timer, HHDM page-table access, UART relocation, I-cache maintenance | [Kernel › Boot](../kernel/boot.md), [Kernel › AArch64](../kernel/arch-aarch64.md) |
+| [Dynamic binaries in the ELF loader](k3-elf-design.md) | Why the kernel loads `PT_INTERP` and `ET_DYN` images itself and what the dynamic linker gets in the auxiliary vector | [Kernel › Processes](../kernel/processes.md) |
+| [Swap memory](swap.md) | Anonymous memory on a swap partition (`vm.swap=1`); no hibernation. **Not built yet** | [Kernel › Memory](../kernel/memory.md) |
+| [fscore: `Serve`](fscore-serve.md) | One trait pair under every file system; FUSE and f2fs on it | [Servers › fscore](../servers/fscore.md) |
+| [fscore: mount API and type registry](fscore-mount.md) | `fsopen`/`fsmount`/`mount(2)` on one path, one registry of types, stacking | [Servers › fscore](../servers/fscore.md), [VFS](../servers/vfs.md#mounts-and-their-flags) |
+| [fscore: file data](fscore-filemap.md) | The page cache of a served file: read, write, mappings, `O_DIRECT` | [Servers › fscore](../servers/fscore.md), [Kernel › Memory](../kernel/memory.md#the-unified-page-cache) |
+| [fscore: memfs](fscore-memfs.md) | tmpfs, anonymous files and the built-in trees as one in-memory file system | [VFS › tmpfs](../servers/vfs.md#tmpfs) |
+| [fscore: synthetic trees](fscore-synth.md) | `/sys` and other generated trees, and how registry events reach them | [VFS › /sys](../servers/vfs.md#synthetic-sys) |
+| [fscore: procfs](fscore-procfs.md) | `/proc` on the synthetic tree: rights, namespaces, lifetime | [VFS › /proc](../servers/vfs.md#proc) |
+| [File-system module ABI](fs-module-abi.md) | What crosses the boundary between the kernel and a file system built as a module | [Kernel › Modules](../kernel/modules.md), [Servers › fscore](../servers/fscore.md#filesystem-modules) |
+| [Range operations](fs-range-ops.md) | `fallocate`, `copy_file_range`, clones, dedupe, `FIEMAP`, per file system | [Servers › Filesystems](../servers/filesystems.md) |
+| [devtmpfs](devtmpfs.md) | `/dev` as a memfs instance with devices found by number | [VFS › Devices](../servers/vfs.md#devices-and-the-console) |
+| [overlayfs](overlay.md) | Behaviour, options, limits and differences from Linux | [Servers › Filesystems](../servers/filesystems.md#overlayfs) |
+| [sshd privilege separation](sshd-privsep.md) | Process model, monitor protocol and sandbox of `sshd` | [Userland › Programs](../userland/programs.md#sshd), [Servers › Security](../servers/security.md) |
 | [MediaTek Bluetooth set-up sequence](btmtk-wmt-sequence.md) | What the controller answers during set-up, the basis of the `btmtk` driver | [Servers › Bluetooth](../servers/bluetooth.md) |
-| [sshd privilege separation](sshd-privsep.md) | Process model, monitor protocol and sandbox of `sshd` | [Servers › Security](../servers/security.md) |
-| [Swap memory](swap.md) | Anonymous memory on a swap partition (`vm.swap=1`), and the interface for hibernation | Not built yet |
 
-The file-system records (`fscore-*`, `fs-module-abi`, `fs-range-ops`, `devtmpfs`, `overlay`, `vfs`, `colddrop`) are lane-by-lane status logs with measurements; their current description is [Servers › fscore](../servers/fscore.md) and [Servers › Filesystems](../servers/filesystems.md).
+Records folded into handbook pages: the event-loop design is in [Kernel › Event loop](../kernel/event-loop.md#design-decisions), the DRM design in [Graphics › DRM and KMS](../graphics/drm-kms.md#design-decisions), the AArch64 boot investigation in [Kernel › AArch64](../kernel/arch-aarch64.md#the-virtual-timer), cache shrinking in [Kernel › Memory](../kernel/memory.md#shrinkers-and-drop_caches), special files in [VFS](../servers/vfs.md#special-files), and `O_DIRECT` in [fscore: file data](fscore-filemap.md#o_direct).
 
-Investigation notes for individual work lanes — the measurements each claim in this handbook rests on — live under [`artifacts/notes/`](../../artifacts/notes/).
+## Where the older records are
+
+Design notes, and notes that the code or the handbook names, stay in `artifacts/`; older lane notes are in the git history only, and the history of design decisions and the roadmap is kept outside this repository. The dated milestones are on the [history](../overview/history.md) page.
 
 ## See also
 
 - [Handbook home](../README.md)
-- [Development › Methodology](../development/methodology.md) — how records like these are written and checked
+- [Development › Methodology](../development/methodology.md): how a claim is measured and checked before it is written down

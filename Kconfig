@@ -37,6 +37,28 @@ config MODULES
 	  Modules are built by scripts/kmod/kmod-build.sh and loaded from the
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
+config MODULES_ON_ROOT
+	bool "Modules on the root file system, only those of the start in the initrd"
+	depends on MODULES
+	default n
+	help
+	  N: the initrd carries every module (and the root file system a copy), and devices are bound while the buses
+	  are enumerated. Y: the initrd carries only what is needed before the root file system is there: the modules of
+	  modules/BOOT, those of INITRD_MODULES, the module of the root's file system, and what these need
+	  (modules.softdep). All modules lie in /lib/modules/<build-id>/ on the root, with modules.alias, modules.softdep
+	  and modules.dep. When init has the root in place, the kernel asks modprobe for the devices that were found
+	  before and have no driver: display and input first, then the other PCI functions, platform devices and USB
+	  devices. See docs/kernel/modules.md, "Modules on the root file system".
+
+config INITRD_MODULES
+	string "Further modules for the initrd (MODULES_ON_ROOT)"
+	depends on MODULES_ON_ROOT
+	default ""
+	help
+	  Names of modules, separated by spaces, that the initrd carries beside those of modules/BOOT. They are not
+	  loaded at the start by themselves: a device or a mount that needs one loads it. A name that is not built
+	  as a module is an error of the build.
+
 config F2FS_FS
 	tristate "F2FS file system (the root file system of every image)"
 	default y
