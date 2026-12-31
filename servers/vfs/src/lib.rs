@@ -5343,10 +5343,11 @@ pub fn proc_sys_open(rem: &[u8], pid: u32, write: bool, at: Option<u64>) -> Resu
     }
     Ok(tok)
 }
-/// The path of `/proc<rem>` and the namespace `tok` names, held (0 for a file that has none). ENOENT when the namespace has ended.
+/// The path of `/proc<rem>` and the namespace `tok` names, held (0 for a file that has none). ENOENT when the namespace has ended, ENOMEM.
 fn proc_sys_at(rem: &[u8], tok: u64) -> Result<(alloc::vec::Vec<u8>, sched::ns::NsRef), i32> {
     let ns = match proc_sys_ns(rem) { Some(kind) => sched::ns::by_token(kind, tok).ok_or(-2)?, None => sched::ns::NsRef::INIT };
-    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    let mut p = alloc::vec::Vec::new();
+    p.try_reserve_exact(5 + rem.len()).map_err(|_| -12)?; // ENOMEM
     p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
     Ok((p, ns))
 }
