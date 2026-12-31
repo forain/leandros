@@ -226,7 +226,8 @@ class T:
                 return None
             self.check("live: the user is told to remove the stick", "remove the USB stick" in log, log[-1200:])
             _, out = self.run(env, "sync; leandros-install list --json", 120)
-            self.check("live: the new disk is not mounted any more", f'"dev":"{disk["dev"]}"' in out and "has mounted partitions" not in out, out[-1000:])
+            line = next((l for l in out.splitlines() if f'"dev":"{disk["dev"]}"' in l), "")
+            self.check("live: the new disk is not mounted any more", '"eligible":true' in line, line or out[-1000:])
             return done
         finally:
             drv("stop", timeout=90, env=env)
