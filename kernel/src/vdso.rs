@@ -195,6 +195,15 @@ vdso_sym_time:
     syscall
     ret
 
+    // getcpu: always the syscall. The symbol must be there: rustix panics on a
+    // vDSO without it.
+    .balign 16
+    .globl vdso_sym_getcpu
+vdso_sym_getcpu:
+    mov eax, 309
+    syscall
+    ret
+
     // In: r8 = data page, [rsp + 8] = mask (-1: add the realtime offset).
     // Out: rax = ns. Clobbers rcx, rdx, r9, r10, r11.
     .balign 16
@@ -375,7 +384,7 @@ extern "C" {
     static vdso_sym_gtod: u8;
 }
 #[cfg(target_arch = "x86_64")]
-extern "C" { static vdso_sym_time: u8; }
+extern "C" { static vdso_sym_time: u8; static vdso_sym_getcpu: u8; }
 
 fn off_of(sym: *const u8) -> u64 {
     (sym as usize - core::ptr::addr_of!(vdso_blob_start) as usize + BLOB_OFF) as u64
@@ -388,11 +397,12 @@ fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_
 /// Build the image page.
 fn build_image(img: &mut [u8; 4096]) {
     #[cfg(target_arch = "x86_64")]
-    let syms: [(&str, u64); 8] = unsafe { [
+    let syms: [(&str, u64); 10] = unsafe { [
         ("__vdso_clock_gettime", off_of(&vdso_sym_cgt)), ("__vdso_gettimeofday", off_of(&vdso_sym_gtod)),
         ("__vdso_time", off_of(&vdso_sym_time)), ("__vdso_clock_getres", off_of(&vdso_sym_cgr)),
         ("clock_gettime", off_of(&vdso_sym_cgt)), ("gettimeofday", off_of(&vdso_sym_gtod)),
         ("time", off_of(&vdso_sym_time)), ("clock_getres", off_of(&vdso_sym_cgr)),
+        ("__vdso_getcpu", off_of(&vdso_sym_getcpu)), ("getcpu", off_of(&vdso_sym_getcpu)),
     ] };
     #[cfg(target_arch = "aarch64")]
     let syms: [(&str, u64); 3] = unsafe { [
