@@ -20,6 +20,7 @@ These pages say how the speed of LeandrOS is measured, what the last measurement
 | `/bin/ec2bench fs ROW DIR SECS` | One file-system row by hand in a running guest (write rows need `EC2BENCH_ALLOW_WRITE=1`) | [`ec2bench.c`](../../../scripts/ec2bench/ec2bench.c) |
 | `scripts/forkexec/` | Process start, case by case | [Process start](forkexec.md) |
 | `/bin/wakelat` | Wake-up latency through a pipe (rows `pipe`, `pipe_pinned`, `pipe_rtt_proc`); suite `wakelat` | `userland/wakelat` |
+| `/bin/mmapbench file [rounds]` | Mapped faults and cached reads of a file on the root (`f_*`) and a memfd (`m_*`) as `BENCH` lines for `fleet perf` | [mmapfault](mmapfault.md) |
 | `/bin/memfdbench` | Map and first-touch cost of memory files (rows `memfd_map`, `memfd_rfault`, `memfd_fault`, `memfd_shm`) | `userland/memfdbench` |
 | `scripts/lockprof/` | Lock and fault profile of a parallel build | [`README`](../../../scripts/lockprof/README.md) |
 | `pcsample`, `pcprof` | Profile of user code in the guest (it does not see kernel time) | [profiling](../profiling.md) |
@@ -71,8 +72,6 @@ Each of these is a word on the kernel command line. The default is what `main` d
 | `mm.prefarr=` | `1` | `0` keeps page references in the old tree ([Mapped-file faults](mmapfault.md)) |
 | `mm.fawin=` | `16` | fault-around window in pages, rounded down to a power of two, 1 to 128 |
 | `mm.faalign=` | `0` | `1` aligns the window to a multiple of its size in the file |
-| `mm.faadapt=` | `0` | `1` grows the window on sequential faults |
-| `mm.farun=` | `0` | `1` maps the cached neighbours of a fault as one run |
 | `mm.refaudit=` | `0` | `1` recounts page references at every read of `/proc/lockstat` |
 | `mm.mag=` | on | `0` turns the per-CPU slab magazines off |
 | `vfs.fastopen=` | `1` | `0` turns the typed `open` off |
@@ -88,7 +87,6 @@ Nobody has measured these on a quiet host yet. The defaults in the table above w
 
 - **File-system baseline.** No full run against Linux exists since 2026-12-10; the [baseline](fs-baseline.md) is put together from later partial runs.
 - **Process start and wake-up** against Linux on a quiet x86_64 machine and a quiet Pi 5: `scripts/perfab/perfab.sh --groups micro --cases "fork forkx futex ctxsw" --reps 5 all`, the table of [Process start](forkexec.md), and `/bin/wakelat` over five boots (aim: a pipe round trip under 20 µs). On x86_64 run the perfab line once with `PERFAB_CPUS` naming two cores of one cache and once with two cores of different caches.
-- **`mm.farun` and `mm.faadapt`**: the plan is in [Mapped-file faults](mmapfault.md#deciding-about-mmfarun-and-mmfaadapt).
 - **`vfs.fast=1`** and the sharded table of open files: `FSROWS="stat_hot1 open_close1 open_close4"` with `vfs.fast=0` against `1`, after the verify runs named in [Fast stat and open paths](vfast.md#before-the-default-can-be-1).
 - **`fscore.onecopy`**: the four `overwrite` rows with `0`, `1` and `2`.
 - **f2fs `write_fsync_4k`** since the second flush went away (2026-12-13).

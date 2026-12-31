@@ -139,16 +139,8 @@ pub const FA_RANDOM: u8 = 1;
 pub const FA_SEQ: u8 = 2;
 /// Largest adaptive window (pages).
 const FA_MAX: usize = 64;
-static FAADAPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Fault-around runs mapped with a grown (above `mm.fawin`) window; /proc/lockstat `prof_fagrow`.
 pub static FA_GROWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// `mm.faadapt=1` enables auto-growth of the window on sequential faults (default off);
-/// madvise RANDOM/SEQUENTIAL/NORMAL hints are always honoured.
-pub fn set_fault_adapt(on: bool) { FAADAPT.store(on, core::sync::atomic::Ordering::Relaxed); }
-
-static FARUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// `mm.farun=1`: the cached neighbours of a file fault are mapped as one run (default off: page by page).
-pub fn set_fault_run(on: bool) { FARUN.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 // ── File-backed VMA hooks ─────────────────────────────────────────────────────
 //
@@ -2514,10 +2506,14 @@ impl AddressSpace {
                 // read-only (clean).
                 let shared_w = is_write && region.map_flags & MAP_SHARED != 0
                     && region.flags.contains(PageFlags::WRITABLE);
-                // A memory file: the faulting page and its neighbours as one run. What that cannot do is left to the paths below.
+                // The faulting page and its neighbours as one run: every fault on a memory file, and the read faults on any
+                // other (a store to a shared mapping of one may have to sleep in its filesystem first). What that
+                // cannot do is left to the paths below.
                 let mut absent = false;
-                if region.fa.wide != 0 && grant.is_none() && is_write == shared_w && !FAALIGN.load(Ordering::Relaxed) {
-                    let (win, grown) = if shared_w { ((region.fa.wide as usize).max(FAULT_AROUND_PAGES), false) } else { region.read_window(page_idx) };
+                let (win, grown) = if shared_w { ((region.fa.wide as usize).max(FAULT_AROUND_PAGES), false) } else { region.read_window(page_idx) };
+                if (region.fa.wide != 0 || !is_write && win <= FA_MAX)
+                    && grant.is_none() && is_write == shared_w && !FAALIGN.load(Ordering::Relaxed)
+                {
                     let (got, k) = region.install_wide(page_table_root, page_idx, key, win, shared_w);
                     if k != 0 {
                         if !shared_w {
@@ -2548,17 +2544,27 @@ impl AddressSpace {
                             }
                         }
                     }
-                    if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
+                    let own = is_write && !shared_w && region.own_copy_wanted(page_idx);
+                    if own {
+                        let after_written = page_idx > 0 && region.is_written(page_idx - 1);
+                        if !region.install_own_copy(page_table_root, page_idx, phys) { return FaultPlan::Done(Fault::Oom); }
+                        // Stores one page after the other: a neighbour mapped read-only now would cost each of them a flush.
+                        if after_written {
+                            crate::lockprof::done(crate::lockprof::S_FAULT, t_fault, 1);
+                            return FaultPlan::Done(Fault::Handled);
+                        }
+                    } else if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
                         // No table slot, bitmap word or page table: out of memory.
                         crate::pageref::unref_or_free(phys, 0);
                         return FaultPlan::Done(Fault::Oom);
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     if !wa {
+                        // The advice of the mapping counts for the neighbours of a store too: they are mapped for reading.
+                        let (win, grown) = region.read_window(page_idx);
                         // Read-only neighbours: batched cache lookups. `faalign=1` maps the
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.
-                        let (win, grown) = region.read_window(page_idx);
                         // Default window (<=16) stays a small stack array; the big
                         // one is only zero-filled when a larger window is asked for.
                         let mut small = [0usize; 16];
@@ -2825,8 +2831,8 @@ impl AddressSpace {
             if region.lazy_pages[idx] != 0 { continue; }
             // The neighbours that are in the cache: found, allowed, dirtied and mapped as one run. What stops the run (a page
             // not cached, one not file data from end to end) is looked at alone below.
-            // On a memory file so is the faulting page itself.
-            if p.key != 0 && (i > 0 || region.fa.wide != 0) {
+            // So is the faulting page itself on a memory file, and that of a read fault on any file.
+            if p.key != 0 && (i > 0 || region.fa.wide != 0 || !p.write) {
                 let whole = if p.eof_sigbus { (valid + PAGE_SIZE - 1) / PAGE_SIZE } else { valid / PAGE_SIZE };
                 let end = pages.min(whole).min(region_pages - page_idx).min(i + run.len());
                 if let Some(pg) = region.cache_pgoff(idx) {
@@ -2864,6 +2870,10 @@ impl AddressSpace {
             let pgoff = if p.key != 0 && cacheable { region.cache_pgoff(idx) } else { None };
             if let Some(pg) = pgoff {
                 if let Some(phys) = crate::pagecache::lookup(p.key, pg, exec) {
+                    if i == 0 && p.write && !shared && region.own_copy_wanted(idx) {
+                        if !region.install_own_copy(page_table_root, idx, phys) { return Fault::Oom; }
+                        continue;
+                    }
                     let mut shared_w = shared && i == 0 && p.write && region.flags.contains(PageFlags::WRITABLE);
                     if shared_w {
                         match mkwrite_gate(region.file_cap, p.key, pg, phys, None) {
@@ -2923,6 +2933,12 @@ impl AddressSpace {
             region.lazy_count += 1;
         }
 
+        // A page that had to be read is part of the reader's order too: the window neither starts anew behind it nor grows here.
+        if !p.write {
+            let base = FAWIN.load(Ordering::Relaxed).clamp(1, FA_MAX) as u8;
+            region.fa.win = if region.fa.next as usize == page_idx { region.fa.win.max(base) } else { base };
+            region.fa.next = (page_idx + pages.min(region_pages - page_idx)) as u32;
+        }
         Fault::Handled
     }
 
@@ -5955,15 +5971,10 @@ impl VmaRegion {
     }
 
     /// [`install_cached`](Self::install_cached) of the absent pages from `idx` on, those with a bit in `written` (only the
-    /// first 64 can have one) as written; returns how many were mapped. With `mm.farun=1`, and always for a file that asks for
-    /// wide faults (a memfd on memfs), the page tables, the frame table and the written bits are each touched once for the run.
+    /// first 64 can have one) as written; returns how many were mapped. The page tables, the frame table and
+    /// the written bits are each touched once for the run.
     fn install_cached_run(&mut self, root: usize, idx: usize, frames: &[usize], written: u64) -> usize {
         let is_w = |k: usize| k < 64 && written >> k & 1 != 0;
-        if self.fa.wide == 0 && !FARUN.load(Ordering::Relaxed) {
-            let mut k = 0usize;
-            while k < frames.len() && self.install_cached(root, idx + k, frames[k], is_w(k)) { k += 1; }
-            return k;
-        }
         let n = frames.len();
         if n == 0 || !self.lazy_pages.try_prepare(idx, idx + n) { return 0; }
         if written != 0 && !self.reserve_written(idx + n.min(64) - 1) { return 0; }
@@ -5985,12 +5996,46 @@ impl VmaRegion {
         k
     }
 
-    /// Pages a read fault on page `idx` maps from the cache, and whether that is a grown window.
+    /// Does a store to the absent page `idx` of this private mapping, whose file page is cached, end in a copy of that page?
+    fn own_copy_wanted(&self, idx: usize) -> bool {
+        self.map_flags & MAP_SHARED == 0 && self.prot & PROT_WRITE != 0 && self.flags.contains(PageFlags::WRITABLE)
+            && self.tracks_written() && self.written_applies(idx)
+    }
+
+    /// First store to page `idx`, which must be absent ([`own_copy_wanted`](Self::own_copy_wanted)): map a copy of the cached
+    /// frame `phys` as written, and drop the caller's reference to `phys` either way. The same end as mapping `phys` read-only
+    /// and [`promote`](Self::promote), without the second exception, and without a flush: no processor has seen an entry for
+    /// this page. No `COW_LOCK`: this mapping never had the shared frame. `false`: out of memory, nothing is mapped.
+    fn install_own_copy(&mut self, root: usize, idx: usize, phys: usize) -> bool {
+        let new = if self.lazy_pages.try_prepare(idx, idx + 1) && self.reserve_written(idx) { buddy_alloc_user(0) } else { None };
+        let Some(new) = new else {
+            crate::pageref::unref_or_free(phys, 0);
+            return false;
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(crate::phys_to_virt(phys) as *const u8, crate::phys_to_virt(new) as *mut u8, PAGE_SIZE);
+        }
+        crate::mtetag::copy_tags(phys, new);
+        crate::pageref::unref_or_free(phys, 0);
+        if self.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new, 0, PAGE_SIZE); }
+        if !unsafe { map_page(root, self.start + idx * PAGE_SIZE, new, self.flags) } {
+            buddy_free(new, 0);
+            return false;
+        }
+        self.lazy_pages[idx] = new;
+        self.lazy_count += 1;
+        self.set_written(idx, true);
+        crate::paging::tlbstat::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Pages a read fault on page `idx` maps from the cache, and whether that is a grown window. Code is entered here and there
+    /// even when two faults follow each other: an executable mapping grows only by `MADV_SEQUENTIAL`.
     fn read_window(&self, idx: usize) -> (usize, bool) {
         let base = FAWIN.load(Ordering::Relaxed).max(self.fa.wide as usize);
         if self.fa.adv == FA_RANDOM { (1, false) }
         else if self.fa.adv == FA_SEQ { (FA_MAX.max(base), true) }
-        else if !FAADAPT.load(Ordering::Relaxed) { (base, false) }
+        else if self.flags.contains(PageFlags::EXECUTE) { (base, false) }
         else if self.fa.win != 0 && self.fa.next as usize == idx {
             let w = (self.fa.win as usize * 2).min(FA_MAX).max(base);
             (w, w > base)
@@ -6009,8 +6054,10 @@ impl VmaRegion {
             && self.cache_pgoff(idx + m) == Some(pg + m as u64)
         { m += 1; }
         // Most mappings are small: no need to clear a big array for them.
-        let (mut small, mut big);
-        let run: &mut [usize] = if m <= 8 { small = [0usize; 8]; &mut small } else { big = [0usize; FA_MAX]; &mut big };
+        let (mut small, mut mid, mut big);
+        let run: &mut [usize] = if m <= 8 { small = [0usize; 8]; &mut small }
+            else if m <= FAULT_AROUND_PAGES { mid = [0usize; FAULT_AROUND_PAGES]; &mut mid }
+            else { big = [0usize; FA_MAX]; &mut big };
         let exec = self.flags.contains(PageFlags::EXECUTE);
         // Pages that are dirty already were allowed and charged when they became so, and a memory file's page stays dirty until it
         // is dropped (which takes it out of this mapping too); no seal against writes lands while this mapping exists.

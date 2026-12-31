@@ -6,6 +6,13 @@
 //! syscalls (pread of 1 MiB from a tmpfs file), which is what makes an x86_64
 //! munmap shootdown wait for IF=0 targets. Usage: `mmapbench [iters=2000]`.
 //! Prints `as_hold_max_us` from /proc/sysstat afterwards.
+//!
+//! `mmapbench file [rounds=40]`: mapped-file faults and cached reads of a 16 MiB file on the root file system (`f_*`) and of a
+//! memfd (`m_*`), everything in the page cache. Prints `BENCH <name>=<ns>` lines (the median round), which `fleet perf` reads:
+//! `read` (private mapping) and `sread` (shared) per page touched in order, `sparse` per touch 65 pages apart, `store` per page of a private mapping written in
+//! order, `store1` per single private store with nothing mapped around it, `map1` for map, one touch and unmap of one page,
+//! `pread` per 4 KiB of 128 KiB reads into one buffer, `preadnew` the same into memory that was never touched.
+//! `<x>_rss` is no time: the pages one sparse touch maps.
 
 #![no_std]
 #![no_main]
@@ -46,6 +53,7 @@ extern "C" {
     pub fn read(fd: c_int, buf: *mut c_void, n: size_t) -> isize;
     pub fn pread(fd: c_int, buf: *mut c_void, n: size_t, off: i64) -> isize;
     pub fn ftruncate(fd: c_int, len: i64) -> c_int;
+    pub fn unlink(path: *const u8) -> c_int;
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
     pub fn clock_gettime(clk: c_int, tp: *mut timespec) -> c_int;
@@ -166,13 +174,137 @@ unsafe fn sysstat() {
     }
 }
 
+const FLEN: usize = 16 << 20;
+const FPAGES: usize = FLEN / PAGE;
+const CHUNK: usize = 128 << 10;
+/// Sparse touches lie this many pages apart: more than the widest window.
+const APART: usize = 65;
+const MAX_ROUNDS: usize = 400;
+static mut TIMES: [u64; MAX_ROUNDS] = [0; MAX_ROUNDS];
+
+unsafe fn die(m: &[u8]) -> ! { out(m); _exit(1) }
+
+unsafe fn map(fd: c_int, prot: c_int, flags: c_int) -> *mut u8 {
+    let p = mmap(core::ptr::null_mut(), FLEN, prot, flags, fd, 0);
+    if p as isize == -1 { die(b"mmap failed\n"); }
+    p as *mut u8
+}
+
+/// Second field of /proc/self/statm: resident pages.
+unsafe fn resident() -> u64 {
+    let fd = open(b"/proc/self/statm\0".as_ptr(), 0, 0);
+    let mut b = [0u8; 128];
+    let n = if fd < 0 { 0 } else { read(fd, b.as_mut_ptr() as *mut c_void, 128).max(0) as usize };
+    close(fd);
+    let mut f = b[..n].split(|&c| c == b' ');
+    f.next();
+    f.next().map_or(0, |d| d.iter().fold(0u64, |v, &c| v * 10 + (c - b'0') as u64))
+}
+
+/// Median over `rounds` of `f`, which returns the ns of one round, divided by `per`; printed as `BENCH <file>_<name>=`.
+unsafe fn row(file: &[u8], name: &[u8], rounds: usize, per: usize, mut f: impl FnMut() -> u64) {
+    let t = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TIMES) as *mut u64, rounds);
+    f(); // one round to warm up
+    for v in t.iter_mut() { *v = f(); }
+    t.sort_unstable();
+    bench(file, name, t[rounds / 2] / per as u64);
+}
+
+unsafe fn bench(file: &[u8], name: &[u8], v: u64) { out(b"BENCH "); out(file); out(name); out(b"="); put(v); out(b"\n"); }
+
+unsafe fn file_rows(tag: &[u8], fd: c_int, rounds: usize) {
+    let big = core::ptr::addr_of_mut!(BIG) as *mut u8;
+    for i in 0..FLEN / (1 << 20) {
+        core::ptr::write_bytes(big, i as u8 + 1, 1 << 20);
+        if write(fd, big as *const c_void, 1 << 20) != 1 << 20 { die(b"write failed\n"); }
+    }
+    // Everything into the cache once.
+    let mut off = 0;
+    while off < FLEN { if pread(fd, big as *mut c_void, 1 << 20, off as i64) <= 0 { die(b"pread failed\n"); } off += 1 << 20; }
+    const RW: c_int = PROT_RW;
+    const RO: c_int = 1;
+    let touch = |prot: c_int, flags: c_int, step: usize, store: bool| {
+        let p = map(fd, prot, flags);
+        let t0 = now_ns();
+        let mut pg = 0;
+        while pg < FPAGES {
+            let q = p.add(pg * PAGE);
+            if store { core::ptr::write_volatile(q, 1); } else { core::ptr::read_volatile(q); }
+            pg += step;
+        }
+        let t = now_ns() - t0;
+        munmap(p as *mut c_void, FLEN);
+        t
+    };
+    let sparse = (FPAGES + APART - 1) / APART;
+    row(tag, b"read", rounds, FPAGES, || touch(RO, MAP_PRIVATE, 1, false));
+    row(tag, b"sread", rounds, FPAGES, || touch(RO, MAP_SHARED, 1, false));
+    row(tag, b"sparse", rounds, sparse, || touch(RO, MAP_PRIVATE, APART, false));
+    row(tag, b"store", rounds, FPAGES, || touch(RW, MAP_PRIVATE, 1, true));
+    row(tag, b"store1", rounds, sparse, || touch(RW, MAP_PRIVATE, APART, true));
+    row(tag, b"map1", rounds, 256, || {
+        let t0 = now_ns();
+        for i in 0..256 {
+            let p = mmap(core::ptr::null_mut(), PAGE, RO, MAP_PRIVATE, fd, (i * PAGE) as i64);
+            if p as isize == -1 { die(b"mmap failed\n"); }
+            core::ptr::read_volatile(p as *const u8);
+            munmap(p, PAGE);
+        }
+        now_ns() - t0
+    });
+    row(tag, b"pread", rounds, FPAGES, || {
+        let t0 = now_ns();
+        let mut off = 0;
+        while off < FLEN { if pread(fd, big as *mut c_void, CHUNK, off as i64) <= 0 { die(b"pread failed\n"); } off += CHUNK; }
+        now_ns() - t0
+    });
+    row(tag, b"preadnew", rounds, FPAGES, || {
+        let p = map(-1, RW, MAP_PRIVATE | MAP_ANONYMOUS);
+        let t0 = now_ns();
+        let mut off = 0;
+        while off < FLEN { if pread(fd, p.add(off) as *mut c_void, CHUNK, off as i64) <= 0 { die(b"pread failed\n"); } off += CHUNK; }
+        let t = now_ns() - t0;
+        munmap(p as *mut c_void, FLEN);
+        t
+    });
+    let p = map(fd, RO, MAP_PRIVATE);
+    let r0 = resident();
+    let mut pg = 0;
+    while pg < FPAGES { core::ptr::read_volatile(p.add(pg * PAGE)); pg += APART; }
+    bench(tag, b"sparse_rss", resident().saturating_sub(r0) / sparse as u64);
+    munmap(p as *mut c_void, FLEN);
+}
+
+unsafe fn file_bench(rounds: usize) -> i32 {
+    let path = b"/root/.mmapbench-file\0";
+    let f = open(path.as_ptr(), O_RDWR | O_CREAT | 0x200 /* O_TRUNC */, 0o600);
+    if f < 0 { die(b"open failed\n"); }
+    unlink(path.as_ptr());
+    file_rows(b"f_", f, rounds);
+    close(f);
+    let m = memfd_create(b"mmapbench-file\0".as_ptr(), 0);
+    if m < 0 { die(b"memfd failed\n"); }
+    file_rows(b"m_", m, rounds);
+    close(m);
+    out(b"mmapbench: done\n");
+    0
+}
+
+unsafe fn digits(a: *const u8) -> usize {
+    let (mut v, mut k) = (0usize, 0);
+    while *a.add(k) >= b'0' && *a.add(k) <= b'9' { v = v * 10 + (*a.add(k) - b'0') as usize; k += 1; }
+    v
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let mut iters = 2000u64;
     if _argc > 1 {
-        let a = *argv.add(1);
-        let mut v = 0u64; let mut k = 0;
-        while *a.add(k) >= b'0' && *a.add(k) <= b'9' { v = v * 10 + (*a.add(k) - b'0') as u64; k += 1; }
+        if **argv.add(1) == b'f' {
+            let n = if _argc > 2 { digits(*argv.add(2)) } else { 0 };
+            return file_bench(if n == 0 { 40 } else { n.min(MAX_ROUNDS) });
+        }
+        let v = digits(*argv.add(1)) as u64;
         if v > 0 { iters = v; }
     }
     // Backing file for the busy siblings.
