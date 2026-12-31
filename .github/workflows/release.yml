@@ -2,8 +2,8 @@
 # cards with LeandrOS installed, text only and full desktop), tests them and puts them into a DRAFT release; a person
 # reads the draft and publishes it. GitHub-hosted runners only (the repository is public).
 #   - a tag v<version> is pushed: build, test, draft release
-#   - manual run: the same for the version typed in; "dry run" (the default) stops after the tests and keeps the
-#     images as workflow artifacts only
+#   - manual run: the same for the version typed in; "dry run" (the default) stops after the tests. The images are then
+#     thrown away unless "keep images" is on: anyone signed in to GitHub can download a public repository's artifacts
 # Handbook: "Continuous integration and releases".
 name: Release
 
@@ -17,9 +17,13 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Dry run: build and test, upload workflow artifacts only, no release"
+        description: "Dry run: build and test only, no release"
         type: boolean
         default: true
+      keep_images:
+        description: "Dry run: keep the images as workflow artifacts, which anyone signed in to GitHub can download"
+        type: boolean
+        default: false
       install_test:
         description: "PC image: also install to a blank disk in QEMU and boot that"
         type: boolean
@@ -113,6 +117,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload the image
+        if: needs.version.outputs.publish == 'true' || inputs.keep_images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-pc
@@ -184,6 +189,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload the images
+        if: needs.version.outputs.publish == 'true' || inputs.keep_images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-rpi5
