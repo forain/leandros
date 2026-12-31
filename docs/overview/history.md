@@ -6,6 +6,8 @@ A dated timeline of LeandrOS's milestones, with the commits that mark them. **It
 
 | Date | Milestone | Commits |
 |---|---|---|
+| 2026-12-31 | **All of `/proc` is on one synthetic tree**: the links, `fd`, `fdinfo`, `ns`, `cmdline` and `auxv` of a process, its listings and `/proc/<pid>/pagemap`; the old code and its options are deleted | `c08867e2` |
+| 2026-12-31 | **The screen can be locked**; the session and system buses check who sends a message and who may own a service's name; the session's output goes to a log of limited size | `8c8713d6`, `dca0a26d`, `f23ce6bb` |
 | 2026-12-30 | `open`, `mmap` and `munmap` are cheaper, and an open directory's slot is not reused under it | `17b06cc8` |
 | 2026-12-30 | **`mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall` lock memory**; copies to a program's memory that fail are reported or repeated; a machine on battery powers off at 5 % and warns as critical from 10 %; a design for swap memory is written | `3e966325`, `b1f8ea12`, `8181e23a` |
 | 2026-12-29 | The kernel can ask `modprobe` for modules (`kmod.helper=1`); KVM and virtio-gpu run their kernel hooks as their own module; xfs `FIDEDUPERANGE`; Bluetooth keyboards type on the text consoles | `f5f6e629`, `ae218743`, `23c1126f`, `19bfe1c9`, `5cdb2f2a` |
