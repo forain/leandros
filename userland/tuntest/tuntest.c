@@ -1418,6 +1418,64 @@ static int out_of_tun6(int fd, const char *dst)
     return got;
 }
 
+static int link_up(const char *ifn, int up)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, ifn);
+    int rc = ioctl(s, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags = up ? ifr.ifr_flags | IFF_UP : ifr.ifr_flags & ~IFF_UP;
+    rc |= ioctl(s, SIOCSIFFLAGS, &ifr);
+    close(s);
+    return rc;
+}
+
+/* Routes over the tun `fd`, interface `ui`, are deleted by their prefix alone, and by their gateway `gw` while the link is down. */
+static void route6_del_cases(int s, int fd, const char *ifn, int ui, const char *gw)
+{
+    CHECK("route6_del_prefix_add", route6(s, RTM_NEWROUTE, "fd00:d::", 64, ui) == 0 && out_of_tun6(fd, "fd00:d::5"));
+    CHECK("route6_del_prefix", route6(s, RTM_DELROUTE, "fd00:d::", 64, 0) == 0);
+    CHECK("route6_del_prefix_gone", !out_of_tun6(fd, "fd00:d::5"));
+    CHECK("route6_del_prefix_again", route6(s, RTM_DELROUTE, "fd00:d::", 64, 0) == ESRCH);
+    CHECK("route6_del_gateway_add", route6_gw(s, RTM_NEWROUTE, "fd00:26::", 64, gw, 0, 0) == 0 && out_of_tun6(fd, "fd00:26::5"));
+    CHECK("route6_del_gateway_other", route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, "fd00:27::1", 0, 0) == ESRCH);
+    CHECK("route6_del_gateway_down", link_up(ifn, 0) == 0 && route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, gw, 0, 0) == 0);
+    CHECK("route6_del_gateway_gone", link_up(ifn, 1) == 0 && !out_of_tun6(fd, "fd00:26::5")
+          && route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, gw, ui, 0) == ESRCH);
+}
+
+/* Do a datagram and a TCP connection to the host's own address `ip` arrive here, with nothing for it on the tun `fd`? */
+static int stays_local6(int fd, const char *ip)
+{
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6 };
+    socklen_t al = sizeof a;
+    unsigned char b[2048];
+    int ok = 1, one = 0;
+    inet_pton(AF_INET6, ip, &a.sin6_addr);
+    while (rd_timeout(fd, b, sizeof b, 0) > 0) ;
+
+    int r = socket(AF_INET6, SOCK_DGRAM, 0), u = socket(AF_INET6, SOCK_DGRAM, 0);
+    ok &= bind(r, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(r, (struct sockaddr *)&a, &al) == 0;
+    ok &= sendto(u, "own", 3, 0, (struct sockaddr *)&a, sizeof a) == 3 && rd_timeout(r, b, sizeof b, 3000) == 3;
+    if (!ok) printf("stays_local6: no datagram\n");
+    close(u); close(r);
+
+    a.sin6_port = 0;
+    int l = socket(AF_INET6, SOCK_STREAM, 0), c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int tcp = bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 1) == 0 && getsockname(l, (struct sockaddr *)&a, &al) == 0;
+    struct pollfd p = { c, POLLOUT, 0 };
+    socklen_t ol = sizeof one;
+    tcp = tcp && (connect(c, (struct sockaddr *)&a, sizeof a) == 0 || errno == EINPROGRESS) && poll(&p, 1, 5000) == 1
+          && getsockopt(c, SOL_SOCKET, SO_ERROR, &one, &ol) == 0 && one == 0;
+    if (!tcp) printf("stays_local6: no connection\n");
+    close(c); close(l);
+
+    for (int n; (n = rd_timeout(fd, b, sizeof b, 500)) > 0; )
+        if (n >= 40 && b[0] >> 4 == 6 && !memcmp(b + 24, &a.sin6_addr, 16)) { ok = 0; printf("stays_local6: packet on the tun\n"); }
+    return ok && tcp;
+}
+
 /* In a namespace of its own: the next hop of an exact route inside a link's subnet, IPv6 routes without a gateway, and how
  * many routes a link's stack takes. */
 static int route_cases(void)
@@ -1451,6 +1509,7 @@ static int route_cases(void)
     CHECK("route6_default_add", route6(s, RTM_NEWROUTE, "::", 0, ui) == 0);
     CHECK("route6_default_traffic", out_of_tun6(tun, "2001:db8:5::5"));
     CHECK("route6_default_del", route6(s, RTM_DELROUTE, "::", 0, ui) == 0 && !out_of_tun6(tun, "2001:db8:5::5"));
+    route6_del_cases(s, tun, "rtun0", ui, "fd00:9::9");
 
     /* A second link: a host route over it is longer than the subnet of the first, and of two equal prefixes the lower metric counts,
      * whichever link and order. */
@@ -1572,6 +1631,12 @@ static int route6_nic_cases(void)
     CHECK("route6_host_ns_gateway", route6_gw(s, RTM_NEWROUTE, "fd00:2c::", 64, "fd00:2a::9", 0, 0) == 0 && out_of_tun6(tun, "fd00:2c::5"));
     CHECK("route6_host_ns_del", route6(s, RTM_DELROUTE, "fd00:2b::", 64, ui) == 0 && route6(s, RTM_DELROUTE, "fd00::", 16, ui) == 0
           && !out_of_tun6(tun, "fd00:2b::5"));
+    route6_del_cases(s, tun, "r6host0", ui, "fd00:2a::9");
+    /* The NIC's own address stays local, whatever routes the tun has. */
+    CHECK("route6_host_ns_own_add", route6(s, RTM_NEWROUTE, "fd00:1a::1", 128, ui) == 0);
+    CHECK("route6_host_ns_own_lookup", route6_oif(s, "fd00:1a::1") == ifi);
+    CHECK("route6_host_ns_own_local", stays_local6(tun, "fd00:1a::1"));
+    CHECK("route6_host_ns_own_del", route6(s, RTM_DELROUTE, "fd00:1a::1", 128, 0) == 0);
     CHECK("route6_host_ns_default", route6_gw(s, RTM_NEWROUTE, "::", 0, NULL, ui, 10) == 0 && route6_oif(s, "2001:db8:6::8") == ui
           && out_of_tun6(tun, "2001:db8:6::8"));
     close(tun);
