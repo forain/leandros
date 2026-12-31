@@ -329,8 +329,30 @@ impl Queue {
         let r = f(&mut tmp);
         b.mem.bytes(s1).copy_from_slice(&tmp[..s1]);
         b.mem2.bytes(s2).copy_from_slice(&tmp[s1..]);
+        // What the decoder wrote back was the scratch copy, not the planes.
+        b.mem.write_back(s1);
+        b.mem2.write_back(s2);
         r
     }
+}
+
+/// For the test codec: a frame of two planes reaches both buffers, and both are written back from the CPU's caches.
+pub(super) fn check_two_planes() -> Result<(), &'static str> {
+    const S1: usize = 3 * 4096;
+    const S2: usize = 6000;
+    let (Ok(mem), Ok(mem2)) = (Mem::alloc_below(S1, usize::MAX), Mem::alloc_below(S2, usize::MAX)) else { return Err("no memory") };
+    let mut q = Queue::new(FOURCC_NV12M);
+    (q.size, q.size2, q.nplanes) = (S1 as u32, S2 as u32, 2);
+    q.bufs.push(Buf { mem, mem2, fds: [-1; 2], uptr: [0; 2], len: [S1 as u32, S2 as u32], st: BState::Dequeued, used: 0, flags: 0, seq: 0, ts_sec: 0, ts_usec: 0, req: 0 });
+    let before = super::mem::WRITTEN_BACK.load(Ordering::Relaxed);
+    q.with_image(0, |dst| dst.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8));
+    let done = super::mem::WRITTEN_BACK.load(Ordering::Relaxed) - before;
+    let b = &q.bufs[0];
+    let whole = b.mem.bytes(S1).iter().chain(b.mem2.bytes(S2).iter()).enumerate().all(|(i, v)| *v == (i % 251) as u8);
+    q.free();
+    if !whole { return Err("the planes do not hold the image"); }
+    if done != S1 + S2 { return Err("the planes are not written back"); }
+    Ok(())
 }
 
 /// A job an `asynchronous` driver is working on.

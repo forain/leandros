@@ -178,7 +178,7 @@ Every boot spawns two canaries (`kexit0`, `kexit1`); test `test_kthread_exit` in
 
 **Implemented** (what strace and gdb need): `TRACEME`, `ATTACH`, `SEIZE`, `DETACH`, `CONT`, `SYSCALL`, `SINGLESTEP`, `KILL`, `INTERRUPT`, `LISTEN`, `SETOPTIONS` (syscall marking; fork, vfork, clone, exec, vfork-done and exit events; `EXITKILL`), `GETEVENTMSG`, `GETSIGINFO`/`SETSIGINFO`, `GETSIGMASK`/`SETSIGMASK`, `GET_SYSCALL_INFO`, `PEEKTEXT`/`PEEKDATA`/`POKETEXT`/`POKEDATA`, `GETREGSET`/`SETREGSET` (general and floating-point registers; on aarch64 also TLS and the system call number), and on x86-64 `PEEKUSER`/`POKEUSER`, `GETREGS`/`SETREGS`, `GETFPREGS`/`SETFPREGS`.
 
-**Not implemented:** hardware breakpoints and watchpoints (a debugger is told there is no free slot and single-steps instead), the AVX halves (`NT_X86_XSTATE`), seccomp events, `/proc/<pid>/mem`, `process_vm_readv`/`writev`. An unknown request is `EIO`.
+**Not implemented:** hardware breakpoints and watchpoints (a debugger is told there is no free slot and single-steps instead), the AVX halves (`NT_X86_XSTATE`), seccomp events. An unknown request is `EIO`.
 
 - **Who may attach** (`may_attach`, decided in the `RUN_QUEUE` hold that makes the link): not one's own process, a kernel thread, an exiting or already traced thread; real ids equal to all ids of the target, or `CAP_SYS_PTRACE` over its user namespace; the target dumpable, or that capability; no more permitted capabilities than the tracer; then the scope. Every other request is `ESRCH` to anyone but the tracer thread.
 - **execve:** an attach waits from the look at the file's set-ID bits to the commit of the new credentials (`Task::exec_guard`). Under a tracer without `CAP_SYS_PTRACE` set-ID bits give nothing.
@@ -189,6 +189,7 @@ Every boot spawns two canaries (`kexit0`, `kexit1`); test `test_kthread_exit` in
 - **Single step:** TF on x86-64; `SPSR.SS` with `MDSCR_EL1.SS` on aarch64. A system call is one step; a step with a signal ends at the handler's first instruction.
 - **Reports:** `wait4`/`waitid` look at the caller's tracees first. The parent is told of a tracee's death at once; Linux waits until the tracer has collected it.
 - **Cost:** an untraced thread pays nothing; the system call path tests a word it reads anyway.
+- **Another process's memory** (`process_vm_readv`/`process_vm_writev`, `/proc/<pid>/mem`): the same switch and the rule for attaching. Without the switch the calls are `ENOSYS` and only one's own `mem` opens. The calls keep to the rights of the pages and end at the first forbidden one with a partial result. `mem` passes over them, as a debugger needs: a write to a private page makes the process its own copy; a shared mapping that the process may not write is `EIO`. An open `mem` belongs to its address space: after `execve` or exit it reads and writes 0 bytes.
 
 Tests: the `ptrace_*` cases of `exectest`, `ptracetest.py`.
 
@@ -234,6 +235,7 @@ Only the CPU that owns a task's slot may free it, because the kernel stack may b
 | Program paths | [sched/src/exepath.rs](../../sched/src/exepath.rs) |
 | Credentials, capabilities | [sched/src/cred.rs](../../sched/src/cred.rs), [sched/src/caps.rs](../../sched/src/caps.rs) |
 | ptrace | [sched/src/ptrace.rs](../../sched/src/ptrace.rs) |
+| Another process's memory | [kernel/src/process_vm.rs](../../kernel/src/process_vm.rs), `mem_spec` in [servers/procfs/src/lib.rs](../../servers/procfs/src/lib.rs) |
 | ELF loader | [elf/src/lib.rs](../../elf/src/lib.rs) |
 | `sys_execve`, `sys_clone_or_fork`, wait, pidfd, `chroot`, `setpriority` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
 

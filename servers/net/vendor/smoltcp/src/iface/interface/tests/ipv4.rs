@@ -413,6 +413,53 @@ fn test_handle_valid_arp_request(#[case] medium: Medium) {
     );
 }
 
+/// LEANDROS: ARP of a neighbour outside the subnets of the interface counts if a route without a router leads to it, and
+/// that of one inside a subnet also when a longer route through a router covers it.
+#[rstest]
+#[case(Medium::Ethernet)]
+#[cfg(all(feature = "medium-ethernet", feature = "proto-ipv6"))]
+fn test_arp_reply_on_link_route(#[case] medium: Medium) {
+    use crate::iface::Route;
+    let (mut iface, mut sockets, _device) = setup(medium);
+    let local = Ipv4Address([192, 168, 1, 1]);
+    let hw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]);
+    let route = |to, len, via_router| Route { cidr: IpCidr::new(IpAddress::Ipv4(to), len), via_router, preferred_until: None, expires_at: None };
+    let (on_link, routed, unknown) = (Ipv4Address([198, 51, 100, 7]), Ipv4Address([198, 51, 100, 8]), Ipv4Address([198, 51, 100, 9]));
+    // In our /24, below a /32 and a /25 through a router.
+    let (inside32, inside25) = (Ipv4Address([192, 168, 1, 50]), Ipv4Address([192, 168, 1, 200]));
+    let router = IpAddress::v4(192, 168, 1, 2);
+    iface.routes_mut().update(|t| {
+        t.push(route(on_link, 32, Route::ON_LINK)).unwrap();
+        t.push(route(routed, 32, router)).unwrap();
+        t.push(route(inside32, 32, router)).unwrap();
+        t.push(route(Ipv4Address([192, 168, 1, 128]), 25, router)).unwrap();
+    });
+    for peer in [inside32, inside25] {
+        assert_eq!(iface.inner.route(&peer.into(), iface.inner.now), Some(router));
+    }
+    let peers = [(on_link, true), (routed, false), (unknown, false), (inside32, true), (inside25, true)];
+    for (operation, (peer, taken)) in [ArpOperation::Reply, ArpOperation::Request].into_iter().flat_map(|o| peers.map(|p| (o, p))) {
+        iface.inner.neighbor_cache.flush();
+        if operation == ArpOperation::Reply { iface.inner.neighbor_cache.note_request(peer.into(), iface.inner.now); }
+        let repr = ArpRepr::EthernetIpv4 {
+            operation,
+            source_hardware_addr: hw,
+            source_protocol_addr: peer,
+            target_hardware_addr: EthernetAddress([2; 6]),
+            target_protocol_addr: local,
+        };
+        let mut bytes = vec![0u8; 42];
+        let mut frame = EthernetFrame::new_unchecked(&mut bytes);
+        frame.set_dst_addr(EthernetAddress([2; 6]));
+        frame.set_src_addr(hw);
+        frame.set_ethertype(EthernetProtocol::Arp);
+        repr.emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
+        let answer = iface.inner.process_ethernet(&mut sockets, PacketMeta::default(), frame.into_inner(), &mut iface.fragments);
+        assert_eq!(answer.is_some(), taken && operation == ArpOperation::Request, "{operation:?} {peer}");
+        assert_eq!(iface.inner.neighbor_cache.lookup(&peer.into(), iface.inner.now).found(), taken, "{operation:?} {peer}");
+    }
+}
+
 #[rstest]
 #[case(Medium::Ethernet)]
 #[cfg(feature = "medium-ethernet")]

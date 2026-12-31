@@ -16,7 +16,7 @@ extern "C" {
     fn uname(b: *mut u8) -> c_int;
     pub fn munmap(a: *mut c_void, len: usize) -> c_int;
     pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
-    fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn clone(f: extern "C" fn(*mut c_void) -> c_int, stack: *mut c_void, flags: c_int, arg: *mut c_void, ...) -> c_int;
 }
@@ -116,14 +116,14 @@ pub unsafe fn target(prepare: unsafe fn() -> bool) -> pid_t {
     if ok { c } else { -1 }
 }
 
-unsafe fn user() -> bool { setgid(1000) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
+pub unsafe fn user() -> bool { setgid(1000) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
 pub unsafe fn as_is() -> bool { true }
-unsafe fn other_user() -> bool { setgid(1000) == 0 && setuid(1001) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
+pub unsafe fn other_user() -> bool { setgid(1000) == 0 && setuid(1001) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
 /// As a set-user-ID program that has gone back to its caller's ids: the saved id is still root's.
-unsafe fn saved_root() -> bool { setgid(1000) == 0 && setresuid(1000, 1000, 0) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
-unsafe fn effective_root() -> bool { setgid(1000) == 0 && setresuid(1000, 0, 0) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
-unsafe fn not_dumpable() -> bool { user() && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
-unsafe fn keeps_caps() -> bool {
+pub unsafe fn saved_root() -> bool { setgid(1000) == 0 && setresuid(1000, 1000, 0) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
+pub unsafe fn effective_root() -> bool { setgid(1000) == 0 && setresuid(1000, 0, 0) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 }
+pub unsafe fn not_dumpable() -> bool { user() && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+pub unsafe fn keeps_caps() -> bool {
     setgid(1000) == 0 && prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
 }
 
@@ -620,7 +620,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     if cstr_is(arg, b"gdb\0") { return gdbcases::run_all(); }
     if geteuid() != 0 { puts(b"ptrace: FAIL (needs root)\0".as_ptr()); return 1; }
     if cstr_is(arg, b"off\0") {
-        return case(b"ptrace_off\0", || unsafe {
+        return memcases::off() + case(b"ptrace_off\0", || unsafe {
             let c = target(as_is);
             step!(1, pt(TRACEME, 0, 0, 0) == ENOSYS);
             step!(2, pt(ATTACH, c, 0, 0) == ENOSYS && pt(SEIZE, c, 0, 0) == ENOSYS);
@@ -628,7 +628,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
         });
     }
     let scope = *arg as c_int - b'0' as c_int;
-    if scope == 2 || scope == 3 { return case(b"ptrace_scope_refuses\0", || unsafe { refuse_all(scope) }); }
+    if scope == 2 || scope == 3 { return memcases::refuse_scope(scope) + case(b"ptrace_scope_refuses\0", || unsafe { refuse_all(scope) }); }
     let mut f = 0;
     f += case(b"ptrace_refuse_ids\0", || unsafe { refuse_ids() });
     f += case(b"ptrace_refuse_self\0", || unsafe { refuse_self() });
@@ -645,6 +645,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     f += case(b"ptrace_tracer_death\0", || unsafe { tracer_death() });
     f += case(b"ptrace_dying_threads\0", || unsafe { dying_threads() });
     f += case(b"ptrace_namespace_end\0", || unsafe { namespace_end() });
+    f += memcases::run_all(scope);
     f += gdbcases::run_all();
     unlink(b"/home/.trace-suid\0".as_ptr());
     unlink(b"/tmp/.trace-xo\0".as_ptr());

@@ -905,38 +905,36 @@ pub(crate) fn routes6(ns: u16) -> Vec<rtnetlink::R6> {
         let v = VIFS.lock();
         for s in sids {
             let Some(x) = v[s as usize].as_ref() else { continue };
-            for &(d, p, g, m) in &x.routes6 { out.push(rtnetlink::R6 { dst: d, plen: p, gw: Some(g), oif: x.ifindex, metric: m, proto: 3 }); }
+            for &(d, p, g, m) in &x.routes6 { out.push(rtnetlink::R6 { dst: d, plen: p, gw: (g != [0; 16]).then_some(g), oif: x.ifindex, metric: m, proto: 3 }); }
         }
     }
     out
 }
 
-/// The vif of `ns` a v6 destination leaves through: the longest on-link prefix.
+/// The vif of `ns` a v6 destination leaves through.
 pub(crate) fn route6_in_ns(ns: u16, dst: [u8; 16]) -> Option<Sid> { route6_via(ns, dst, None) }
 
 /// `route6_in_ns` among the routes over `only`, when one is given.
-pub(crate) fn route6_via(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Sid> {
-    let sids: Vec<Sid> = sids_of(ns).into_iter().filter(|&s| only.map_or(true, |o| o == s)).collect();
-    let mut best: Option<(u8, Sid)> = None;
-    for &s in &sids {
-        for (a, p) in addrs6_of(s) {
-            if a[0] == 0xfe && a[1] == 0x80 { continue; }
-            let full = (p / 8) as usize;
-            let ok = dst[..full] == a[..full] && (p % 8 == 0 || (dst[full] ^ a[full]) >> (8 - p % 8) == 0);
-            if ok && best.map_or(true, |b| p > b.0) { best = Some((p, s)); }
-        }
-    }
-    if best.is_none() {
-        // No on-link prefix: the longest static gateway route (a default route included).
+pub(crate) fn route6_via(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Sid> { best6(ns, dst, only).map(|r| r.sid) }
+
+/// An IPv6 route over a vif.
+pub(crate) struct Via6 { pub plen: u8, pub metric: u32, pub sid: Sid, pub ifindex: u32, pub gw: Option<[u8; 16]> }
+
+/// The route to `dst` over the vifs of `ns`, or over `only`, that are up: the longest prefix, on-link or static, then the lowest metric.
+pub(crate) fn best6(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Via6> {
+    let mut best: Option<Via6> = None;
+    for sid in sids_of(ns).into_iter().filter(|&s| only.map_or(true, |o| o == s)) {
+        let on_link = addrs6_of(sid);
         let v = VIFS.lock();
-        for s in sids {
-            let Some(x) = v[s as usize].as_ref() else { continue };
-            for &(d, p, _, _) in &x.routes6 {
-                if pfx_match(&d, &dst, p) && best.map_or(true, |b| p > b.0) { best = Some((p, s)); }
+        let Some(x) = v[sid as usize].as_ref().filter(|x| x.admin_up) else { continue };
+        let on_link = on_link.iter().filter(|(a, _)| !crate::ip6::is_link_local(a)).map(|&(a, p)| (a, p, [0; 16], 256));
+        for (d, plen, g, metric) in on_link.chain(x.routes6.iter().copied()) {
+            if pfx_match(&d, &dst, plen) && best.as_ref().map_or(true, |b| plen > b.plen || (plen == b.plen && metric < b.metric)) {
+                best = Some(Via6 { plen, metric, sid, ifindex: x.ifindex, gw: (g != [0; 16]).then_some(g) });
             }
         }
     }
-    best.map(|b| b.1)
+    best
 }
 
 fn sids_of(ns: u16) -> Vec<Sid> { NETNS.lock().get(&ns).map_or(Vec::new(), |st| st.sids.iter().copied().collect()) }
@@ -944,6 +942,27 @@ fn sids_of(ns: u16) -> Vec<Sid> { NETNS.lock().get(&ns).map_or(Vec::new(), |st| 
 fn pfx_match(net: &[u8; 16], a: &[u8; 16], p: u8) -> bool {
     let full = (p / 8) as usize;
     net[..full] == a[..full] && (p % 8 == 0 || (net[full] ^ a[full]) >> (8 - p % 8) == 0)
+}
+
+/// Delete the IPv6 route over a link of `ns` that a delete without a device means, the one with the lowest metric. The
+/// link may be down: its routes stay. False: no link has it.
+fn del_route6(ns: u16, op: &RtOp) -> bool {
+    let RtOp::DelRoute6 { dst, plen, gw, oif: 0, metric } = op else { return false };
+    let sids = sids_of(ns);
+    let sid = {
+        let mut v = VIFS.lock();
+        let hit = sids.into_iter().filter_map(|s| {
+            let x = v[s as usize].as_ref().filter(|x| x.netns == ns && is_tun_kind(x.kind))?;
+            let is = |r: &([u8; 16], u8, [u8; 16], u32)| r.0 == *dst && r.1 == *plen && gw.map_or(true, |g| r.2 == g) && metric.map_or(true, |m| r.3 == m);
+            x.routes6.iter().enumerate().filter(|(_, r)| is(r)).map(|(i, r)| (r.3, s, i)).min()
+        }).min();
+        let Some((_, s, i)) = hit else { return false };
+        if let Some(x) = v[s as usize].as_mut() { x.routes6.remove(i); }
+        s
+    };
+    resync_routes(ns, sid);
+    drivers::netdev::kick();
+    true
 }
 
 /// Apply an IPv6 gateway-route write to a vif of `ns`; None when `oif`/gateway names no vif of ours.
@@ -956,6 +975,7 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
             _ => return None,
         };
         let sids = sids_of(ns);
+        let routes = NETNS.lock().get(&ns).map_or(Vec::new(), |st| st.routes.clone());
         let mut v = VIFS.lock();
         let by_oif = if oif != 0 { sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == oif && is_tun_kind(x.kind))) } else { None };
         if oif != 0 && by_oif.is_none() { return None; }
@@ -971,14 +991,23 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
         sid = sd;
         let x = v[sd as usize].as_mut()?;
         if add {
-            // Connected (on-link) routes come from the addresses; pasta/ip re-add them when duplicating a host's table.
-            let Some(g) = gw else { return Some(if plen == 0 { 95 } else { 0 }) };
-            if !crate::ip6::is_link_local(&g) && !x.addrs6.iter().any(|&(a, p)| pfx_match(&a, &g, p)) { return Some(101); }
+            let g = match gw {
+                Some(g) => {
+                    if !crate::ip6::is_link_local(&g) && !x.addrs6.iter().any(|&(a, p)| pfx_match(&a, &g, p)) { return Some(101); }
+                    g
+                }
+                None => {
+                    // Connected routes come from the addresses; pasta/ip re-add them when duplicating a host's table.
+                    if crate::ip6::is_link_local(&dst) || dst[0] == 0xff
+                        || x.addrs6.iter().any(|&(a, p)| p == plen && pfx_match(&a, &dst, p)) { return Some(0); }
+                    [0; 16]
+                }
+            };
             let m = metric.unwrap_or(1024);
             if let Some(i) = x.routes6.iter().position(|r| r.0 == dst && r.1 == plen && r.3 == m) {
                 if replace && !excl { x.routes6.remove(i); } else { return Some(17); }
             }
-            if x.routes6.len() >= 32 { return Some(105); }
+            if x.routes6.len() >= 32 || stack_full(&routes, sd, &x.addrs, x.routes6.len() + 1) { return Some(105); }
             x.routes6.push((dst, plen, g, m));
         } else {
             let Some(i) = x.routes6.iter().position(|r| r.0 == dst && r.1 == plen && gw.map_or(true, |g| r.2 == g) && metric.map_or(true, |m| r.3 == m)) else { return Some(3) };
@@ -988,6 +1017,14 @@ fn rtnl_route6(ns: u16, op: RtOp) -> Option<i32> {
     resync_routes(ns, sid);
     drivers::netdev::kick();
     Some(0)
+}
+
+/// Is a route write in the initial namespace one over a virtual link, named or (a new route) found by its gateway, and not over
+/// a NIC?
+fn over_vif6(op: &RtOp) -> bool {
+    let (RtOp::AddRoute6 { gw, oif, .. } | RtOp::DelRoute6 { gw, oif, .. }) = op else { return false };
+    if *oif != 0 { return sid_by_ifindex(0, *oif).is_some(); }
+    matches!(op, RtOp::AddRoute6 { .. }) && gw.is_some_and(|g| !crate::ip6::is_link_local(&g) && crate::ip6::route_any(smoltcp::wire::Ipv6Address(g)).is_some_and(|s| s >= FIRST_DYN))
 }
 
 fn resync_routes(ns: u16, sid: Sid) {
@@ -1030,45 +1067,51 @@ fn rtnl_addr6(ns: u16, op: RtOp) -> Option<i32> {
     Some(0)
 }
 
-/// Rebuild the stack's gateway routes from the namespace's route list.
+const _: () = assert!(vifsel::STACK_ROUTES == smoltcp::iface::ROUTE_CAPACITY);
+
+/// Rebuild the stack's routes from the namespace's route list and the link's IPv6 routes. Whoever adds a route sees to it
+/// that the stack holds them all (`stack_full`).
 fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
     if sid < FIRST_DYN { return; } // a NIC: its configuration sets them
     if let Some(s) = stack_for(sid).as_mut() {
         s.interface.routes_mut().update(|t| {
             t.clear();
-            // Those of the main table first; one that is in two tables counts once (`vifsel::clash`: they have one gateway).
-            let main = |r: &&vifsel::Route| r.table == crate::rules::TABLE_MAIN;
-            let on = || routes.iter().filter(|r| r.oif == sid);
-            for r in on().filter(main).chain(on().filter(|r| !main(r) && !on().any(|q| main(&q) && (q.dst, q.prefix, q.gw) == (r.dst, r.prefix, r.gw)))) {
-                let Some(g) = r.gw else { continue };
+            let (v4, v6) = VIFS.lock()[sid as usize].as_ref()
+                .map_or((Vec::new(), Vec::new()), |x| (vifsel::stack_routes(routes, sid, &x.addrs), x.routes6.clone()));
+            for r in v4 {
+                let via_router = r.gw.map_or(smoltcp::iface::Route::ON_LINK, |g| IpAddress::v4(g[0], g[1], g[2], g[3]));
                 let _ = t.push(smoltcp::iface::Route {
-                    cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix),
-                    via_router: IpAddress::v4(g[0], g[1], g[2], g[3]),
-                    preferred_until: None, expires_at: None,
+                    cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix), via_router, preferred_until: None, expires_at: None,
                 });
             }
-            let r6: Vec<_> = VIFS.lock()[sid as usize].as_ref().map_or(Vec::new(), |x| x.routes6.clone());
-            for (d, p, g, _) in r6 {
-                let _ = t.push(smoltcp::iface::Route {
-                    cidr: IpCidr::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(d)), p),
-                    via_router: IpAddress::Ipv6(smoltcp::wire::Ipv6Address(g)),
-                    preferred_until: None, expires_at: None,
-                });
-            }
+            let v6: Vec<_> = v6.into_iter().map(|(d, p, g, m)| (d, p, (g != [0; 16]).then_some(g), m)).collect();
+            for r in crate::ip6::stack_routes(&v6) { let _ = t.push(r); }
         });
     }
+}
+
+/// Would the stack of `sid` hold less than the IPv4 routes `routes` and `v6` IPv6 routes over it?
+fn stack_full(routes: &[vifsel::Route], sid: Sid, addrs: &[([u8; 4], u8)], v6: usize) -> bool {
+    vifsel::stack_routes(routes, sid, addrs).len() + v6 > vifsel::STACK_ROUTES
 }
 
 fn sid_of_index(st: &NetNsState, v: &vifsel::VifTable, index: u32) -> Option<Sid> {
     st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| is_tun_kind(x.kind) && x.ifindex == index))
 }
 
+/// One rtnetlink write at a time, as on Linux: the room in a stack's route table is looked up and used in separate steps.
+static RTNL: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// Apply a parsed rtnetlink write to a tun/tap of `ns`. 0 or a positive errno.
 pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), CAP_NET_ADMIN) { return 1; }
+    let _f = sched::ksync::MustFinish::new();
+    let _one = RTNL.lock();
     match op {
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } if sid_by_ifindex(ns, match &op { RtOp::AddAddr6 { index, .. } | RtOp::DelAddr6 { index, .. } => *index, _ => 0 }).is_some() => rtnl_addr6(ns, op).unwrap_or(19),
-        RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } if ns != 0 => rtnl_route6(ns, op).unwrap_or(19),
+        RtOp::DelRoute6 { oif: 0, .. } if del_route6(ns, &op) => 0,
+        RtOp::DelRoute6 { oif: 0, .. } if ns != 0 => 3, // ESRCH
+        RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } if ns != 0 || over_vif6(&op) => rtnl_route6(ns, op).unwrap_or(19),
         RtOp::AddAddr6 { .. } | RtOp::DelAddr6 { .. } | RtOp::AddRoute6 { .. } | RtOp::DelRoute6 { .. } => crate::ip6::apply(ns, op),
         RtOp::SetLink { index, up, mtu, mac, name, master, ns: nsel } => {
             let sid;
@@ -1208,13 +1251,14 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                     .is_some_and(|x| x.addrs.iter().any(|&(a, p)| p <= r.prefix && crate::rules::covers(a, p, r.dst)));
                 if nic.is_none() && vifsel::clash(&st.routes, &new, direct) { return 95; }
                 let same = |r: &vifsel::Route| r.table == table && r.dst == dst && r.prefix == prefix && r.metric == metric;
-                if st.routes.iter().any(same) {
-                    if !replace { return 17; }
-                    st.routes.retain(|r| !same(r));
-                }
-                if st.routes.len() >= 64 { return 105; }
-                st.routes.push(new);
-                routes = st.routes.clone();
+                if !replace && st.routes.iter().any(same) { return 17; }
+                let mut next: Vec<_> = st.routes.iter().filter(|r| !same(r)).copied().collect();
+                if next.len() >= 64 { return 105; }
+                next.push(new);
+                // What the stack of a link can't hold is refused. A NIC's stack takes none of these.
+                if sid >= FIRST_DYN && v[sid as usize].as_ref().is_some_and(|x| stack_full(&next, sid, &x.addrs, x.routes6.len())) { return 105; }
+                st.routes = next.clone();
+                routes = next;
             }
             sync_routes(sid, &routes);
             drivers::netdev::kick();

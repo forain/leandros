@@ -52,6 +52,7 @@ A synthetic file system is a tree of attributes and providers declared in tables
 - Registries push change events into the tree; the tree does not poll.
 - A node can carry a **gate** that is evaluated once at open and kept in the handle: `/proc/<pid>/environ`, `maps` and `smaps` run Linux's ptrace-read check there, and a `/proc/sys` write checks privilege.
 - Reads go by handle: the chunks of one descriptor's read come from one snapshot.
+- `Spec::live(open, read, write)` is a file whose contents stay where they are (`/proc/<pid>/mem`): `open` checks the right and returns what the handle keeps; the data moves in pieces of at most a page, and nothing is kept between them.
 - Inode numbers are a hash of the canonical path, so `stat` and `readdir` agree.
 
 ### Shrinkers and `drop_caches`

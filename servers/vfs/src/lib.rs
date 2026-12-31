@@ -4539,7 +4539,7 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
 }
 
 /// The `/proc/<pid>/` files the synth mount owns (names).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"cmdline", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap", b"auxv",
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"cmdline", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap", b"auxv", b"mem",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
@@ -14436,7 +14436,7 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"smaps_rollup", 8, 0o444, true), (b"pagemap", 8, 0o400, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
     (b"setgroups", 8, 0o644, true), (b"oom_score_adj", 8, 0o644, true),
-    (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true),
+    (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true), (b"mem", 8, 0o600, true),
     (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
 ];
 /// Why [`mode_allows`] refuses a write: a text of /proc has an errno of its own when the descriptor is open for writing.
@@ -15145,6 +15145,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     // An object of the tmpfs pool: is it a directory?
     let mut pooled: Option<bool> = None;
     let mut pin = PoolPin(None);
+    let mut offset = tmpofd::Reserved::default();
     let mut fifo_pending: Option<FifoWait> = None;
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
@@ -15269,6 +15270,8 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
                 tmp_find(&tmp, path).map_or(false, |i| tmp[tmp_owner(&tmp, i)].uid != cred.euid)
             };
             let mount_dir = if foreign { file_mount_dir(path) } else { None };
+            // An open that may make or empty the file has its offset first: refused after that, it would leave a new or an emptied file.
+            if (create || trunc) && !offset.reserve() { return err_reply(-23); } // ENFILE
 
             let mut tmp = TMP_FILES.lock();
             // One lookup: the pool stays locked for as long as this is used.
@@ -15890,7 +15893,7 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
     let mut kind = kind;
     if let VnodeKind::TmpFile { idx, pos, ofd, .. } = &mut kind {
         if !pooled.unwrap_or_else(|| TMP_FILES.lock()[*idx].is_dir) {
-            let Some(n) = tmpofd::alloc(*pos) else {
+            let Some(n) = offset.take(*pos) else {
                 tmp_release_ephemeral(*idx);
                 return err_reply(-23); // ENFILE
             };

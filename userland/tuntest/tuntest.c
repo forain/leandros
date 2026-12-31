@@ -12,6 +12,11 @@
  *   tcp_out / tcp_in  TCP in a netns over a tap: connect (SYN frame, injected
  *                SYN-ACK, data, FIN) and listen/accept (injected SYN)
  *   selfconn_*   connect to the ns's own tap address reaches its own listener, nothing on the tap
+ *   hostroute_*  initial namespace: a /32 route over a tun wins over the subnet of the NIC that holds the address
+ *   route_*      own namespace: a gateway inside the link's subnet, IPv6 routes without one, many routes over one link
+ *   route6_*     own namespace: a default route without a gateway, the metric of two equal prefixes, a route longer than a subnet
+ *   route6_nic_* initial namespace: an IPv6 route without a gateway over the NIC, two metrics, default routes added and deleted
+ *   route6_host_ns_* initial namespace: IPv6 routes over a tun beside those of the NIC
  * Run as root.
  */
 #define _GNU_SOURCE
@@ -21,6 +26,7 @@
 #include <grp.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netpacket/packet.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -1210,6 +1216,443 @@ static int persist_ns_cases(void)
     return nfail != 0;
 }
 
+/* The first interface with an IPv4 subnet of /8../28 that is no loopback and no tun: its address and mask. */
+static int nic_subnet(uint32_t *addr, uint32_t *mask)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0), found = 0;
+    struct if_nameindex *ni = if_nameindex();
+    for (struct if_nameindex *i = ni; i && i->if_index && !found; i++) {
+        struct ifreq r;
+        if (strncmp(i->if_name, "eth", 3) && strncmp(i->if_name, "en", 2) && strncmp(i->if_name, "wl", 2)) continue;
+        memset(&r, 0, sizeof r);
+        strncpy(r.ifr_name, i->if_name, IFNAMSIZ - 1);
+        if (ioctl(s, SIOCGIFADDR, &r) < 0) continue;
+        *addr = ntohl(((struct sockaddr_in *)&r.ifr_addr)->sin_addr.s_addr);
+        if (ioctl(s, SIOCGIFNETMASK, &r) < 0) continue;
+        *mask = ntohl(((struct sockaddr_in *)&r.ifr_netmask)->sin_addr.s_addr);
+        found = *addr && *mask >= 0xff000000u && *mask <= 0xfffffff0u;
+    }
+    if (ni) if_freenameindex(ni);
+    close(s);
+    return found;
+}
+
+static int host_route(int s, int type, uint32_t dst, int oif)
+{
+    struct rtmsg r = { .rtm_family = AF_INET, .rtm_dst_len = 32, .rtm_table = RT_TABLE_MAIN,
+                       .rtm_protocol = RTPROT_BOOT, .rtm_scope = RT_SCOPE_LINK, .rtm_type = RTN_UNICAST };
+    struct nlb m;
+    uint32_t d = htonl(dst);
+    nl_begin(&m, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 4);
+    nl_attr(&m, RTA_OIF, &oif, 4);
+    return nl_do(s, &m);
+}
+
+/* The interface RTM_GETROUTE names for `dst`, 0 without one. */
+static int route_oif(int s, uint32_t dst)
+{
+    struct rtmsg r = { .rtm_family = AF_INET, .rtm_dst_len = 32 };
+    struct nlb m;
+    uint32_t d = htonl(dst);
+    char b[2048];
+    nl_begin(&m, RTM_GETROUTE, 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 4);
+    ((struct nlmsghdr *)m.b)->nlmsg_len = m.len;
+    if (send(s, m.b, m.len, 0) != m.len) return 0;
+    ssize_t n = recv(s, b, sizeof b, 0);
+    struct nlmsghdr *h = (struct nlmsghdr *)b;
+    if (n < (ssize_t)NLMSG_HDRLEN || h->nlmsg_type != RTM_NEWROUTE) return 0;
+    int al = RTM_PAYLOAD(h);
+    for (struct rtattr *a = RTM_RTA(NLMSG_DATA(h)); RTA_OK(a, al); a = RTA_NEXT(a, al))
+        if (a->rta_type == RTA_OIF) return *(int *)RTA_DATA(a);
+    return 0;
+}
+
+/* Does a datagram to `dst` come out of the tun `fd`? */
+static int out_of_tun(int fd, uint32_t dst)
+{
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(dst) };
+    int u = socket(AF_INET, SOCK_DGRAM, 0), got = 0;
+    unsigned char b[2048];
+    sendto(u, "hr", 2, 0, (struct sockaddr *)&to, sizeof to);
+    for (int i = 0, n; i < 8 && !got && (n = rd_timeout(fd, b, sizeof b, 500)) > 0; i++)
+        got = n >= 20 && b[0] >> 4 == 4 && !memcmp(b + 16, &to.sin_addr, 4);
+    close(u);
+    return got;
+}
+
+static int host_route_cases(void)
+{
+    uint32_t addr, mask;
+    if (!nic_subnet(&addr, &mask)) { printf("hostroute: SKIP (no NIC with an IPv4 subnet)\n"); return 0; }
+    /* Two neighbours near the end of the subnet, neither this host nor the broadcast address. */
+    uint32_t far = (addr | ~mask) - 3, near = far - 1;
+    if (far == addr) far--, near--;
+    if (near == addr) near--;
+    int fd = tun_open("hrt0", F_TUN | F_NO_PI, NULL), s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK("hostroute_setup", fd >= 0 && s >= 0 && set_addr("hrt0", "10.231.7.1", "255.255.255.0") == 0);
+    int tun = if_nametoindex("hrt0"), nic = route_oif(s, far);
+    CHECK("hostroute_nic_before", nic && nic != tun);
+    CHECK("hostroute_add", host_route(s, RTM_NEWROUTE, far, tun) == 0);
+    CHECK("hostroute_lookup", route_oif(s, far) == tun);
+    CHECK("hostroute_traffic", out_of_tun(fd, far));
+    CHECK("hostroute_neighbour_stays", route_oif(s, near) == nic && !out_of_tun(fd, near));
+    CHECK("hostroute_del", host_route(s, RTM_DELROUTE, far, tun) == 0);
+    CHECK("hostroute_nic_after", route_oif(s, far) == nic && !out_of_tun(fd, far));
+    /* The address of the NIC stays its own. */
+    CHECK("hostroute_own_add", host_route(s, RTM_NEWROUTE, addr, tun) == 0);
+    CHECK("hostroute_own_address", !out_of_tun(fd, addr));
+    host_route(s, RTM_DELROUTE, addr, tun);
+    close(s); close(fd);
+    printf("host_route_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
+/* An IPv4 route of the main table over `oif`; `gw` 0 for none. 0 or the errno. */
+static int route4(int s, int type, uint32_t dst, int plen, uint32_t gw, int oif)
+{
+    struct rtmsg r = { .rtm_family = AF_INET, .rtm_dst_len = plen, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT,
+                       .rtm_scope = gw ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK, .rtm_type = RTN_UNICAST };
+    struct nlb m;
+    uint32_t d = htonl(dst), g = htonl(gw);
+    nl_begin(&m, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 4);
+    if (gw) nl_attr(&m, RTA_GATEWAY, &g, 4);
+    nl_attr(&m, RTA_OIF, &oif, 4);
+    return nl_do(s, &m);
+}
+
+/* An IPv6 route over `oif`; `gw` NULL for none, `metric` 0 for the kernel's choice. 0 or the errno. */
+static int route6_gw(int s, int type, const char *dst, int plen, const char *gw, int oif, uint32_t metric)
+{
+    struct rtmsg r = { .rtm_family = AF_INET6, .rtm_dst_len = plen, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT,
+                       .rtm_scope = RT_SCOPE_UNIVERSE, .rtm_type = RTN_UNICAST };
+    struct nlb m;
+    struct in6_addr d, g;
+    inet_pton(AF_INET6, dst, &d);
+    nl_begin(&m, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &r, sizeof r);
+    if (plen) nl_attr(&m, RTA_DST, &d, 16);
+    if (gw) { inet_pton(AF_INET6, gw, &g); nl_attr(&m, RTA_GATEWAY, &g, 16); }
+    if (oif) nl_attr(&m, RTA_OIF, &oif, 4);
+    if (metric) nl_attr(&m, RTA_PRIORITY, &metric, 4);
+    return nl_do(s, &m);
+}
+
+/* The same without a gateway. */
+static int route6(int s, int type, const char *dst, int plen, int oif) { return route6_gw(s, type, dst, plen, NULL, oif, 0); }
+
+/* The interface RTM_GETROUTE names for the IPv6 address `dst`, 0 without one. */
+static int route6_oif(int s, const char *dst)
+{
+    struct rtmsg r = { .rtm_family = AF_INET6, .rtm_dst_len = 128 };
+    struct nlb m;
+    struct in6_addr d;
+    char b[2048];
+    inet_pton(AF_INET6, dst, &d);
+    nl_begin(&m, RTM_GETROUTE, 0, &r, sizeof r);
+    nl_attr(&m, RTA_DST, &d, 16);
+    ((struct nlmsghdr *)m.b)->nlmsg_len = m.len;
+    if (send(s, m.b, m.len, 0) != m.len) return 0;
+    ssize_t n = recv(s, b, sizeof b, 0);
+    struct nlmsghdr *h = (struct nlmsghdr *)b;
+    if (n < (ssize_t)NLMSG_HDRLEN || h->nlmsg_type != RTM_NEWROUTE) return 0;
+    int al = RTM_PAYLOAD(h);
+    for (struct rtattr *a = RTM_RTA(NLMSG_DATA(h)); RTA_OK(a, al); a = RTA_NEXT(a, al))
+        if (a->rta_type == RTA_OIF) return *(int *)RTA_DATA(a);
+    return 0;
+}
+
+/* Which neighbour does the link behind `fd` (Ethernet frames) ask for when datagrams go to `dst`? 1: `want`, -1: `other`, 0: neither
+ * within `tries` half seconds. */
+static int nd_asks(int fd, const char *dst, const char *want, const char *other, int tries)
+{
+    struct sockaddr_in6 to = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
+    struct in6_addr w, o;
+    unsigned char b[2048];
+    inet_pton(AF_INET6, dst, &to.sin6_addr);
+    inet_pton(AF_INET6, want, &w);
+    inet_pton(AF_INET6, other, &o);
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), got = 0;
+    while (rd_timeout(fd, b, sizeof b, 0) > 0) ;
+    for (int k = 0; k < tries && !got; k++) {
+        sendto(u, "nd", 2, 0, (struct sockaddr *)&to, sizeof to);
+        for (int i = 0, n; i < 32 && !got && (n = rd_timeout(fd, b, sizeof b, 500)) > 0; i++) {
+            if (n < 14 + 40 + 24 || b[12] != 0x86 || b[13] != 0xdd || b[14 + 6] != 58 || b[14 + 40] != 135) continue;
+            if (!memcmp(b + 14 + 48, &w, 16)) got = 1;
+            else if (!memcmp(b + 14 + 48, &o, 16)) got = -1;
+        }
+    }
+    close(u);
+    return got;
+}
+
+/* Does the stack behind tap `fd` ask for the address `want` when a datagram goes to `dst`? Not if it asks for `dst` first. */
+static int arp_asks(int fd, uint32_t dst, uint32_t want)
+{
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(dst) };
+    int u = socket(AF_INET, SOCK_DGRAM, 0), got = 0;
+    unsigned char b[2048];
+    sendto(u, "gw", 2, 0, (struct sockaddr *)&to, sizeof to);
+    for (int i = 0, n; i < 32 && !got && (n = rd_timeout(fd, b, sizeof b, 3000)) > 0; i++) {
+        if (n < 42 || b[12] != 8 || b[13] != 6 || b[21] != 1) continue;
+        uint32_t t = (uint32_t)b[38] << 24 | b[39] << 16 | b[40] << 8 | b[41];
+        if (t == want) got = 1;
+        else if (t == dst) got = -1;
+    }
+    close(u);
+    return got == 1;
+}
+
+/* Does a datagram to `dst` come out of the tun `fd` (IFF_NO_PI)? */
+static int out_of_tun6(int fd, const char *dst)
+{
+    struct sockaddr_in6 to = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
+    inet_pton(AF_INET6, dst, &to.sin6_addr);
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), got = 0;
+    unsigned char b[2048];
+    sendto(u, "r6", 2, 0, (struct sockaddr *)&to, sizeof to);
+    for (int i = 0, n; i < 16 && !got && (n = rd_timeout(fd, b, sizeof b, 500)) > 0; i++)
+        got = n >= 40 && b[0] >> 4 == 6 && !memcmp(b + 24, &to.sin6_addr, 16);
+    close(u);
+    return got;
+}
+
+static int link_up(const char *ifn, int up)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, ifn);
+    int rc = ioctl(s, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags = up ? ifr.ifr_flags | IFF_UP : ifr.ifr_flags & ~IFF_UP;
+    rc |= ioctl(s, SIOCSIFFLAGS, &ifr);
+    close(s);
+    return rc;
+}
+
+/* Routes over the tun `fd`, interface `ui`, are deleted by their prefix alone, and by their gateway `gw` while the link is down. */
+static void route6_del_cases(int s, int fd, const char *ifn, int ui, const char *gw)
+{
+    CHECK("route6_del_prefix_add", route6(s, RTM_NEWROUTE, "fd00:d::", 64, ui) == 0 && out_of_tun6(fd, "fd00:d::5"));
+    CHECK("route6_del_prefix", route6(s, RTM_DELROUTE, "fd00:d::", 64, 0) == 0);
+    CHECK("route6_del_prefix_gone", !out_of_tun6(fd, "fd00:d::5"));
+    CHECK("route6_del_prefix_again", route6(s, RTM_DELROUTE, "fd00:d::", 64, 0) == ESRCH);
+    CHECK("route6_del_gateway_add", route6_gw(s, RTM_NEWROUTE, "fd00:26::", 64, gw, 0, 0) == 0 && out_of_tun6(fd, "fd00:26::5"));
+    CHECK("route6_del_gateway_other", route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, "fd00:27::1", 0, 0) == ESRCH);
+    CHECK("route6_del_gateway_down", link_up(ifn, 0) == 0 && route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, gw, 0, 0) == 0);
+    CHECK("route6_del_gateway_gone", link_up(ifn, 1) == 0 && !out_of_tun6(fd, "fd00:26::5")
+          && route6_gw(s, RTM_DELROUTE, "fd00:26::", 64, gw, ui, 0) == ESRCH);
+}
+
+/* Do a datagram and a TCP connection to the host's own address `ip` arrive here, with nothing for it on the tun `fd`? */
+static int stays_local6(int fd, const char *ip)
+{
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6 };
+    socklen_t al = sizeof a;
+    unsigned char b[2048];
+    int ok = 1, one = 0;
+    inet_pton(AF_INET6, ip, &a.sin6_addr);
+    while (rd_timeout(fd, b, sizeof b, 0) > 0) ;
+
+    int r = socket(AF_INET6, SOCK_DGRAM, 0), u = socket(AF_INET6, SOCK_DGRAM, 0);
+    ok &= bind(r, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(r, (struct sockaddr *)&a, &al) == 0;
+    ok &= sendto(u, "own", 3, 0, (struct sockaddr *)&a, sizeof a) == 3 && rd_timeout(r, b, sizeof b, 3000) == 3;
+    if (!ok) printf("stays_local6: no datagram\n");
+    close(u); close(r);
+
+    a.sin6_port = 0;
+    int l = socket(AF_INET6, SOCK_STREAM, 0), c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int tcp = bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 1) == 0 && getsockname(l, (struct sockaddr *)&a, &al) == 0;
+    struct pollfd p = { c, POLLOUT, 0 };
+    socklen_t ol = sizeof one;
+    tcp = tcp && (connect(c, (struct sockaddr *)&a, sizeof a) == 0 || errno == EINPROGRESS) && poll(&p, 1, 5000) == 1
+          && getsockopt(c, SOL_SOCKET, SO_ERROR, &one, &ol) == 0 && one == 0;
+    if (!tcp) printf("stays_local6: no connection\n");
+    close(c); close(l);
+
+    for (int n; (n = rd_timeout(fd, b, sizeof b, 500)) > 0; )
+        if (n >= 40 && b[0] >> 4 == 6 && !memcmp(b + 24, &a.sin6_addr, 16)) { ok = 0; printf("stays_local6: packet on the tun\n"); }
+    return ok && tcp;
+}
+
+/* In a namespace of its own: the next hop of an exact route inside a link's subnet, IPv6 routes without a gateway, and how
+ * many routes a link's stack takes. */
+static int route_cases(void)
+{
+    if (enter_ns() != 0) { printf("route: unshare failed\n"); return 1; }
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+
+    int tap = tun_open("rtap0", F_TAP | F_NO_PI, NULL);
+    CHECK("route_tap", s >= 0 && tap >= 0 && set_addr("rtap0", "10.232.0.1", "255.255.255.0") == 0);
+    int ti = if_nametoindex("rtap0");
+    uint32_t net = 0x0ae80000u, gw = net + 2, far = net + 50, near = net + 60;
+    CHECK("route_gateway_add", route4(s, RTM_NEWROUTE, far, 32, gw, ti) == 0);
+    CHECK("route_gateway_next_hop", arp_asks(tap, far, gw));
+    CHECK("route_gateway_neighbour_stays", arp_asks(tap, near, near));
+    CHECK("route_gateway_del", route4(s, RTM_DELROUTE, far, 32, gw, ti) == 0);
+    CHECK("route_gateway_direct_after", arp_asks(tap, far, far));
+    close(tap);
+
+    int tun = tun_open("rtun0", F_TUN | F_NO_PI, NULL);
+    CHECK("route_tun", tun >= 0 && set_addr("rtun0", "10.233.0.1", "255.255.255.0") == 0 && addr6_add(s, "rtun0", "fd00:9::1", 64) == 0);
+    int ui = if_nametoindex("rtun0");
+    CHECK("route6_none", !out_of_tun6(tun, "fd00:a::5"));
+    CHECK("route6_add", route6(s, RTM_NEWROUTE, "fd00:a::", 64, ui) == 0);
+    CHECK("route6_traffic", out_of_tun6(tun, "fd00:a::5"));
+    CHECK("route6_host_add", route6(s, RTM_NEWROUTE, "fd00:b::7", 128, ui) == 0);
+    CHECK("route6_host_traffic", out_of_tun6(tun, "fd00:b::7") && !out_of_tun6(tun, "fd00:b::8"));
+    CHECK("route6_del", route6(s, RTM_DELROUTE, "fd00:a::", 64, ui) == 0 && route6(s, RTM_DELROUTE, "fd00:b::7", 128, ui) == 0);
+    CHECK("route6_gone", !out_of_tun6(tun, "fd00:a::5"));
+
+    /* A default route without a gateway. */
+    CHECK("route6_default_add", route6(s, RTM_NEWROUTE, "::", 0, ui) == 0);
+    CHECK("route6_default_traffic", out_of_tun6(tun, "2001:db8:5::5"));
+    CHECK("route6_default_del", route6(s, RTM_DELROUTE, "::", 0, ui) == 0 && !out_of_tun6(tun, "2001:db8:5::5"));
+    route6_del_cases(s, tun, "rtun0", ui, "fd00:9::9");
+
+    /* A second link: a host route over it is longer than the subnet of the first, and of two equal prefixes the lower metric counts,
+     * whichever link and order. */
+    int tun2 = tun_open("rtun1", F_TUN | F_NO_PI, NULL);
+    CHECK("route6_second_link", tun2 >= 0 && set_addr("rtun1", "10.235.0.1", "255.255.255.0") == 0 && addr6_add(s, "rtun1", "fd00:e::1", 64) == 0);
+    int u2 = if_nametoindex("rtun1");
+    CHECK("route6_longer_add", route6(s, RTM_NEWROUTE, "fd00:9::50", 128, u2) == 0);
+    CHECK("route6_longer_than_subnet", out_of_tun6(tun2, "fd00:9::50"));
+    CHECK("route6_subnet_stays", out_of_tun6(tun, "fd00:9::51"));
+    CHECK("route6_metric_links_add", route6_gw(s, RTM_NEWROUTE, "fd00:21::", 64, NULL, ui, 20) == 0 && route6_gw(s, RTM_NEWROUTE, "fd00:21::", 64, NULL, u2, 10) == 0
+          && route6_gw(s, RTM_NEWROUTE, "fd00:22::", 64, NULL, ui, 10) == 0 && route6_gw(s, RTM_NEWROUTE, "fd00:22::", 64, NULL, u2, 20) == 0);
+    CHECK("route6_metric_second_link", out_of_tun6(tun2, "fd00:21::5"));
+    CHECK("route6_metric_first_link", out_of_tun6(tun, "fd00:22::5"));
+    CHECK("route6_metric_links_del", route6_gw(s, RTM_DELROUTE, "fd00:21::", 64, NULL, ui, 20) == 0 && route6_gw(s, RTM_DELROUTE, "fd00:22::", 64, NULL, ui, 10) == 0
+          && out_of_tun6(tun2, "fd00:22::5"));
+    close(tun2);
+
+    /* Two gateways of one link. */
+    tap = tun_open("rtap1", F_TAP | F_NO_PI, NULL);
+    CHECK("route6_tap", tap >= 0 && set_addr("rtap1", "10.236.0.1", "255.255.255.0") == 0 && addr6_add(s, "rtap1", "fd00:23::1", 64) == 0);
+    ti = if_nametoindex("rtap1");
+    CHECK("route6_metric_add", route6_gw(s, RTM_NEWROUTE, "fd00:24::", 64, "fd00:23::2", ti, 10) == 0
+          && route6_gw(s, RTM_NEWROUTE, "fd00:24::", 64, "fd00:23::3", ti, 20) == 0);
+    CHECK("route6_metric_lower", nd_asks(tap, "fd00:24::5", "fd00:23::2", "fd00:23::3", 10) == 1);
+    CHECK("route6_metric_del", route6_gw(s, RTM_DELROUTE, "fd00:24::", 64, "fd00:23::2", ti, 10) == 0);
+    CHECK("route6_metric_other_after", nd_asks(tap, "fd00:24::6", "fd00:23::3", "fd00:23::2", 10) == 1);
+    close(tap);
+
+    /* 10.234.i.0/24 over the tun, until one is refused. */
+    uint32_t many = 0x0aea0000u;
+    int n = 0, err = 0;
+    while (n < 200 && (err = route4(s, RTM_NEWROUTE, many + (n << 8), 24, 0, ui)) == 0) n++;
+    printf("route_many: %d routes taken, then errno %d\n", n, err);
+    CHECK("route_many_taken", n >= 32);
+    CHECK("route_many_refused", err == ENOBUFS);
+    CHECK("route_many_20th", out_of_tun(tun, many + (19 << 8) + 1));
+    CHECK("route_many_last", n > 0 && out_of_tun(tun, many + ((n - 1) << 8) + 1));
+    CHECK("route_full_v6", route6(s, RTM_NEWROUTE, "fd00:c::", 64, ui) == ENOBUFS);
+    CHECK("route_full_refused_is_absent", !out_of_tun(tun, many + (n << 8) + 1));
+    CHECK("route_full_del_add", route4(s, RTM_DELROUTE, many, 24, 0, ui) == 0
+          && route4(s, RTM_NEWROUTE, many + (n << 8), 24, 0, ui) == 0 && out_of_tun(tun, many + (n << 8) + 1));
+    close(tun);
+    close(s);
+    printf("route_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
+/* The initial namespace: an IPv6 route without a gateway over the NIC makes its destinations neighbours on that link. */
+static int route6_nic_cases(void)
+{
+    uint32_t a4, mask;
+    if (!nic_subnet(&a4, &mask)) { printf("route6_nic: SKIP (no NIC with an IPv4 subnet)\n"); return 0; }
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), ifi = 0;
+    char name[IFNAMSIZ] = "";
+    struct if_nameindex *ni = if_nameindex();
+    for (struct if_nameindex *i = ni; i && i->if_index && !ifi; i++) {
+        if (strncmp(i->if_name, "eth", 3) && strncmp(i->if_name, "en", 2)) continue;
+        ifi = i->if_index;
+        strncpy(name, i->if_name, IFNAMSIZ - 1);
+    }
+    if (ni) if_freenameindex(ni);
+    if (!ifi) { printf("route6_nic: SKIP (no wired NIC)\n"); return 0; }
+    /* Only a socket for every protocol gets the frames that go out. */
+    int raw = socket(AF_PACKET, SOCK_RAW, htons(0x0003));
+    struct sockaddr_ll l = { .sll_family = AF_PACKET, .sll_ifindex = ifi, .sll_protocol = htons(0x0003) };
+    CHECK("route6_nic_setup", raw >= 0 && bind(raw, (struct sockaddr *)&l, sizeof l) == 0 && addr6_add(s, name, "fd00:1a::1", 64) == 0);
+    CHECK("route6_nic_add", route6(s, RTM_NEWROUTE, "fd00:1b::", 64, ifi) == 0);
+    struct sockaddr_in6 to = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
+    inet_pton(AF_INET6, "fd00:1b::5", &to.sin6_addr);
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), got = 0;
+    unsigned char b[2048];
+    /* Until the address has passed duplicate detection. */
+    for (int k = 0; k < 10 && !got; k++) {
+        sendto(u, "r6", 2, 0, (struct sockaddr *)&to, sizeof to);
+        for (int i = 0, n; i < 32 && !got && (n = rd_timeout(raw, b, sizeof b, 500)) > 0; i++)
+            got = n >= 14 + 40 + 24 && b[12] == 0x86 && b[13] == 0xdd && b[14 + 6] == 58 && b[14 + 40] == 135 && !memcmp(b + 14 + 48, &to.sin6_addr, 16);
+    }
+    CHECK("route6_nic_solicits", got);
+    CHECK("route6_nic_del", route6(s, RTM_DELROUTE, "fd00:1b::", 64, ifi) == 0);
+
+    /* Two gateways for one prefix. */
+    CHECK("route6_nic_metric_add", route6_gw(s, RTM_NEWROUTE, "fd00:1c::", 64, "fd00:1a::2", ifi, 10) == 0
+          && route6_gw(s, RTM_NEWROUTE, "fd00:1c::", 64, "fd00:1a::3", ifi, 20) == 0);
+    CHECK("route6_nic_metric_lower", nd_asks(raw, "fd00:1c::5", "fd00:1a::2", "fd00:1a::3", 10) == 1);
+    CHECK("route6_nic_metric_del", route6_gw(s, RTM_DELROUTE, "fd00:1c::", 64, "fd00:1a::2", ifi, 10) == 0);
+    CHECK("route6_nic_metric_other_after", nd_asks(raw, "fd00:1c::6", "fd00:1a::3", "fd00:1a::2", 10) == 1);
+    route6_gw(s, RTM_DELROUTE, "fd00:1c::", 64, "fd00:1a::3", ifi, 20);
+
+    /* Default routes: they win over an advertised one by their metric, and are gone when deleted. */
+    int routed = route6_oif(s, "2001:db8:6::5");
+    printf("route6_nic: default route before: interface %d\n", routed);
+    CHECK("route6_nic_default_add", route6_gw(s, RTM_NEWROUTE, "::", 0, "fd00:1a::4", ifi, 10) == 0);
+    CHECK("route6_nic_default_used", nd_asks(raw, "2001:db8:6::5", "fd00:1a::4", "2001:db8:6::5", 10) == 1);
+    CHECK("route6_nic_default_del", route6_gw(s, RTM_DELROUTE, "::", 0, "fd00:1a::4", ifi, 10) == 0);
+    CHECK("route6_nic_default_gone", nd_asks(raw, "2001:db8:6::6", "2001:db8:6::6", "fd00:1a::4", 5) == 0 && route6_oif(s, "2001:db8:6::6") == routed);
+    CHECK("route6_nic_default_direct_add", route6_gw(s, RTM_NEWROUTE, "::", 0, NULL, ifi, 10) == 0);
+    CHECK("route6_nic_default_direct", nd_asks(raw, "2001:db8:6::7", "2001:db8:6::7", "fd00:1a::4", 10) == 1);
+    route6_gw(s, RTM_DELROUTE, "::", 0, NULL, ifi, 10);
+    /* Each change of the routes leaves the stack with one copy of the default route: its table does not fill up. */
+    int bad = route6_gw(s, RTM_NEWROUTE, "::", 0, "fd00:1a::4", ifi, 10);
+    for (int i = 0; i < 70; i++)
+        bad |= route6(s, RTM_NEWROUTE, "fd00:1d::", 64, ifi) | route6(s, RTM_DELROUTE, "fd00:1d::", 64, ifi);
+    CHECK("route6_nic_default_repeat", bad == 0 && route6(s, RTM_NEWROUTE, "fd00:1e::", 64, ifi) == 0);
+    CHECK("route6_nic_default_no_copies", nd_asks(raw, "fd00:1e::5", "fd00:1e::5", "fd00:1a::4", 10) == 1);
+    route6(s, RTM_DELROUTE, "fd00:1e::", 64, ifi);
+    route6_gw(s, RTM_DELROUTE, "::", 0, "fd00:1a::4", ifi, 10);
+
+    /* A tun of the initial namespace beside the NIC: the longer prefix counts, then the lower metric. */
+    int tun = tun_open("r6host0", F_TUN | F_NO_PI, NULL);
+    CHECK("route6_host_ns_tun", tun >= 0 && set_addr("r6host0", "10.237.0.1", "255.255.255.0") == 0 && addr6_add(s, "r6host0", "fd00:2a::1", 64) == 0);
+    int ui = if_nametoindex("r6host0");
+    CHECK("route6_host_ns_add", route6(s, RTM_NEWROUTE, "fd00:2b::", 64, ui) == 0);
+    CHECK("route6_host_ns_traffic", out_of_tun6(tun, "fd00:2b::5"));
+    CHECK("route6_host_ns_lookup", route6_oif(s, "fd00:2b::5") == ui);
+    CHECK("route6_host_ns_longer_add", route6(s, RTM_NEWROUTE, "fd00:1a::77", 128, ui) == 0);
+    CHECK("route6_host_ns_longer", route6_oif(s, "fd00:1a::77") == ui && out_of_tun6(tun, "fd00:1a::77"));
+    CHECK("route6_host_ns_shorter_add", route6(s, RTM_NEWROUTE, "fd00::", 16, ui) == 0);
+    CHECK("route6_host_ns_shorter", route6_oif(s, "fd00:1a::78") == ifi && nd_asks(raw, "fd00:1a::78", "fd00:1a::78", "fd00:1a::4", 10) == 1);
+    CHECK("route6_host_ns_gateway", route6_gw(s, RTM_NEWROUTE, "fd00:2c::", 64, "fd00:2a::9", 0, 0) == 0 && out_of_tun6(tun, "fd00:2c::5"));
+    CHECK("route6_host_ns_del", route6(s, RTM_DELROUTE, "fd00:2b::", 64, ui) == 0 && route6(s, RTM_DELROUTE, "fd00::", 16, ui) == 0
+          && !out_of_tun6(tun, "fd00:2b::5"));
+    route6_del_cases(s, tun, "r6host0", ui, "fd00:2a::9");
+    /* The NIC's own address stays local, whatever routes the tun has. */
+    CHECK("route6_host_ns_own_add", route6(s, RTM_NEWROUTE, "fd00:1a::1", 128, ui) == 0);
+    CHECK("route6_host_ns_own_lookup", route6_oif(s, "fd00:1a::1") == ifi);
+    CHECK("route6_host_ns_own_local", stays_local6(tun, "fd00:1a::1"));
+    CHECK("route6_host_ns_own_del", route6(s, RTM_DELROUTE, "fd00:1a::1", 128, 0) == 0);
+    CHECK("route6_host_ns_default", route6_gw(s, RTM_NEWROUTE, "::", 0, NULL, ui, 10) == 0 && route6_oif(s, "2001:db8:6::8") == ui
+          && out_of_tun6(tun, "2001:db8:6::8"));
+    close(tun);
+    CHECK("route6_host_ns_link_gone", route6_oif(s, "2001:db8:6::8") == routed);
+    struct ifaddrmsg a = { .ifa_family = AF_INET6, .ifa_prefixlen = 64, .ifa_index = ifi };
+    struct in6_addr in;
+    inet_pton(AF_INET6, "fd00:1a::1", &in);
+    struct nlb m;
+    nl_begin(&m, RTM_DELADDR, 0, &a, sizeof a);
+    nl_attr(&m, IFA_LOCAL, &in, 16);
+    nl_do(s, &m);
+    close(u); close(raw); close(s);
+    printf("route6_nic_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
 int main(void)
 {
     pid_t c = fork();
@@ -1266,6 +1709,21 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(persist_mapped()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_mapped: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(host_route_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("host_route_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(route_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("route_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(route6_nic_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("route6_nic_cases: FAIL (status %d)\n", st); }
 
     /* unprivileged, initial namespaces */
     c = fork();

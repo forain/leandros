@@ -1042,7 +1042,7 @@ fn net_reply_val(reply: &Message) -> isize {
 }
 
 /// Upper bound of user-space virtual addresses.
-const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
+pub(crate) const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -1260,6 +1260,8 @@ mod nr {
     pub const PRCTL:          usize = 167;
     pub const PERSONALITY:    usize = 92;
     pub const PTRACE:         usize = 117;
+    pub const PROCESS_VM_READV:  usize = 270;
+    pub const PROCESS_VM_WRITEV: usize = 271;
     pub const MADVISE:        usize = 233;
     pub const MSYNC:          usize = 227;
     pub const MLOCK:          usize = 228;
@@ -1563,6 +1565,8 @@ mod nr {
     pub const PRCTL:          usize = 157;
     pub const PERSONALITY:    usize = 135;
     pub const PTRACE:         usize = 101;
+    pub const PROCESS_VM_READV:  usize = 310;
+    pub const PROCESS_VM_WRITEV: usize = 311;
     pub const MADVISE:        usize = 28;
     pub const MSYNC:          usize = 26;
     pub const MLOCK:          usize = 149;
@@ -3338,6 +3342,8 @@ fn dispatch_inner(
         UNAME      => sys_uname(a0),
         PERSONALITY => sched::personality(a0 as u32) as isize,
         PTRACE => sched::ptrace::sys_ptrace(a0, a1, a2, a3),
+        PROCESS_VM_READV => crate::process_vm::sys_process_vm(a0, a1, a2, a3, a4, a5, false),
+        PROCESS_VM_WRITEV => crate::process_vm::sys_process_vm(a0, a1, a2, a3, a4, a5, true),
         PRLIMIT64  => sys_prlimit64(a0, a1, a2, a3),
         // Linux exit_group(2) kills every thread in the calling process, not
         // just the caller. `sched::exit_group` owns that sequence (single
@@ -10147,9 +10153,9 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> isize {
 
 /// Linux MAX_RW_COUNT (`INT_MAX & PAGE_MASK`): read/write-family counts are
 /// clamped to it, never rejected.
-const MAX_RW_COUNT: usize = 0x7fff_f000;
+pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// Linux UIO_MAXIOV: the most iovecs one readv/writev takes (EINVAL above).
-const UIO_MAXIOV: usize = 1024;
+pub(crate) const UIO_MAXIOV: usize = 1024;
 /// Console reads and writes move at most this much per bounce, so no heap
 /// buffer ever scales with a user-supplied count.
 const CONSOLE_BOUNCE: usize = 4096;
