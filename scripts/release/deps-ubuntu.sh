@@ -28,9 +28,11 @@ done
 # build-essential: the host C compiler and linker of cargo build scripts, make.  python3: every packer and lock script.
 # git curl ca-certificates xz-utils zstd openssl: downloads, package signatures, firmware packages.
 # dosfstools mtools: the FAT boot partition.  pkg-config: host build scripts of crates.  cpio file: checks.
+# device-tree-compiler: rpi5/dts-source.sh builds the Pi 5 device tree files from their source.
 # podman: the PipeWire, GStreamer and libflatpak ports unpack inside an Alpine container (docker works as well).
 # qemu-user-static binfmt-support: that container when the image is for the other CPU (aarch64 on an x86_64 host).
 APT_PKGS=(build-essential patch python3 git curl ca-certificates xz-utils zstd openssl dosfstools mtools pkg-config cpio file
+          device-tree-compiler
           podman uidmap slirp4netns fuse-overlayfs qemu-user-static binfmt-support gnupg)
 LLVM_PKGS=("clang-$LLVM_VERSION" "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION")
 LLVM_TOOLS=(clang clang++ ld.lld lld llvm-ar llvm-ranlib llvm-strip llvm-nm llvm-readelf llvm-objcopy llvm-objdump)

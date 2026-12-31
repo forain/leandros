@@ -51,6 +51,7 @@ fsrows() {
         run1 "fs_$1" "$B" fs $c "$2" "$fsecs"
     done
     [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
+    if [ "$3" = rw ] && [ -z "$FSROWS" ]; then run1 "fs_$1" "$B" fs rename1 "$2" "$fsecs"; fi
     [ "$3" = rw ] || return 0
     [ -n "$FSROWS" ] && return 0
     for c in create_unlink1 create_unlink4 write_fsync write_fsync4 bigappend dwrite128k dwrite128k4 dwrite1m untar untar_tar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
@@ -151,7 +152,7 @@ for g in $GROUPS_; do
             for try in 1 2 3 4 5 6 7 8 9 10; do [ -d /mnt/pfb-fuse/pfb ] && break; sleep 0.5; done
             if [ -d /mnt/pfb-fuse/pfb ]; then
                 for c in stat_hot1 stat_hot4 stat_missing open_close1 open_close4 getdents seqread_cached randread_cached mmap_cached exec \
-                    create_unlink1 create_unlink4 write_fsync untar untar_tar copy copy_cfr; do run1 fs_fuse "$B" fs $c /mnt/pfb-fuse "$fsecs"; done
+                    create_unlink1 create_unlink4 rename1 write_fsync untar untar_tar copy copy_cfr; do run1 fs_fuse "$B" fs $c /mnt/pfb-fuse "$fsecs"; done
                 umount /mnt/pfb-fuse
             else echo "perfab-guest: passfs did not mount, fuse rows skipped" >&2; fi
             kill $pf 2>/dev/null; wait $pf 2>/dev/null

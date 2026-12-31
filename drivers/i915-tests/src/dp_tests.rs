@@ -302,13 +302,12 @@ fn dp_refusals() {
 
 #[test]
 fn dp_retrain_and_link_bad() {
-    // DDI C only in this test: link_bad() is a global per DDI
     let sim = SimHw::new();
     let g = Guard::new(&sim);
     let (s, cfg) = sink(&sim, 2, HBR, 4, |_| {});
     let mut x = ExtPipes::new();
     x.enable_dp(&g, req(2, 2, Timing::M1080), cfg).unwrap();
-    assert!(!link_bad(2));
+    assert!(!x.ddi_bad(2));
     // healthy: a short pulse changes nothing
     s.borrow_mut().dpcd[0x201] = 0x04;
     let n = s.borrow().writes.len();
@@ -320,21 +319,21 @@ fn dp_retrain_and_link_bad() {
     s.borrow_mut().lose_link();
     assert_eq!(x.hpd(&g, 2, false, true), Some(LinkState::Good));
     assert_eq!(s.borrow().trainings, t0 + 1);
-    assert!(!link_bad(2));
+    assert!(!x.ddi_bad(2));
     assert_eq!(x.ports[1].as_ref().unwrap().dp.as_ref().unwrap().retrains, 1);
     assert_eq!(sim.r(0x70008 + 0x2000) >> 31, 1, "pipe C still running");
     // lost and the retrain fails: link-status BAD
     s.borrow_mut().lose_link();
     s.borrow_mut().eq_fail_reads = u32::MAX;
     assert_eq!(x.hpd(&g, 2, false, true), Some(LinkState::Bad));
-    assert!(link_bad(2));
+    assert!(x.ddi_bad(2));
     // sink unplugged: Gone, also BAD
     assert_eq!(x.hpd(&g, 2, true, false), Some(LinkState::Gone));
     // a modeset clears it
     x.disable_pipe(&g, 2);
     let (_s2, cfg) = sink(&sim, 2, HBR, 4, |_| {});
     x.enable_dp(&g, req(2, 2, Timing::M1080), cfg).unwrap();
-    assert!(!link_bad(2));
+    assert!(!x.ddi_bad(2));
     x.disable_pipe(&g, 2);
     idle(&sim);
     // events for a DDI without a DP port are ignored
@@ -397,4 +396,26 @@ fn dp_bad_link_asks_for_a_new_enable() {
     assert!(!x.link_is_bad(1));
     x.disable_pipe(&g, 2);
     idle(&sim);
+}
+
+/// The state of a bad link belongs to its sequencer: another one that enables the same DDI does not
+/// clear it (the unit tests run side by side, each with its own sequencer).
+#[test]
+fn dp_bad_link_is_not_shared_between_sequencers() {
+    let (sim, other) = (SimHw::new(), SimHw::new());
+    let (g, go) = (Guard::new(&sim), Guard::new(&other));
+    let (s, cfg) = sink(&sim, 2, HBR2, 4, |_| {});
+    let (_so, cfg_other) = sink(&other, 2, HBR2, 4, |_| {});
+    let (mut x, mut y) = (ExtPipes::new(), ExtPipes::new());
+    x.enable_dp(&g, req(2, 2, Timing::M1080), cfg).unwrap();
+    s.borrow_mut().cr_fail_rates = vec![RBR, HBR, HBR2];
+    s.borrow_mut().lose_link();
+    assert_eq!(x.hpd(&g, 2, false, true), Some(LinkState::Bad));
+    y.enable_dp(&go, req(2, 2, Timing::M1080), cfg_other).unwrap();
+    assert!(x.link_is_bad(1) && x.ddi_bad(2));
+    assert!(!y.link_is_bad(1) && !y.ddi_bad(2));
+    y.disable_pipe(&go, 2);
+    x.disable_pipe(&g, 2);
+    idle(&sim);
+    idle(&other);
 }

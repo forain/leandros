@@ -75,6 +75,10 @@ The second HDMI port is connector HDMI-A-2 on CRTC B, registered as an extra pip
 
 The two ports share two firmware clocks, which are not retuned under a live HDMI0, because that would blank it. So CRTC B runs only a mode that the sink lists and whose pixel clock equals the one HDMI0 runs now. The connector offers at most four such modes; the atomic check refuses all others. A modeset on A does not depend on B. An unplug takes the pipe down.
 
+### Looking at the planes on a monitor
+
+`pi.kms.planetest=N` starts, N seconds after the display is adopted, a picture for a person to judge and then the automatic overlay and cursor checks. The picture (`pattern.rs`) is eight colour bars, a grey ramp and a black F on the white bar, on HDMI0 and then on HDMI1 when the compositor has lit it, each step for 5 s with a `[pikms] planetest look:` line that says what should be seen. With `pi.kms.yuv=1` an NV12 copy stands to the right of the ARGB one (the two should look alike); with `pi.kms.scale=1` it is also mirrored, enlarged and reduced. The verdict line `[pikms] planetest PASS` covers only what the kernel can check itself (accepted configurations, latches, cursor moves), not what the screen showed.
+
 ## V3D kernel rules
 
 These are the properties of the GPU driver that Mesa and test programs see.
@@ -136,5 +140,6 @@ The default works like this: when the renderer is v3d, [`/bin/gpu-env`](../../po
 | `v3dmmutest` (on the Pi) | Separation of clients; `TFU_MIPS` is the job `glGenerateMipmap` submits |
 | `v3dcputest` (on the Pi) | CPU jobs: performance queries, indirect dispatch |
 | `v3dbocnt` (on the Pi) | Many buffers, `ENOMEM` at the end of the window |
+| `scripts/pi-display-report.sh` (on the Pi) | Collects the display and GPU log lines, `/proc/leandros_hvs` and the Mesa options file (`--rate`: GPU job rate; `--soak`: long watch); `scripts/pi-display-report-test.sh` tests it anywhere |
 
 The QEMU suites skip the cases that need a Pi.

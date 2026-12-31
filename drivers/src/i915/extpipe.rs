@@ -7,7 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::buf_trans;
 use super::ddb::{ddb_entry, skl_ddb_plan};
@@ -57,9 +57,6 @@ pub trait PortDriver {
 }
 
 static HPD_HOOK: AtomicUsize = AtomicUsize::new(0);
-/// Bit per DDI (1 = B, 2 = C): the DP link of that port is bad (the
-/// connector's `link-status` property reads BAD until a modeset retrains it).
-static LINK_BAD: AtomicU32 = AtomicU32::new(0);
 
 /// Called by the HPD thread for every DDI B/C event: if the kernel
 /// registered a hook, it lets the DP code check the link.
@@ -74,13 +71,6 @@ pub fn hpd_event(ddi: u32, long_pulse: bool, connected: bool) {
 
 /// Register the DP link checker (kernel: pipeb.rs, which owns the live `ExtPipes`).
 pub fn set_hpd_hook(f: fn(u32, bool, bool)) { HPD_HOOK.store(f as usize, Ordering::Release); }
-
-/// `link-status` of DDI `ddi` is BAD.
-pub fn link_bad(ddi: u32) -> bool { LINK_BAD.load(Ordering::Relaxed) & (1 << ddi) != 0 }
-pub fn set_link_bad(ddi: u32, bad: bool) {
-    if bad { LINK_BAD.fetch_or(1 << ddi, Ordering::Relaxed); } else { LINK_BAD.fetch_and(!(1 << ddi), Ordering::Relaxed); }
-}
-
 
 
 // ---------------------------------------------------------------------------
@@ -545,6 +535,9 @@ pub struct ExtPipes {
     pub underruns: [u32; 2],
     /// Pipe A underrun count when the first extra pipe went live (the watcher's baseline).
     pub a_base: u32,
+    /// Bit per DDI (1 = B, 2 = C): the DP link of that port could not be
+    /// trained again; the next enable of the port clears it.
+    bad_links: u32,
 }
 
 /// Pipe A frames that underran while extra pipes are lit before the breaker trips.
@@ -563,7 +556,7 @@ pub fn vbt_child_phy(c: &[u8]) -> (bool, Option<u32>) {
 
 impl ExtPipes {
     pub const fn new() -> Self {
-        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2], a_base: 0 }
+        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2], a_base: 0, bad_links: 0 }
     }
 
     fn busy_dplls<H: DispHw + ?Sized>(h: &H) -> [bool; 3] {
@@ -782,7 +775,7 @@ impl ExtPipes {
         if pipe_underrun(h, r.pipe) { self.underruns[idx] += 1; h.log("extpipe: underrun while enabling"); }
         let link = port.dp.as_ref().map(|d| format!(" link 0x{:02x} x{}", d.link.rate, d.link.lanes)).unwrap_or_default();
         self.ports[idx] = Some(port);
-        set_link_bad(r.port, false);
+        self.bad_links &= !(1 << r.port);
         h.log(&format!("extpipe: pipe {} DDI {} DPLL{} {}x{} {} kHz{}{} up", ['B', 'C'][idx], r.port, id, r.t.hd, r.t.vd, r.t.clock, kind, link));
         Ok(())
     }
@@ -793,15 +786,18 @@ impl ExtPipes {
     pub fn hpd<H: DispHw>(&mut self, h: &H, ddi: u32, _long_pulse: bool, connected: bool) -> Option<LinkState> {
         let port = self.ports.iter_mut().flatten().find(|p| p.req.port == ddi && p.dp.is_some())?;
         let st = if connected { port.check_link(h) } else { LinkState::Gone };
-        set_link_bad(ddi, st != LinkState::Good);
+        if st != LinkState::Good { self.bad_links |= 1 << ddi; } else { self.bad_links &= !(1 << ddi); }
         if st != LinkState::Good { h.log(&format!("extpipe: DDI {} link {:?}: link-status BAD", ddi, st)); }
         Some(st)
     }
 
     /// The DP link of the lit extra pipe `idx` (0 = B) is bad: only a new enable brings it back.
     pub fn link_is_bad(&self, idx: usize) -> bool {
-        self.ports[idx].as_ref().map_or(false, |p| p.dp.is_some() && link_bad(p.req.port))
+        self.ports[idx].as_ref().map_or(false, |p| p.dp.is_some() && self.ddi_bad(p.req.port))
     }
+
+    /// `link-status` of DDI `ddi` is BAD (also after its pipe went off).
+    pub fn ddi_bad(&self, ddi: u32) -> bool { self.bad_links & (1 << ddi) != 0 }
 
     fn sagv_unwind<H: DispHw + ?Sized>(&mut self, h: &H, first: bool) {
         if first && self.sagv_taken && self.ports.iter().all(|p| p.is_none()) { h.sagv_restore(); self.sagv_taken = false; }

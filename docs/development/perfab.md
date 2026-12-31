@@ -101,6 +101,9 @@ The host loop mounts use an explicit type and a loop device of their own (`loset
 
 `/proc/leandros_shrink` has one line per shrinker (`name order calls objs freed_pages kept last_level last_ns`), and `/proc/vmstat` has `drop_pagecache`, `drop_slab` and `pgpgin`. The in-guest test is `/bin/droptest` (suite `droptest`).
 
+The writable file systems (f2fs, tmpfs) and FUSE also have the row `rename_t1`: one rename of a file within a directory,
+there and back.
+
 ## aarch64
 
 On an arm64 machine with KVM (a Pi 5 that runs Linux) the harness takes aarch64 guests by itself: `virt` with the host's GIC, the aarch64 Alpine kernel, UEFI firmware from the places `driver.py` knows. Four cores are too few for two guests, so both are pinned to the same three; the repetitions take turns and the waiting guest is idle. `PERFAB_MEM=2G` leaves an 8 GB board some room. A machine without zig, cargo and `mkfs.xfs` gets its work directory from another one:

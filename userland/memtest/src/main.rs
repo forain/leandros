@@ -50,10 +50,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
-        // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
+        // `memtest farun`: fault-around runs at their edges (suite `farun`).
         if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
-            let (edges, shared) = (test_fault_run_edges(), test_fault_run_shared());
-            return if edges && shared { 0 } else { 1 };
+            let (edges, shared, store) = (test_fault_run_edges(), test_fault_run_shared(), test_fault_run_store());
+            let (adapt, advice) = (test_fault_adapt(), test_shared_store_advice());
+            return if edges && shared && store && adapt && advice { 0 } else { 1 };
         }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
         if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() & test_private_tmpfs_smaps() { 0 } else { 1 }; }
@@ -1088,11 +1089,8 @@ unsafe fn test_proc_rss_file_lazy() -> bool {
     say_kb(b" unmapped=", f3); say_kb(b" map_kib=", size >> 10); say_kb(b" sum=", sum as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let grew = f2.saturating_sub(f1);
-    // One fault-around window of 16 pages. With mm.faadapt it doubles for a reader in order, up to 64 pages.
-    let mut cmd = [0u8; 4096];
-    let n = slurp(b"/proc/cmdline\0", &mut cmd);
-    let adapts = cmd[..n].split(|c| c.is_ascii_whitespace()).any(|w| w.strip_prefix(b"mm.faadapt=").is_some_and(|v| v != b"0"));
-    let window = if adapts { 256 } else { 64 };
+    // One fault-around window of 16 pages. It doubles for a reader in order, up to 64 pages.
+    let window = 256;
     report(name,
         f1 <= f0 + 64                               // nothing read at mmap
         && grew >= TOUCH >> 10 && grew <= (TOUCH >> 10) + window // what was touched, and the window behind it
@@ -2659,6 +2657,185 @@ unsafe fn test_fault_run_edges() -> bool {
     }
     munmap(area, 3 * HUGE);
     munmap(w, PAGES * PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// Is the kernel command line option `opt` (`name=`) there with a value other than 0?
+unsafe fn cmdline_on(opt: &[u8]) -> bool {
+    let mut cmd = [0u8; 4096];
+    let n = slurp(b"/proc/cmdline\0", &mut cmd);
+    cmd[..n].split(|c| c.is_ascii_whitespace()).any(|w| w.strip_prefix(opt).is_some_and(|v| v != b"0"))
+}
+
+/// Page faults without file I/O this process had (`minflt` of /proc/self/stat).
+unsafe fn min_faults() -> usize {
+    let mut buf = [0u8; 1024];
+    let n = slurp(b"/proc/self/stat\0", &mut buf);
+    let Some(close) = buf[..n].iter().rposition(|&b| b == b')') else { return usize::MAX };
+    // Behind the name: state is field 3, minflt field 10.
+    buf[close + 1..n].split(|&b| b == b' ').filter(|f| !f.is_empty()).nth(7).and_then(parse_num).unwrap_or(usize::MAX)
+}
+
+/// The window of a mapping that is read in order doubles from 16 to 64 pages, so 256 cached pages take six faults;
+/// touches with gaps bring in 16 pages each, and an executable mapping stays at 16. With `mm.fawin` or `mm.faalign` only the data is checked.
+unsafe fn test_fault_adapt() -> bool {
+    let name = b"fault_adapt\0";
+    const PAGES: usize = 256;
+    const SEED: usize = 34;
+    const GAP: usize = 48;
+    const PROT_EXEC: i32 = 4;
+    let path = b"/root/.memtest-faadapt\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let on = !cmdline_on(b"mm.fawin=") && !cmdline_on(b"mm.faalign=");
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    // Every page is in the cache from here on.
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let mut faults = [0usize; 2];
+    for (n, prot) in [PROT_READ, PROT_READ | PROT_EXEC].into_iter().enumerate() {
+        let p = mmap(core::ptr::null_mut(), len, prot, MAP_PRIVATE, fd, 0);
+        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
+        min_faults();
+        let f0 = min_faults();
+        for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); }
+        faults[n] = min_faults().wrapping_sub(f0);
+        chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data\0");
+        munmap(p, len);
+    }
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { chk(false, b"  mmap failed\0"); }
+    let r0 = proc_kb(0, b"status", b"RssFile:").unwrap_or(0);
+    for pg in (0..PAGES).step_by(GAP) { core::ptr::read_volatile(p.add(pg * PAGE)); }
+    let grew = proc_kb(0, b"status", b"RssFile:").unwrap_or(0).saturating_sub(r0);
+    munmap(p, len);
+    say_kb(b"  faults_in_order=", faults[0]); say_kb(b" executable=", faults[1]); say_kb(b" sparse_kib=", grew);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if on {
+        chk(faults[0] <= 8, b"  the window did not grow for a reader in order\0");
+        chk(faults[1] >= PAGES / 16, b"  the window of an executable mapping grew\0");
+        chk(grew <= PAGES.div_ceil(GAP) * 64 + 32, b"  the window grew for sparse touches\0");
+    }
+    munmap(w, len);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// A store to a shared mapping of a disk file maps as many neighbours as the mapping's advice asks for, as a read does: none
+/// after MADV_RANDOM, a full window after MADV_SEQUENTIAL.
+unsafe fn test_shared_store_advice() -> bool {
+    let name = b"shared_store_advice\0";
+    const PAGES: usize = 128;
+    const SEED: usize = 35;
+    const MADV_RANDOM: usize = 1;
+    const MADV_SEQUENTIAL: usize = 2;
+    let path = b"/root/.memtest-farun-advice\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    // Every page is in the cache from here on.
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let mut grew = [0usize; 2];
+    for (n, advice) in [MADV_RANDOM, MADV_SEQUENTIAL].into_iter().enumerate() {
+        let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
+        chk(madvise_raw(p, len, advice) == 0, b"  madvise failed\0");
+        proc_kb(0, b"status", b"VmRSS:");
+        let r0 = proc_kb(0, b"status", b"VmRSS:").unwrap_or(0);
+        core::ptr::write_volatile(p, pc_byte(SEED, 0, 0));
+        grew[n] = proc_kb(0, b"status", b"VmRSS:").unwrap_or(0).saturating_sub(r0);
+        chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data\0");
+        munmap(p, len);
+    }
+    say_kb(b"  random_kib=", grew[0]); say_kb(b" sequential_kib=", grew[1]);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    chk(grew[0] == 4, b"  a store after MADV_RANDOM mapped its neighbours\0");
+    chk(grew[1] >= 128, b"  a store after MADV_SEQUENTIAL mapped a small window\0");
+    munmap(w, len);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// The first store to a cached page of a private file mapping that is not mapped yet: only this mapping sees it, the rest of the
+/// page is the file's, it counts as the process's own memory, a mapping that may not be written still ends in SIGSEGV, and
+/// MADV_DONTNEED gives the file's page back. It is one fault, not two.
+unsafe fn test_fault_run_store() -> bool {
+    let name = b"fault_run_store\0";
+    const PAGES: usize = 96;
+    const SEED: usize = 33;
+    const CUT: usize = 100;
+    let path = b"/root/.memtest-farun-store\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let stored = |p: *mut u8, pg: usize| -> bool {
+        core::ptr::read_volatile(p.add(pg * PAGE)) == 0xEE
+            && (61..PAGE).step_by(61).all(|i| core::ptr::read_volatile(p.add(pg * PAGE + i)) == pc_byte(SEED, pg, i))
+    };
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { munmap(w, len); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    // One store far from anything mapped.
+    min_faults();
+    let (a0, f0) = (proc_kb(0, b"status", b"RssAnon:").unwrap_or(0), min_faults());
+    core::ptr::write_volatile(p.add(50 * PAGE), 0xEE);
+    let (f1, a1) = (min_faults(), proc_kb(0, b"status", b"RssAnon:").unwrap_or(0));
+    say_kb(b"  store_faults=", f1.wrapping_sub(f0)); say_kb(b" rss_anon_grew_kib=", a1.saturating_sub(a0));
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0");
+    chk(a1 >= a0 + 4, b"  the copy is not counted as anonymous\0");
+    chk(stored(p, 50), b"  wrong data in the stored page\0");
+    chk((0..PAGES).all(|pg| pg == 50 || pc_page_ok(p, SEED, pg)), b"  wrong data beside the stored page\0");
+    // Again without anything mapped, every page in order, then from the end.
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    chk(pc_page_ok(p, SEED, 50), b"  the copy survived MADV_DONTNEED\0");
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+    chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in order\0");
+    chk(madvise_raw(p, len, MADV_DONTNEED) == 0, b"  madvise failed\0");
+    for pg in (0..PAGES).rev() { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+    chk((0..PAGES).all(|pg| stored(p, pg)), b"  wrong data after stores in reverse order\0");
+    // A fork child's store stays with the child.
+    let pid = fork();
+    if pid == 0 {
+        core::ptr::write_volatile(p.add(7 * PAGE), 0x11);
+        exit(if core::ptr::read_volatile(p.add(7 * PAGE)) == 0x11 { 0 } else { 1 });
+    }
+    chk(wait_status(pid) == 0 && stored(p, 7), b"  a child's store is seen by the parent\0");
+    munmap(p, len);
+    chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
+    let ro = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if ro as isize != -1 {
+        chk(child_signal(|| core::ptr::write_volatile(ro.add(3 * PAGE), 1)) == 11, b"  a store to a read-only mapping was no SIGSEGV\0");
+        munmap(ro, len);
+    }
+    // The file's last page, cut short: zero behind the end, and a page behind it is SIGBUS for a store as well.
+    chk(ftruncate(fd, (PAGES - 2) * PAGE + CUT) == 0, b"  ftruncate failed\0");
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize != -1 {
+        let last = p.add((PAGES - 2) * PAGE);
+        core::ptr::write_volatile(last, 0xEE);
+        chk((1..CUT).all(|i| core::ptr::read_volatile(last.add(i)) == pc_byte(SEED, PAGES - 2, i)), b"  wrong data before the end of the file\0");
+        chk((CUT..PAGE).all(|i| core::ptr::read_volatile(last.add(i)) == 0), b"  not zero behind the end of the file\0");
+        chk(child_signal(|| core::ptr::write_volatile(p.add((PAGES - 1) * PAGE), 1)) == 7, b"  a store behind the end was no SIGBUS\0");
+        munmap(p, len);
+    }
+    munmap(w, len);
     close(fd);
     unlink(path.as_ptr());
     report(name, ok)

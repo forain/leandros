@@ -1682,3 +1682,28 @@ mod scaled_overlay {
         assert_eq!(s.check(0, &flipped, 1920, 1080, &m), Err(PlaneErr::Scaled));
     }
 }
+
+#[test]
+fn planetest_picture_colours_and_layout() {
+    use crate::pattern::*;
+    // BT.709 limited range, the values of the standard's colour bars.
+    assert_eq!(ycbcr709(0xffffff), (235, 128, 128));
+    assert_eq!(ycbcr709(0x000000), (16, 128, 128));
+    assert_eq!(ycbcr709(0xff0000), (63, 102, 240));
+    assert_eq!(ycbcr709(0x00ff00), (173, 42, 26));
+    assert_eq!(ycbcr709(0x0000ff), (32, 240, 118));
+    // Bars on top, the grey ramp below, and a mark that no mirroring leaves in place.
+    assert_eq!(rgb(5 * W / 8 + 4, 100), 0xff0000);
+    assert_eq!(rgb(0, H - 1), 0);
+    assert_eq!(rgb(W - 1, H - 1), 0xffffff);
+    assert_eq!(rgb(14, 20), 0);
+    assert_eq!(rgb(W - 1 - 14, 20), 0x000000); // the black bar
+    assert_eq!(rgb(14, H - 1 - 20), 0x000000); // the dark end of the ramp
+    assert_eq!(rgb(40, 40), 0xffffff);
+    // NV12: luma per pixel, one Cb, Cr pair per 2x2 block.
+    let x = 5 * W / 8 + 4;
+    assert_eq!(nv12((100 * W + x) as usize), 63);
+    let c = (W * H + 50 * W + x) as usize;
+    assert_eq!((nv12(c), nv12(c + 1)), (102, 240));
+    assert_eq!(NV12_BYTES, (W * H + W * H / 2) as usize);
+}

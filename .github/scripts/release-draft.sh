@@ -12,7 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 . .github/scripts/release-files.sh
 release_files "$dir"
 files=()
-for f in "${images[@]}"; do files+=("$dir/$f" "$dir/$f.sha256"); done
+for f in "${assets[@]}"; do files+=("$dir/$f" "$dir/$f.sha256"); done
 files+=("$dir/SHA256SUMS")
 [[ -f "$dir/SHA256SUMS" ]] || { echo "::error title=Missing file::SHA256SUMS: run release-collect.sh first"; exit 1; }
 
@@ -38,6 +38,8 @@ notes="$(mktemp)"
 - **SD card images** are finished systems: write the card, put it into the Pi 5, switch it on. There is nothing to install.
 
 > **The three Raspberry Pi 5 images have not been started on a board yet.** Their files, partitions and file systems were checked, and their system was started up to the login prompt in an emulator, with another kernel. That does not show that the image starts on a real Raspberry Pi 5. Use a stick or a card that holds nothing you need.
+
+\`$pi_source\` is not needed to use an image: it is the source code (GPL-2.0) of the device tree files that the Raspberry Pi 5 images carry.
 
 ## Check the download
 

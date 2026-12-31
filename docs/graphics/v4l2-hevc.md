@@ -107,6 +107,10 @@ ffmpeg -c:v hevc_v4l2m2m -i clip.mp4 -f framecrc -  # stateful; compare with ffm
 
 On a Pi 5 the stateful node's output is bit-identical to software decoding for clips up to 2160p. The decoder itself can only be tested on the hardware; the QEMU suites skip those cases.
 
+## Checks on a Pi 5
+
+The farm has no Pi with a screen and QEMU has no HEVC block, so a person runs these. [`scripts/pi-video/check.sh`](../../scripts/pi-video/check.sh) makes HEVC clips on the build computer (`clips DIR`) and on the Pi checks that the GPU reads the same frames as the CPU (`stripes`), that the stateless and stateful nodes give the software decoder's pictures for every clip (`files DIR`), and how much processor time Firefox takes while it plays and whether it holds a decoder node (`firefox SECONDS`, with [`play.html`](../../scripts/pi-video/play.html), which counts dropped frames). Booting with `hevc.v4l2=0` gives the software side of the Firefox comparison.
+
 ## See also
 
 - [pi-kms.md](pi-kms.md): YUV overlay planes for decoded frames.

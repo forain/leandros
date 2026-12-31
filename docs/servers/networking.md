@@ -341,7 +341,7 @@ Tests in the guest (all in `regress` unless a suite is named):
 | `brtest` | Namespaces, veth, bridges, NAT, nftables, `/sys/class/net` (`brtest sysfs_net` passes on Linux too) |
 | `pkttest` (`--suite packet`) | Packet sockets |
 | `scmtest` | `SCM_RIGHTS`, `SO_PEERCRED`, `SO_PEERPIDFD`, the collector |
-| `sockrace` (`--suite sockrace`, `socknomem`, `sockbench`, `sockclosebench`) | A socket closed by one thread while another uses it; close and exit without memory; cost of send, receive and close |
+| `sockrace` (`--suite sockrace`, `socknomem`, `sockbench`, `sockclosebench`, `sockbenchlo`) | A socket closed by one thread while another uses it; close and exit without memory; cost of send, receive and close; `sockrace -b lo` times 1, 4 and 8 loopback connections (to compare `net.loshard` values) |
 | `epolltest`, `polltest`, `wakepolltest` | Readiness and edges |
 | `syscalltest` (`inet_fork_shared`, `pidfd_getfd_inet`) | Shared sockets |
 

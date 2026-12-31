@@ -16,6 +16,8 @@
 #
 # LEANDROS_SELFHOST_STDS="x86_64-unknown-none ..."  more rust-std targets (the
 # userland build needs them; the kernel builds its own core)
+# LEANDROS_SELFHOST_FULL=1  what guest-build-all.sh needs besides: the sibling
+# checkouts (sibling-<name>.tar.gz, committed state) and the userland's rust-std
 #   SHA256SUMS
 . "$(cd "$(dirname "$0")" && pwd)/../lib/clonecp.sh"
 set -euo pipefail
@@ -30,6 +32,18 @@ DIST="https://static.rust-lang.org/dist/$DATE"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/leandros/rust-nightly/$DATE"
 HOST_TRIPLE="$ARCH-unknown-linux-musl"
 mkdir -p "$OUT" "$CACHE"
+rm -f "$OUT"/sibling-*.tar.gz
+SIBLINGS=""
+if [[ "${LEANDROS_SELFHOST_FULL:-0}" == 1 ]]; then
+    LEANDROS_SELFHOST_STDS="${LEANDROS_SELFHOST_STDS:-$ARCH-unknown-none}"
+    # beside this tree, or beside the main checkout when this is a worktree
+    MAIN=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")
+    for n in ${LEANDROS_SELFHOST_SIBLINGS:-brush crossterm coreutils bottom-leandros doomgeneric}; do
+        d="$ROOT/../$n"; [[ -d "$d" ]] || d="$MAIN/../$n"
+        [[ -d "$d" ]] || { echo "❌ sibling checkout $n not found" >&2; exit 1; }
+        SIBLINGS="$SIBLINGS $n=$d"
+    done
+fi
 
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
@@ -59,6 +73,15 @@ git -C "$ROOT" archive --format=tar.gz --prefix=leandros/ -o "$OUT/leandros-src.
     -- . ':!artifacts' ':!.limine-cache'
 git -C "$ROOT" rev-parse HEAD > "$OUT/leandros-src.rev"
 
+for s in $SIBLINGS; do
+    n=${s%%=*} d=${s#*=}
+    if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$d" archive --format=tar.gz --prefix="$n/" -o "$OUT/sibling-$n.tar.gz" HEAD
+    else   # a plain folder (doomgeneric): as it lies, without build output
+        tar -C "$d/.." --exclude=target --exclude='.obj-*' --exclude=.git --exclude='*.o' -czf "$OUT/sibling-$n.tar.gz" "$(basename "$d")"
+    fi
+done
+
 # ── 3. the crates, fetched with the pinned cargo into a fresh CARGO_HOME ────
 CH="$OUT/.cargo-home"
 rm -rf "$CH"; mkdir -p "$CH"
@@ -75,13 +98,13 @@ COPYFILE_DISABLE=1 tar -C "$CH" --no-xattrs -czf "$OUT/cargo-home.tar.gz" regist
 rm -rf "$CH"
 
 # ── 4. the guest driver ─────────────────────────────────────────────────────
-cp "$ROOT/scripts/selfhost/guest-build-kernel.sh" "$OUT/"
+cp "$ROOT/scripts/selfhost/guest-build-kernel.sh" "$ROOT/scripts/selfhost/guest-build-all.sh" "$OUT/"
 # kernel cargo features of the arch's defconfig (what build-all.sh passes as --features)
 KC=$(mktemp -d)
 python3 "$ROOT/scripts/kconfig/to-cargo.py" defconfig --arch "$ARCH" --defconfig "$ROOT/configs/${ARCH}_defconfig" --out "$KC/.config" >&2
 python3 "$ROOT/scripts/kconfig/to-cargo.py" features --arch "$ARCH" --config "$KC/.config" --kmod-list "$KC/kmod-list" > "$OUT/kernel-features"
 rm -rf "$KC"
 ( cd "$OUT"; rm -f SHA256SUMS
-  for f in *.tar.xz *.tar.gz guest-build-kernel.sh leandros-src.rev kernel-features; do echo "$(sha256 "$f")  $f"; done > SHA256SUMS.tmp
+  for f in *.tar.xz *.tar.gz guest-build-kernel.sh guest-build-all.sh leandros-src.rev kernel-features; do echo "$(sha256 "$f")  $f"; done > SHA256SUMS.tmp
   mv SHA256SUMS.tmp SHA256SUMS )
 echo "✅ staged $ARCH self-host inputs in $OUT ($(du -sh "$OUT" | cut -f1)), source $(cut -c1-12 "$OUT/leandros-src.rev")"

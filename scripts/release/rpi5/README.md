@@ -14,6 +14,7 @@ An image is written with Raspberry Pi Imager ("Use custom") or `dd`. All three h
 |---|---|
 | `../rpi5-image.sh` | the whole build: inputs, `build-all.sh --arch aarch64 --rpi5`, boot files, image, checks, xz, sha256 |
 | `boot-files.lock`, `fetch-boot-files.sh` | the device tree, its overlays and their licence text: sha256 and URL at a fixed commit, fetched and checked |
+| `dts-source.sh` | the release's source archive of the device tree files (GPL-2.0), from the kernel commit named in `boot-files.lock`; builds them from the archive and compares them with the pins |
 | `config.txt`, `cmdline.txt`, `cmdline-usb.txt` | the firmware configuration and the kernel command lines (card, stick); `scripts/prepare-rpi5-sdcard.sh` writes the same `config.txt` and uses the same pins |
 | `mkimage.py` | MBR, FAT32 boot partition (mkfs.vfat and mtools) and the f2fs root, without root rights; same inputs give the same image |
 | `check-image.py` | what can be proven without a board (below) |
