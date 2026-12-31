@@ -95,9 +95,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="vmmove-", dir=os.environ.get("TMPDIR"))
     img, state = os.path.join(tmp, "boot.img"), os.path.join(tmp, "state")
     # QEMU cannot save virtio-sound and the 3D display device, but can save HD Audio and the plain display device.
-    # USB input: the guest's virtio-input driver does not accept VIRTIO_F_VERSION_1, so the second QEMU looks for its
-    # queue in the place of the old layout and refuses the state.
-    env = dict(os.environ, LEANDROS_DISK_IMAGE=img, LEANDROS_SND="hda", LEANDROS_VIRGL="0", LEANDROS_USB_INPUT="1")
+    env = dict(os.environ, LEANDROS_DISK_IMAGE=img, LEANDROS_SND="hda", LEANDROS_VIRGL="0")
+    env.pop("LEANDROS_USB_INPUT", None)
     fails, second = [], None
 
     def check(name, ok, detail=""):

@@ -201,6 +201,18 @@ pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
     Err("nothing was written: a Windows on another disk may start from this disk".into())
 }
 
+/// H1: refuse while a Linux on the disk is hibernated: it too comes back with what it had read of the disk.
+fn hibernated_gate(gate: &mut Gate, disk: &mut File, g: &Gpt) {
+    match crate::contents::hibernated(disk, g) {
+        Ok(v) if v.is_empty() => gate.pass("H1", "hibernation", "no swap partition holds a hibernation image"),
+        Ok(v) => {
+            let l: Vec<_> = v.iter().map(|p| format!("p{p}")).collect();
+            gate.fail("H1", "hibernation", &format!("{} holds a hibernation image: start that system and shut it down (not hibernate) first", l.join(", ")));
+        }
+        Err(e) => gate.fail("H1", "hibernation", &format!("cannot tell whether a system on this disk is hibernated ({e})")),
+    }
+}
+
 fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {
     use crate::windows::Verdict;
     match v {
@@ -354,7 +366,7 @@ fn check_tables(f: &mut File, ss: u64, total: u64) -> Result<(), String> {
     if arr(f, 1)? != arr(f, total - 1)? {
         return Err("primary and backup GPT entry arrays differ".into());
     }
-    Ok(())
+    Gpt::read(f, ss, total)?.check_ranges()
 }
 
 pub fn gpt_lines(g: &Gpt) -> Vec<String> {
@@ -549,6 +561,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     let g_disk = g.clone();
     let mut g = g;
     windows_gate(&mut gate, windows_state(&mut disk, &g_disk, &target));
+    hibernated_gate(&mut gate, &mut disk, &g_disk);
     let mut sessb: Option<crate::shrink::SessB> = None;
     if o.after_shrink {
         match crate::shrink::session_b(&g_disk, &target, o.backup_root.as_deref()) {
@@ -922,6 +935,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
         gate.pass("R2", "disk", "valid GPT (primary = backup), pure protective MBR, nothing mounted");
     }
     windows_gate(&mut gate, windows_state(&mut disk, &g, &target));
+    hibernated_gate(&mut gate, &mut disk, &g);
     // R3: the set, by type GUID and attribute bit 63.
     let set = match find_set(&g) {
         Ok(s) => {

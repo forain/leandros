@@ -1002,6 +1002,53 @@ static void fs_overwrite(const char *name, size_t len, int nt, double secs) {
     double e = (double)(now_ns() - t0) / 1e9;
     emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 * nt / (double)(ops ? ops : 1), err);
 }
+// O_DIRECT overwrites of blocks that are on the disk already, `len` bytes a call one after the other, by `nt` threads with a 16 MiB
+// file each. The files are written, synced and part of a checkpoint before the clock starts, so a call is only the transfer and what
+// the file system does around it. `len` 0: 4 KiB pwrite + fsync instead, over a 1 MiB window of each file, through the page cache.
+#define DW_SIZE ((size_t)16 << 20)
+struct dw { char p[480]; size_t len; double secs; uint64_t ops; int err, fd; char *buf; };
+static void dw_setup(struct dw *w) {
+    w->fd = -1;
+    if (posix_memalign((void **)&w->buf, 4096, 1u << 20)) { w->buf = 0; w->err = ENOMEM; return; }
+    memset(w->buf, 0x3d, 1u << 20);
+    int fd = open(w->p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) { w->err = errno; return; }
+    for (size_t o = 0; o < DW_SIZE && !w->err; o += 1u << 20) if (pwrite(fd, w->buf, 1u << 20, (off_t)o) != 1 << 20) w->err = errno ? errno : EIO;
+    if (!w->err && fsync(fd)) w->err = errno;
+    close(fd);
+    if (!w->err && (w->fd = open(w->p, O_WRONLY | (w->len ? O_DIRECT : 0))) < 0) w->err = errno;
+}
+static void *dw_worker(void *x) {
+    struct dw *w = x;
+    size_t len = w->len ? w->len : 4096, span = w->len ? DW_SIZE : 1u << 20;
+    uint64_t t0 = now_ns(), lim = (uint64_t)(w->secs * 1e9);
+    for (; !w->err && now_ns() - t0 < lim; w->ops++) {
+        errno = 0;
+        if (pwrite(w->fd, w->buf, len, (off_t)(w->ops % (span / len) * len)) != (ssize_t)len || (!w->len && fsync(w->fd))) { w->err = errno ? errno : EIO; break; }
+    }
+    return 0;
+}
+static void fs_dwrite(const char *name, size_t len, int nt, double secs) {
+    pthread_t t[4]; struct dw w[4];
+    memset(w, 0, sizeof w);
+    uint64_t ops = 0; int err = 0;
+    for (int i = 0; i < nt; i++) {
+        char rel[32]; snprintf(rel, sizeof rel, "work/dw%d", i); fs_path(w[i].p, sizeof w[i].p, rel);
+        w[i].len = len; w[i].secs = secs; dw_setup(&w[i]);
+        if (w[i].err) err = w[i].err;
+    }
+    sync();
+    uint64_t t0 = now_ns();
+    if (!err) {
+        for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, dw_worker, &w[i]);
+        for (int i = 0; i < nt; i++) { pthread_join(t[i], 0); ops += w[i].ops; if (w[i].err) err = w[i].err; }
+    }
+    double e = (double)(now_ns() - t0) / 1e9;
+    for (int i = 0; i < nt; i++) { if (w[i].fd >= 0) close(w[i].fd); unlink(w[i].p); free(w[i].buf); }
+    if (!ops) { emit(name, "\"errno\":%d", err ? err : EIO); return; }
+    if (len) emit(name, "\"mb_per_s\":%.1f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops * (double)len / e / 1e6, e * 1e6 * nt / (double)ops, err);
+    else emit(name, "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 * nt / (double)ops, err);
+}
 static void fs_fstat_hot(double secs) {
     char p[512]; fs_path(p, sizeof p, "mid");
     int fd = open(p, O_RDONLY), err = 0;
@@ -1237,6 +1284,10 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("randread_cached")) fs_rand("randread_4k_cached", 0, secs);
     else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
     else if (FC("write_fsync")) fs_write_fsync(secs);
+    else if (FC("write_fsync4")) fs_dwrite("write_fsync_4k_t4", 0, 4, secs);
+    else if (FC("dwrite128k")) fs_dwrite("dwrite_128k_t1", 128u << 10, 1, secs);
+    else if (FC("dwrite128k4")) fs_dwrite("dwrite_128k_t4", 128u << 10, 4, secs);
+    else if (FC("dwrite1m")) fs_dwrite("dwrite_1m_t1", 1u << 20, 1, secs);
     else if (FC("bigappend")) fs_bigappend_fsync(secs);
     else if (FC("pwrite4k")) fs_pwrite4k(secs);
     else if (FC("overwrite256")) fs_overwrite("overwrite_256_t1", 256, 1, secs);

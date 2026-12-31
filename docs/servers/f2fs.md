@@ -53,7 +53,7 @@ With the mount option `lxcp` (or `f2fs.lxcp=1` on the kernel command line for al
 
 ### Wrong owner entries (`ssafix`)
 
-Kernels before 2026-12-24 could leave wrong owner entries (SSA) for blocks that Linux had written. This server does not use them, but Linux's cleaner asks for `fsck.f2fs` when it meets one. The preferred repair is `fsck.f2fs -f` in Linux on the unmounted volume. Otherwise mount with `ssafix` (or boot with `f2fs.ssafix=1`): after a read-write mount a background walk corrects every entry whose present owner no longer has the block there, and logs `[F2FS] ssafix: N owner(s) corrected, ...`. Contradictions and unreadable blocks are left alone. A clean walk marks the volume so that later mounts do not walk again.
+Kernels before 2026-12-24 could leave wrong owner entries (SSA) for blocks that Linux had written. This server does not use them, but Linux's cleaner asks for `fsck.f2fs` when it meets one. The preferred repair is `fsck.f2fs -f` in Linux on the unmounted volume. Otherwise mount with `ssafix` (or boot with `f2fs.ssafix=1`): after a read-write mount a background walk corrects every entry whose present owner no longer has the block there, and logs `[F2FS] ssafix: N owner(s) corrected, ...`. Contradictions and unreadable blocks are left alone. A clean walk marks the volume so that later mounts do not walk again. A walk that an unmount or a crash cuts goes on where it was: each checkpoint keeps the number of NAT blocks that are done (`CP_SSA_AT`, written only with the option), and the first block with something left alone or unreadable holds that place back. A mount without the option drops it.
 
 ### NAT owner repair
 
@@ -77,7 +77,7 @@ A **checkpoint** is the full commit of a volume. Changed tables and existing met
 3. *Group commit.* An fsync that needs a checkpoint waits up to `min(f2fs.fsync_delay_ms, 2 x the recent checkpoint time)` so that others share it. A lone fsync does not wait.
 4. *Lazy fsync* (`f2fs.fsync=lazy`, off). `fsync` returns at once and a checkpoint starts within `f2fs.lazy_s` seconds; a power cut in that window loses everything since the last checkpoint. `sync`, `syncfs`, unmount and poweroff stay synchronous. For very slow sticks only.
 
-Dirty data is written back every 30 s. With `f2fs.jguard` (default on) an fsync that would write a block of which the last checkpoint journal holds an older version takes a checkpoint instead, so replaying the journal cannot undo it.
+Dirty data is written back every 30 s. With `f2fs.jguard` (default on) an fsync that would write a block of which the last checkpoint journal holds an older version takes a checkpoint instead, so replaying the journal cannot undo it. `rf_jguard` in `/proc/f2fsstat` counts them.
 
 ## Errors and damage
 
@@ -106,7 +106,7 @@ Still done under the lock: mount, unmount, `remount,ro`, shutdown, callers that 
 
 ### Diagnostics
 
-- `/proc/f2fsstat` (built-in f2fs only): counters such as `cp_total` and `dio_zc_bytes`, and the time of the first checkpoint phase in parts (`cp1_<scan|list|alloc|copy|rest|total>_<wall|cpu>_<last|max>_us`).
+- `/proc/f2fsstat` (built-in f2fs only): counters such as `cp_total` and `dio_zc_bytes`, and the time of the first checkpoint phase in parts (`cp1_<scan|list|alloc|copy|rest|total>_<wall|cpu>_<last|max>_us`) with the number of blocks it copied (`cp1_blocks_<last|max>`). `scripts/f2fs-cp1-measure.sh`, run as root on the machine, makes checkpoints of rising size and prints a line for each.
 - Kernel log, every 5 s when there was activity: `[fsync]` (top callers with latency) and `[ckpt]` (checkpoints by reason, blocks and time per region). `fsync.console=1` also prints them on the console. A long hold of the volume lock is followed by a line that names the request.
 - `/sys/fs/f2fs` and `/sys/module/f2fs/parameters/` (`mra`, `fsync_delay_ms` can be changed at run time).
 

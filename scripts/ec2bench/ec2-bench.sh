@@ -3,7 +3,7 @@
 # on the SAME instance type, interleaved repetitions, same session.
 #
 #   scripts/ec2bench/ec2-bench.sh [--dry-run] [--arch x86_64|aarch64] [--type T] [--spot]
-#                                 [--reps N] [--out DIR] <build|up|run|down|all|report>
+#                                 [--reps N] [--only GROUPS] [--out DIR] <build|up|run|down|all|report>
 #
 #   build   static musl ec2bench for both arches (zig cc) -> $OUT/bin
 #   up      upload+register the LeandrOS AMI (ec2-ami.sh), create a tagged cluster
@@ -13,6 +13,11 @@
 #   down    terminate everything tagged Name=ec2bench-<arch>-*, delete the placement
 #           group, AMI and snapshot, then list what is left (must be empty)
 #   all     up, run, report, down (down also runs on failure or Ctrl-C)
+#
+# --only takes a comma list of micro, mem, net, blk (default: all four), or boot for no rows
+# at all. Besides the rows, $OUT holds: ssh-<role>.txt (every attempt of the first ssh command,
+# with its error), boot-<role>.txt (the start-up logs) and diag-<role>.txt (/proc/interrupts,
+# /proc/nvme and /proc/net/nic before and after the disk rows of each repetition).
 #   report  aggregate $OUT/raw.jsonl + boot.jsonl into a markdown table
 #
 # --dry-run prints every aws/ssh command and runs none (no credentials needed).
@@ -26,7 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 die() { echo "ec2-bench: $*" >&2; exit 1; }
 
-DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""; NOPEER=0; PG_OK=1; ROLES="L A"
+DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""; NOPEER=0; ONLY="micro,mem,net,blk"; PG_OK=1; ROLES="L A"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY=1; shift ;;
@@ -36,11 +41,14 @@ while [[ $# -gt 0 ]]; do
         --roles) ROLES="${2:?}"; shift 2 ;;   # e.g. "A" to run only the AL2023 SUT
         --no-peer) NOPEER=1; shift ;;   # loopback network cases on the SUT, no peer instance, no placement group
         --reps) REPS="${2:?}"; shift 2 ;;
+        --only) ONLY="${2:?}"; shift 2 ;;
         --out) OUT="${2:?}"; shift 2 ;;
         -h|--help) sed -n 2,26p "$0"; exit 0 ;;
         *) break ;;
     esac
 done
+for g in ${ONLY//,/ }; do case "$g" in micro|mem|net|blk|boot) ;; *) die "--only takes micro, mem, net, blk, boot, not '$g'" ;; esac; done
+want() { [[ ",$ONLY," == *",$1,"* ]]; }
 CMD="${1:-}"
 case "$CMD" in build|up|run|down|all|report) ;; *) die "usage: $0 [opts] <build|up|run|down|all|report>" ;; esac
 case "$ARCH" in
@@ -134,14 +142,21 @@ boot_probe() {  # boot_probe <role> <t0> -> JSON line on stdout
     done
     pub="$(desc "$id" PublicIpAddress)"; printf -v "${role}_PUB" %s "$pub"; echo "$pub" > "$OUT/.pub-$role"
     echo "$(desc "$id" PrivateIpAddress)" > "$OUT/.priv-$role"
+    local tries=0 err
+    : > "$OUT/ssh-$role.txt"
     while (( $(date +%s) < deadline )); do
         if [[ -z "$t_banner" ]] && timeout 2 bash -c "exec 3<>/dev/tcp/$pub/22 && head -c 4 <&3 | grep -q SSH" 2>/dev/null; then t_banner="$(now)"; fi
-        if [[ -n "$t_banner" ]] && ssh "${SSHO[@]}" -i "$EC2_KEY_FILE" "$(user_of "$role")@$pub" true 2>/dev/null; then t_ssh="$(now)"; break; fi
+        if [[ -n "$t_banner" ]]; then
+            tries=$((tries + 1))
+            if err="$(ssh "${SSHO[@]}" -i "$EC2_KEY_FILE" "$(user_of "$role")@$pub" true 2>&1)"; then t_ssh="$(now)"; err=ok; fi
+            awk -v t0="$t0" -v t="$(now)" -v n="$tries" -v e="$(echo "$err" | tail -1 | sed 's/^[^ ]*@[^ ]*: //; s/ to host [^ ]*//' | tr -d '\r')" 'BEGIN{printf "%.1f s, try %d: %s\n", t-t0, n, e}' >> "$OUT/ssh-$role.txt"
+            [[ -n "$t_ssh" ]] && break
+        fi
         sleep 0.5
     done
     local os=al2023; [[ $role == L ]] && os=leandros
-    awk -v t0="$t0" -v r="${t_run:-0}" -v b="${t_banner:-0}" -v s="${t_ssh:-0}" -v os="$os" -v role="$role" -v ty="$TYPE" \
-        'BEGIN{printf "{\"bench\":\"boot\",\"os\":\"%s\",\"role\":\"%s\",\"type\":\"%s\",\"s_to_running\":%.1f,\"s_to_ssh_banner\":%.1f,\"s_to_ssh_command\":%.1f}\n", os, role, ty, r?r-t0:-1, b?b-t0:-1, s?s-t0:-1}'
+    awk -v t0="$t0" -v r="${t_run:-0}" -v b="${t_banner:-0}" -v s="${t_ssh:-0}" -v os="$os" -v role="$role" -v ty="$TYPE" -v n="$tries" \
+        'BEGIN{printf "{\"bench\":\"boot\",\"os\":\"%s\",\"role\":\"%s\",\"type\":\"%s\",\"s_to_running\":%.1f,\"s_to_ssh_banner\":%.1f,\"s_to_ssh_command\":%.1f,\"ssh_tries\":%d}\n", os, role, ty, r?r-t0:-1, b?b-t0:-1, s?s-t0:-1, n}'
 }
 
 do_up() {
@@ -179,6 +194,7 @@ do_up() {
         for r in L A P; do [[ -f "$OUT/.pub-$r" ]] || continue; printf -v "${r}_PUB" %s "$(<"$OUT/.pub-$r")"; printf -v "${r}_PRIV" %s "$(<"$OUT/.priv-$r")"; done
         save_state
     fi
+    boot_logs
     say "== push the benchmark binary"
     for r in L A P; do
         (( NOPEER )) && [[ $r == P ]] && continue
@@ -207,6 +223,24 @@ discover_disks() {
     done
 }
 
+# The start-up logs, taken right after the first command answered. LeandrOS: `ec2init` writes its own times since
+# boot into the kernel log. AL2023: what systemd and cloud-init say about the same span.
+boot_logs() {
+    local r cmd
+    for r in $ROLES; do
+        if [[ $r == L ]]; then cmd='cat /proc/uptime; dmesg; cat /var/log/sshd.log'
+        else cmd='cat /proc/uptime; systemd-analyze; sudo journalctl -b -o short-monotonic --no-pager -u sshd -u cloud-init-local -u cloud-init'; fi
+        if (( DRY )); then echo "+ ssh $r: $cmd > OUT/boot-$r.txt" >&2; continue; fi
+        rssh "$r" "$cmd" > "$OUT/boot-$r.txt" 2>&1
+    done
+}
+diag() {  # diag <role> <label>: interrupt, disk queue and network card counters, appended to diag-<role>.txt
+    local cmd='cat /proc/uptime /proc/interrupts /proc/nvme /proc/net/nic'
+    [[ $1 == L ]] || cmd='cat /proc/uptime /proc/interrupts'
+    if (( DRY )); then echo "+ ssh $1: $cmd  [$2]" >&2; return; fi
+    { echo "=== $2"; rssh "$1" "$cmd"; } >> "$OUT/diag-$1.txt" 2>&1
+}
+
 # ---- run ----------------------------------------------------------------------
 emit_cases() {  # emit_cases <role> <rep> : runs the suite on SUT <role>, one JSON line per result
     local r="$1" rep="$2" os=al2023 su peer sut ebs nvme
@@ -223,9 +257,23 @@ emit_cases() {  # emit_cases <role> <rep> : runs the suite on SUT <role>, one JS
     }
     local m="$MICROSECS" n="$NETSECS" d="$DISKSECS"
     # B6, B7, B8
-    for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$r" "$su $B $c $m"; done
-    run1 fault "$r" "$su $B fault"; run1 sleepjitter "$r" "$su $B sleepjitter"
-    run1 memcpy "$r" "$su $B memcpy"; run1 stream1 "$r" "$su $B stream 1"; run1 stream2 "$r" "$su $B stream 2"
+    if want micro; then
+        for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$r" "$su $B $c $m"; done
+        run1 fault "$r" "$su $B fault"; run1 sleepjitter "$r" "$su $B sleepjitter"
+    fi
+    if want mem; then
+        run1 memcpy "$r" "$su $B memcpy"; run1 stream1 "$r" "$su $B stream 1"; run1 stream2 "$r" "$su $B stream 2"
+        # AL2023 once more without transparent huge pages, which LeandrOS does not have; then back on.
+        if [[ $r == A ]]; then
+            local thp=/sys/kernel/mm/transparent_hugepage/enabled
+            run1 nothp_memcpy "$r" "o=\$(sed 's/.*\[\(.*\)\].*/\1/' $thp); echo never | sudo tee $thp >/dev/null; sudo $B memcpy; echo \$o | sudo tee $thp >/dev/null"
+        fi
+    fi
+    if want net; then emit_net "$r" "$os"; fi
+    if want blk; then diag "$r" "rep $rep before the disk rows"; emit_blk "$r"; diag "$r" "rep $rep after the disk rows"; fi
+}
+emit_net() {  # uses r, su, peer, sut, n, rep and run1 of emit_cases
+    local r="$1" os="$2"
     # B2-B4 network. Peer mode: SUT is the client, the AL2023 peer the server. Loopback mode
     # (--no-peer): server and client both on the SUT, so only the stack is measured, not the NIC.
     local pf=""
@@ -249,6 +297,9 @@ emit_cases() {  # emit_cases <role> <rep> : runs the suite on SUT <role>, one JS
         rssh P "$B udpblast $sut 5205 64 $n" >/dev/null; sleep 3
         run1 udp_rx "$r" "cat /tmp/sink.out"
     fi
+}
+emit_blk() {  # uses su, ebs, nvme, d, rep, os and run1 of emit_cases
+    local r="$1"
     # B5: storage (raw scratch devices only)
     local dev label
     for pair in "ebs:$ebs" "nvme:$nvme"; do

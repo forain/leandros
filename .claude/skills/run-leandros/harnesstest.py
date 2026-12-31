@@ -155,6 +155,13 @@ with tempfile.TemporaryDirectory() as _d, contextlib.redirect_stdout(io.StringIO
     except _Cmds as e:
         _asked = e.args[0]
 _p = _forward(["/bin/true", "host:podbridgetest.py"])
+with tempfile.TemporaryDirectory() as _t:   # a /proc of its own: the host's hides the calls of other processes
+    os.makedirs(f"{_t}/7/task/8"); os.makedirs(f"{_t}/7/fd")
+    for _n, _v in (("wchan", "tcp_connect"), ("syscall", "7 0x1 0x2")):
+        with open(f"{_t}/7/task/8/{_n}", "w") as _f: _f.write(_v)
+    os.symlink("socket:[42]", f"{_t}/7/fd/3")
+    _d = subprocess.run(["sh", "-c", runtests.STALL_DUMPS[1][1].replace("/proc", _t)], capture_output=True, text=True, errors="replace").stdout
+check("hang_report_names_waits_calls_and_sockets", all(x in _d for x in ("7/task/8/wchan:tcp_connect", "7/task/8/syscall:7 0x1 0x2", "socket:[42]")))
 check("the_port_goes_by_the_commands", _asked == ["host:podbridgetest.py"] and _p[2] == "1" and f":{_p[1]}-:18081" in _p[0]
       and _forward(["/bin/true"]) == [None] * 3)
 with mock.patch.dict(os.environ, dict(zip(runtests.AUTO_HOSTFWD, _p))), mock.patch.object(runtests, "private_images", lambda *a: None), \

@@ -811,6 +811,27 @@ fn unnamed_files() {
     m.end(&[("named".to_string(), b"named later".to_vec())].into());
 }
 
+/// An fsync that logs something ends with the commit record, which flushes the data before it: no flush of its own follows.
+/// One with nothing to log (a write in place, the times already logged) must flush, or the data is only in the disk's cache.
+#[test]
+fn an_fsync_flushes_once() {
+    let _one = alone();
+    let Some(m) = mount() else { return };
+    let i = m.create("f");
+    let data = vec![7u8; 16384];
+    m.write(i, 0, &data).unwrap();
+    m.fsync(i).unwrap();
+    host::record(m.dev);
+    m.write(i, 16384, &data).unwrap();
+    m.fsync(i).unwrap();
+    assert_eq!(host::flushes_since(m.dev, 0), (0, true), "an append and fsync");
+    let at = host::events(m.dev);
+    m.fsync(i).unwrap();
+    assert_eq!(host::flushes_since(m.dev, at), (1, false), "an fsync with nothing to log");
+    m.close(i);
+    m.end(&BTreeMap::from([("f".to_string(), vec![7u8; 32768])]));
+}
+
 /// The times: a write shows at once, a later utimes wins, and both are on the disk after a sync.
 #[test]
 fn times_of_writes() {

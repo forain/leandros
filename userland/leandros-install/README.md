@@ -69,6 +69,13 @@ When only the space is missing, `list` (`dualboot_reason`) and gate `G5` say whi
 enter there; 20 GiB stay free for Windows. A volume that is hibernated, dirty or encrypted gets no such advice.
 LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
 
+`install` refuses a hibernated system, it does not warn, and no option accepts it: it comes back with what it had read of
+the disk, the partition table and the EFI partition among it, and writes from that. Shutting it down properly is one
+command in that system. Besides `W1` for Windows, gate `H1` refuses when a partition of the disk has the mark of a
+hibernated Linux (`S1SUSPEND`, `S2SUSPEND`, `ULSUSPEND`, `LINHIB0001`). A swap file and swap inside LVM or LUKS cannot be
+seen; the dirty bit that such a Linux leaves on a mounted EFI partition fails gate `G6`. A GPT whose partitions overlap or
+reach outside the disk fails `G2`.
+
 Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the disk with Windows, and refuses when a
 Windows partition is hibernated (Fast Startup, the default "Shut down", counts), marked dirty, encrypted with
 BitLocker, part of a dynamic disk or of Storage Spaces, or cannot be read (`src/ntfs.rs` reads the volume, read only).
@@ -96,7 +103,7 @@ menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windo
 ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
 (gate `SB`). The GUI offers `--windows` when G6 is
 the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Test: suite
-`dbwindows` (a made-up Windows disk in QEMU). Not run on a real Windows disk yet: do `--dry-run` first.
+`dbwindows` (a made-up Windows disk in QEMU: install and reinstall). Not run on a real Windows disk yet: do `--dry-run` first.
 
 Gate `SB` runs in every mode, before a whole disk is erased too. It reads the variable `SecureBoot` where the kernel shows
 the firmware's variables (LeandrOS does not yet). Otherwise the boot loader of the running system decides, which is the one

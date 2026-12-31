@@ -8,10 +8,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64};
 macro_rules! counters { ($($n:ident)*) => { $(pub static $n: AtomicU64 = AtomicU64::new(0);)* } }
 counters! {
     F2FS_DIO_READS F2FS_DIO_WRITES F2FS_DIO_ZC_BYTES F2FS_DIO_BOUNCE_BYTES F2FS_CP_TOTAL F2FS_RF_COUNT F2FS_RF_FLUSH F2FS_RF_SEAL
-    F2FS_RF_DCRC_BLOCKS F2FS_RF_FLUSHED_MODE F2FS_RF_DROP F2FS_RF_EVICT_SEAL F2FS_RF_AUDIT F2FS_LX_CHAINED F2FS_LX_FALLBACK
+    F2FS_RF_DCRC_BLOCKS F2FS_RF_FLUSHED_MODE F2FS_RF_DROP F2FS_RF_EVICT_SEAL F2FS_RF_AUDIT F2FS_RF_JGUARD F2FS_LX_CHAINED F2FS_LX_FALLBACK
     F2FS_LX_NODES F2FS_FSYNC_DELAYED F2FS_FSYNC_UNDELAYED F2FS_CP_EWMA_US F2FS_NOIO_ROUNDS F2FS_NOIO_GAVE_UP
 }
 pub static F2FS_CP1: [[[AtomicU64; 2]; 2]; 6] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; 6];
+pub static F2FS_CP1_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static F2FS_DROP_CLEAN: AtomicBool = AtomicBool::new(false);
 pub const F2FS_MAGIC: u64 = 0xF2F5_2010;
 pub const UTIME_OMIT: i64 = 0x3fff_fffe;

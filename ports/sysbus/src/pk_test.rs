@@ -12,6 +12,8 @@ use crate::packagekit::{HELPER, HELPER_EXIT_DENIED};
 
 const T: Duration = Duration::from_secs(120);
 const LONG: Duration = Duration::from_secs(600);
+/// The helper ends a refresh that gets nothing for 90 s; shorter than the 300 s of the suite, so that the reason is seen.
+const REFRESH: Duration = Duration::from_secs(240);
 
 fn ok_tx(r: TxResult) -> Result<TxResult, String> {
     match r.error {
@@ -98,7 +100,7 @@ pub async fn run(c: zbus::Connection) -> (u32, u32) {
         Ok(n.join(","))
     });
     check!("refresh cache", async {
-        tx(c, Call::RefreshCache(true), LONG).await.map(|_| "ok".to_string())
+        tx(c, Call::RefreshCache(true), REFRESH).await.map(|_| "ok".to_string())
     });
     check!("search name htop -> available", async {
         let r = tx(c, Call::SearchNames(FILTER_NONE, vec!["htop".into()]), T).await?;
