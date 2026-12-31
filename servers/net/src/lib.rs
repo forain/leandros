@@ -7174,8 +7174,13 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
 
     // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
     // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
+    let mut _lo_hold = None;
     let sid = if sid == LO && cns == 0 && shard::k() > 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
-        shard::place(remote_endpoint).unwrap_or(sid)
+        match shard::place(remote_endpoint) {
+            shard::Place::Shard(s) => s,
+            // Held until this call returns: by then the socket is on `LO`, or never will be.
+            shard::Place::Lo(h) => { _lo_hold = h; sid }
+        }
     } else { sid };
 
     // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.

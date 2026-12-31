@@ -2176,6 +2176,10 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// LEANDROS: when the peer was last heard (a fresh connect: when its SYN went out). `None`:
+    /// nothing was sent or received yet.
+    pub fn last_heard(&self) -> Option<Instant> { self.remote_last_ts }
+
     pub fn send_queue(&self) -> usize {
         self.tx_buffer.len()
     }

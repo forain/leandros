@@ -1,12 +1,13 @@
 //! Netns-0 loopback shards (lane loshardB, design `loshard.md`).
 //!
 //! One `Interface` + `SocketSet` is one lock, and every loopback TCP pair in netns 0 used to share
-//! it. With `/proc/sys/net/core/loshard` = K > 0 a `connect()` to a registered loopback listener
-//! picks one of K extra loopback stacks (sids `SHARD_BASE + k`), puts a copy of that listener on it
-//! and creates the client socket there: the SYN, SYN-ACK and the accepted child never leave the
-//! shard's `LoopDev`, so each pair contends only with itself. Nothing ever migrates. K = 0 (the
-//! default) means `place` answers `None` and every pair is born on `LO`, as before. Shards are built
-//! when first picked and never freed; lowering K only stops new placements.
+//! it. With `/proc/sys/net/core/loshard` = K > 0 a `connect()` to a registered loopback listener,
+//! made while `LO` has another busy connection, picks one of K extra loopback stacks (sids
+//! `SHARD_BASE + k`), puts a copy of that listener on it and creates the client socket there: the
+//! SYN, SYN-ACK and the accepted child never leave the shard's `LoopDev`, so each pair contends only
+//! with itself. Nothing ever migrates: a connection that was idle on `LO` and turns busy shares `LO`.
+//! K = 0 (the default) means every pair is born on `LO`. Shards are built when first picked and never
+//! freed; lowering K only stops new placements.
 
 use super::*;
 use core::sync::atomic::AtomicU32;
@@ -77,11 +78,63 @@ fn ensure(k: usize) -> bool {
     true
 }
 
-/// The shard a new TCP connect to `remote` (netns 0, routed to `LO`) is born in, or `None` (stay on
-/// `LO`): switch off, or no registered listener covers `remote`, or a copy could not be made.
-pub(crate) fn place(remote: IpEndpoint) -> Option<Sid> {
+/// Connects that chose `LO` and have not put their socket there yet.
+static LO_PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// One connect counted in `LO_PENDING`, until dropped.
+pub(crate) struct LoHold(());
+impl Drop for LoHold {
+    fn drop(&mut self) { LO_PENDING.fetch_sub(1, Ordering::Release); }
+}
+
+/// A connection on `LO` that heard nothing from its peer for this long is not busy.
+const LO_BUSY_MS: i64 = 5000;
+
+/// (busy, open) TCP sockets of `LO`; a connection has two. A socket that sent nothing yet is busy:
+/// a program that opens several connections and then uses them wants them apart.
+fn lo_use(set: &SocketSet<'static>, now: Instant) -> (usize, usize) {
+    use tcp::State::*;
+    let (mut busy, mut open) = (0, 0);
+    for (_, sk) in set.iter() {
+        let smoltcp::socket::Socket::Tcp(t) = sk else { continue };
+        if !matches!(t.state(), SynSent | SynReceived | Established | FinWait1 | FinWait2 | CloseWait) { continue; }
+        open += 1;
+        if t.last_heard().map_or(true, |h| now.total_millis() - h.total_millis() < LO_BUSY_MS) { busy += 1; }
+    }
+    (busy, open)
+}
+
+/// Take `LO` for one more connection if nothing there would share its lock: no busy connection and
+/// no other connect on its way. Idle connections may turn busy later, so `LO` does not collect them:
+/// it holds at most one connection more than the emptiest shard. Decided and counted under the lock
+/// of `LO`, under which the socket is added too, so two connects at once cannot both take it.
+fn take_lo() -> Option<LoHold> {
+    let least = (0..k()).map(|i| SHARD_LOAD[i].load(Ordering::Relaxed)).min().unwrap_or(0) as usize;
+    let lo = stack_for(LO);
+    let s = lo.as_ref()?;
+    if LO_PENDING.load(Ordering::Acquire) != 0 { return None; }
+    let (busy, open) = lo_use(&s.socket_set, stack_now());
+    if busy != 0 || open > least + 2 { return None; }
+    LO_PENDING.fetch_add(1, Ordering::Relaxed);
+    Some(LoHold(()))
+}
+
+/// Where a new connection is born.
+pub(crate) enum Place { Shard(Sid), Lo(Option<LoHold>) }
+
+/// The stack a new TCP connect to `remote` (netns 0, routed to `LO`) is born on. `LO` while it has no
+/// other busy connection: a shard gains nothing then, and none need be built. Else a shard, unless the
+/// switch is off, no registered listener covers `remote`, or a copy could not be made.
+pub(crate) fn place(remote: IpEndpoint) -> Place {
+    if k() == 0 || lotap::lo_observed() { return Place::Lo(None); }
+    if let Some(h) = take_lo() { return Place::Lo(Some(h)); }
+    pick(remote).map_or(Place::Lo(None), Place::Shard)
+}
+
+/// The least loaded shard, with a copy of every listener that covers `remote`.
+fn pick(remote: IpEndpoint) -> Option<Sid> {
     let kk = k();
-    if kk == 0 || lotap::lo_observed() { return None; }
+    if kk == 0 { return None; }
     let start = RR.fetch_add(1, Ordering::Relaxed) as usize;
     let mut best = start % kk;
     for j in 1..kk {
@@ -110,11 +163,13 @@ pub(crate) fn place(remote: IpEndpoint) -> Option<Sid> {
     Some(sid)
 }
 
-/// `/proc/net/loshard`: the switch, then one line per built shard with its live TCP socket count
+/// `/proc/net/loshard`: the switch, the busy and open TCP sockets of `LO`, then one line per built shard with its live TCP socket count
 /// (what the leak check in `loshardtest` compares), the placement load and its listener copies.
 pub(crate) fn proc_loshard(w: &mut dyn core::fmt::Write) {
     let _ = writeln!(w, "k {}", k());
     let _ = writeln!(w, "observed {}", lotap::lo_observed() as u8);
+    let (busy, open) = stack_for(LO).as_ref().map_or((0, 0), |s| lo_use(&s.socket_set, stack_now()));
+    let _ = writeln!(w, "lo busy {} open {}", busy, open);
     for sid in built_sids() {
         let i = sid as usize - iface::SHARD_BASE;
         let (tcp, listens) = {
