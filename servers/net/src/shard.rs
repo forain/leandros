@@ -11,6 +11,7 @@
 
 use super::*;
 use core::sync::atomic::AtomicU32;
+use parkdue::StackDue;
 
 /// Bit k: shard k is built (its `STACKS` slot holds a stack).
 static BUILT: AtomicU32 = AtomicU32::new(0);
@@ -34,6 +35,20 @@ pub(crate) fn any_built() -> bool { BUILT.load(Ordering::Acquire) != 0 }
 pub(crate) fn built_sids() -> impl Iterator<Item = Sid> {
     let m = BUILT.load(Ordering::Acquire);
     (0..iface::MAX_STACKS - iface::SHARD_BASE).filter(move |i| m >> i & 1 != 0).map(sid_of)
+}
+
+/// The next timer of each shard, for the daemon to read without the shard's lock.
+static SHARD_DUE: [StackDue; iface::MAX_STACKS - iface::SHARD_BASE] =
+    [const { StackDue::new() }; iface::MAX_STACKS - iface::SHARD_BASE];
+
+/// A timer as `poll_delay` gives it, as monotonic ns; `u64::MAX` for none.
+pub(crate) fn due_ns(d: Option<smoltcp::time::Duration>) -> u64 {
+    d.map_or(u64::MAX, |d| sched::monotonic_ns().saturating_add(d.total_micros() * 1000))
+}
+
+/// The record of shard `sid`; `None` for any other stack.
+pub(crate) fn due_of(sid: Sid) -> Option<&'static StackDue> {
+    (sid as usize).checked_sub(iface::SHARD_BASE).map(|i| &SHARD_DUE[i])
 }
 
 /// A shard that holds no socket and may get no new one (switched off): nothing to poll.

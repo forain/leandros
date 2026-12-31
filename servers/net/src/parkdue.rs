@@ -43,3 +43,36 @@ impl ParkDue {
         p != 0 && due < p
     }
 }
+
+/// The longest a stack goes without the daemon's upkeep while the daemon makes passes (ns).
+pub const UPKEEP_NS: u64 = 10_000_000;
+
+/// What the daemon knows of a loopback shard without its lock. On a cache line of its own: every
+/// poll of the shard writes it.
+#[repr(align(128))]
+pub struct StackDue {
+    /// The shard's next timer (monotonic ns, `u64::MAX`: none), written under its stack lock.
+    due: AtomicU64,
+    /// When the daemon last looked at it.
+    seen: AtomicU64,
+}
+
+impl StackDue {
+    pub const fn new() -> Self { Self { due: AtomicU64::new(0), seen: AtomicU64::new(0) } }
+
+    /// A poll by the shard's own connections left this timer. Before `ParkDue::note`.
+    pub fn polled(&self, due: u64) { self.due.store(due, SeqCst); }
+
+    /// The daemon looked at the shard at `now`.
+    pub fn looked(&self, now: u64, due: u64) {
+        self.due.store(due, SeqCst);
+        self.seen.store(now, SeqCst);
+    }
+
+    /// The timer of a shard this pass may leave alone, `None` if it must look. A kick says that somebody changed a
+    /// stack and did not poll it, so a kicked pass looks at all of them.
+    pub fn rests(&self, now: u64, kicked: bool) -> Option<u64> {
+        let due = self.due.load(SeqCst);
+        (!kicked && now < due && now.wrapping_sub(self.seen.load(SeqCst)) < UPKEEP_NS).then_some(due)
+    }
+}

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Barrier};
 
-use crate::parkdue::ParkDue;
+use crate::parkdue::{ParkDue, StackDue, UPKEEP_NS};
 
 #[test]
 fn a_running_daemon_is_not_kicked_and_reads_the_timer() {
@@ -68,4 +68,20 @@ fn a_note_during_a_park_is_not_lost() {
     }
     end.wait();
     t.join().unwrap();
+}
+
+#[test]
+fn a_shard_rests_until_its_timer_a_kick_or_the_upkeep() {
+    let d = StackDue::new();
+    let t = 5 * UPKEEP_NS;
+    assert_eq!(d.rests(t, false), None, "never looked at");
+    d.looked(t, t + 100);
+    assert_eq!(d.rests(t + 99, false), Some(t + 100));
+    assert_eq!(d.rests(t + 99, true), None, "kicked");
+    assert_eq!(d.rests(t + 100, false), None, "due");
+    d.polled(t + 300);
+    assert_eq!(d.rests(t + 200, false), Some(t + 300));
+    d.polled(u64::MAX);
+    assert_eq!(d.rests(t + UPKEEP_NS - 1, false), Some(u64::MAX));
+    assert_eq!(d.rests(t + UPKEEP_NS, false), None, "upkeep");
 }

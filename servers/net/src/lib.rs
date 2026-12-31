@@ -5107,7 +5107,8 @@ pub fn net_daemon() -> ! {
         // and the wedge scan / watchdog can still run on it (1-CPU boots).
         sched::kthread::cond_resched();
         if !busy_marked { busy_marked = true; sched::wedge::mark(sched::wedge::SLOT_NETD, 1, 0); }
-        if drivers::netdev::take_kick() { procnet::NETD_KICK_PASSES.fetch_add(1, Ordering::Relaxed); }
+        let was_kicked = drivers::netdev::take_kick();
+        if was_kicked { procnet::NETD_KICK_PASSES.fetch_add(1, Ordering::Relaxed); }
         procnet::NETD_PASSES.fetch_add(1, Ordering::Relaxed);
         {
             // Per-pass histograms of frames sent / received since the last pass began.
@@ -5302,6 +5303,15 @@ pub fn net_daemon() -> ! {
         // Every other netns's loopback stack, polled the same way.
         for sid in vif::all_dyn_sids().into_iter().chain(shard::built_sids()) {
             if shard::idle(sid) { continue; }
+            let look_ns = sched::monotonic_ns();
+            if let Some(due) = shard::due_of(sid).and_then(|r| r.rests(look_ns, was_kicked)) {
+                // Not even its lock: the connections there are using it.
+                if due != u64::MAX {
+                    let d = smoltcp::time::Duration::from_micros((due - look_ns).div_ceil(1000));
+                    next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
+                }
+                continue;
+            }
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
                 if shard::settled(s, sid) {
@@ -5309,7 +5319,9 @@ pub fn net_daemon() -> ! {
                     wake_mask |= listen::maintain(s, sched::monotonic_ns(), &mut wake_keys);
                     reap_orphans(s);
                     shard::refresh(sid, &s.socket_set);
-                    if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
+                    let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+                    if let Some(r) = shard::due_of(sid) { r.looked(look_ns, shard::due_ns(delay)); }
+                    if let Some(d) = delay {
                         next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
                     }
                 } else if let Some(mut dev) = take_lo_dev(s) {
@@ -5319,7 +5331,9 @@ pub fn net_daemon() -> ! {
                     wake_mask |= mask;
                     reap_orphans(s);
                     if sid as usize >= iface::SHARD_BASE { shard::refresh(sid, &s.socket_set); }
-                    if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
+                    let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+                    if let Some(r) = shard::due_of(sid) { r.looked(look_ns, shard::due_ns(delay)); }
+                    if let Some(d) = delay {
                         next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
                     }
                 }
@@ -8711,6 +8725,7 @@ fn lo_inline_poll(s: &mut NetStack, sid: Sid) -> Option<InlinePoll> {
     reap_orphans(s);
     if pt != 0 { sched::prof::nadd(8, sched::prof::cyc().wrapping_sub(pt)); sched::prof::nadd(9, 1); }
     let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+    if let Some(r) = shard::due_of(sid) { r.polled(shard::due_ns(delay)); }
     Some(InlinePoll { mask, keys, delay })
 }
 
