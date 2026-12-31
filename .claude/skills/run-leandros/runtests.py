@@ -27,6 +27,7 @@ Options:
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
                              blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk; BLKDISCARD on both, FITRIM under writes, loop discard)
                              heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
+                             vmmove   host:vmmovetest.py alone (the VM's state is saved and started in a second QEMU: no clock reading goes back)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
@@ -865,7 +866,7 @@ NIGHT_FIRST = [
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, FROSTED_CHECK, SYSTREE_CHECK,
-                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py",
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py", "host:tlbirepeattest.py", "host:vmmovetest.py",
                 "host:userroottest.py 0", "host:userroottest.py 1", "host:userroottest.py asid", "/bin/killmt 5 exec_root",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -953,6 +954,7 @@ SUITES = {
     "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, a page copied on write and then made executable, or written over after its mprotect, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
+    "jitmove": ["/bin/memtest jitmove"],  # a program that changes CPU between cache maintenance and its barrier runs its new code (also in plain memtest); aarch64 only, can fail only on real caches (KVM/HVF or a board), never under TCG
     "tmplazy": ["/bin/memtest tmplazy", "/bin/exectest"],  # mm.tmplazy=1 (set below): private tmpfs maps alias the file on demand
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
@@ -1432,6 +1434,7 @@ SUITES = {
     "blkslow": ["host:blkslowtest.py"],
     "s3gs": ["host:s3gstest.py"],
     "heldcpu": ["host:heldcputest.py"],
+    "vmmove": ["host:vmmovetest.py"],
     "ptrace": ["/bin/exectest ptrace off", "host:ptracetest.py"],
     "landlock": ["/bin/landlocktest", "host:landlocktest.py"],
     "blksteal": ["host:blkstealtest.py"],
@@ -2034,6 +2037,7 @@ HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvh
                   "sdcardtest.py": "aarch64",
                   "piinstalltest.py": "aarch64",
                   "tlbirepeattest.py": "aarch64", "userroottest.py": "aarch64",
+                  "vmmovetest.py": "x86_64",  # the clock of the host (pvclock) is x86_64 only, and it reads /proc of the host
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
@@ -3266,7 +3270,7 @@ BY_HAND = {
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
     **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
-    **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    **dict.fromkeys(("execsync", "jitmove", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",
     "gpulock": "two boots for the console lock of virtio-gpu, the module side with --kcfg vgpumod; run it after a change to either",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",

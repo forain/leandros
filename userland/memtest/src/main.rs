@@ -86,6 +86,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         }
         // `memtest execsync`: only the check that code made executable by mprotect is the code in memory.
         if cstr_eq(a, b"execsync") { return if test_mprotect_exec_fresh_code() { 0 } else { 1 }; }
+        // `memtest jitmove`: only the check that cache maintenance holds when the program changes CPU in the middle of it.
+        if cstr_eq(a, b"jitmove") { return if test_cache_maintenance_across_cpus() { 0 } else { 1 }; }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -213,6 +215,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mmap_fixed_noreplace() { failures += 1; }
     if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
+    if !test_cache_maintenance_across_cpus() { failures += 1; }
     if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_wx_steps() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
@@ -1794,6 +1797,69 @@ unsafe fn test_el0_cache_maintenance() -> bool {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn test_el0_cache_maintenance() -> bool { true }
+
+/// New code written through one mapping and run through another, while the program changes CPU in the middle of the
+/// cache maintenance: between `ic ivau` and its `dsb ish` (even rounds), or between `dc cvau` and its `dsb ish` (odd
+/// rounds). The barrier then runs on another CPU than the maintenance and does not wait for it; the kernel has to, when
+/// it switches the task out. Each round has other code at the same address, so stale code gives an old number.
+/// Can fail only on real caches, never under TCG, and rarely there: the kernel passes other barriers on most ways.
+#[cfg(target_arch = "aarch64")]
+unsafe fn test_cache_maintenance_across_cpus() -> bool {
+    const ROUNDS: usize = 4000;
+    unsafe fn child() -> i32 {
+        const SETAFFINITY: usize = 122;
+        const GETAFFINITY: usize = 123;
+        const GETCPU: usize = 168;
+        const RX: usize = (PROT_READ | 4) as usize;
+        let mut mask = [0u64; 16];
+        let n = syscall3(GETAFFINITY, 0, 128, mask.as_mut_ptr() as usize);
+        if n <= 0 { return 1; }
+        let allowed = |c: usize| mask[c / 64] >> (c % 64) & 1 != 0;
+        if (0..1024).filter(|&c| allowed(c)).count() < 2 { return 99; }
+        let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-jitmove\0".as_ptr() as usize, 0) as i32;
+        if fd < 0 || ftruncate(fd, PAGE) != 0 { return 2; }
+        let map = |prot: usize| leandros_libc::syscall::syscall6(nr::MMAP, 0, PAGE, prot, MAP_SHARED as usize, fd as usize, 0);
+        let (w, x) = (map((PROT_READ | PROT_WRITE) as usize), map(RX));
+        if w <= 0 || x <= 0 { return 3; }
+        let f: extern "C" fn() -> i32 = core::mem::transmute(x);
+        let mut cpu = 0;
+        // Returns once this thread runs on the next allowed CPU.
+        let mut hop = || -> bool {
+            loop { cpu = (cpu + 1) % 1024; if allowed(cpu) { break; } }
+            let mut one = [0u64; 16];
+            one[cpu / 64] = 1 << (cpu % 64);
+            if syscall3(SETAFFINITY, 0, 128, one.as_ptr() as usize) != 0 { return false; }
+            let mut now = u32::MAX;
+            while now as usize != cpu {
+                if syscall3(GETCPU, &mut now as *mut u32 as usize, 0, 0) != 0 { return false; }
+            }
+            true
+        };
+        for i in 0..ROUNDS {
+            let want = (i % 0x7000 + 1) as u32;
+            put_code(w as *mut u8, want);
+            // The two instructions share one line: code starts at a page boundary.
+            core::arch::asm!("dc cvau, {}", in(reg) w);
+            if i % 2 == 1 && !hop() { return 4; }
+            core::arch::asm!("dsb ish", "ic ivau, {}", in(reg) x);
+            if i % 2 == 0 && !hop() { return 4; }
+            core::arch::asm!("dsb ish", "isb");
+            if f() != want as i32 { return 5; }
+        }
+        100
+    }
+    let s = in_child(child);
+    if s == 99 << 8 { puts(b"  jitmove: one CPU only, nothing to check\0".as_ptr()); return report(b"cache_maintenance_across_cpus\0", true); }
+    report_why(b"cache_maintenance_across_cpus\0", s == 100 << 8, match (s >> 8) & 0xff {
+        _ if s & 0x7f != 0 => b"killed by a signal\0",
+        4 => b"could not change CPU\0",
+        5 => b"old code ran\0",
+        _ => b"setup failed\0",
+    })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn test_cache_maintenance_across_cpus() -> bool { true }
 
 /// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
 /// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
