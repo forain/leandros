@@ -15,7 +15,7 @@ table and the root file system in partition 2, as on a real one. The variant has
            opens it (BLKROSET), as an installer started from another disk does, and that its partition can then be mounted
   whole    no panic, no failed discard; the partition table and what is outside the partition are as they were
 With `mod` the driver is the module `sdhci` (CONFIG_SDHCI=m), loaded from the initrd before the root is mounted;
-it has no discard, so the two `discard` checks are left out.
+it has no discard and cannot open a foreign card for writing, so the two `discard` checks and `foreign` are left out.
 Always emulated (TCG), so it takes long. Not in the default list.
 Usage: sdcardtest.py [aarch64] [mod]
 """
@@ -261,8 +261,9 @@ def main():
     bad = [l for l in log.splitlines() if re.search(r"KERNEL PANIC|Data abort|discard failed|option discard: switched off", l)]
     check("no panic and no failed discard in the console log", bool(log) and not bad, "; ".join(bad[:3])[:300])
     check("nothing outside the partition and the window was written", outside_kept(card) and marked(card))
-    foreign(d, card)
-    check("nothing else was written on the card of another system", outside_kept(card))
+    if not MOD:  # the module cannot open a card of another system for writing
+        foreign(d, card)
+        check("nothing else was written on the card of another system", outside_kept(card))
     return 1 if fails else 0
 
 

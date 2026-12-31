@@ -28,6 +28,8 @@ const _: () = assert!(core::mem::offset_of!(KBlkDesc, usb_handle) == KBLK_DESC_V
 pub const KBLKF_SPECIAL: u32 = 1;
 /// The disk reports 512-byte sectors (its partition table counts in them) although the ops take `sector_size` units.
 pub const KBLKF_LBS512: u32 = 2;
+/// Read-only except through a write window of the VFS (`BlockDevice::window_writes`); the driver itself refuses what it must not write.
+pub const KBLKF_WINDOW: u32 = 4;
 
 impl KBlkDesc {
     pub const fn zeroed() -> KBlkDesc {

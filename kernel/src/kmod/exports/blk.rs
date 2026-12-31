@@ -124,6 +124,7 @@ impl BlockDevice for ModDisk {
         }).is_some()
     }
     fn disk_name(&self) -> Option<&'static str> { self.name }
+    fn window_writes(&self) -> bool { self.flags & kmod_abi::KBLKF_WINDOW != 0 }
     fn special(&self) -> bool { self.flags & kmod_abi::KBLKF_SPECIAL != 0 }
     fn logical_sector_size(&self) -> u32 { if self.flags & kmod_abi::KBLKF_LBS512 != 0 { 512 } else { self.ss } }
 }

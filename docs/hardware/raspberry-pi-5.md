@@ -202,8 +202,8 @@ registry, beside USB disks:
 
 `root=LABEL=leandros-root` takes the SD card if it is ours, else a USB disk. `root=PARTUUID=` picks one disk
 exactly: a stick that has to start beside a LeandrOS card needs it, and the card then counts as foreign and
-is protected. As a module (`sdhci` `=m`) the driver cannot carry the root and has no discard and no
-`BLKROSET`.
+is protected. As a module (`sdhci` `=m`) the driver has no discard and no `BLKROSET`, so a foreign card
+stays read-only; a root on it has only been tested in QEMU.
 
 The card is identified at about 390 kHz, then:
 
