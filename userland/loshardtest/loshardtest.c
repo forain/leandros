@@ -314,6 +314,18 @@ static void case_place(int k) {
     CHECK(o == 2, "place: a second pair, LO open %d, want 2", o);
     pair_close(p2); pair_close(p1);
     CHECK(lo_quiet(0), "place: LO is not free after the pairs closed");
+    // Short ones, each made right after the one before was closed: all on LO.
+    int away = 0;
+    for (int i = 0; i < 50; i++) { p1 = pair_open(l, port); lo_counts(&b, &o, &ld, k); if (o != 2) away++; pair_close(p1); }
+    CHECK(away == 0, "place: %d of 50 short connections in a row not on LO", away);
+    // Half closed, data still coming: busy.
+    p1 = pair_open(l, port); shutdown(p1.c, SHUT_WR);
+    char h = 'h'; CHECK(write(p1.s, &h, 1) == 1 && read(p1.c, &h, 1) == 1, "place: no byte to the half-closed end");
+    lo_counts(&b, &o, &ld, k); int was = o;
+    p2 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == was, "place: beside a half-closed pair in use, LO open %d, want %d", o, was);
+    pair_close(p2); pair_close(p1);
+    CHECK(lo_quiet(0), "place: LO is not free after the half-closed pair");
     // Idle connections do not count as busy, and LO does not collect them.
     p1 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
     CHECK(o == 2, "place: alone again, LO open %d, want 2", o);

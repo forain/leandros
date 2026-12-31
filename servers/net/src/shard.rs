@@ -92,12 +92,14 @@ const LO_BUSY_MS: i64 = 5000;
 
 /// (busy, open) TCP sockets of `LO`; a connection has two. A socket that sent nothing yet is busy:
 /// a program that opens several connections and then uses them wants them apart.
+/// An end in FIN_WAIT does not count: while data still comes to it its peer in CLOSE_WAIT does, and with both ends
+/// closed the connection is over, though the next connect may come before its last segments.
 fn lo_use(set: &SocketSet<'static>, now: Instant) -> (usize, usize) {
     use tcp::State::*;
     let (mut busy, mut open) = (0, 0);
     for (_, sk) in set.iter() {
         let smoltcp::socket::Socket::Tcp(t) = sk else { continue };
-        if !matches!(t.state(), SynSent | SynReceived | Established | FinWait1 | FinWait2 | CloseWait) { continue; }
+        if !matches!(t.state(), SynSent | SynReceived | Established | CloseWait) { continue; }
         open += 1;
         if t.last_heard().map_or(true, |h| now.total_millis() - h.total_millis() < LO_BUSY_MS) { busy += 1; }
     }
