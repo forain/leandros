@@ -95,6 +95,25 @@ pub fn own(o: &mut Out) {
     o.say(e > 0, "card own", "no write after the window", format!("errno {e}"));
 }
 
+/// The kernel starts the init of an initrd with an empty stack: no auxiliary vector, so no page size, and musl's malloc fails.
+/// Before anything allocates, start the same program again through execve, which gives it all of that. `CARD` tells the two apart.
+#[used]
+#[link_section = ".init_array"]
+static AGAIN: extern "C" fn() = again;
+
+extern "C" fn again() {
+    extern "C" {
+        static environ: *const *const c_char;
+        fn getpid() -> i32;
+        fn execve(p: *const c_char, a: *const *const c_char, e: *const *const c_char) -> i32;
+    }
+    unsafe {
+        if getpid() != 1 || !(environ.is_null() || (*environ).is_null()) { return; }
+        let (a, e) = ([c"init".as_ptr(), std::ptr::null()], [c"CARD=foreign".as_ptr(), std::ptr::null()]);
+        execve(c"/bin/init".as_ptr(), a.as_ptr(), e.as_ptr());
+    }
+}
+
 pub fn foreign() -> ! {
     let mut o = Out { bad: 0, once: true, again: false };
     let mut fd = -1;
