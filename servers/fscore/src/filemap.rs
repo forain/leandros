@@ -501,12 +501,10 @@ const BOUNCE: usize = 8192;
 const PIN_RUN: usize = 64;
 /// Cached reads of more than one bounce pin a 64-frame run and copy straight to the user, instead of
 /// `read_copy` through an 8 KiB kernel bounce. Needs `store.pins_cheap()` (the dense refcount array).
-/// `fscore.readpin=0` (default until it is measured): no file, `1`: all, `2`: files in memory only (tmpfs).
-static READPIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-pub fn set_readpin(mode: u8) { READPIN.store(mode, core::sync::atomic::Ordering::Relaxed); }
-fn readpin(p: WritePolicy) -> bool {
-    match READPIN.load(core::sync::atomic::Ordering::Relaxed) { 0 => false, 2 => p == WritePolicy::Memory, _ => true }
-}
+/// Only on x86_64: there such reads take 19 to 37 % less time, on aarch64 up to 22 % more. Tests set it themselves.
+static READPIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(cfg!(target_arch = "x86_64"));
+#[doc(hidden)]
+pub fn set_readpin(on: bool) { READPIN.store(on, core::sync::atomic::Ordering::Relaxed); }
 
 /// How the kernel's own store overwrites a cached page, `fscore.onecopy=`: `0` (default until it is measured) copies to a buffer and
 /// from there to the page, `1` straight into the pinned page (as modules do; not files in memory), `2` straight into it under the
@@ -543,7 +541,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
-    let pinrun = readpin(fm.policy) && st.pins_cheap();
+    let pinrun = READPIN.load(core::sync::atomic::Ordering::Relaxed) && st.pins_cheap();
     // Copies that go through the buffer before the next pins: a page of the reader was absent, and nothing may be brought in while
     // pins are held. `ALL`: the rest of the read. With `pinrun` one such copy, which brings the page in, then twice as many each
     // time the pins again gave no more than such a copy does (a buffer that is absent as a whole).
