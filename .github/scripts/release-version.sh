@@ -33,5 +33,5 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
 fi
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     if [[ "$publish" == true ]]; then echo "Release **$tag**: the images go into a draft release." >> "$GITHUB_STEP_SUMMARY"
-    else echo "Dry run for **$version**: the images are kept as workflow artifacts only." >> "$GITHUB_STEP_SUMMARY"; fi
+    else echo "Dry run for **$version**: build and test only, no release." >> "$GITHUB_STEP_SUMMARY"; fi
 fi

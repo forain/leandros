@@ -41,7 +41,7 @@ The cargo registry and the target directories are cached under a key made of `ru
    gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
    ```
 
-   The run builds the four images, tests them and keeps them as workflow artifacts (`image-pc`, and `image-rpi5` with the three Pi 5 images) for 14 days.
+   The run builds the four images, tests them and throws them away; only the test logs stay. To try the images themselves, tick **keep images** (`-f keep_images=true`): they are then workflow artifacts (`image-pc`, and `image-rpi5` with the three Pi 5 images) for 14 days, which anyone signed in to GitHub can download.
 3. When the dry run is green, tag and push:
 
    ```sh
