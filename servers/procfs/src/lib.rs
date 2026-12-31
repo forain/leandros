@@ -399,14 +399,14 @@ impl fscore::synth::DirProvider for PidProv {
             return Some(Spec::window(read).gated(gate).with_mode(0o400).owned(ou, og).mute(EINVAL));
         }
         if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
-            // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
+            // environ, auxv, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
             // token (the target's address space) for every read.
             let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| vfs_server::proc_gated_next(file, tok, c, o).map_err(errno));
             let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
                 fscore::types::Access::Open(_) => vfs_server::proc_gated_open(v.s(), t.as_ref().map(Nm::s), cx.pid).map_err(errno),
                 _ => Ok(0),
             });
-            return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
+            return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" || file == b"auxv" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
         }
         if file == b"cmdline" {
             let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, _tok: u64| vfs_server::proc_cmdline_next(v.s(), t.as_ref().map(Nm::s), c, o).map_err(errno));

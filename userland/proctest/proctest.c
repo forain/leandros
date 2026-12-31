@@ -27,6 +27,8 @@
  *                        census rows of our own thread group grow as we act
  *   lstat_magic          lstat of /proc/self/{exe,cwd,root,fd/0} is a symlink
  *   exec_proc_self_exe   execv("/proc/self/exe") runs this binary again
+ *   proc_auxv            auxv has what getauxval says, mode 0400, not for another
+ *                        user; every file listed in /proc/self can be found
  *   fd_rename_follow     /proc/self/fd/N of a file and of a directory follow
  *                        a rename; openat on the renamed directory fd works
  *   fd_deleted           readlink of an unlinked file's / removed directory's
@@ -3800,6 +3802,81 @@ static void maps_other_uid(void) {
     pass(n);
 }
 
+/* /proc/<pid>/auxv (proc_pid_auxv(5)): the vector the kernel gave the program at exec. */
+static void proc_auxv(void) {
+    const char *n = "proc_auxv";
+    char own[64];
+    snprintf(own, sizeof own, "/proc/%d/auxv", (int)getpid());
+    const char *paths[] = { "/proc/self/auxv", "/proc/thread-self/auxv", own };
+    for (int p = 0; p < 3; p++) {
+        unsigned long v[128], x;
+        int fd = open(paths[p], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { fail(n, "open %s: %s", paths[p], strerror(errno)); return; }
+        struct stat st;
+        int sr = fstat(fd, &st);
+        ssize_t r = read(fd, v, sizeof v);
+        ssize_t end = r > 0 ? read(fd, &x, sizeof x) : -1;
+        close(fd);
+        if (sr || !S_ISREG(st.st_mode) || (st.st_mode & 07777) != 0400) {
+            fail(n, "%s: fstat=%d mode=%o", paths[p], sr, sr ? 0 : (unsigned)st.st_mode); return;
+        }
+        if (r <= 0 || r % (ssize_t)(2 * sizeof v[0]) || end != 0) {
+            fail(n, "%s: read %zd, then %zd", paths[p], r, end); return;
+        }
+        int pairs = (int)(r / (ssize_t)(2 * sizeof v[0])), seen = 0;
+        for (int i = 0; i < pairs; i++) {
+            unsigned long tag = v[2 * i], val = v[2 * i + 1];
+            if ((tag == AT_NULL) != (i == pairs - 1)) {
+                fail(n, "%s: pair %d of %d has tag %lu", paths[p], i, pairs, tag); return;
+            }
+            if (tag == AT_NULL || tag == AT_IGNORE) continue;
+            int skip = 0;
+#if defined(__GLIBC__) && defined(__x86_64__)
+            skip = tag == AT_HWCAP;  /* glibc puts its own mask there */
+#endif
+            if (!skip && getauxval(tag) != val) {
+                fail(n, "%s: tag %lu is %#lx, getauxval %#lx", paths[p], tag, val, getauxval(tag)); return;
+            }
+            if (tag == AT_PAGESZ) seen |= 1;
+            if (tag == AT_HWCAP) seen |= 2;
+            if (tag == AT_RANDOM) seen |= 4;
+            if (tag == AT_ENTRY) seen |= 8;
+        }
+        if (seen != 15) { fail(n, "%s: tags seen %#x, want 0xf", paths[p], seen); return; }
+    }
+
+    /* Every regular file the directory lists can be found. */
+    DIR *d = opendir("/proc/self");
+    if (!d) { fail(n, "opendir: %s", strerror(errno)); return; }
+    int listed = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, "auxv")) listed = 1;
+        if (e->d_type != DT_REG) continue;
+        int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) close(fd);
+        else if (errno == ENOENT) {
+            fail(n, "/proc/self/%s is listed but open gives ENOENT", e->d_name);
+            closedir(d); return;
+        }
+    }
+    closedir(d);
+    if (!listed) { fail(n, "auxv is not listed in /proc/self"); return; }
+
+    if (geteuid() == 0) {
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(1000) || setuid(1000)) _exit(2);
+            int fd = open("/proc/1/auxv", O_RDONLY | O_CLOEXEC);
+            _exit(fd >= 0 ? 1 : errno == EACCES ? 0 : 3);
+        }
+        int ws = -1;
+        if (c < 0 || waitpid(c, &ws, 0) != c || !WIFEXITED(ws) || WEXITSTATUS(ws)) {
+            fail(n, "another user opening /proc/1/auxv: wait status %#x, want EACCES", ws); return;
+        }
+    }
+    pass(n);
+}
+
 /* /proc/<pid>/pagemap: one 64-bit word for each page (Linux admin-guide/mm/pagemap.rst). */
 #define PM_PRESENT (1ull << 63)
 #define PM_FILE (1ull << 61)
@@ -5355,6 +5432,7 @@ int main(int argc, char **argv) {
     sysctl_files();
     sys_listings();
     maps_other_uid();
+    proc_auxv();
     pagemap();
     stat_split();
     maps_vdso();

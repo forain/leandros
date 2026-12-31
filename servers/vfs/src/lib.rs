@@ -4539,12 +4539,12 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
 }
 
 /// The `/proc/<pid>/` files the synth mount owns (names).
-pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"cmdline", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap",
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"cmdline", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap", b"auxv",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
-pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup", b"pagemap"];
+pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"auxv", b"maps", b"smaps", b"smaps_rollup", b"pagemap"];
 /// The name of a file of a process directory that the synth mount owns.
 pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
@@ -5052,10 +5052,14 @@ pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out
         b"maps" => Some(MapsKind::Maps),
         b"smaps" => Some(MapsKind::Smaps),
         b"smaps_rollup" => Some(MapsKind::Rollup),
-        b"environ" => None,
+        b"environ" | b"auxv" => None,
         _ => return Ok(false),
     };
-    let r = match kind { Some(k) => procmem::maps_next(tg, k, c, out), None => procmem::args_next(tg, true, c, out) };
+    let r = match kind {
+        Some(k) => procmem::maps_next(tg, k, c, out),
+        None if file == b"auxv" => procmem::auxv_all(tg, out),
+        None => procmem::args_next(tg, true, c, out),
+    };
     // An exec since the check above (the generation moves before the new address space can be seen): the piece may show the new
     // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
     if sched::exec_seq(tg) != tok as u32 { out.clear(); return Ok(false); }
@@ -14426,7 +14430,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
 /// Read by the synth `PidProv`; rows whose name is in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false), (b"net", 4, 0o555, true),
-    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"environ", 8, 0o400, true), (b"auxv", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
     (b"smaps_rollup", 8, 0o444, true), (b"pagemap", 8, 0o400, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
@@ -14873,32 +14877,6 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_u32(buf, p, pol.policy as u32);
         p = write_lit(buf, p, b" 0 0 0 0 0 0 0 0 0 0 0\n");
         return Some(p);
-    }
-
-    if path == b"/proc/self/fd" {
-        // Return placeholder empty content for the directory.
-        return Some(0);
-    }
-
-    if path == b"/proc/self/auxv" || path.ends_with(b"/auxv") {
-        // Mirror the auxv written to the user stack at execve time.
-        // MAME's leandros_sound driver reads this to discover AT_LEANDROS_AUDIO_PORT.
-        let entries: &[(u64, u64)] = &[
-            (6,   4096),                                           // AT_PAGESZ
-            (11,  0), (12, 0), (13, 0), (14, 0),                  // AT_UID/EUID/GID/EGID
-            (256, sched::get_vfs_port()   as u64),                 // AT_LEANDROS_VFS_PORT
-            (257, sched::get_net_port()   as u64),                 // AT_LEANDROS_NET_PORT
-            (258, sched::get_audio_port() as u64),                 // AT_LEANDROS_AUDIO_PORT
-            (0,   0),                                              // AT_NULL
-        ];
-        let bytes = entries.len() * 16;
-        if bytes <= TMP_BUF_SIZE {
-            for (i, &(k, v)) in entries.iter().enumerate() {
-                buf[i * 16..i * 16 + 8].copy_from_slice(&k.to_le_bytes());
-                buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&v.to_le_bytes());
-            }
-            return Some(bytes);
-        }
     }
 
     None

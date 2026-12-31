@@ -82,7 +82,7 @@ A container with `0 1000 1; 1 100000 65536` really runs its root as host uid 100
 
 ### ptrace and `/proc` access gate
 
-One function, `may_access` in [sched/src/cred.rs](../../sched/src/cred.rs), answers Linux's `__ptrace_may_access` for every way into another process: `/proc/<pid>/{environ,maps,smaps,smaps_rollup,syscall,wchan,fd,fdinfo,cwd,root,exe,ns/*}`, `pidfd_getfd`, `setns` with a pidfd and `get_robust_list`. New files and calls that show another process must ask it too.
+One function, `may_access` in [sched/src/cred.rs](../../sched/src/cred.rs), answers Linux's `__ptrace_may_access` for every way into another process: `/proc/<pid>/{environ,auxv,maps,smaps,smaps_rollup,syscall,wchan,fd,fdinfo,cwd,root,exe,ns/*}`, `pidfd_getfd`, `setns` with a pidfd and `get_robust_list`. New files and calls that show another process must ask it too.
 
 The caller passes when all of these hold, or when it has `CAP_SYS_PTRACE` in the target's user namespace:
 

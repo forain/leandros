@@ -122,17 +122,6 @@ static RUN_QUEUE:       lockwatch::TrackedMutex<RunQueue> =
 static NEXT_PID:        Mutex<Pid>      = Mutex::new(1);
 static TIMER_TICKS:     AtomicU64       = AtomicU64::new(0);
 
-// ── System IPC port cache (set by kernel init, read by proc/self/auxv) ───────
-static SYS_VFS_PORT:   AtomicU32 = AtomicU32::new(u32::MAX);
-static SYS_NET_PORT:   AtomicU32 = AtomicU32::new(u32::MAX);
-static SYS_AUDIO_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
-
-pub fn set_vfs_port(p: u32)   { SYS_VFS_PORT.store(p, Ordering::Relaxed); }
-pub fn set_net_port(p: u32)   { SYS_NET_PORT.store(p, Ordering::Relaxed); }
-pub fn set_audio_port(p: u32) { SYS_AUDIO_PORT.store(p, Ordering::Relaxed); }
-pub fn get_vfs_port()   -> u32 { SYS_VFS_PORT.load(Ordering::Relaxed) }
-pub fn get_net_port()   -> u32 { SYS_NET_PORT.load(Ordering::Relaxed) }
-pub fn get_audio_port() -> u32 { SYS_AUDIO_PORT.load(Ordering::Relaxed) }
 /// Per-CPU preemption flags: set by the CPU's own timer tick or by a remote
 /// CPU via `trigger_preempt`; cleared and acted on by `preempt_check` on the
 /// owning CPU.
@@ -7039,6 +7028,29 @@ pub fn read_proc_args(pid: Pid, environ: bool, off: usize, out: &mut alloc::vec:
         more
     });
     got.map(|(more, _)| Some(more))
+}
+
+/// The auxiliary vector of `pid`, from where `execve` put it on the stack, up to and with its end mark; `out` is overwritten and has
+/// room for 512 bytes. False: no address space, or a program that was never exec'd.
+pub fn read_proc_auxv(pid: Pid, out: &mut alloc::vec::Vec<u8>) -> bool {
+    out.clear();
+    if out.capacity() < 512 { return false; }
+    let found = with_process_as_n(pid, false, |a| {
+        if a.auxv == 0 { return false; }
+        // By word pairs: what follows the end mark may be past the top of the stack.
+        while out.len() < 512 {
+            let mut e = [0u8; 16];
+            for (i, w) in e.chunks_exact_mut(8).enumerate() {
+                if !a.read_user_buf(a.auxv + out.len() + i * 8, w) { return false; }
+            }
+            out.extend_from_slice(&e); // within the capacity
+            if e[..8] == [0; 8] { return true; }
+        }
+        false
+    });
+    let ok = matches!(found, Some((true, _)));
+    if !ok { out.clear(); }
+    ok
 }
 
 /// Which field of the argv/envp area `prctl(PR_SET_MM, ...)` sets.

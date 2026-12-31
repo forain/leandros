@@ -12,7 +12,7 @@ Related records: [`Serve`](fscore-serve.md), [page cache](fscore-filemap.md), [m
 | global files | `version`, `uptime`, `loadavg`, `meminfo`, `stat`, `cpuinfo`, `interrupts`, `partitions`, `diskstats`, `cmdline`, `mounts`, `sysvipc/*`, `bus/input/devices` |
 | links | `self`, `thread-self`, `net` (to `self/net`) |
 | `/proc/sys` | all of it, except `fs/ovl_selftest` |
-| `<pid>`, `<pid>/task`, `<pid>/task/<tid>` | the directories and `status`, `stat`, `statm`, `comm`, `environ`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `cmdline`, `limits`, `cgroup`, `mountinfo`, `mounts`, `wchan`, `syscall`, `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `loginuid`, `sessionid`, `net/*`; the links `exe`, `cwd`, `root`; the directories `fd`, `fdinfo`, `ns` |
+| `<pid>`, `<pid>/task`, `<pid>/task/<tid>` | the directories and `status`, `stat`, `statm`, `comm`, `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `cmdline`, `limits`, `cgroup`, `mountinfo`, `mounts`, `wchan`, `syscall`, `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `loginuid`, `sessionid`, `net/*`; the links `exe`, `cwd`, `root`; the directories `fd`, `fdinfo`, `ns` |
 
 The VFS still answers `PROC_DIAG_FILES` (`sysstat`, `kmemstat`, `kobjcount` and others), for a process and for one thread.
 
@@ -29,7 +29,7 @@ The intercepts were path literals spread over open, stat, getdents and readlink.
 
 ## Rights
 
-- **Open-time gates.** `environ`, `maps`, `smaps`, `smaps_rollup` and `pagemap` run `proc_ptrace_gate` at open: the ptrace read check of Linux (credentials and dumpable). The gate returns a token, the thread group and its `sched::exec_seq`, a generation that is bumped at fork and at `execve` before the close-on-exec sweep. A read whose token no longer matches yields an empty file, as on Linux where the address space captured at open is gone. From the change of ids to the switch of the address space the generation is marked unsettled and a gate waits.
+- **Open-time gates.** `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup` and `pagemap` run `proc_ptrace_gate` at open: the ptrace read check of Linux (credentials and dumpable). The gate returns a token, the thread group and its `sched::exec_seq`, a generation that is bumped at fork and at `execve` before the close-on-exec sweep. A read whose token no longer matches yields an empty file, as on Linux where the address space captured at open is gone. From the change of ids to the switch of the address space the generation is marked unsettled and a gate waits.
 - **A write has the rights of whoever opened the file.** `uid_map`, `gid_map`, `setgroups`, `oom_score_adj` and `loginuid` keep the opener with the handle (`Kind::AttrBy`), so passing the descriptor to a privileged process does not lend its rights.
 - **`comm`**: the open is checked against the owner of the process; the store renames only the caller's own thread group, `EINVAL` otherwise, root included, as Linux's `comm_write`.
 - **Owner changes show at once.** The owner of a pid directory follows effective ids and dumpable. `sched::cred::CRED_GEN` is bumped by every writer of those (set*id, `PR_SET_DUMPABLE`, exec when an id or dumpable changes, uid/gid maps, a change of user namespace) and is folded into the cache epoch of the mount (`Serve::set_ext_epoch`). Without it a fresh `fstat` kept the old owner for up to a second.

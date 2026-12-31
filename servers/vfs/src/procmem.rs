@@ -1,4 +1,4 @@
-//! Text of the `/proc/<pid>` files made from a process's address space: `maps`, `smaps`, `smaps_rollup`, `cmdline`, `environ`.
+//! Text of the `/proc/<pid>` files made from a process's address space: `maps`, `smaps`, `smaps_rollup`, `cmdline`, `environ`, `auxv`.
 //!
 //! They grow with the process, so they are made about one page at a time ([`fscore::synth::Kind::Seq`]). `maps` and `smaps`
 //! continue at the next address, `cmdline` and `environ` at the next byte. Nothing here asks for more than two pages in a row,
@@ -207,4 +207,12 @@ pub(crate) fn args_next(pid: u32, environ: bool, c: &mut SeqCur, out: &mut Vec<u
         }
         _ => Ok(false),
     }
+}
+
+/// The whole of `auxv`: the vector `execve` made for `pid`. Empty for a process that is over or never exec'd.
+pub(crate) fn auxv_all(pid: u32, out: &mut Vec<u8>) -> Result<bool, i32> {
+    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) { return Ok(false); }
+    out.try_reserve(512).map_err(|_| ENOMEM)?;
+    sched::read_proc_auxv(pid, out);
+    Ok(false)
 }
