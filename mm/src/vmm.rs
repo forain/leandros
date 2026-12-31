@@ -2570,6 +2570,8 @@ impl AddressSpace {
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     if !wa {
+                        // The advice of the mapping counts for the neighbours of a store too: they are mapped for reading.
+                        let (win, grown) = region.read_window(page_idx);
                         // Read-only neighbours: batched cache lookups. `faalign=1` maps the
                         // whole file-offset-aligned window around the fault (pages before it
                         // too); otherwise the window starts at the fault and runs forward.

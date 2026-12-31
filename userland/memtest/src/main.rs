@@ -53,8 +53,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
         if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
             let (edges, shared, store) = (test_fault_run_edges(), test_fault_run_shared(), test_fault_run_store());
-            let adapt = test_fault_adapt();
-            return if edges && shared && store && adapt { 0 } else { 1 };
+            let (adapt, advice) = (test_fault_adapt(), test_shared_store_advice());
+            return if edges && shared && store && adapt && advice { 0 } else { 1 };
         }
         // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
         if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() & test_private_tmpfs_smaps() { 0 } else { 1 }; }
@@ -2724,6 +2724,45 @@ unsafe fn test_fault_adapt() -> bool {
         chk(faults[1] >= PAGES / 16, b"  the window of an executable mapping grew\0");
         chk(grew <= PAGES.div_ceil(GAP) * 64 + 32, b"  the window grew for sparse touches\0");
     }
+    munmap(w, len);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
+/// A store to a shared mapping of a disk file maps as many neighbours as the mapping's advice asks for, as a read does: none
+/// after MADV_RANDOM, a full window after MADV_SEQUENTIAL.
+unsafe fn test_shared_store_advice() -> bool {
+    let name = b"shared_store_advice\0";
+    const PAGES: usize = 128;
+    const SEED: usize = 35;
+    const MADV_RANDOM: usize = 1;
+    const MADV_SEQUENTIAL: usize = 2;
+    let path = b"/root/.memtest-farun-advice\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let len = PAGES * PAGE;
+    // Every page is in the cache from here on.
+    let w = mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let mut grew = [0usize; 2];
+    for (n, advice) in [MADV_RANDOM, MADV_SEQUENTIAL].into_iter().enumerate() {
+        let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
+        chk(madvise_raw(p, len, advice) == 0, b"  madvise failed\0");
+        let r0 = proc_kb(0, b"status", b"RssFile:").unwrap_or(0);
+        core::ptr::write_volatile(p, pc_byte(SEED, 0, 0));
+        grew[n] = proc_kb(0, b"status", b"RssFile:").unwrap_or(0).saturating_sub(r0);
+        chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data\0");
+        munmap(p, len);
+    }
+    say_kb(b"  random_kib=", grew[0]); say_kb(b" sequential_kib=", grew[1]);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    chk(grew[0] == 4, b"  a store after MADV_RANDOM mapped its neighbours\0");
+    chk(grew[1] >= 128, b"  a store after MADV_SEQUENTIAL mapped a small window\0");
     munmap(w, len);
     close(fd);
     unlink(path.as_ptr());
