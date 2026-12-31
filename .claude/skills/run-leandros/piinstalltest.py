@@ -14,10 +14,10 @@ initrd and command line that stand on the FAT partition of the disk in question.
 
 Usage: LEANDROS_RUN_ID=<lane> python3 piinstalltest.py [aarch64]      (needs mtools; about 7 GB in the source tree)
 """
-import json, os, re, shutil, struct, subprocess, sys, time
+import json, os, re, shutil, signal, struct, subprocess, sys, time
 
 import imgclone
-from rootstricttest import REPO, copy_sparse, drv, sha256_file
+from rootstricttest import REPO, copy_sparse, drv, serial, sha256_file
 
 SELF_BOOTS = True
 MIB, GIB = 1 << 20, 1 << 30
@@ -25,7 +25,10 @@ SECTOR = 512
 STICK_SIG, SMALL = 0x51AB1E05, 256 * MIB
 BOOT_MIB = 256   # of the stick; the installer makes 512
 USER, PASSWORD = "tester", "pi-install-7"
-INSTALL_SECS = 9000
+LIMIT = 2700          # the whole test; HOST_TIMEOUTS of runtests.py is a little more, so that this one reports first
+INSTALL_SECS = 1500
+STALL_SECS = 240      # neither a new line of the installer nor a sector moved on a USB disk
+T0 = time.time()
 # The names the firmware wants. kernel.img and initrd.cpio are the files of the virtual machine.
 CONFIG = "arm_64bit=1\nkernel=kernel.img\nkernel_address=0x200000\ninitramfs initrd.cpio 0x10000000\n"
 FILES = ["config.txt", "cmdline.txt", "kernel.img", "initrd.cpio", "bcm2712-rpi-5-b.dtb", "overlays/overlay_map.dtb",
@@ -34,7 +37,7 @@ FILES = ["config.txt", "cmdline.txt", "kernel.img", "initrd.cpio", "bcm2712-rpi-
 
 def mtool(img, off, *args):
     return subprocess.run([args[0], "-i", f"{img}@@{off}", *args[1:]], env=dict(os.environ, MTOOLS_SKIP_CHECK="1"),
-                          stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
+                          stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=300).stdout
 
 
 def fat_names(img, off):
@@ -89,7 +92,7 @@ class T:
         self.stick, self.disk, self.small = (os.path.join(tmp, n) for n in ("stick.img", "disk.img", "small.img"))
 
     def check(self, name, cond, detail=""):
-        print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" ({detail})" if detail and not cond else ""), flush=True)
+        print(f"[{'PASS' if cond else 'FAIL'}] {time.time() - T0:5.0f} s {name}" + (f" ({detail})" if detail and not cond else ""), flush=True)
         if not cond:
             self.fails.append(name)
         return bool(cond)
@@ -136,7 +139,7 @@ class T:
             mtool(source, MIB, "mcopy", "-n", "-o", f"::/{name}", f)
             mtool(img, MIB, "mcopy", "-o", f, f"::/{esp}")
         line = mtool(source, MIB, "mtype", "::/cmdline.txt").decode().strip()
-        subprocess.run(["bash", os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, line], check=True, capture_output=True, cwd=REPO)
+        subprocess.run(["bash", os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, line], check=True, capture_output=True, cwd=REPO, timeout=120)
         extra = "-device qemu-xhci,id=xhs"
         for i, p in enumerate(disks):
             extra += f" -drive if=none,id=dpi{i},format=raw,file={p} -device usb-storage,bus=xhs.0,port={i + 1},drive=dpi{i},id=pi{i}"
@@ -201,13 +204,19 @@ class T:
 
             t0 = time.time()
             self.run(env, f"({feed}{go}{disk['dev']} > /tmp/pi.log 2>&1; echo $? > /tmp/pi.rc) > /dev/null 2>&1 &")
-            rc = None
-            while rc is None and time.time() - t0 < INSTALL_SECS:
-                _, out = self.run(env, "n=0; while [ ! -s /tmp/pi.rc ] && [ $n -lt 60 ]; do sleep 2; n=$((n+1)); done; echo END=$(cat /tmp/pi.rc); tail -n 1 /tmp/pi.log", 240)
+            rc, seen, moved = None, None, time.time()
+            while rc is None and time.time() - t0 < INSTALL_SECS and time.time() - moved < STALL_SECS:
+                _, out = self.run(env, "n=0; while [ ! -s /tmp/pi.rc ] && [ $n -lt 15 ]; do sleep 2; n=$((n+1)); done; echo END=$(cat /tmp/pi.rc); tail -n 1 /tmp/pi.log; grep ' sd[a-z] ' /proc/diskstats", 90)
                 m = re.search(r"END=(\d+)", out)
                 rc = int(m[1]) if m else None
                 last = [l for l in out.splitlines() if l.startswith("{")]
-                print(f"  {time.time() - t0:.0f} s: {last[-1][:160] if last else '?'}", flush=True)
+                # sectors read and written of every USB disk
+                io = re.findall(r"^\s*\d+\s+\d+ (sd[a-z]) \d+ \d+ (\d+) \d+ \d+ \d+ (\d+) ", out, re.M)
+                if (last or io) and (last[-1:], io) != seen:
+                    seen, moved = (last[-1:], io), time.time()
+                print(f"  {time.time() - t0:.0f} s: {last[-1][:160] if last else out[-200:]!r} {io}", flush=True)
+            if rc is None:
+                self.stuck(env)
             _, log = self.run(env, "grep -v '\"ev\":\"step\"' /tmp/pi.log | tail -n 30")
             done = next((json.loads(l) for l in log.splitlines() if l.startswith('{"ev":"done"')), None)
             if not self.check("live: installed", rc == 0 and done and done.get("board") == "rpi5", f"rc {rc}: {log[-2000:]}"):
@@ -218,6 +227,18 @@ class T:
             return done
         finally:
             drv("stop", timeout=90, env=env)
+
+    def stuck(self, env):
+        """The installer does not end: what it waits for, before the guest is stopped."""
+        for cmd in ("tail -n 5 /tmp/pi.log; grep -E 'Mem|Dirty|Writeback|Cached' /proc/meminfo; cat /proc/diskstats",
+                    "for p in $(pidof leandros-install); do grep -E 'State|VmRSS' /proc/$p/status; cat /proc/$p/wchan /proc/$p/syscall /proc/$p/stack; done; ps",
+                    "dmesg | tail -n 40"):
+            try:
+                rc, out = self.run(env, cmd, 30)
+            except subprocess.TimeoutExpired:
+                rc, out = "none", "the driver itself did not answer"
+            print(f"--- stuck: {cmd[:60]} (rc {rc})\n{out[-4000:]}", flush=True)
+        print("--- stuck: end of the console\n" + serial(env["LEANDROS_RUN_ID"])[-5000:], flush=True)
 
     # ── the new disk, seen from outside ──────────────────────────────────────
     def look(self, done, sums):
@@ -279,6 +300,14 @@ class T:
             drv("stop", timeout=90, env=env)
 
 
+class OutOfTime(Exception):
+    pass
+
+
+def out_of_time(*_):
+    raise OutOfTime(f"the test did not end within {LIMIT} s")
+
+
 def main():
     if [a for a in sys.argv[1:] if a != "aarch64"]:
         sys.exit("piinstalltest.py: aarch64 only")
@@ -286,6 +315,8 @@ def main():
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     t = T(tmp)
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.alarm(LIMIT)
     try:
         t.make_stick()
         before = sha256_file(t.stick)
@@ -294,7 +325,10 @@ def main():
             t.installed("alone", [t.disk])
             t.installed("both", [t.stick, t.disk])
             t.check("both: the stick is unchanged", sha256_file(t.stick) == before)
+    except (OutOfTime, subprocess.TimeoutExpired) as e:
+        t.check("the test ends in time", False, str(e)[:400])
     finally:
+        signal.alarm(0)
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"piinstalltest aarch64: {'PASS' if not t.fails else 'FAIL ' + ', '.join(t.fails)}")
     return 1 if t.fails else 0
