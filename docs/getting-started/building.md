@@ -50,7 +50,7 @@ Which drivers are built in, left out or built as loadable modules is decided by 
 ./scripts/menuconfig.sh olddefconfig                       # fill symbols added since .config was written
 ```
 
-The shipped defconfigs are in [configs/](../../configs) (`x86_64`, `aarch64`, `x86_64_laptop`, `rpi5`, `rpi5_usbroot`, `raspi4b`); `INTEL=1` builds x86-64 with `x86_64_laptop`. A `.config` is put on top of the target's defconfig. `CONFIG_MODULES` is unset, so no driver is a module unless you ask. The file systems are tristate options too (`F2FS_FS`, `XFS_FS`, `FAT_FS`, `EXT4_FS`, `FUSE_FS`, `OVERLAY_FS`, all default `y`; `NFS_FS` is a bool, default `n`), and so is `KVM` (`y` in the x86-64 defconfig, off elsewhere); the fragments `configs/<name>.config` (`f2fsmod`, `xfsmod`, `fusemod`, `ovlmod`, `kvmmod`, `nfs`, ...) change one of them for `--kconfig <name>`. `=m` needs `CONFIG_MODULES=y` and makes the build also produce `.kmod` files in the initrd and fail on a build-id mismatch ([bidcheck](../kernel/modules.md#8-testing)). The full story, including the kernel-side stubs for `=n`/`=m`, is in [Loadable kernel modules](../kernel/modules.md).
+The shipped defconfigs are in [configs/](../../configs) (`x86_64`, `aarch64`, `x86_64_laptop`, `x86_64_pc`, `rpi5`, `raspi4b`); `INTEL=1` builds x86-64 with `x86_64_laptop`. A `.config` is put on top of the target's defconfig. Only `x86_64_pc`, the configuration of the PC release image, sets `CONFIG_MODULES`; elsewhere no driver is a module unless you ask. The file systems are tristate options too (`F2FS_FS`, `XFS_FS`, `FAT_FS`, `EXT4_FS`, `FUSE_FS`, `OVERLAY_FS`, all default `y`; `NFS_FS` is a bool, default `n`), and so is `KVM` (`y` in the x86-64 defconfig, off elsewhere); the fragments `configs/<name>.config` (`f2fsmod`, `xfsmod`, `fusemod`, `ovlmod`, `kvmmod`, `nfs`, ...) change one of them for `--kconfig <name>`. `=m` needs `CONFIG_MODULES=y` and makes the build also produce `.kmod` files in the initrd and fail on a build-id mismatch ([bidcheck](../kernel/modules.md#8-testing)). The full story, including the kernel-side stubs for `=n`/`=m`, is in [Loadable kernel modules](../kernel/modules.md).
 
 ## Release builds only
 
@@ -79,8 +79,9 @@ When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20)
 | `LEANDROS_STEP_CACHE=0` | Run every build step, also those with unchanged inputs ([below](#what-an-unchanged-tree-costs)) |
 | `LEANDROS_BRUSH_DIR` | Build brush from another checkout |
 | `LEANDROS_BRUSH_UNCHECKED=1` | Build an off-pin brush (local brush development) |
-| `RPI5_USBROOT=1` (with `--rpi5`) | Build the Pi 5 profile without the SD driver (`configs/rpi5_usbroot_defconfig`) for a USB-stick root; the kernel tag gets a `-usbroot` suffix |
 | `LEANDROS_KERNEL_TAG=<tag>` | Replace the default build tag (revision, dirty flag, UTC time) that appears in `uname -v` (at most 103 characters; `uname -v` shows the first 61); the device update script looks for it. `scripts/kernel-tag.py` writes it into the linked kernel, so another tag compiles nothing |
+| `LEANDROS_IMAGE_PROFILE=text` | Build a root without the desktop (`scripts/release/text-profile.txt`); what was left out is listed in `<image>.left-out` |
+| `LEANDROS_IMAGE_ABSENT_OK=<file>` (with `LEANDROS_IMAGE_STRICT=1`) | A second list of inputs that may be absent without stopping a strict build |
 | `LEANDROS_LIBFLATPAK_REBUILD=1`, `LEANDROS_SKIP_LIBFLATPAK=1` | Force or skip staging the `libflatpak` port that `cosmic-store` links |
 | `LEANDROS_ARTIFACTS` | The out-of-tree staging directory (default `~/code/leandros-artifacts`). Some scripts use the default path whatever this says, so keep it there or link it |
 

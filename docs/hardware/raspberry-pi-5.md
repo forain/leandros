@@ -42,8 +42,7 @@ loudly when neither is found.
 image prints nothing at all on QEMU `virt` (it faults on the BCM UART address), so when an aarch64 QEMU
 boot is silent, rebuild without `--rpi5` first.
 
-Other build variants: `--kconfig kvm` ([KVM on the Pi](#kvm-on-the-pi)) and `RPI5_USBROOT=1`
-([Other boot media](#other-boot-media)).
+For KVM build with `--kconfig kvm` ([KVM on the Pi](#kvm-on-the-pi)).
 
 ## Preparing an SD card
 
@@ -73,6 +72,8 @@ The kernel finds its root on the card as the partition with the F2FS magic.
 
 ### What the direct-boot `config.txt` says, and why
 
+The release images use the same settings, from `scripts/release/rpi5/config.txt`.
+
 | Setting | Why |
 |---|---|
 | `kernel=kernel.img`, `arm_64bit=1` | The firmware does not parse ELF: it copies the file and jumps to its first byte, so the card carries the flat image |
@@ -80,6 +81,35 @@ The kernel finds its root on the card as the partition with the F2FS magic.
 | `initramfs initrd.cpio 0x10000000` | Same rule; must match `INITRD_PHYS` in `kernel/src/main.rs` |
 | `enable_uart=1` | Serial console on the debug connector |
 | `uart_2ndstage=1` | The bootloader reports every load, which shows a refused one |
+
+## The release images
+
+A release has three images for the Pi 5. Write one to a card or stick; none has started on a real board yet.
+
+| Image | Written | Packed (`.xz`) | Contents |
+|---|---|---|---|
+| `usb` | 3313 MiB | 371 MiB | Live desktop with the installer on it; the stick is never written |
+| `sd-text` | 1205 MiB | 81 MiB | Installed system, text mode only |
+| `sd-desktop` | 4673 MiB | 576 MiB | Installed system with the COSMIC desktop |
+
+- **Build one:** `scripts/release/rpi5-image.sh --variant usb|sd-text|sd-desktop --version V --out DIR`.
+  Options, checks and the measured sizes are in
+  [`scripts/release/rpi5/README.md`](../../scripts/release/rpi5/README.md).
+- **Layout:** an MBR, a 512 MiB FAT32 boot partition `RPI5BOOT` and an F2FS root. The root is found by
+  `PARTUUID=<disk signature>-02`, so two media written from the same image must not be in one board
+  together.
+- **Size:** the root does not grow. The rest of the card stays unused until a later version offers to
+  extend it on first boot.
+- **Installer:** from the stick to an SD card or another USB disk, see
+  [the installer](../userland/installer.md#raspberry-pi-5).
+- **Kernel:** one kernel for card and stick. There is no driver for an NVMe HAT.
+- **Text image:** built with `LEANDROS_IMAGE_PROFILE=text` and `scripts/release/text-profile.txt`. More
+  programs can be added later with `apk add`.
+- **Passwords:** the default passwords are not accepted over the network. The text image asks for a new one
+  at the first console login; the desktop image does not ask, so change it with `passwd`.
+- **Identity:** an image holds no ssh host key, machine id or network settings; they are made on first boot.
+
+How a release is made: [development/releases.md](../development/releases.md).
 
 ## Updating the kernel on a prepared card
 
@@ -160,10 +190,20 @@ DMA coherency.
 ## SDHCI
 
 `drivers/src/sdhci.rs` drives the SD card on `mmc@fff000` (`brcm,bcm2712-sdhci`, physical
-`0x10_00fff000`). Its interface mirrors `virtio_blk` (4096-byte blocks), and on Pi builds
-`drivers/src/blkdev_sdhci.rs` is the block layer: a fixed table for the card's devices (`vdX` names, the
-root is index 1) with the runtime registry behind it for loop devices only. The driver also builds as a
-module (`sdhci` `=m`) with the same device names, policies and `/proc/leandros_sd`.
+`0x10_00fff000`) in 4096-byte blocks. `drivers/src/sdhci_blk.rs` registers the card with the block
+registry, beside USB disks:
+
+| Node | What it is | Writes |
+|---|---|---|
+| `vdb` | The F2FS root of our own card | Yes, through the file system |
+| `vdc` | The boot FAT | Only through a `BLKWRWIN` window |
+| `vdd` | A home partition (type `0x83`, F2FS label `leandros-home`), only on the card the system runs from | Yes |
+| `mmcblk0`, `mmcblk0pN` | The whole card | Own card: only through a window. Foreign card: only after `BLKROSET` 0 |
+
+`root=LABEL=leandros-root` takes the SD card if it is ours, else a USB disk. `root=PARTUUID=` picks one disk
+exactly: a stick that has to start beside a LeandrOS card needs it, and the card then counts as foreign and
+is protected. As a module (`sdhci` `=m`) the driver cannot carry the root and has no discard and no
+`BLKROSET`.
 
 The card is identified at about 390 kHz, then:
 
@@ -228,8 +268,11 @@ The SD driver writes only to a card that is LeandrOS's own. At probe a pure, hos
   a `BLKWRWIN` write window covers the write, and a window opens only on the own card. Raw writes over
   the mounted root are `EBUSY`. This is how `espctl pi` changes the boot partition without mounting it,
   and how `e2fsprogs` tools work through `espctl`'s `blkwin`.
+- **Installing onto a foreign card:** `BLKROSET` 0 on `/dev/mmcblk0` (needs `CAP_SYS_ADMIN`) opens it for
+  writing and `BLKRRPART` then makes its partitions. It closes with `BLKROSET` 1, another card or a
+  restart, and is refused for the card the system runs from. With `sdhci.rw=0` it never opens.
 - `/proc/leandros_sd` reports `state=granted|locked|locked-ro-exposed|unprobed`, the reason, `own` or
-  `foreign`, the granted range and `writes_issued` / `writes_refused`.
+  `foreign`, `whole=none|window|rw|ro` for the whole-card node, the granted range and `writes_issued` / `writes_refused`.
 
 ## Card kernel slots and dual boot
 
@@ -266,8 +309,7 @@ system's partition) to go back.
 
 ### Other boot media
 
-- **USB root.** `RPI5_USBROOT=1 ./scripts/build-all.sh --arch aarch64 --rpi5` builds a kernel without
-  the SD driver (tag suffix `-usbroot`) that finds its root by `PARTUUID` on a USB stick.
+- **USB root.** The normal `--rpi5` kernel finds its root by `PARTUUID` on a USB stick.
   `scripts/write-usb-rpi5.py` writes the stick (root, a home volume, a raw log partition) and refuses
   anything that is not a whole, unmounted USB disk of the confirmed size.
 - **A Batocera card.** `scripts/stage-batocera-rpi5.sh` adds a `leandros/` folder and a `tryboot.txt` to
@@ -616,7 +658,7 @@ boots and never prints a command line.
 | `--append ARGS` | Extra command-line arguments for the trial boot only |
 | `--sync-root` | After the checks, update the root file system from the same build (`pi-sync`), then promote |
 
-Build the Pi kernel with `--rpi5`, never with `RPI5_USBROOT`. The laptop form of the script is in
+Build the Pi kernel with `--rpi5`. The laptop form of the script is in
 [laptop.md](laptop.md#updating-the-laptop-kernel).
 
 ## The `raspi4b` QEMU path
@@ -645,7 +687,7 @@ option. Cache and DMA coherency cannot be tested this way.
 |---|---|
 | Build and card scripts | `scripts/build-all.sh`, `scripts/prepare-rpi5-sdcard.sh`, `scripts/check-rpi5.sh`, `linkers/aarch64-direct.ld`, `configs/rpi5_defconfig` |
 | Early boot | `arch/aarch64/src/uart.rs`, `gic.rs`, `smp.rs`, `hyp.rs`; `kernel/src/main.rs` |
-| SD card | `drivers/src/sdhci.rs`, `blkdev_sdhci.rs`, `rpi_misc_logic.rs` (policy) |
+| SD card | `drivers/src/sdhci.rs`, `sdhci_blk.rs`, `rpi_misc_logic.rs` (policy) |
 | PCIe, RP1 | `drivers/src/brcmstb_pcie.rs`, `brcmstb_hw.rs`, `rp1.rs`, `rp1_clk.rs`, `rp1_gpio.rs`, `rp1_usb.rs`, `dwc3_hw.rs`, `macb.rs` |
 | Wi-Fi | `drivers/src/brcmf/`, `userland/brcmfctl/` |
 | Display and GPU | `drivers/src/rpi_mailbox.rs`, `v3d/`, `v3d_scanout.rs`, `hvs_plane.rs`, `pi_kms/`, `hdmi_audio/`, `bcm2712_dma40/` |

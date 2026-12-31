@@ -21,6 +21,8 @@ Every change must work on **both** architectures. A green QEMU run is evidence a
 hardware: load addresses, caches, peripheral clocks, DMA coherency and controllers the firmware left
 running are invisible in an emulator. See [development/methodology.md](../development/methodology.md).
 
+Ready-made images for the PC and the Raspberry Pi 5 are described in [releases](../development/releases.md).
+
 ## Host platforms
 
 macOS and Linux hosts both build and boot the full system. `run-qemu.sh` picks the fastest accelerator

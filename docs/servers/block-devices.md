@@ -40,13 +40,14 @@ Each descriptor has its own offset, and copies of it (`dup`, `fork`) share that 
 
 - **MBR**: primary entries only; a FAT boot sector without a table is not taken for one; extended containers are skipped.
 - **GPT**: found through the protective `0xEE` entry; header and entry-array checksums are verified, with a fallback to the backup header.
+- **Optical discs** (2048-byte sectors): only a GPT counts, in the 512-byte units a hybrid ISO is written with. The partitions are `sr0p1`, `sr0p2`, …; an MBR alone gives none.
 - `PARTUUID` in both text forms (GPT, and MBR `ssssssss-pp`).
 
 Registrations are serialised, so a disk's partitions follow it directly even when two disks appear at once.
 
 ## The two registries
 
-- **`drivers::blkdev`**: 128 slots of physical disks and scanned partitions. A slot is reused after an unplug, but an index is not (index = slot + generation × 128), so whatever still holds an old index never reaches the new disk. On the Raspberry Pi 5 kernel with the built-in SD driver the disks are fixed at boot and the registry holds only loop devices.
+- **`drivers::blkdev`**: 128 slots of physical disks and scanned partitions. A slot is reused after an unplug, but an index is not (index = slot + generation × 128), so whatever still holds an old index never reaches the new disk.
 - **The VFS registry** (`BDEVS`, 512 slots) mirrors it on demand and adds loop devices and `BLKPG` partitions. It reaches the drivers through a `DiskOps` table registered at boot; without one every block call answers `ENXIO`.
 
 Neither registry lock is held across I/O: loop I/O re-enters the VFS on the same thread.

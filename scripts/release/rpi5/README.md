@@ -88,10 +88,8 @@ of the card; the rest of the card stays unused. `/home` is a folder of the root.
 
 - A mounted f2fs cannot grow here, and growing one offline moves its metadata: a power cut in the middle loses the root.
 - A home volume in the rest of the card (fstab has `LABEL=leandros-home /home`, `nofail`) could be made safely: the file system
-  first, flushed and read back, its entry in the partition table last, one sector. But the kernel makes no device for a further
-  partition of the card it started from: there are the root (`vdb`), the boot partition (`vdc`) and the whole card
-  (`mmcblk0`, read-only outside a write window), see `takes_parts` in `drivers/src/blkdev.rs`. Such a volume could not be
-  mounted. The kernel part comes first, and it touches the driver's write protection.
+  first, flushed and read back, its entry in the partition table last, one sector. The kernel gives such a volume the node
+  `vdd`. Nothing creates it yet: a later version will ask on first boot whether to use the rest of the card.
 
 Until then: `LEANDROS_F2FS_SIZE_MIB` at build time makes a larger root (the image then needs a card of that size).
 

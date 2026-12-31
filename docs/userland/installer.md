@@ -1,14 +1,17 @@
 # The installer
 
-LeandrOS installs from a running live system (the USB stick) onto an internal disk: the
-whole disk, or next to a Linux or a Windows that is already there. Two programs do it:
+LeandrOS installs from a running live system onto an internal disk: the whole disk, or next
+to a Linux or a Windows that is already there. The live system is a
+[release image](../development/releases.md) (a USB stick, or for the PC also a disc) or a
+developer's stick. Two programs do it:
 
 - **`leandros-install`** ([`userland/leandros-install`](../../userland/leandros-install/README.md)),
   `/usr/sbin/leandros-install`: the backend, run as root. It plans, writes and verifies.
   With `--json` it prints one JSON object per line, which is what the GUI reads.
 - **The installer GUI** ([`ports/leandros-installer`](../../ports/leandros-installer)): an
   iced application in the COSMIC session (`com.leandros.Installer.desktop`). It runs the
-  backend through `sudo` and never touches a disk itself.
+  backend through `sudo` and never touches a disk itself. In the live session of a release
+  image the icon "Install LeandrOS" on the desktop opens it.
 
 The backend's README is the reference for every flag, gate and event; this page is the
 map.
@@ -62,7 +65,8 @@ A fresh GPT with random GUIDs and four partitions, in this order:
 ## Account, time zone and keyboard
 
 Every install mode takes the setup flags. Without them nothing changes and the image's
-`leandro` account keeps its password.
+`leandro` account keeps its password. A release image has no account with a password: an
+install from it needs `--user` with a password and is refused without, and root stays locked.
 
 ```
 --user NAME  --full-name TEXT  --password-hash-file F | --password-stdin
@@ -115,6 +119,52 @@ and the size gate say which Windows volume has it and how much to enter there.
 
 Installing next to a real Windows disk has not been tried yet; do a `--dry-run` first.
 
+## Raspberry Pi 5
+
+The same two programs install from the Pi 5 USB image to an SD card or to another USB disk. The
+backend knows the board by the medium the system started from (`src/rpi.rs`: an MBR and a FAT
+partition with `config.txt`, `cmdline.txt` and a `bcm2712*.dtb`). Only a whole disk can be taken: no
+dual boot, no reinstall, no shrinking, and no NVMe disk. It has not been tried on a real board yet.
+
+| Partition | Type | Content |
+|---|---|---|
+| 1 | `0x0c`, 512 MiB | FAT32 `RPI5BOOT`: the stick's boot files, with `cmdline.txt` rewritten |
+| 2 | `0x83` | the root, a block copy with a SHA-256 check |
+| 4 | `0x83`, the rest | `leandros-home` |
+| 3 | `0xda`, 64 MiB at the end | the kernel log partition |
+
+- **MBR, not GPT**, because whether a Pi 5 starts from GPT depends on its EEPROM version. An MBR names
+  at most 2 TiB; the rest of a larger disk stays unused.
+- **Identity.** Each installation gets a random disk signature, and `cmdline.txt` names the root by it. If
+  two attached disks carry the identity of the running root (a copied stick), every target is refused
+  until one is unplugged.
+- **An SD card** of another system is [locked by the driver](../hardware/raspberry-pi-5.md#sd-write-lock).
+  The installer opens the chosen card after all checks and locks it at the end. The card must be in the
+  slot when the board starts.
+- The boot partition is written last, so an interrupted install does not start.
+- The boot order in the EEPROM is never changed. By default the board starts a card before a USB disk:
+  remove the stick at the end, and after an install to a USB disk the card too.
+
+## The live image
+
+`scripts/release/pc-iso.sh --version V --out DIR` builds the PC image: one file that starts from a USB
+stick or as a disc, by UEFI or BIOS. Its header lists the options.
+
+| Part | Content |
+|---|---|
+| ISO 9660 with El Torito | Limine, kernel and initrd; `boot/efi.img` is an ESP with the same files |
+| GPT in the ISO's system area | p1 that ESP, p2 the f2fs root, p3 1 MiB for Limine's BIOS stage |
+
+- **The medium is never written.** The command line has `root=PARTUUID=<p2> leandros.live=1`: `init`
+  mounts the root read-only and puts an overlay in memory above it. Changes are gone after a restart.
+- **The live session** is set up by `/usr/lib/leandros/live-setup`, in memory only: `leandro` logs in
+  without a password, `sudo` asks for none, COSMIC starts without a login screen. The installer copies
+  the volume below the overlay, so an installed system has none of it. The Pi 5 USB image does the same.
+- **Content.** `scripts/release/iso/trim.txt` lists what stays out (test programs, game data, NVIDIA
+  firmware). `check-content.py` stops the build for host keys, a machine id, saved networks, passwords,
+  build paths, or a non-free file that `THIRD-PARTY-pc.md` does not list.
+- **The same input gives the same image**: times come from `SOURCE_DATE_EPOCH`, GUIDs from the content.
+
 ## Tests
 
 | Test | What it covers |
@@ -124,6 +174,10 @@ Installing next to a real Windows disk has not been tried yet; do a `--dry-run` 
 | `scripts/dualboot-shrink-test.sh`, `dualboot-sessb-test.sh`, `dualboot-esp-test.sh` | the ext4 shrink, the install after it, the shared ESP |
 | `scripts/dualboot-windows-test.sh` (suite `dbwindows`) | an install next to a made-up Windows disk |
 | `scripts/dualboot-gui-test.sh`, suite `guiwalk` | the GUI walked through its steps |
+| suite `ahciinst` | an install onto a SATA disk and a boot from it |
+| suite `piinstall` (aarch64) | a stick laid out for the Pi 5: refusals, a full install to a USB disk, and a start of the new root alone and beside the stick. The board's firmware is not part of it |
+| `leandros-installer --self-test-setup` | the GUI's setup steps, also with a made-up Raspberry Pi |
+| `scripts/release/iso/iso-test.py` | the PC image itself ([testing](../development/testing.md#release-images)) |
 | suite `instsetup` | account, zone and keymap end to end on NVMe |
 | suite `rawwrite` | floors for the write rate to a raw disk (virtio and NVMe) and a SHA check |
 

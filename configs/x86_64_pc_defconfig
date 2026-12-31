@@ -5,7 +5,7 @@
 CONFIG_BOARD_QEMU=y
 CONFIG_MODULES=y
 CONFIG_MODULES_ON_ROOT=y
-# Disks: initrd. (AHCI: the symbol comes with the SATA driver; until then the line has no effect.)
+# Disks: initrd.
 CONFIG_NVME=m
 CONFIG_AHCI=m
 CONFIG_VIRTIO_BLK=m

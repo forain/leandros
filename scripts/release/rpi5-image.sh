@@ -67,7 +67,7 @@ esac
 # such things (Wi-Fi credentials, ssh keys, a saved state of a board, extra programs), and a .config or a
 # profile variable changes the kernel away from configs/rpi5_defconfig.
 for v in LEANDROS_WIFI_CONF LEANDROS_AUTHORIZED_KEYS LEANDROS_OVERLAY LEANDROS_EXTRA_BIN LEANDROS_IMAGE_ARCHIVE LEANDROS_KCONFIG LEANDROS_IMAGE_PROFILE LEANDROS_IMAGE_REMOVE LEANDROS_ACCOUNTS_LOCKED \
-         RPI5_WIFI_PSK RPI5_WIFI_SSID RPI5_AUTHORIZED_KEYS RPI5_USBROOT KMOD_EXTRA KMOD_TEST LEANDROS_ALLOW_PARTIAL_IMAGE; do
+         RPI5_WIFI_PSK RPI5_WIFI_SSID RPI5_AUTHORIZED_KEYS KMOD_EXTRA KMOD_TEST LEANDROS_ALLOW_PARTIAL_IMAGE; do
     [[ -z "${!v:-}" ]] || die "$v is set: a release image is built without it"
 done
 [[ ! -e "$ROOT/.config" ]] || die "$ROOT/.config exists: a release image is built from configs/rpi5_defconfig alone"

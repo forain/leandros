@@ -194,7 +194,6 @@ LEANDROS_RPI5_BOOT_CACHE="$T/cache" expect_fail fetch_refuses_path_outside "bad 
 LEANDROS_WIFI_CONF=/nonexistent expect_fail release_refuses_wifi_credentials "LEANDROS_WIFI_CONF is set" "$REL/rpi5-image.sh" --variant sd-desktop --version 1 --out "$T/o"
 LEANDROS_IMAGE_PROFILE=text expect_fail release_refuses_profile_from_outside "LEANDROS_IMAGE_PROFILE is set" "$REL/rpi5-image.sh" --variant sd-desktop --version 1 --out "$T/o"
 LEANDROS_AUTHORIZED_KEYS=/nonexistent expect_fail release_refuses_ssh_keys "LEANDROS_AUTHORIZED_KEYS is set" "$REL/rpi5-image.sh" --variant sd-desktop --version 1 --out "$T/o"
-RPI5_USBROOT=1 expect_fail release_refuses_other_kernel_profile "RPI5_USBROOT is set" "$REL/rpi5-image.sh" --variant sd-desktop --version 1 --out "$T/o"
 expect_fail release_refuses_bad_version "version V is required" "$REL/rpi5-image.sh" --version "a b" --out "$T/o"
 
 # the list of third-party files names exactly the pinned files: every hash of the two locks, and no other
