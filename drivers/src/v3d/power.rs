@@ -34,6 +34,9 @@ pub trait PowerEnv {
     fn relaxed_gate(&mut self) -> bool { false }
     /// `v3d.pwr=rst`: when `SMS_*_CS.INTERRUPT` survives the SMS reset, pulse V3DRSTN (see `rst_pulse`).
     fn rst_pulse_allowed(&mut self) -> bool { false }
+    /// `v3d.pwr=rsttest`: pulse V3DRSTN on a healthy block too, so that the reset can be tried on a
+    /// board that has no held interrupt. Never on unless asked for.
+    fn rst_pulse_forced(&mut self) -> bool { false }
     fn delay_us(&mut self, us: u32);
     fn now_us(&mut self) -> u64;
 }
@@ -410,11 +413,12 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
                 regs.sms_w(SMS_REE_CS, SMS_INTERRUPT);
                 regs.sms_w(SMS_TEE_CS, SMS_INTERRUPT);
                 rep.sms_clr = [regs.sms_r(SMS_REE_CS), regs.sms_r(SMS_TEE_CS)];
-                if (rep.sms_clr[0] | rep.sms_clr[1]) & SMS_INTERRUPT != 0 && env.rst_pulse_allowed() {
-                    match rst_pulse(&regs, env, &mut rep) {
-                        Ok(v) => rep.sms_state = sms_state(v),
-                        Err(e) => return Err((e, rep)),
-                    }
+            }
+            let held = (rep.sms_clr[0] | rep.sms_clr[1]) & SMS_INTERRUPT != 0;
+            if (held && env.rst_pulse_allowed()) || env.rst_pulse_forced() {
+                match rst_pulse(&regs, env, &mut rep) {
+                    Ok(v) => rep.sms_state = sms_state(v),
+                    Err(e) => return Err((e, rep)),
                 }
             }
         }

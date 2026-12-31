@@ -31,6 +31,7 @@ pub mod dlist;
 pub mod edid;
 pub mod hdmi;
 pub mod hdmi_phy;
+pub mod pattern;
 mod hotplug;
 pub mod bpolicy;
 pub mod crtcb;

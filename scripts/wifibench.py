@@ -16,6 +16,8 @@ the deltas:
   tx_retry   our extra attempts per attempted frame (tx_retries histograms)
   tx_fail    our frames the firmware gave up on (fail_fw / enq)
   rx rates   the AP's rate histogram to us during the run
+  rc         rate controller changes during the run: antenna toggles, probes and
+             columns (stream count, guard interval) tried and kept
 plus the static association line (`ht:`, rc rate, signal).
 
 Nothing here reads /proc/cmdline. Output is one `wifibench:` summary line
@@ -62,6 +64,28 @@ def kv(s):
     return {k: int(v) for k, v in re.findall(r"([A-Za-z0-9_.]+)[ :](\d+)", s)}
 
 
+def rc_counters(s):
+    """The rate controller's counts from the `tx_rate:` line of iwlwifi."""
+    out = {}
+    for names, pat in ((("toggles",), r"\btoggles (\d+)"), (("probes", "kept"), r"\bprobes (\d+) kept (\d+)"),
+                       (("colprobes", "colkept"), r"\bcolprobes (\d+) kept (\d+)")):
+        m = re.search(pat, s or "")
+        if m:
+            out.update(zip(names, map(int, m.groups())))
+    return out
+
+
+def rc_delta(before, after, secs):
+    a, b = rc_counters(before), rc_counters(after)
+    if not b:
+        return "not reported"
+    d = {k: v - a.get(k, 0) for k, v in b.items()}
+    note = ""
+    if any(v < 0 for v in d.values()):
+        d, note = b, " (counts restarted: a new association)"
+    return " ".join(f"{k} {v}" for k, v in d.items()) + f" in {secs:.0f} s{note}"
+
+
 def rates(s):
     m = re.search(r"rate (.*)", s or "")
     return {k: int(v) for k, v in re.findall(r"(\S+?):(\d+)", m.group(1))} if m else {}
@@ -87,6 +111,7 @@ def main():
         f.write(os.urandom(n))
 
     n0, w0 = nic_wifi(t), wifi_tx(t)
+    t0 = time.time()
     downs, ups = [], []
     for _ in range(a.runs):
         with open(blob, "rb") as f:
@@ -132,6 +157,7 @@ def main():
     print("  link: " + n1.get("bssid", "?"))
     print("  ht: " + n1.get("ht", "?"))
     print("  tx_rate: " + n1.get("tx_rate", "?")[:200])
+    print("  rc: " + rc_delta(n0.get("tx_rate"), n1.get("tx_rate"), time.time() - t0))
     for k in ("stats", "rx_ba"):
         if k in n1:
             print(f"  {k}: " + n1[k][:240])

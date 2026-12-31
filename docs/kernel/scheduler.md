@@ -142,7 +142,7 @@ When work becomes runnable, `wake_up_an_idle_cpu` prefers an idle CPU whose whol
 
 ### Idle states
 
-An idle CPU waits for an interrupt: `hlt` on x86-64, `wfi` on AArch64. On Intel hardware `idle=mwait` selects MWAIT C-states ([arch/x86_64/src/cpuidle.rs](../../arch/x86_64/src/cpuidle.rs)): the governor takes the deepest state whose residency fits the time to the next timer, and states deeper than C1E only when the local timer keeps running in them. `cpuidle.governor=teo` also learns from wake-ups that come before the timer. A guest always halts. [scripts/idle-power.py](../../scripts/idle-power.py) compares two modes on a real machine.
+An idle CPU waits for an interrupt: `hlt` on x86-64, `wfi` on AArch64. On Intel hardware `idle=mwait` selects MWAIT C-states ([arch/x86_64/src/cpuidle.rs](../../arch/x86_64/src/cpuidle.rs)): the governor takes the deepest state whose residency fits the time to the next timer, and states deeper than C1E only when the local timer keeps running in them. `cpuidle.governor=teo` also learns from wake-ups that come before the timer. A guest always halts. [scripts/idle-power.py](../../scripts/idle-power.py) compares two modes on a real machine; its `series` command boots and measures every mode in turn as a trial kernel.
 
 ### The `Stopped` state
 

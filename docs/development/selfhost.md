@@ -62,6 +62,20 @@ To boot a kernel built in the guest, put it into the boot image's FAT partition:
 - **Memory and CPUs.** `LEANDROS_QEMU_MEM=8G` with 4 vCPUs is enough (the default is 4G).
 - **Disk.** The build needs about 1.3 GB: the toolchain unpacks to 920 MB, the downloads take 160 MB, the chroot about 170 MB and the target directory about 250 MB. The root disk ships about 1.8 GB free; the farmvm data disk has room for more.
 
+## The whole of LeandrOS, and scaling
+
+Both run in a farmvm guest for hours; use a quiet machine.
+
+```sh
+LEANDROS_SELFHOST_FULL=1 scripts/selfhost/stage.sh x86_64
+scripts/farmvm.sh start --smp 32 --mem 64
+scripts/selfhost/farmvm-build.sh setup
+scripts/selfhost/farmvm-build.sh full 32 full32-a     # guest-build-all.sh: the kernel, then build-all.sh --arch x86_64
+scripts/selfhost/scaling.sh                           # kernel builds with 2, 4, 8, 16 and 32 CPUs, guest and host
+```
+
+`full` also stages the sibling checkouts (brush, crossterm, coreutils, bottom, doomgeneric) and gives cargo and rustc a stand-in that drops the `+toolchain` word, because the guest has no rustup. `build-all.sh` downloads crates and Alpine packages, so the guest needs the network. The log with the time of each phase comes back as `full-x86_64.log`. This build has not yet run to its end. `scaling.sh` writes `scaling.txt`: the median time of a clean kernel build in the guest and on the host per CPU count, and the guest's speedup over the smallest count. Compare only times of the same source and optimisation level.
+
 ## Kernel bugs the first build found
 
 All are fixed; they show what a compiler toolchain exercises that the test suites did not.

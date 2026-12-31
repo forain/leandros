@@ -133,6 +133,8 @@ mod hw {
         /// `v3d.pwr=rst`: reset the whole block when the SMS keeps its interrupt asserted (not yet
         /// proven on the board, so off by default; without it the driver polls).
         rst: bool,
+        /// `v3d.pwr=rsttest`: that reset on every boot, held interrupt or not (a trial of the reset).
+        rst_test: bool,
     }
 
     impl Env {
@@ -178,6 +180,7 @@ mod hw {
         }
         fn relaxed_gate(&mut self) -> bool { self.nogate }
         fn rst_pulse_allowed(&mut self) -> bool { self.rst }
+        fn rst_pulse_forced(&mut self) -> bool { self.rst_test }
         fn fw_domain(&mut self, domain: u32, on: bool) -> Option<u32> {
             if !self.fw_dom { return None; }
             // Raw diagnostics: GET before, SET, GET after, for the V3D domain and its neighbours.
@@ -227,7 +230,9 @@ mod hw {
         // The HHDM does not cover the mailbox registers this late in boot.
         crate::kenv::v3d::mbox_set_virt(mbox);
         let has = |w: &str| cmdline.split_ascii_whitespace().any(|t| t == w);
-        let mut env = Env { pm, hhdm: hhdm_offset as usize, nogate: has("v3d.pwr=nogate"), fw_dom: has("v3d.pwr=fw"), rst: has("v3d.pwr=rst") };
+        let mut env = Env { pm, hhdm: hhdm_offset as usize, nogate: has("v3d.pwr=nogate"), fw_dom: has("v3d.pwr=fw"), rst: has("v3d.pwr=rst"), rst_test: has("v3d.pwr=rsttest") };
+        // Read by `irq::bring_up`, which the MMU step calls below.
+        super::irq::set_force_poll(has("v3d.irq=poll"));
         let t0 = sched::monotonic_ns();
         let res = power::power_on(MmioRegs { hub, core, sms }, &mut env);
         // Bus errors from the accesses above are asynchronous: catch them here,

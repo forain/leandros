@@ -14,11 +14,21 @@ login prompt, and `nproc` must print 32. The NVMe controller, xHCI and HDA must
 probe (log lines) or the test fails; they stand in for the real 1022:15b6/43f7
 and 1022:15e3 functions (matched by PCI class, not by ID).
 
+A third boot uses the settings of a first start on the real desktop, `nvme=off
+wdt.fch=60`: the NVMe driver must leave the controller alone, and the AMD FCH
+watchdog probe must find no such hardware and arm nothing (QEMU emulates no FCH
+watchdog, so this shows only that the probe is inert elsewhere). In all three
+boots the NVMe image, filled with a pattern, must come out byte for byte as it
+went in.
+
 Needs /dev/kvm on an x86_64 host (SKIP otherwise: TCG cannot do `-cpu host`).
 x86_64 only. Usage: LEANDROS_RUN_ID=<lane> python3 zen4boottest.py
 """
 import os, re, subprocess, sys, time
 import driver
+
+PATTERN = bytes(range(256)) * 4096      # 1 MiB
+NVME_MIB = 64
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -39,14 +49,20 @@ def serial_log(run_id):
     return log
 
 
-def one_boot(run_id, tag, cmdline, mode, check):
+def untouched(path):
+    with open(path, "rb") as f:
+        return all(f.read(len(PATTERN)) == PATTERN for _ in range(NVME_MIB)) and not f.read(1)
+
+
+def one_boot(run_id, tag, cmdline, mode, check, safe=False):
     import imgclone, shutil
     base = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, "leandros-limine-x86_64.img")
     boot_img = os.path.join(REPO, f"zen4boot-{run_id}-{tag}-boot.img")
     nvm = os.path.join(REPO, f"zen4boot-{run_id}-{tag}-nvme.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         shutil.copyfile(base, boot_img)
-    with open(nvm, "wb") as f: f.truncate(64 * 1024 * 1024)
+    with open(nvm, "wb") as f:
+        for _ in range(NVME_MIB): f.write(PATTERN)
     if cmdline:
         subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img, cmdline],
                        check=True, stdout=subprocess.DEVNULL)
@@ -73,7 +89,15 @@ def one_boot(run_id, tag, cmdline, mode, check):
         check(m and m.group(2) == mode, f"{tag}: {mode} mode", m.group(0) if m else "")
         check(m and " failed" not in m.group(3) and "parked" not in m.group(3), f"{tag}: none failed/parked", m.group(0) if m else "")
         check(not re.search(r"(?i)panic|double fault|unhandled exception", log), f"{tag}: no panic/fault in the log")
-        check(re.search(r"\[NVME\]|nvme\d+: PCI", log), f"{tag}: NVMe probed")
+        if safe:
+            check(driver.full_log_has(log, "driver disabled by nvme.disable=1"), f"{tag}: NVMe driver disabled")
+            check(driver.full_log_has(log, "[WDT] fch: no EFCH watchdog"), f"{tag}: FCH watchdog probe is inert")
+            check(not driver.full_log_has(log, "[WDT] fch armed"), f"{tag}: FCH watchdog not armed")
+        else:
+            check(re.search(r"\[NVME\]|nvme\d+: PCI", log), f"{tag}: NVMe probed")
+        rc, out = drv("run", "ls /dev/nvme* 2>/dev/null | wc -l", "30", timeout=90)
+        want = r"0" if safe else r"[1-9]\d*"
+        check(re.search(rf"^\s*{want}\s*$", out, re.M), f"{tag}: {'no' if safe else 'an'} NVMe device node", out)
         check(driver.full_log_has(log, "[XHCI]") and re.search(r"(?i)xhci.*(port|controller|HCIVERSION|bar)|\[XHCI\].*BAR", log), f"{tag}: xHCI probed")
         check(re.search(r"\[HDA\] controller 8086:", log), f"{tag}: HDA probed")
         rc, out = drv("run", "nproc", "30", timeout=90)
@@ -86,6 +110,8 @@ def one_boot(run_id, tag, cmdline, mode, check):
         check(re.search(r"^0-31\s*$", out, re.M), f"{tag}: sysfs cpu/online is 0-31", out)
         drv("run", "poweroff", "10", timeout=60)
         time.sleep(5)
+        drv("stop", timeout=60)
+        check(untouched(nvm), f"{tag}: the NVMe disk is byte for byte unchanged")
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
@@ -109,6 +135,7 @@ def main():
 
     one_boot(run_id, "xapic", "apic.x2apic=0", "xAPIC", check)
     one_boot(run_id, "x2apic", "apic.x2apic=1", "x2APIC", check)
+    one_boot(run_id, "firststart", "apic.x2apic=1 nvme=off wdt.fch=60", "x2APIC", check, safe=True)
     print("PASS zen4boot" if ok else "FAIL zen4boot")
     return 0 if ok else 1
 

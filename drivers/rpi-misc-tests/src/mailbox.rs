@@ -162,6 +162,30 @@ fn probes_are_rare_and_find_a_firmware_that_is_back() {
     assert_eq!(call(&mut l, &mut fw, &mut s, 4).0, Ok(!4));
 }
 
+/// What is logged when the firmware stops: the last answered messages, oldest first, without the unanswered
+/// one and without probes.
+#[test]
+fn the_last_answered_messages_are_kept() {
+    let (mut l, mut fw, mut s) = setup();
+    assert_eq!(l.history(), (0, [None; HISTORY]));
+    for tag in 1..=3 { assert!(call(&mut l, &mut fw, &mut s, tag).0.is_ok()); }
+    let (n, h) = l.history();
+    assert_eq!(n, 3);
+    assert_eq!(h.iter().flatten().map(|a| a.tag).collect::<Vec<_>>(), [1, 2, 3]);
+    for tag in 4..=20 { assert!(call(&mut l, &mut fw, &mut s, tag).0.is_ok()); }
+    fw.delay = 3 * MS;
+    assert!(call(&mut l, &mut fw, &mut s, 21).0.is_ok());
+    fw.stopped = true;
+    assert!(call(&mut l, &mut fw, &mut s, 0x30046).0.is_err());
+    for _ in 0..100 { let _ = call(&mut l, &mut fw, &mut s, 22); fw.run(100 * MS); }
+    let (n, h) = l.history();
+    assert_eq!(n, 21);
+    let h: Vec<Answered> = h.iter().flatten().copied().collect();
+    assert_eq!(h.iter().map(|a| a.tag).collect::<Vec<_>>(), (14..=21).collect::<Vec<_>>());
+    assert!(h[7].took >= 3 * MS && h[7].took < 4 * MS && h[6].took < MS);
+    assert!(h.windows(2).all(|w| w[0].at < w[1].at));
+}
+
 /// The reply comes after the caller has left, while another request uses the mailbox.
 #[test]
 fn a_late_reply_is_not_taken_for_another() {

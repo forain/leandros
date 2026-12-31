@@ -37,7 +37,10 @@ scripts/farmhost/qemuhost-shard.sh setup      # apk tools and the QEMU wrapper p
 scripts/farmhost/qemuhost-shard.sh push       # scripts, configs and aarch64 images to /farm/tree (about 6 GB, 10 min)
 scripts/farmhost/qemuhost-shard.sh run <tag> --suite regress --shards 1
 scripts/farmhost/qemuhost-shard.sh pull <tag>
+scripts/farmhost/qemuhost-shard.sh copytest  # 10 copies of 5 GiB: lost connections and wrong content, about an hour
 ```
+
+`push` checks the SHA-256 of each image and tries up to three times. Suite `selfhostpre` (by name only, needs the network) checks in an ordinary guest that the build chroot compiles a program and that the packaged QEMU starts with `split-wx=on` and not without it.
 
 What to know:
 

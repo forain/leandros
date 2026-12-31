@@ -437,7 +437,7 @@ fn sim_selftest_dp(ddi: u8) {
     if r.is_ok() {
         h.borrow_mut().lose_link();
         let st = x.hpd(&g, ddi as u32, false, true);
-        ilog!("pipeb: sim dp{}: link lost -> {:?}; link_bad {}; retrains {}", ddi, st, extpipe::link_bad(ddi as u32),
+        ilog!("pipeb: sim dp{}: link lost -> {:?}; link_bad {}; retrains {}", ddi, st, x.ddi_bad(ddi as u32),
               x.ports[ddi as usize - 1].as_ref().and_then(|p| p.dp.as_ref()).map_or(0, |d| d.retrains));
         x.disable_pipe(&g, ddi as u32);
     }
@@ -454,17 +454,17 @@ pub(super) fn dp_lit_lanes(ddi: u32) -> u32 {
 /// From `extpipe::hpd_event` (the HPD thread): DP short pulses and long pulses
 /// check the lit port's link; BAD shows as `link-status`.
 fn hpd_hook(ddi: u32, long_pulse: bool, connected: bool) {
-    let was_bad = extpipe::link_bad(ddi);
-    let sim = SIM.lock().as_mut().map(|st| { let g = Guard::new(&st.hw); st.x.hpd(&g, ddi, long_pulse, connected) });
-    let st = match sim {
+    // Whether the link was bad already is read under the lock of the check itself.
+    let sim = SIM.lock().as_mut().map(|st| { let g = Guard::new(&st.hw); (st.x.ddi_bad(ddi), st.x.hpd(&g, ddi, long_pulse, connected)) });
+    let (was_bad, st) = match sim {
         Some(s) => s,
         None => {
             let m = super::kms::mmio();
             if m.va == 0 { return; }
             let hw = KHw { m };
             let g = Guard::new(&hw);
-            let s = EXT.lock().hpd(&g, ddi, long_pulse, connected);
-            s
+            let mut x = EXT.lock();
+            (x.ddi_bad(ddi), x.hpd(&g, ddi, long_pulse, connected))
         }
     };
     // Linux intel_dp_modeset_retry_work_fn: `link-status` of the connector goes BAD and userspace

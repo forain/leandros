@@ -50,6 +50,9 @@ pub const EFCH_PM_ACPI_MMIO_WDT_ADDR: u64 = EFCH_PM_ACPI_MMIO_ADDR + 0xb00;
 pub const DEFAULT_TIMEOUT_S: u32 = 60;
 pub const MIN_TIMEOUT_S: u32 = 1;
 pub const MAX_TIMEOUT_S: u32 = 0xffff;
+/// Shortest timeout the command line can ask for. The hardware takes 1 s, but after a panic the timer must outlast the
+/// report and the log flush to a slow stick, or the reset cuts off the only record of the failure.
+pub const MIN_KNOB_TIMEOUT_S: u32 = 10;
 
 /// Byte registers of the PM block at [`EFCH_PM_ACPI_MMIO_PM_ADDR`].
 pub trait Pm8 {
@@ -162,14 +165,14 @@ fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
 }
 
-/// `wdt.fch=<secs>` (0 = off, else clamped to the hardware range) and
+/// `wdt.fch=<secs>` (0 = off, else clamped to [`MIN_KNOB_TIMEOUT_S`] ..= [`MAX_TIMEOUT_S`]) and
 /// `trial.deadline=<min>`. Without `wdt.fch` the watchdog is on, at the Linux
 /// heartbeat, only for a deadline trial; a plain boot leaves it alone.
 pub fn parse(cmdline: &str) -> Config {
     let trial = opt(cmdline, "trial.deadline").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
     let timeout_s = match opt(cmdline, "wdt.fch").and_then(|v| v.parse::<u32>().ok()) {
         Some(0) => 0,
-        Some(n) => clamp_timeout(n),
+        Some(n) => clamp_timeout(n).max(MIN_KNOB_TIMEOUT_S),
         None if trial > 0 => DEFAULT_TIMEOUT_S,
         None => 0,
     };

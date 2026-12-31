@@ -157,6 +157,8 @@ mod tests {
         assert_eq!(parse("wdt.fch=0 trial.deadline=20").timeout_s, 0);
         assert_eq!(parse("trial.deadline=20"), Config { timeout_s: 60, trial_deadline_min: 20 });
         assert_eq!(parse("wdt.fch=999999").timeout_s, 0xffff);
+        assert_eq!(parse("wdt.fch=1").timeout_s, MIN_KNOB_TIMEOUT_S); // too short to get a panic log out
+        assert_eq!(parse("wdt.fch=11").timeout_s, 11);
         assert_eq!(parse("wdt.fch=abc").timeout_s, 0);
         assert_eq!(parse("xwdt.fch=30").timeout_s, 0);
     }
