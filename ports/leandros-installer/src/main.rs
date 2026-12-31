@@ -1498,11 +1498,11 @@ fn send(app: &mut App, m: Message) {
     pump(app);
 }
 
-/// The wizard pages of the account/time zone/keyboard work, driven through the real `update`
-/// against the fake backend; the exact backend argv is read back from FAKE_ARGV_LOG.
 /// The backend of the self-test: it answers like leandros-install and writes to no disk.
 const FAKE_BACKEND: &str = include_str!("../test/fake-backend.sh");
 
+/// The wizard pages of the account/time zone/keyboard work, driven through the real `update`
+/// against the fake backend; the exact backend argv is read back from FAKE_ARGV_LOG.
 fn self_test_setup() -> i32 {
     let tmp = std::env::temp_dir().join(format!("leandros-installer-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
