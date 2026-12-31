@@ -183,7 +183,24 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | `rpi5check` | The Pi 5 kernel compiles ([remote](remote.md#scriptsdevice-updatesh-deploy-verify-promote-in-one-command)) |
 | `kerneltag`, `fastbuild`, `fastbuildfull`, `stepaudit` | The build tag, a second build compiling nothing, build steps reading only their declared inputs |
 | `harness`, `failevid` | The harness itself |
-| `sdcard`, `scripts/sdlocktest.sh`, `scripts/check-usbroot-nosdhci.sh` | The SD card driver on QEMU's Pi 4, the write-grant verdict, the USB-root profile (the scripts are not in `runtests`) |
+| `sdcard`, `scripts/sdlocktest.sh` | The SD card driver on QEMU's Pi 4: its nodes, the write window, a foreign card; the write-grant verdict (the script is not in `runtests`) |
+| `ahci`, `ahciinst` | SATA disks and optical drives; an install onto SATA |
+| `pcmod` | The PC release configuration with its drivers as modules ([modules](../kernel/modules.md#8-testing)) |
+| `piinstall`, `textroot` (aarch64) | An install from the Pi 5 stick; the text-only root |
+
+### Release images
+
+The farm cannot boot an ISO. `python3 -B scripts/release/iso/iso-test.py IMAGE --work DIR` does it in QEMU
+(KVM, OVMF):
+
+| Step | Proves |
+|---|---|
+| `usb`, `cd`, `bios` | a live boot from a USB stick, from a CD drive (`--cd usb` or `sata`), and by BIOS; the image is unchanged after the USB boot |
+| `install`, `installed` | an install to an empty disk (`--bus nvme`, `virtio` or `sata`); that disk boots alone, with the new account and nothing of the live session |
+| `desktop` (only when named) | the icon on the live desktop opens the installer; needs a GL-capable host |
+
+`scripts/release/rpi5/image-test.sh` tests the Pi 5 image builder (part of `hostunit`). The release workflow's
+own test is in [releases](releases.md#the-smoke-test).
 
 ### Conditions some suites need
 

@@ -112,7 +112,7 @@ Rules that came from incidents:
 
 `LEANDROS_REMOTE=qemu` runs the same flow against a VM without the netwatch wait, which is how the script is tested.
 
-[`scripts/check-rpi5.sh`](../../scripts/check-rpi5.sh) is the compile check for the Pi 5 kernel, a matter of seconds: `cargo check` with the feature set `build-all.sh --rpi5` derives from the Kconfig, the host-side `rpi_misc_logic` tests, a check that the SD driver's command writes stay gated, and a build of the `hdmi-audio` module. Run it before merging kernel or driver changes (`fleet run … --check rpi5`); `CHECK_PROFILE=usbroot` checks the profile without the SD driver and `CHECK_FEATURE=raspi4b` the Pi 4 variant.
+[`scripts/check-rpi5.sh`](../../scripts/check-rpi5.sh) is the compile check for the Pi 5 kernel, a matter of seconds: `cargo check` with the feature set `build-all.sh --rpi5` derives from the Kconfig, the host-side `rpi_misc_logic` tests, a check that the SD driver's command writes stay gated, and a build of the `hdmi-audio` module. Run it before merging kernel or driver changes (`fleet run … --check rpi5`); `CHECK_FEATURE=raspi4b` checks the Pi 4 variant.
 
 ## The Raspberry Pi 5 flow
 

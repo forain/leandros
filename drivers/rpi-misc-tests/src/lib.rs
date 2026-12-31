@@ -411,6 +411,55 @@ mod tests {
         assert!(sdmbr::window_free(&mk(&[]), first, end));
     }
 
+    /// The home partition gets a device that can be written: only what an installer made next to the root, and nothing in doubt.
+    #[test]
+    fn home_partition() {
+        type Ent = (u8, u32, u32);
+        const CARD: u64 = 1_000_000; // 4 KiB blocks
+        let go = |ents: &[Ent], vols: &[(u64, &str, u64)], bad: u64| {
+            let mut m = mbr_of(&ents.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>());
+            for (i, e) in ents.iter().enumerate() { m[458 + i * 16..462 + i * 16].copy_from_slice(&e.2.to_le_bytes()); }
+            let root = sdmbr::Pick { lba: 1_050_624, pno: 2, labelled: true };
+            sdmbr::home_part(&m, &root, CARD, |blk, buf| {
+                buf.fill(0);
+                if let Some(&(_, label, blocks)) = vols.iter().find(|v| v.0 == blk) {
+                    buf[1024..].copy_from_slice(&sb_with_label(label)[..3072]);
+                    buf[1024 + 16..1024 + 20].copy_from_slice(&12u32.to_le_bytes());
+                    buf[1024 + 36..1024 + 44].copy_from_slice(&blocks.to_le_bytes());
+                }
+                blk != bad
+            })
+        };
+        const BOOT: Ent = (0x0c, 2048, 1_048_576);
+        const ROOT: Ent = (0x83, 1_050_624, 2_000_000);
+        const LOG: Ent = (0xda, 7_000_000, 131_072);
+        const HOME: Ent = (0x83, 4_000_000, 3_000_000);
+        let vol = |blocks| [(131_328, "leandros-root", 250_000), (500_000, "leandros-home", blocks)];
+        let ok = Some((500_000, 375_000));
+        assert_eq!(go(&[BOOT, ROOT, LOG, HOME], &vol(375_000), 0), ok);
+        assert_eq!(go(&[BOOT, ROOT, HOME], &vol(1000), 0), ok);
+        // a volume larger than its partition, of unknown size, with another label, or none
+        assert_eq!(go(&[BOOT, ROOT, LOG, HOME], &vol(375_001), 0), None);
+        for l in ["leandros-root", "leandros-homes", "home", ""] { assert_eq!(go(&[BOOT, ROOT, HOME], &[(500_000, l, 1000)], 0), None, "{l}"); }
+        assert_eq!(go(&[BOOT, ROOT, HOME], &[], 0), None);
+        // never the root partition or one of another type, whatever is in it
+        assert_eq!(go(&[BOOT, ROOT], &[(131_328, "leandros-home", 1000)], 0), None);
+        for t in [0x00, 0x05, 0x0c, 0x82, 0xda] { assert_eq!(go(&[BOOT, ROOT, (t, HOME.1, HOME.2)], &vol(1000), 0), None, "type {t:#x}"); }
+        // not aligned, no length, past the end of the card
+        assert_eq!(go(&[BOOT, ROOT, (0x83, 4_000_001, 1_000_000)], &vol(1000), 0), None);
+        assert_eq!(go(&[BOOT, ROOT, (0x83, 4_000_000, 0)], &vol(1000), 0), None);
+        assert_eq!(go(&[BOOT, ROOT, (0x83, 4_000_000, 4_000_000)], &vol(1000), 0), Some((500_000, 500_000)));
+        assert_eq!(go(&[BOOT, ROOT, (0x83, 4_000_000, 4_000_008)], &vol(1000), 0), None);
+        // over the root, over the log, over an entry without a type; two of them
+        assert_eq!(go(&[BOOT, (0x83, 1_050_624, 2_949_377), HOME], &vol(1000), 0), None);
+        assert_eq!(go(&[BOOT, ROOT, (0xda, 6_999_999, 100), HOME], &vol(1000), 0), None);
+        assert_eq!(go(&[BOOT, ROOT, (0x00, 5_000_000, 0), HOME], &vol(1000), 0), None);
+        assert_eq!(go(&[BOOT, ROOT, HOME, (0x83, 7_200_000, 80_000)], &[(500_000, "leandros-home", 1000), (900_000, "leandros-home", 1000)], 0), None);
+        // a read that fails is no answer
+        assert_eq!(go(&[BOOT, ROOT, LOG, HOME], &vol(1000), 500_000), None);
+        assert_eq!(sdmbr::home_part(&[0; 512], &sdmbr::Pick { lba: 8, pno: 1, labelled: true }, CARD, |_, _| true), None);
+    }
+
     #[test]
     fn command_filter() {
         use sdgrant::*;
@@ -440,6 +489,27 @@ mod tests {
         for c in [1u8, 4, 5, 10, 14, 15, 20, 21, 22, 23, 26, 30, 31, 34, 35, 36, 37, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 57, 58, 59, 60] {
             assert!(!allows(false, c, false), "CMD{c}");
         }
+    }
+
+    /// BLKROSET 0 opens a locked card only: not one that is not there or our own, not one the boot forbade, not one put in later.
+    #[test]
+    fn unlock_foreign_card() {
+        use sdgrant::*;
+        for r in [R_NO_LABEL, R_OTHER_ROOT, R_BAD_CMDLINE, R_NO_F2FS] {
+            for state in 0..=5u8 { assert_eq!(unlock_allowed(state, r, true, false), state == 2, "state {state} reason {r}"); }
+            assert!(!unlock_allowed(2, r, false, false) && !unlock_allowed(2, r, true, true));
+        }
+        for r in [R_RW_OFF, R_READ_ERROR, R_CARD_CHANGED] { assert!(!unlock_allowed(2, r, true, false)); }
+    }
+
+    #[test]
+    fn partuuid_of_card() {
+        use sdgrant::partuuid_matches;
+        assert!(partuuid_matches("0a1b2c3d-02", 0x0a1b_2c3d, 2) && partuuid_matches("0A1B2C3D-2", 0x0a1b_2c3d, 2));
+        for v in ["0a1b2c3d-01", "0a1b2c3e-02", "a1b2c3d-02", "0a1b2c3d", "0a1b2c3d-", "0a1b2c3d-002", ""] {
+            assert!(!partuuid_matches(v, 0x0a1b_2c3d, 2), "{v}");
+        }
+        assert!(!partuuid_matches("0a1b2c3d-00", 0x0a1b_2c3d, 0));
     }
 
     #[test]

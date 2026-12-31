@@ -4,6 +4,7 @@
 D="${FAKE_DELAY:-0.2}"
 # FAKE_WINDOWS=1: only Windows boots from the ESP, G6 fails without --windows.
 # FAKE_ARGV_LOG=<file>: append one line per call, args joined by "|" (the tests assert the exact argv).
+# FAKE_BOARD=rpi5: disks and install of a Raspberry Pi; FAKE_FAIL=1: its install fails after the plan.
 # Setup flags (account, time zone, keyboard) follow the contract of instsetup-design.md 2.2: a --user
 # without --password-hash-file fails, the hash file must be 0600 and a $6$ crypt string, and the plan
 # phase echoes a "setup" event (never the hash). FAKE_NO_EXISTING=1 makes `inspect` find nothing.
@@ -59,6 +60,26 @@ gates() {
   gate G3 ext4 na "not checked in free-space mode"
 }
 steps() { for s in "$@"; do echo "{\"ev\":\"info\",\"msg\":\"$s\"}"; for p in 0 50 100; do echo "{\"ev\":\"step\",\"name\":\"$s\",\"pct\":$p}"; sleep "$D"; done; done; }
+if [ -n "$FAKE_BOARD" ]; then
+  case "$1" in
+  list)
+    B=",\"board\":\"$FAKE_BOARD\",\"parts\":[],\"gaps\":[],\"dualboot\":false,\"dualboot_reason\":\"whole disk only on a Raspberry Pi\",\"reinstall\":false,\"finish\":\"\"}"
+    echo "{\"ev\":\"disk\",\"name\":\"sda\",\"dev\":\"/dev/sda\",\"size\":34359738368,\"model\":\"Boot USB stick\",\"bus\":\"sd\",\"removable\":true,\"ro\":false,\"boot\":true,\"eligible\":false,\"reason\":\"boot disk\"$B"
+    echo "{\"ev\":\"disk\",\"name\":\"mmcblk0\",\"dev\":\"/dev/mmcblk0\",\"size\":63864569856,\"model\":\"\",\"bus\":\"mmc\",\"removable\":true,\"ro\":true,\"boot\":false,\"eligible\":true,\"reason\":\"\"$B"
+    exit 0;;
+  install)
+    parse_setup "$@"
+    setup_check
+    echo '{"ev":"info","msg":"/dev/mmcblk0 will be erased; on it now: MBR, 1 partition(s): p1 FAT32, 59 GiB"}'
+    echo '{"ev":"plan","target":"/dev/mmcblk0","bus":"mmc","size":63864569856,"root_partuuid":"1a2b3c4d-02","nvme_rw":false,"board":"rpi5"}'
+    setup_ev
+    case " $* " in *" --dry-run "*) echo '{"ev":"done","dry_run":true}'; exit 0;; esac
+    [ -n "$FAKE_FAIL" ] && { echo '{"ev":"error","msg":"/dev/mmcblk0: cannot write"}'; exit 1; }
+    steps gpt log home root verify personalize esp
+    echo '{"ev":"done","target":"/dev/mmcblk0","root_partuuid":"1a2b3c4d-02","disk_guid":"1a2b3c4d","root_sha256":"bbbb","board":"rpi5"}'
+    exit 0;;
+  esac
+fi
 case "$1" in
 list)
   echo '{"ev":"disk","name":"nvme0n1","dev":"/dev/nvme0n1","size":549755813888,"model":"Fake NVMe 512G","bus":"nvme","removable":false,"ro":false,"boot":false,"eligible":true,"reason":"","parts":[],"gaps":[{"start":41943040,"sectors":80000000}],"dualboot":true,"dualboot_reason":""}'

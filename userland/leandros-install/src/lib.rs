@@ -23,6 +23,7 @@ pub mod identity;
 pub mod install;
 pub mod plan;
 pub mod progress;
+pub mod rpi;
 pub mod setup;
 pub mod sbguard;
 pub mod secureboot;

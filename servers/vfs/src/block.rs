@@ -137,9 +137,11 @@ pub struct DiskOps {
     pub discard_info: fn(usize) -> Option<[u64; 3]>,
     /// Changes whenever a backend entry appears or goes away.
     pub registry_gen: fn() -> usize,
-    /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
+    /// Enable writes on whole disk `idx` (an NVMe disk, or an SD card of another system) until the next boot.
     pub set_rw: fn(usize) -> bool,
-    /// Make whole disk `idx` (an NVMe disk) read-only again.
+    /// May a BLKWRWIN window be opened on whole SD card `idx`, which stays read-only outside of it?
+    pub window: fn(usize) -> bool,
+    /// Make whole disk `idx` (one that `set_rw` takes) read-only again.
     pub set_ro: fn(usize) -> bool,
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
@@ -199,6 +201,8 @@ pub struct DiskInfo {
     pub removable: bool,
     /// SCSI-class (`sd*`, Linux major 8) rather than virtio (`vd*`, 254).
     pub scsi: bool,
+    /// CD/DVD drive (`sr0`, Linux major 11, one minor) or a partition of its disc (`sr0p1`, major 259).
+    pub cdrom: bool,
     /// NVMe namespace (`nvme0n1`, Linux major 259, "blkext").
     pub nvme: bool,
     /// SD/MMC card (`mmcblk0`, Linux major 179). Its partition table is
@@ -606,12 +610,22 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
 }
 
+/// Linux SCSI_CDROM_MAJOR.
+const SR_MAJOR: u32 = 11;
+
+/// Partitions of a disc: "blkext" as for every Linux partition without a minor in its disk's major, behind
+/// the numbers of the NVMe disks. A GPT has at most 1024 entries here. (`blkdev::uevent` has the same formula.)
+const fn sr_part_minor(ordinal: u32, pno: u32) -> u32 { 0x1000 + ordinal * 0x800 + pno }
+
+/// CD drives take no partitions from user space (Linux GENHD_FL_NO_PART); those of a GPT come from the registry.
+fn no_parts(dev: u16) -> bool { BDEVS.lock().get(dev as usize).map_or(false, |e| e.in_use && e.major == SR_MAJOR) }
+
 /// Add the node of backend entry `id`. False when the registry is full.
 fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
     // 254 is what QEMU/Linux hands virtio-blk, 8 is SCSI/USB disks; 16
     // minors per disk leaves room for its partition nodes.
-    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.mmc { 179 } else { 254 };
-    let base_minor = d.ordinal as u32 * 16;
+    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.cdrom { SR_MAJOR } else if d.mmc { 179 } else { 254 };
+    let base_minor = d.ordinal as u32 * if d.cdrom { 1 } else { 16 };
     let (backing, minor) = match d.parent {
         None => (Backing::Disk(id as u32), base_minor),
         Some(p) => {
@@ -621,9 +635,10 @@ fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
             // A BLKPG/BLKRRPART node already made for this partition (the registry entry follows
             // it) is not mirrored twice.
             if b.iter().any(|e| e.in_use && e.backing == part) { return true; }
-            (part, base_minor + d.pno)
+            (part, if d.cdrom { sr_part_minor(d.ordinal as u32, d.pno) } else { base_minor + d.pno })
         }
     };
+    let major = if d.cdrom && d.parent.is_some() { 259 } else { major };
     let entry = BDev {
         in_use: true, seq: 0, name: d.name, nlen: d.nlen, backing, start: d.start, size: d.bytes, lbs: d.lbs,
         major, minor, removable: d.removable, ro: d.ro, special: d.special, private: d.private, ident: d.ident,
@@ -1521,11 +1536,12 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         // Implied runtime write enable, unless the boot policy (blk.rw=) forbids it.
         match ops() {
             Some(o) => {
-                if !(o.set_rw)(i as usize) { return -13; }
-                // The SD whole-card node (mmc) stays read-only by design:
-                // set_rw above is true only on the own, granted card and the window
-                // itself is the grant. Every other disk must be writable now.
-                if (o.describe)(i as usize).map_or(true, |d| d.ro && !d.mmc) { return -1; } // EPERM
+                // The SD whole-card node (mmc) stays read-only by design, the
+                // window itself is the grant, and it never unlocks another
+                // system's card (BLKROSET does). Every other disk must be writable now.
+                let mmc = (o.describe)(i as usize).map_or(false, |d| d.mmc);
+                if !(if mmc { o.window } else { o.set_rw })(i as usize) { return -13; }
+                if !mmc && (o.describe)(i as usize).map_or(true, |d| d.ro) { return -1; } // EPERM
             }
             None => return -6,
         }
@@ -1819,7 +1835,9 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
             b"model" => Some(put(out, 0, match e.backing {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
-                _ if e.major == 259 => b"NVMe SSD\n".as_slice(),
+                _ if e.major == SR_MAJOR => b"CD/DVD Drive\n".as_slice(),
+                _ if e.major == 259 && e.name().starts_with(b"nvme") => b"NVMe SSD\n".as_slice(),
+                _ if e.major == 259 => b"CD/DVD Drive\n".as_slice(),
                 _ => b"VirtIO Block Device\n".as_slice(),
             })),
             b"vendor" => Some(put(out, 0, b"LeandrOS\n")),
@@ -2193,7 +2211,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
         }
         // Read-only-ness is the driver's (an NVMe disk without nvme.rw=1).
         // "Make it writable" succeeds only where the driver allows it;
-        // "make it read-only" works only on a whole NVMe disk (root), to undo a
+        // "make it read-only" works only on a whole NVMe disk or SD card (root), to undo a
         // runtime write enable; anything else is EINVAL rather than a lie.
         BLKROSET => {
             if arg == 0 { return -14; }
@@ -2221,7 +2239,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
                 };
             }
             if !ro { return 0; }
-            // Runtime write enable: root only, whole NVMe disk only, this boot only.
+            // Runtime write enable: root only, whole NVMe disk or SD card of another system only, this boot only.
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return -13; }
             match backing {
                 Backing::Disk(i) => match ops() {
@@ -2576,7 +2594,7 @@ fn rrpart(dev: u16) -> isize {
         let b = BDEVS.lock();
         (b[dev as usize].lbs.max(512), matches!(b[dev as usize].backing, Backing::Part { .. }))
     };
-    if part { return -22; }
+    if part || no_parts(dev) { return -22; }
     // Linux blk_drop_partitions: a rescan fails with EBUSY while any
     // partition of the disk is open.
     if any_partition_open(dev) { return -16; }
@@ -2642,7 +2660,7 @@ fn blkpg(dev: u16, arg: usize) -> isize {
     let start = match read_user::<i64>(data) { Some(v) => v, None => return -14 };
     let length = match read_user::<i64>(data + 8) { Some(v) => v, None => return -14 };
     let pno = match read_user::<i32>(data + 16) { Some(v) => v, None => return -14 };
-    if pno <= 0 { return -22; }
+    if pno <= 0 || no_parts(dev) { return -22; }
 
     match op {
         BLKPG_ADD => {

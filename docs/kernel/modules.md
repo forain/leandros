@@ -2,7 +2,7 @@
 
 A driver or file system can be built into the kernel (`=y`), left out (`=n`) or built as a loadable module (`=m`) that lies in the initrd and is linked into the running kernel at boot or on demand. The configuration language is Kconfig, as in Linux. The module machinery is LeandrOS's own: a small loader, a fixed window of kernel address space, and a table of exported functions (the **kapi**) that is the only way a module reaches the kernel.
 
-**State.** The shipped defconfigs keep every driver `=y` and leave `CONFIG_MODULES` unset, so a stock image contains no module; `=m` is opt-in. Modules are tested in QEMU and by host tests. On real hardware only V3D has run as a module (Pi 5).
+**State.** Most shipped defconfigs keep every driver `=y` and leave `CONFIG_MODULES` unset, so their images contain no module. The exception is `x86_64_pc`, the PC release image: disk drivers are modules in the initrd, nearly all other drivers are modules [on the root file system](#modules-on-the-root-file-system). Modules are tested in QEMU and by host tests. On real hardware only V3D has run as a module (Pi 5).
 
 | What | Where |
 |---|---|
@@ -24,7 +24,7 @@ Every driver has a Kconfig symbol. A `bool` symbol is `y` or `n`; a `tristate` s
 ./scripts/menuconfig.sh olddefconfig [--arch A]          # fill symbols added since .config was written
 ```
 
-The defconfigs are in [configs/](../../configs): `x86_64`, `aarch64`, `x86_64_laptop`, `rpi5`, `rpi5_usbroot`, `raspi4b`. The `*.config` files there are fragments for test variants (`./scripts/build-all.sh --kconfig <name>`, on the farm `fleet run --kcfg <name>`). [to-cargo.py](../../scripts/kconfig/to-cargo.py) turns `.config` into the kernel's Cargo features (`drv-*`) and `target/kconfig-<arch>/kmod-list`, the list of crates to build as modules. [build-all.sh](../../scripts/build-all.sh) calls it on every build; its flags (`--rpi5`, `--nvidia`) are symbol overrides.
+The defconfigs are in [configs/](../../configs): `x86_64`, `aarch64`, `x86_64_pc`, `x86_64_laptop`, `rpi5`, `raspi4b`. The `*.config` files there are fragments for test variants (`./scripts/build-all.sh --kconfig <name>`, on the farm `fleet run --kcfg <name>`). `--kconfig` also takes the name of a whole defconfig, one at most and only for its own architecture: `--arch x86_64 --kconfig x86_64_pc`. [to-cargo.py](../../scripts/kconfig/to-cargo.py) turns `.config` into the kernel's Cargo features (`drv-*`) and `target/kconfig-<arch>/kmod-list`, the list of crates to build as modules. [build-all.sh](../../scripts/build-all.sh) calls it on every build; its flags (`--rpi5`, `--nvidia`) are symbol overrides.
 
 | Value | What is built |
 |---|---|
@@ -92,7 +92,7 @@ The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../.
 | `insmod <path> [params]`, `rmmod [-f] [-w] <name>` | |
 | `lsmod` | `/proc/modules` in lsmod's layout. |
 | `modinfo [-F field] <name\|path>` | filename, name, alias, depends, softdep, abi, machine, buildid. |
-| `depmod` | Does nothing: there is no `modules.dep`. |
+| `depmod` | Does nothing. A build with `MODULES_ON_ROOT` writes a `modules.dep` in the Linux layout for other tools; `modprobe` reads `modules.softdep`. |
 
 The Linux names are one program, `kmod`, linked as the others in `/bin` and `/usr/sbin`. `modprobe` reads `/etc/modprobe.d` (`alias`, `options`, `install`, `remove`, `blacklist`, `softdep`) and `modprobe.blacklist=`.
 
@@ -109,11 +109,11 @@ The last argument of `init_module` and `finit_module` is `name=value name2 ...` 
 | `kmod=0` | No module window and no loading. If the initrd's `modules.load` lists modules, the kernel logs an error. |
 | `modules.load=a,b,c` | Replaces the initrd's `modules.load` for this boot. |
 | `modules.blacklist=a,b`, `modprobe.blacklist=a,b` | These modules are not loaded from the early list or by an alias (a file-system type's name works too). A load by hand (`kmodctl load`, `insmod`) still works. |
-| `kmod.helper=1` | The kernel asks `modprobe` for modules once the real root is mounted (default off; see below). |
+| `kmod.helper=0`, `=1` | `0` keeps the kernel from asking `modprobe`, `1` lets it ask in any build. Without the option it asks when the initrd carries modules. |
 
 ### The early list
 
-The initrd carries `lib/modules/<build-id>/*.kmod`. [modules/BOOT](../../modules/BOOT) names the modules that are loaded first, in this order: `virtio_blk`, `nvme`, `usb_storage`, `sdhci`, `virtio_gpu`. `virtio_blk` is first because the root is by default the first block device. Only names built `=m` are used.
+The initrd carries `lib/modules/<build-id>/*.kmod`. [modules/BOOT](../../modules/BOOT) names the modules that are loaded first, in this order: `virtio_blk`, `nvme`, `ahci`, `usb_storage`, `sdhci`, `virtio_gpu`. `virtio_blk` is first because the root is by default the first block device. Only names built `=m` are used; a name without a crate fails the build unless the word `optional` follows it. The word `console` marks a driver that is needed early only where the firmware leaves no console (see [below](#modules-on-the-root-file-system)).
 
 ### Aliases and autoload
 
@@ -134,7 +134,7 @@ When a device appears that no built-in driver claims, the kernel loads the modul
 
 ### The modprobe helper
 
-With `kmod.helper=1` the kernel's own requests go through the `modprobe` program, as on Linux, so that `/etc/modprobe.d` counts for them. This starts with init's `pivot_root`. Everything before it (PCI, device tree, USB devices present at boot, the root file system) is loaded directly and obeys the command line only. Code: [kernel/src/kmod/helper.rs](../../kernel/src/kmod/helper.rs), [sched/src/helper.rs](../../sched/src/helper.rs).
+In a build with modules the kernel's own requests go through the `modprobe` program, as on Linux, so that `/etc/modprobe.d` counts for them. This starts with init's `pivot_root`. Everything before it (PCI, device tree, USB devices present at boot, the root file system) is loaded directly and obeys the command line only. Code: [kernel/src/kmod/helper.rs](../../kernel/src/kmod/helper.rs), [sched/src/helper.rs](../../sched/src/helper.rs).
 
 - **Requests.** `mount` of an unknown type asks for `fs-<type>`, the open of a character node without a driver for `char-major-<M>-<m>`, a USB interface without a driver for its `usb:` modalias, and a device-tree device announced after the start for `of:N*T*C<compatible>`. The kernel runs `<path> -q -- <alias>`, waits for its end and looks again. `mount` asks before it holds the mount point.
 - **`/proc/sys/kernel/modprobe`** holds the path, at first `/usr/sbin/modprobe`. Only root of the initial user namespace with `CAP_SYS_MODULE` writes it. When it is empty the kernel loads nothing by itself.
@@ -152,7 +152,27 @@ A block driver can be a module although the root file system is on its disk, bec
 2. The kernel's built-in cpio reader takes `lib/modules/<build-id>/` out of it (`extract_binary_from_initrd` in [kernel/src/init.rs](../../kernel/src/init.rs)).
 3. The early list is loaded, the drivers register their disks, and the usual wait for the root finds it.
 
-So NVMe, virtio-blk, USB storage and SDHCI can be `=m`, and with `F2FS_FS=m` the root file system too. An initrd from another build has no matching directory, and the root never appears. The shipped configurations keep the root drivers `=y`: a root on a module has only been tested in QEMU, and a failure there is a machine that does not boot.
+So NVMe, virtio-blk, USB storage and SDHCI can be `=m`, and with `F2FS_FS=m` the root file system too. An initrd from another build has no matching directory, and the root never appears. Except for `x86_64_pc` the shipped configurations keep the root drivers `=y`: a root on a module has only been tested in QEMU, and a failure there is a machine that does not boot.
+
+### Modules on the root file system
+
+`CONFIG_MODULES_ON_ROOT=y` (only in `x86_64_pc_defconfig`) splits the modules of a build. [split.py](../../scripts/kmod/split.py) does it after the modules are built.
+
+| Place | Content |
+|---|---|
+| Initrd | The disk drivers of `modules/BOOT`; a `console` driver where the firmware leaves no console (AArch64); the root's file system if it is a module; the names in `CONFIG_INITRD_MODULES`; the soft dependencies of these. `modules.root` lists the modules that only the root has, which tells the kernel that the build is split. |
+| Root, `/lib/modules/<build-id>/` | Every module, the initrd's too, with `modules.alias`, `modules.softdep` and `modules.dep`. |
+
+F2FS stays built in: as a module it cannot remount a read-only root and has no `/sys/fs/f2fs`. As modules `ext4` and `xfs` are read-only. `NVIDIA` is off in this configuration.
+
+**Start.** The kernel loads the disk drivers from the initrd whatever hardware there is, then the initrd's modules for the devices it finds. A device whose module is on the root waits. When init has made the root the new `/` (`pivot_root`), the kernel asks `modprobe` for the waiting devices in five stages ([coldplug.rs](../../kernel/src/kmod/coldplug.rs)): `display`, `input`, `pci`, `platform`, `usb`.
+
+- A stage is one `modprobe` call with the modaliases of all its devices, so `modprobe.d` and `modules.blacklist=` count.
+- Init waits at most 30 s for `display` and `input`. The other stages run beside the start of the system.
+- If a stage has not ended after 30 s, each of its devices gets a request of its own, so a module that hangs holds up only its own device.
+- `kmod.helper=0`, or a root without `modprobe`, leaves only the initrd's modules.
+
+**When the root does not appear**, the kernel names each PCI disk controller without a driver and the reason: `[kmod] root disk not found yet: disk controller ...`. If kernel and root are from different builds, init prints `modules: WARNING: the root file system has no /lib/modules/<id>`.
 
 ## 6. Which drivers are modules
 
@@ -168,6 +188,7 @@ All tristate symbols. The default is `y` unless the table says otherwise. "Unloa
 | `VIRTIO_KEYBOARD` | `virtio_keyboard` | input | yes |
 | `VIRTIO_GPU` | `virtio_gpu` | PCI 1af4:1050, in the early list; `=m` with `configs/vgpumod.config` | no |
 | `NVME` | `nvme` | disk, in the early list | yes |
+| `AHCI` (default `n`) | `ahci` | SATA disks and optical drives ([drivers.md](../hardware/drivers.md#ahci-sata)), in the early list | yes |
 | `USB_STORAGE` | `usb_storage` | USB disks, in the early list | yes |
 | `SDHCI` | `sdhci` | SD and eMMC host of the Pi 4 and Pi 5 (aliases `brcm,bcm2712-sdhci`, `brcm,bcm2711-emmc2`), in the early list; same device names as built in (`vdb`, `vdc`, `mmcblk0`, `/proc/leandros_sd`) | no |
 | `E1000E`, `ENA`, `R8169`, `MACB` | `e1000e`, `ena`, `r8169`, `macb` | network cards (`macb`: Pi 5) | yes; `macb` no |
@@ -346,7 +367,9 @@ Input devices, random-number sources and USB class drivers do not keep a module:
 | `scripts/kmod/autoloadtest.sh <module>` | a kernel with that driver `=m`: the device works through alias autoload, and not when the module is blacklisted |
 | `scripts/kmod/rootmodtest.sh <nvme\|usb_storage\|sdhci>` | the root on a storage driver built `=m` |
 | suite `kexecblk` | a kernel with `VIRTIO_BLK=m` is started by kexec and mounts its root |
-| suite `kmodsuite` | a private `=m` build in QEMU: load and unload cycles of `virtio_net` (with DHCP and a ping each time) and `nvme` (refused while a descriptor is open), loads of the other drivers, the Pi modules on a machine that is not a Pi (each answers `ENODEV` and touches no register), parameters, the tools, and with `kmod.helper=1` the modprobe helper |
+| suite `kmodsuite` | a private `=m` build in QEMU: load and unload cycles of `virtio_net` (with DHCP and a ping each time) and `nvme` (refused while a descriptor is open), loads of the other drivers, the Pi modules on a machine that is not a Pi (each answers `ENODEV` and touches no register), parameters, the tools, and that the kernel's own loading obeys `/etc/modprobe.d` |
+| suite `pcmod` | six boots of the PC release configuration: every driver in its right place (initrd or root), the order of the coldplug, a blacklist, an install target on NVMe behind `BLKROSET`, a module that hangs, and a missing root driver named on the console. `fleet run <sha> --suite pcmod --kcfg x86_64_pc --arch x86_64` |
+| suite `ahci` with `--kcfg ahci` or `--kcfg ahcimod` | the SATA driver built in and as a module |
 | suites `fsmod`, `fatmod`, `ext4mod`, `f2fsmod`, `fusemod`, `ovlmod` | the file systems as modules |
 | suites `nvmod`, `wifimod`, `usbfs`, `usbhelper`, `kvmgen` | NVIDIA, the Wi-Fi stack, usbfs, the helper for USB devices, KVM as a module |
 | `scripts/kmod/unloadtest.sh`, `e1000etest.sh`, `kmodregress.sh` | unload cases by hand, ten reloads of e1000e under traffic with a leak check |

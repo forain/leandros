@@ -11,6 +11,8 @@ Two accounts are provisioned by the image builder, usable from every login:
 | `root` | `root` | 0 | `/root` | `/bin/brush` |
 | `leandro` | `leandro` | 1000 | `/home/leandro` | `/bin/brush` |
 
+Change a password with `passwd`. The text-only Raspberry Pi 5 image asks for a new one at the first console login (`/bin/login`, where `/etc/leandros/ask-new-password` exists). The other [release images](../development/releases.md) start a live desktop without a login, or keep these defaults.
+
 Passwords are stored as SHA-512 crypt entries (`$6$rounds=65536$<salt>$<hash>`). Non-root sessions are fully supported, including a complete COSMIC desktop as `leandro`. Some regression suites exercise root-only behaviour and must be run as root; see [testing](../development/testing.md). Account and credential handling is described in [security](../servers/security.md).
 
 ## The graphical login (default)

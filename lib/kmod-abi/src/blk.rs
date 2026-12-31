@@ -28,6 +28,8 @@ const _: () = assert!(core::mem::offset_of!(KBlkDesc, usb_handle) == KBLK_DESC_V
 pub const KBLKF_SPECIAL: u32 = 1;
 /// The disk reports 512-byte sectors (its partition table counts in them) although the ops take `sector_size` units.
 pub const KBLKF_LBS512: u32 = 2;
+/// Read-only except through a write window of the VFS (`BlockDevice::window_writes`); the driver itself refuses what it must not write.
+pub const KBLKF_WINDOW: u32 = 4;
 
 impl KBlkDesc {
     pub const fn zeroed() -> KBlkDesc {
@@ -62,6 +64,15 @@ pub type KBlkDiscardInfo = extern "C" fn(ctx: usize, out: *mut KBlkDiscardLimits
 /// SCSI START STOP UNIT (`op`: 0 stop, 1 start, 2 eject, 3 load). Returns 1 when the medium has left, 0 when not, -errno
 /// (-ENOTTY: the drive has no such command).
 pub type KBlkStartStop = extern "C" fn(ctx: usize, op: u32) -> i32;
+/// Write access of the disk, `KBLK_ACC_*`. Returns 1 when it is read-only now, 0 when it can be written, -errno when the
+/// driver refuses (nothing changed). Whoever calls has checked who asks. No sleep: `KBLK_ACC_QUERY` runs before every write.
+pub type KBlkSetAccess = extern "C" fn(ctx: usize, op: u32) -> i32;
+pub const KBLK_ACC_RO: u32 = 0;
+pub const KBLK_ACC_RW: u32 = 1;
+/// The disk holds the booted root: the driver may let it be written by its own rule.
+pub const KBLK_ACC_BOOT_ROOT: u32 = 2;
+/// Change nothing.
+pub const KBLK_ACC_QUERY: u32 = 3;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -86,6 +97,8 @@ pub struct KBlkOps {
     pub discard_limits: Option<KBlkDiscardInfo>,
     /// Added after `discard_limits`; None: no such command.
     pub start_stop: Option<KBlkStartStop>,
+    /// Added after `start_stop`; None: the disk stays as `KBlkDesc::read_only` says.
+    pub set_access: Option<KBlkSetAccess>,
 }
 
 pub mod sys_blk {

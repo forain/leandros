@@ -12,3 +12,11 @@ libdisplay-info-dev
 mesa-leandros-dev
 vulkan-headers
 vulkan-loader-dev
+# what the first desktop's hand-built sysroot held: now from packages, so a public checkout has them
+libdrm-dev
+expat-dev
+libffi-dev
+zlib-dev
+wayland-dev
+wayland-protocols
+linux-pam-dev

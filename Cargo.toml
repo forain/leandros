@@ -84,6 +84,7 @@ members = [
     "modules/amdgpu",
     "modules/nvidia",
     "modules/nvme",
+    "modules/ahci",
     "modules/sdhci",
     "modules/brcmf",
     "modules/macb",

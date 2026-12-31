@@ -122,6 +122,11 @@ fn hash_password(pw: &str) -> Result<String, String> {
 }
 
 impl Setup {
+    /// Does this setup give the account a password?
+    pub fn sets_password(&self) -> bool {
+        self.hash.is_some()
+    }
+
     /// Validate `a` against the live root `env` and (for `--password-stdin`) read one
     /// line from `stdin`. `Ok(None)` when no setup flag was given.
     pub fn prepare(a: &Args, env: &Env, stdin: &mut dyn BufRead) -> Result<Option<Setup>, String> {

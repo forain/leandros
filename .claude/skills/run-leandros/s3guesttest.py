@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""s3guesttest.py [arch] [tag] [nvme]: suspend to RAM and back in a guest (x86_64).
+"""s3guesttest.py [arch] [tag] [nvme|ahci]: suspend to RAM and back in a guest (x86_64).
 
 Runs `runtests.py --suite s3guest` in a VM of its own with `pm.s3=1 nosmp`. The guest part is
 `/bin/suspendtest --s3`: it arms the RTC alarm, sleeps, and checks clocks, timers, steal time and disks after the wake, twice. This script
 then reads the kernel's log of the sleeps: real resumes, every virtio device set up again, and on KVM the clock record of the boot CPU registered
 again. With `nvme` the root file system is on an NVMe disk, whose controller loses its queues in the sleep: the disk checks
-of the guest part then need the driver's own hooks, and their two lines are read too. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
+of the guest part then need the driver's own hooks, and their two lines are read too. With `ahci` it is on a SATA disk (kernel with CONFIG_AHCI),
+whose controller is reset and whose drive is spun up again. The boot is time-bounded: a guest that does not wake up is a FAIL. Exit 0 iff everything passed.
 """
 import glob
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import driver
@@ -19,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 tag = sys.argv[2] if len(sys.argv) > 2 else f"s3guest-{arch}"
 NVME = "nvme" in sys.argv[3:]
+AHCI = "ahci" in sys.argv[3:]
 BOOT_TIMEOUT = int(os.environ.get("S3GUEST_BOOT_TIMEOUT", "600"))
 
 
@@ -44,18 +47,30 @@ def judge(log):
     out = [("s3_core_restore", has("core restore done"), ""),
            ("s3_resumed_twice", len(wakes) == 2 and all(driver.full_log_has(x, "RTC 1") for x in wakes), f"{len(wakes)} wakes; {wakes[-1][-150:] if wakes else ''}"),
            ("s3_complete", sum(driver.full_log_has(x, "S3: resume complete") for x in lines) >= 3, ""),
-           ("s3_devices", (NVME or sum(driver.full_log_has(x, "resume virtio-blk") for x in virtio) == 2) and not bad, "; ".join(bad)[-300:]),
+           ("s3_devices", (NVME or AHCI or sum(driver.full_log_has(x, "resume virtio-blk") for x in virtio) == 2) and not bad, "; ".join(bad)[-300:]),
            ("s3_canary", not has("S3 VERIFY FAILED"), ""),
            ("s3_no_panic", not driver.full_log_has(log, "KERNEL PANIC"), "")]
     if NVME:
         nv = [x for x in hooks if driver.full_log_has(x, "resume nvme:")]
         out.append(("s3_nvme", len(nv) == 2 and all(driver.full_log_has(x, "set up again") for x in nv), "; ".join(nv)[-200:] or "no hook ran"))
+    if AHCI:
+        nv = [x for x in hooks if driver.full_log_has(x, "resume ahci:")]
+        out.append(("s3_ahci", len(nv) == 2 and all(driver.full_log_has(x, "set up again") for x in nv), "; ".join(nv)[-200:] or "no hook ran"))
+        out.append(("s3_ahci_root", re.search(r"ahci\d+ port \d+: registered as block device", log) is not None and not driver.full_log_has(log, "marked dead"), ""))
     pv = [x.strip() for x in lines if driver.full_log_has(x, "[TSCSYNC] resume")]
     if pv:  # only where the kernel uses KVM's clock record
         out.append(("s3_pvclock", all(driver.full_log_has(x, "registered again") and not driver.full_log_has(x, "not stable") for x in pv), pv[-1][-120:]))
     else:
         print("s3_pvclock: SKIP (no KVM clock record in use)")
     return out
+
+
+def ahci_built():
+    try:
+        with open(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")) as f:
+            return any(l.startswith("CONFIG_AHCI=") for l in f)
+    except OSError:
+        return True  # no .config to read: the boot tells
 
 
 def main():
@@ -71,6 +86,12 @@ def main():
     if NVME:
         env["LEANDROS_ROOTFS_BUS"] = "nvme"
         more = ["--cmdline", "pm.s3=1 nosmp nvme.quirks=amzn nvme.rw=1"]
+    if AHCI:
+        if not ahci_built():
+            print(f"s3guesttest.py {arch} ahci: SKIP (kernel built without CONFIG_AHCI; build with --kcfg ahci or ahcimod)")
+            return 0
+        env["LEANDROS_ROOTFS_BUS"] = "ahci"
+        more = ["--cmdline", "pm.s3=1 nosmp"]
     bad, said = 0, ""
     try:
         p = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), arch, tag, "--suite", "s3guest", *more],

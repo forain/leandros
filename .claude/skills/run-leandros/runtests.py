@@ -34,7 +34,7 @@ Options:
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3; UNMAP on usb-storage)
-                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
+                             sdcard   host:sdcardtest.py (aarch64; the kernel with the SD card driver, built in and as module, on an emulated Pi 4: mounts from loop devices, fstrim and the mount option discard; opt-in)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
@@ -124,13 +124,17 @@ Options:
                              sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
+                             ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, changed disc, S3; --kcfg ahci or ahcimod)
+                             ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
+                             piinstall host:piinstalltest.py alone (leandros-install the way of a Raspberry Pi 5: from a stick laid out for the board to an empty USB disk, whose root is then started; aarch64 only, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
                              dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; x86_64 only, needs the fixture)
                              dbwindows host:dbwindowstest.py alone (dualboot-windows-test.sh: --mode dualboot --windows next to a made-up Windows disk, opt-in, slow)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
+                             textroot host:textroottest.py alone (the root of the text-only Raspberry Pi 5 card in QEMU: login, first password, every library, services, apk)
                              rootpick host:rootpicktest.py alone (extra modern virtio disk ahead: root still found by LABEL)
                              net-e2e  netctltest + nmtest (mock, full and --ro) + host:nmrealtest.py
                                       (the NM shim on the real /dev/netctl + wifi_sim stack, own boot)
@@ -1433,6 +1437,9 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
+    # SATA disks behind AHCI (kernel with CONFIG_AHCI: --kcfg ahci built in, --kcfg ahcimod as module; a skip without).
+    "ahci": ["host:ahcitest.py data root poll err timeout slow flush disc", "host:s3guesttest.py x86_64 s3guest-ahci ahci"],
+    "ahciinst": ["host:ahciinsttest.py"],  # scripts/installer-test.sh onto a SATA disk
     "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
@@ -1477,8 +1484,11 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    # Every large driver as a module in one kernel (--kcfg bigmod, or the check fails): each is loaded and Live. kvm is only
+    # shown: its load needs virtualization in the guest, which the kvm suites of the same run require.
+    "bigmod": ["/bin/sh -c 'cat /proc/modules; r=0; for m in virtio_gpu wifi_stack amdgpu; do grep -q \"^$m .* Live \" /proc/modules || { echo MISSING $m; r=1; }; done; exit $r'"],
     # The build with the SD card driver (Pi) on QEMU's raspi4b, emulated: a private kernel, own boot. Not in the default list.
-    "sdcard": ["host:sdcardtest.py"],
+    "sdcard": ["host:sdcardtest.py", "host:sdcardtest.py mod"],
     # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
     "fsabi": ["host:fsabitest.py"],
     # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
@@ -1660,6 +1670,10 @@ SUITES = {
     # kmod.helper=1 with usb_storage as a module (fleet run --kcfg usbfsmod or usbfsy): modprobe.d counts for a stick plugged in,
     # the hot-plug scan does not wait for modprobe, and what happens without one.
     "usbhelper": ["host:usbhelpertest.py"],
+    # The PC release configuration (fleet run --kcfg x86_64_pc --arch x86_64, or the check fails): disk modules from the initrd, every other
+    # driver from /lib/modules of the root when its hardware is there (NVMe root, e1000e + virtio-net, HD Audio, USB keyboard, virtio-gpu),
+    # display and input before init goes on, nothing loaded for absent hardware, the command line's blacklist.
+    "pcmod": ["host:pcmodtest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1671,6 +1685,7 @@ SUITES = {
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
              "host:pagecache-crashtest.py", *PARTS["host:usbunplugtest.py"], "host:powerctltest.py",
              "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
+    "textroot": ["host:textroottest.py"],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
     "cmdline": ["host:cmdlinetest.py"],
@@ -1678,6 +1693,8 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane instsetup-tests: personalized wipe-mode install on nvme (alice / Europe/Berlin / de:nodeadkeys / --lock-root), ~25+ min per arch. Opt-in.
     "instsetup": ["host:instsetuptest.py"],
+    # The installer on a Raspberry Pi 5 (MBR, FAT boot files, cmdline.txt), from a USB stick to a USB disk of a virtual machine. Opt-in.
+    "piinstall": ["host:piinstalltest.py"],
     # lane rawwrite: raw block-node write rate (aligned + unaligned head/tail) with MB/s floors on virtio-blk and NVMe. Opt-in.
     "rawwrite": ["host:rawwritetest.py"],
     # lane rawwrite: dualboot-reinstall-test.sh (keep-home reinstall on the 60 GiB fixture). Opt-in, slow; skips without the fixture.
@@ -1906,16 +1923,21 @@ HOST_TIMEOUTS["stoplocktest.py"] = 5400
 HOST_TIMEOUTS["sdcardtest.py"] = 7200  # builds a kernel, then an emulated Pi 4
 HOST_TIMEOUTS["libfusetest.py"] = 900
 HOST_TIMEOUTS["f2fslxmeasure.py"] = 6000  # --minutes 60, and the volumes before and after it
+HOST_TIMEOUTS["piinstalltest.py"] = 3000  # LIMIT in the test is 2700
 HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["pcmodtest.py"] = 3600  # five boots to the login, one of them with hanging drivers, and one without a root
 HOST_TIMEOUTS["usbhelpertest.py"] = 1200  # a helper of 36 s and one that is given up after 180 s
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["ahcitest.py"] = 2100  # eight boots and a kexec
+HOST_TIMEOUTS["ahciinsttest.py"] = 5400  # an installation and three boots
 HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
+HOST_TIMEOUTS["textroottest.py"] = 7200  # a root image; the loader runs over every program
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
 HOST_TIMEOUTS["fatrwtest.py"] = 1800
@@ -1996,7 +2018,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "s3guesttest.py": "x86_64", "mcfgsegtest.py": "x86_64",
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
@@ -2010,6 +2032,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   "stepaudittest.py": "x86_64",
                   "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "sdcardtest.py": "aarch64",
+                  "piinstalltest.py": "aarch64",
                   "tlbirepeattest.py": "aarch64", "userroottest.py": "aarch64",
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
@@ -2028,7 +2051,7 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
-                   "host:sdcardtest.py": "the machine raspi4b",
+                   "host:sdcardtest.py": "the machine raspi4b", "host:sdcardtest.py mod": "the machine raspi4b",
                    **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback). Without --gpu virgl|venus they run in a
 # guest with virgl where the host has a renderer, and are required there; where it has none (gpu_renderer_missing) they are
@@ -3230,7 +3253,10 @@ KCFG = {
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
     "kvmgen": "kvmmod",
     "nfs": "nfs",
+    "ahci": "ahci",
     "usbfs": "usbfsmod", "usbhelper": "usbfsmod",
+    "pcmod": "x86_64_pc",
+    "bigmod": "bigmod",
 }
 _GL = "needs a QEMU with a host GPU (virgl or Venus)"
 _SPEED = "a speed test without a verdict: run it with `fleet perf`"
@@ -3247,6 +3273,8 @@ BY_HAND = {
     "oomtest16": "fills a guest of 16 GB; run it after a change to what happens when memory runs out",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
+    "textroot": "the text-only card's root, which no other image has; run it after a change to scripts/release/text-profile.txt, the image "
+                "builder, init or login",
     "deadtimer": "host:deadtimertest.py in regress boots it",
     "s3guest": "host:s3guesttest.py in regress boots it",
     "pidnszap": "host:pidnszaptest.py in regress boots it",
@@ -3273,8 +3301,10 @@ BY_HAND = {
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
-    "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
+    "kexecblk": "needs a build with VIRTIO_BLK=m (--kcfg virtioblkmod, or scripts/kmod/kexecblktest.sh)",
+    "ahciinst": "a whole installation onto a SATA disk (needs --kcfg ahci or ahcimod); run it after a change to the AHCI driver or the installer",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
+    "piinstall": "a whole installation to a USB disk; run it after a change to the installer or to the boot files of the Raspberry Pi 5",
     "dbwindows": "a whole installation next to a made-up Windows; run it after a change to the installer",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
@@ -3463,6 +3493,9 @@ def main(argv, _claimed=False):
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
+    if "bigmod" in suites:
+        # virtio_gpu first: modules.load= replaces the initrd's list, which loads it at boot.
+        cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["modules.load=virtio_gpu,wifi_stack,amdgpu,kvm", "amdgpu.fake=1", "wifi_stack.selftest=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
@@ -3489,6 +3522,8 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.ccs=1"  # i915fence has the same test without CCS
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
+        if kernel_cfg(arch, "AMDGPU") == "m":
+            cmdline += " modules.load=amdgpu"  # the fake card has no PCI device that would load it
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
     # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).

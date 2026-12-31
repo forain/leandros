@@ -27,6 +27,7 @@ for ARCH in $ARCHS; do
     printf '#!/bin/sh\nexec /bin/busybox.static %s "$@"\n' "$_a" > "$T/usr/sbin/$_a"
     chmod 0755 "$T/usr/sbin/$_a"
   done
+  install -m 0755 "$HERE/passwd.sh" "$T/usr/bin/passwd"
   chmod 0755 "$T/usr/sbin/apk" "$T/usr/sbin/alpine-sysroot" "$T/usr/sbin/claude-code-install"
   printf '%s\n' "$ARCH" > "$T/etc/apk/arch"
   : > "$T/lib/apk/db/lock"

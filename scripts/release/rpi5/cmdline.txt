@@ -1,0 +1,7 @@
+# Kernel command line of the Raspberry Pi 5 release image (one line on the card; lines with # are left out).
+# The root is this card's second partition by its partition id, not by the f2fs label: a LeandrOS stick has a root
+# with the same label, and with both present a label names neither. mkimage.py puts the id in.
+# Without a cmdline.txt the firmware adds its Raspberry Pi OS default (root=/dev/mmcblk0p2 rootfstype=ext4), a name
+# this kernel does not use.
+# Never here: leandros.vmimage=1 (sshd then takes the published default passwords), credentials.
+root=PARTUUID=@PARTUUID@

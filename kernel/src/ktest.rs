@@ -3072,7 +3072,7 @@ fn t_kmodkapi() -> T {
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
         extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
         extern "C" fn flush(_: usize) -> i32 { 0 }
-        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None };
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None, set_access: None };
         let mut d = KBlkDesc::zeroed();
         d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
         t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
@@ -3277,6 +3277,26 @@ static KT_CAM_OPS: kmod_abi::KCameraOps = kmod_abi::KCameraOps {
 extern "C" fn kt_pm_w2(_: usize, _: *mut u8, _: usize) -> i32 { 0 }
 
 /// kmodW2 W2-1: failed-init cleanup for every callback kind, virt_to_phys, pm2 ordering.
+/// Threads that do not listen to the stop: they run until `W2_DEAF_END` (at most 30 s).
+static W2_DEAF: AtomicU32 = AtomicU32::new(0);
+static W2_DEAF_END: AtomicU32 = AtomicU32::new(0);
+extern "C" fn w2_deaf(_: *mut u8) {
+    W2_DEAF.fetch_add(1, Ordering::SeqCst);
+    let end = now() + 30_000_000_000;
+    while now() < end && W2_DEAF_END.load(Ordering::SeqCst) == 0 { kthread::msleep(5); }
+    W2_DEAF.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// After the stop, looks whether the object registered before it is still there: 3 = running, 1 yes, 2 no.
+static W2_SAW: AtomicU32 = AtomicU32::new(0);
+extern "C" fn w2_user(ticks_without: *mut u8) {
+    W2_SAW.store(3, Ordering::SeqCst);
+    let end = now() + 20_000_000_000;
+    while now() < end && !crate::kmod::exports::kapi_kthread_should_stop() { kthread::msleep(1); }
+    kthread::msleep(20);
+    W2_SAW.store(if usb::class::tick_count() > ticks_without as usize { 1 } else { 2 }, Ordering::SeqCst);
+}
+
 static W2_KTH: AtomicU32 = AtomicU32::new(0);
 /// Runs until its module is told to stop (at most 20 s): 1 = running, 2 = told to stop, 3 = gave up.
 extern "C" fn w2_kthread(_: *mut u8) {
@@ -3415,6 +3435,44 @@ fn kmodkapi_w2(t: &mut T) {
         t.check(W2_KTH.load(Ordering::SeqCst) == 2 && registry::reg_count(kowner) == 0, "w2: the kthread has ended, record gone");
         registry::remove(kowner);
         crate::kmod::gate::remove(kowner);
+
+        // Threads that do not stop: one wait for all of them, and nothing else is taken from them.
+        let downer = KmodId(60031);
+        let _g4 = crate::kmod::gate::create(downer);
+        let nm = b"ktest-w2-deaf";
+        W2_DEAF_END.store(0, Ordering::SeqCst);
+        t.check(treg(downer, kt_w2_tick, 5) == 0, "w2: tick_register before the deaf threads");
+        t.check((0..2).all(|_| spawn(nm.as_ptr(), nm.len(), w2_deaf, core::ptr::null_mut(), downer) > 0), "w2: two deaf threads spawned");
+        let end = now() + 5_000_000_000;
+        while W2_DEAF.load(Ordering::SeqCst) < 2 && now() < end { kthread::msleep(1); }
+        let t0 = now();
+        let gone = registry::release_all(downer);
+        let ms = (now() - t0) / 1_000_000;
+        t.check(!gone && registry::reg_count(downer) == 3, "w2: threads that do not stop keep every record");
+        t.check((4500..9500).contains(&ms), &format!("w2: two threads that do not stop cost one wait ({} ms)", ms));
+        W2_DEAF_END.store(1, Ordering::SeqCst);
+        let end = now() + 5_000_000_000;
+        while W2_DEAF.load(Ordering::SeqCst) != 0 && now() < end { kthread::msleep(1); }
+        t.check(registry::release_all(downer) && registry::reg_count(downer) == 0, "w2: released once the threads have ended");
+        registry::remove(downer);
+        crate::kmod::gate::remove(downer);
+
+        // An object registered before the thread that uses it is still there while the thread stops.
+        let uowner = KmodId(60032);
+        let _g5 = crate::kmod::gate::create(uowner);
+        let ticks = usb::class::tick_count();
+        W2_SAW.store(0, Ordering::SeqCst);
+        t.check(treg(uowner, kt_w2_tick, 5) == 0, "w2: tick_register before its user");
+        t.check(spawn(nm.as_ptr(), nm.len(), w2_user, ticks as *mut u8, uowner) > 0, "w2: user thread spawned");
+        // Released before it has started, it would find the gate closed and never look.
+        let end = now() + 5_000_000_000;
+        while W2_SAW.load(Ordering::SeqCst) == 0 && now() < end { kthread::msleep(1); }
+        t.check(W2_SAW.load(Ordering::SeqCst) == 3, "w2: user thread runs");
+        t.check(registry::release_all(uowner), "w2: failed init with an object and its user thread");
+        t.check(W2_SAW.load(Ordering::SeqCst) == 1, "w2: the object was there while the thread stopped");
+        t.check(usb::class::tick_count() == ticks, "w2: the object is gone afterwards");
+        registry::remove(uowner);
+        crate::kmod::gate::remove(uowner);
 
         // virt_to_phys: HHDM yes, module window and kernel statics no.
         static PROBE: u8 = 0;

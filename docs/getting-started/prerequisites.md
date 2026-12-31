@@ -4,31 +4,34 @@ What a host needs before `./scripts/build-all.sh` can produce a bootable image a
 
 ## What a public checkout can build
 
-The scripts look for a staging directory, `~/code/leandros-artifacts`, and several of them have that path written in. Clone to `~/code/leandros` and create it:
+The full image, for x86_64 and aarch64, builds from public sources alone. On an x86_64 machine with Ubuntu 24.04:
 
 ```sh
-mkdir -p ~/code/leandros-artifacts && cd ~/code
-git clone https://github.com/forain/leandros.git
-```
-
-**The full image cannot be built from the public repositories alone yet.** These parts are not published:
-
-| Missing | Needed by |
-|---|---|
-| `~/code/leandros-artifacts/m3-gl-stack/sysroot-<arch>`, the dynamic musl sysroot (no script creates it from nothing) | The GPU test tools, `sudo-rs`, `pam_rundir` and greetd. `build-all.sh` stops at `build_gputests` |
-| `~/code/leandros-artifacts/m6-session-bins`, the recipe for libcosmic programs | The installer GUI; `LEANDROS_OPTIONAL_PORTS=leandros-installer` builds without it |
-| `../crossterm`, version 0.29.0 with a fix for cursor-position replies | `brush`, the shell; there is no root image without it |
-| The LeandrOS platform files of `../doomgeneric`, and `doom1.wad` | DOOM; leave the directory out and DOOM is skipped |
-
-What needs none of them is the kernel, the in-tree programs, the initrd and the boot image:
-
-```sh
-./scripts/build-userland.sh --target x86_64 --release    # --target aarch64 for AArch64
-KMOD_ONLY=1 ./scripts/build-all.sh --arch x86_64
+git clone https://github.com/forain/leandros.git && cd leandros
+./scripts/release/deps-ubuntu.sh        # apt packages, LLVM 21, rustup with the pinned toolchain
+./scripts/release/inputs.sh x86_64      # siblings, crossterm, Limine, fonts, musl sysroots; prints every input with its hash
+./scripts/build-all.sh --arch x86_64
 ./scripts/run-qemu.sh x86_64 --no-gpu
 ```
 
-This starts the kernel and `init`, but there is no root file system with a shell, so no login.
+For the other architecture write `aarch64` in the last three commands. The aarch64 build is a cross build; some of its steps run in emulated containers, so the machine needs the `qemu-aarch64` binfmt handler (`qemu-user-static`, which `deps-ubuntu.sh` installs). Building on an arm64 machine has not been tried.
+
+`inputs.sh` puts `brush`, `crossterm`, `coreutils`, `bottom-leandros` and `disks-rs` beside the checkout and uses `~/code/leandros-artifacts` for the sysroots. It keeps what is there and right, and stops at a checkout it did not make. It removes the package cache of the architecture you did not ask for; `LEANDROS_INPUTS_KEEP_CACHE=1` keeps it.
+
+Measured in an empty Ubuntu 24.04 container with 6 CPUs and 16 GB of memory:
+
+| | x86_64 | aarch64 |
+|---|---|---|
+| `deps-ubuntu.sh` | 1 min 6 s | 1 min 1 s |
+| `inputs.sh` | 3 min 55 s | 4 min 11 s |
+| `build-all.sh` | 15 min 21 s | 27 min 0 s |
+| disk in use at the peak | 14.3 GiB | 13.3 GiB |
+
+The disk figures include the installed tools and packages, for one architecture. Keep 20 GB free. About 3 GB are downloaded.
+
+Not in such an image: DOOM (its sources and data are not public) and the panel's Sound applet.
+
+The package locks in `ports/alpine` name exact Alpine edge versions, and Alpine keeps only the newest of each. When a pinned version is no longer served, `inputs.sh` moves the locks to the current versions and says so. The build then differs from the committed one and its version ends in `-dirty`. Set `LEANDROS_APK_LOCKED=1` to use the committed locks exactly, or fail.
 
 ## Rust toolchain
 

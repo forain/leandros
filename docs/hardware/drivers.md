@@ -55,7 +55,8 @@ Paths are under `drivers/src/` unless they say otherwise.
 | Temperature sensors | `thermal_core/`, `thermal/`, `hwmon/` | [below](#temperature-sensors-and-emergency-power-off) |
 | Watchdogs | `rpi_misc.rs` (Pi), `fch_wdt.rs` (AMD) | [below](#watchdog) |
 | Firmware loading | `firmware.rs` | [below](#firmware-loading) |
-| Pi 5: SD card | `sdhci.rs`, `blkdev_sdhci.rs` | [raspberry-pi-5.md](raspberry-pi-5.md#sdhci) |
+| SATA disks and optical drives | `ahci.rs` | [below](#ahci-sata) |
+| Pi 5: SD card | `sdhci.rs`, `sdhci_blk.rs` | [raspberry-pi-5.md](raspberry-pi-5.md#sdhci) |
 | Pi 5: firmware mailbox | `rpi_mailbox.rs` | [raspberry-pi-5.md](raspberry-pi-5.md#display-the-videocore-mailbox-framebuffer) |
 | Pi 5: PCIe, RP1, Ethernet, USB | `brcmstb_pcie.rs`, `rp1*.rs`, `macb.rs`, `dwc3_hw.rs` | [raspberry-pi-5.md](raspberry-pi-5.md#pcie-and-rp1) |
 | Pi 5: Wi-Fi | `brcmf/` | [raspberry-pi-5.md](raspberry-pi-5.md#wi-fi-cyw43455--brcmf) |
@@ -134,8 +135,8 @@ sets its device up again.
 - **The partition scanner** (`partscan.rs`) reads MBR and GPT (with the checksum and backup header
   checks) and gives PARTUUIDs in Linux's text form. `BLKRRPART` and `BLKPG` add and remove partitions
   at run time.
-- **On Pi builds** the SD driver's fixed table comes first and the registry holds loop devices only
-  ([raspberry-pi-5.md](raspberry-pi-5.md#sdhci)).
+- **The Pi's SD card** is a client of the registry like every other disk, so one kernel serves the card
+  and USB disks at once ([raspberry-pi-5.md](raspberry-pi-5.md#sdhci)).
 - **Discard.** `BLKDISCARD`, `fstrim` and the `discard` mount option reach virtio-blk, NVMe, USB and
   loop devices (and the Pi's SD card with `sdhci.discard=1`). A discard under a mounted file system
   through the raw node is refused.
@@ -177,6 +178,35 @@ read-only.
   deepest states (`nvme.apst=keep` leaves it).
 - `nvme.serial=1` handles one request at a time per controller; `nvme.disable=1` skips the driver.
 - Tests: `nvmeqtest.py`, `nvmemsixtest.py`, the in-guest `nvmebench`.
+
+### AHCI (SATA)
+
+`ahci.rs` binds PCI class 01:06:01 and serves up to 4 controllers with 32 ports each.
+
+- **Disks** are `sda`, `sdb`, … in one series with USB disks. The disk must support 48-bit addresses.
+  Native command queuing is used when both sides have it, each lane has its own 128 KiB buffer, and
+  flush and TRIM are supported.
+- **Optical drives** are `sr0`, … (major 11, read-only). Partitions `sr0pM` come only from a GPT, which a
+  hybrid ISO has, so the live disc finds its root by PARTUUID. `BLKRRPART` and `BLKPG` are refused.
+- **Interrupts** are MSI, else INTx, else polling.
+- **Errors.** A failed command is tried 3 times, with a port reset (COMRESET) when needed. After a reset
+  the driver checks that the same disk answers.
+
+| Parameter | Meaning |
+|---|---|
+| `ahci=off`, `ahci.disable=1` | Do not start the driver |
+| `ahci.ncq=0`, `ahci.irq=0`, `ahci.trim=0` | No queuing, polling only, no TRIM |
+| `ahci.ro=1` | Refuse every write |
+| `ahci.io_timeout=S` | Seconds before a command counts as lost (30) |
+| `ahci.ready_ms=N` | How long a disk may take to become ready (10000) |
+| `ahci.testerr=N` | Inject errors, for the tests |
+
+Hot plug, port multipliers and a change of the disc are not supported. The driver has run in QEMU only,
+and not with 4096-byte sectors. Suites: `ahci`, and `ahciinst` for an installation onto a SATA disk. For a
+manual boot from SATA see `LEANDROS_ROOT_BUS=ahci`, `LEANDROS_ROOTFS_BUS=ahci` and the `,ahci` suffix of
+`--install-target` and `--boot-disk` in the launchers. To start from a SATA disk the firmware needs a SATA
+driver of its own. The ARM firmware for virtual machines has none: there add `--fw-disk=<img>`, a virtio disk
+with the boot loader.
 
 ## Firmware loading
 

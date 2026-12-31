@@ -13,7 +13,7 @@ images of the tree under test are never touched. Then, in a QEMU guest with an e
   iwlwifi / brcmf / ena / r8169 / nvidia   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
               (nvidia: x86_64 with libnvrm.a only, CONFIG_NVIDIA=m; ENODEV without a GPU; "skipped" line otherwise)
   thermal / thermal_sim   provider unloaded and loaded again while a reader has its files open; the core stays
-  modprobe helper   a boot of its own with kmod.helper=1: the kernel's own loading obeys /etc/modprobe.d
+  modprobe helper   a boot of its own, no kmod.helper= on the command line: the kernel's own loading obeys /etc/modprobe.d
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: kmodsuitetest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
@@ -185,14 +185,8 @@ def main():
         o = run("cat /proc/uptime; echo ALIVE_END")
         check(f"{mem}: guest alive after the Pi modules", re.search(r"^\d+\.\d+ ", o, re.M) is not None, o.strip()[-120:])
 
-    def cmdline(line):
-        r = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), os.path.join(VAR, f"leandros-limine-{arch}.img"), line],
-                           capture_output=True, text=True, errors="replace")
-        check(f"set the command line '{line}'", r.returncode == 0, r.stderr[-200:])
-        return r.returncode == 0
-
     def helper_boot():
-        """kmod.helper=1: what the kernel loads by itself goes through modprobe, so /etc/modprobe.d counts."""
+        """On by default with modules: what the kernel loads by itself goes through modprobe, so /etc/modprobe.d counts."""
         def has(o, *want):
             lines = [l.strip() for l in o.replace("\r", "").splitlines()]
             return all(w in lines for w in want)
@@ -201,7 +195,7 @@ def main():
         mnt = "mount -t %s -o ro none /mnt/kh 2>/dev/null"
         o = run("mkdir -p /mnt/kh /root/kh /etc/modprobe.d; echo PATH=$(cat /proc/sys/kernel/modprobe); echo ON=$(dmesg | grep -a -c '[r]equested from modprobe from here'); echo H1_END")
         check("helper: the path in /proc/sys/kernel/modprobe, on after the real root is mounted", has(o, "PATH=/usr/sbin/modprobe", "ON=1"), o.strip()[-200:])
-        # Without the option the kernel loads hellofs here: it does not read modprobe.d.
+        # The control for the check above: without the line the same mount loads hellofs.
         o = run(f"echo 'blacklist hellofs' > {conf}; {mnt % 'hellofs'}; echo M_RC=$?; echo LISTED=$(grep -c '^hellofs ' /proc/modules); "
                 f"rm {conf}; {mnt % 'hellofs'}; echo M2_RC=$?; echo LISTED2=$(grep -c '^hellofs ' /proc/modules); umount /mnt/kh; kmodctl rmmod hellofs; echo RM2_RC=$?; echo H2_END")
         check("helper: a blacklist line stops the load for mount; without it the module is loaded",
@@ -450,15 +444,13 @@ def main():
             pi_mods("4G")
         console_clean("")
         d("stop", timeout=60)
-        if cmdline("kmod.helper=1"):
-            rc, out = d("start", arch, timeout=300)
-            if rc == 0:
-                rc, out = d("login", "root", "root", "180", timeout=400)
-            check("kmod.helper=1: boot and login", rc == 0, out[-300:] if rc else "")
-            if rc == 0:
-                helper_boot()
-                console_clean(" (kmod.helper=1)")
-        cmdline("")
+        rc, out = d("start", arch, timeout=300)
+        if rc == 0:
+            rc, out = d("login", "root", "root", "180", timeout=400)
+        check("helper boot: boot and login", rc == 0, out[-300:] if rc else "")
+        if rc == 0:
+            helper_boot()
+            console_clean(" (helper boot)")
         if arch == "aarch64":
             d("stop", timeout=60)
             env["LEANDROS_QEMU_MEM"] = "1G"   # RAM ends at 0x80000000: nothing behind the Pi 4 window

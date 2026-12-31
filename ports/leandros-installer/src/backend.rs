@@ -27,6 +27,8 @@ pub struct Disk {
     pub shrink_min: u64,
     /// Session B state from `list --json`: "", "boot_linux" or "ready_b".
     pub finish: String,
+    /// "rpi5" on a Raspberry Pi 5, empty on a PC.
+    pub board: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,7 +61,17 @@ impl Disk {
         let g = self.size as f64 / (1u64 << 30) as f64;
         if g >= 1024.0 { format!("{:.1} TiB", g / 1024.0) } else { format!("{:.1} GiB", g) }
     }
+    /// On a Raspberry Pi only a whole SD card or USB disk is installed to.
+    pub fn is_pi(&self) -> bool {
+        self.board == "rpi5"
+    }
+
     pub fn label(&self) -> String {
+        if self.is_pi() {
+            let kind = if self.bus == "mmc" { "SD card" } else { "USB disk" };
+            let model = if self.model.is_empty() { String::new() } else { format!(" {}", self.model) };
+            return format!("{kind}{model} ({})", self.dev);
+        }
         let m = if self.model.is_empty() { self.bus.as_str() } else { self.model.as_str() };
         if m.is_empty() { self.dev.clone() } else { format!("{} ({})", m, self.dev) }
     }
@@ -91,6 +103,22 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// False when sudo asks for nothing (the live session of a release image, whose user has no password at all).
+/// Asked once: `-k` leaves out a password typed earlier, `-n` never prompts.
+pub fn needs_password() -> bool {
+    static NEEDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEEDS.get_or_init(|| {
+        !is_root()
+            && !Command::new("sudo")
+                .args(["-k", "-n", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
 /// Tolerant parse of one JSON line; unknown fields and unparsable lines are ignored.
 pub fn parse_line(line: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
@@ -120,6 +148,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
                 shrink_cur: shu("cur_bytes"),
                 shrink_min: shu("min_bytes"),
                 finish: s(&["finish"]),
+                board: s(&["board"]),
                 dev: s(&["dev", "path", "name", "device"]),
                 model: s(&["model"]),
                 bus: s(&["bus"]),
