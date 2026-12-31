@@ -4611,7 +4611,8 @@ pub fn proc_link_stat(pid: u32, what: ProcLink, path: &[u8], path_ptr: usize, st
             mode = 0o120000 | m;
         }
         let (uid, gid) = proc_tid_owner(pid);
-        let a = fscore::Attr { mode, nlink: 1, uid, gid, size: what.size() as u64, blksize: 4096, ..Default::default() };
+        let t = task_time_ns(pid).unwrap_or(0);
+        let a = fscore::Attr { mode, nlink: 1, uid, gid, size: what.size() as u64, blksize: 4096, atime_ns: t, mtime_ns: t, ctime_ns: t, ..Default::default() };
         write_stat_dev(stat_ptr, proc_pid_ino(&vname, tail), &a, Some(mount_dev_by_port(port)));
         return Some(0);
     }
@@ -24447,11 +24448,15 @@ pub fn write_stat_times(stat_ptr: usize, atime: (i64, i64), mtime: (i64, i64), c
     }
 }
 
-/// The times of an entry of `/proc/<pid>`: when the task started.
+/// The wall-clock time an entry of `/proc/<pid>` reports: when the task started.
+fn task_time_ns(pid: u32) -> Option<i64> {
+    let start = sched::task_start_ns(pid)?;
+    Some(sched::realtime_ns().saturating_sub(sched::monotonic_ns().saturating_sub(start)) as i64)
+}
+/// The times of an entry of `/proc/<pid>`.
 pub fn write_task_times(stat_ptr: usize, pid: u32) {
-    let Some(start) = sched::task_start_ns(pid) else { return };
-    let ns = sched::realtime_ns().saturating_sub(sched::monotonic_ns().saturating_sub(start));
-    let t = ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64);
+    let Some(ns) = task_time_ns(pid) else { return };
+    let t = (ns / 1_000_000_000, ns % 1_000_000_000);
     write_stat_times(stat_ptr, t, t, t);
 }
 

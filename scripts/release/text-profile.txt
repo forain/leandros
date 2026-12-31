@@ -61,7 +61,7 @@ remove /usr/bin/pw-screencast-probe
 remove /usr/share/icons/*
 remove /usr/share/fonts/*
 remove /var/lib/swcatalog/*
-remove /usr/share/iso-codes/*
+remove ?/usr/share/iso-codes/*
 remove /usr/share/glib-2.0/schemas/gschemas.compiled
 remove /usr/lib/gdk-pixbuf-2.0/*
 remove /usr/lib/gtk-3.0/*
