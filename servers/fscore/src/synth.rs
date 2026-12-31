@@ -1565,11 +1565,11 @@ impl FileOps for Synth {
         } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
         } else if wr && by.is_none() { return Err(EACCES); }
+            stm.handles.room()?; // before `opens`: a failed open leaves the count alone
             // `opens` counts the handles of a retired node only (`retire_dyn` counts the ones open at that moment): a handle opened on a
             // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
             let seen = self.ver_of(n, tok);
             let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
-            stm.handles.room()?;
             break stm.handles.insert(Handle { by: by.take(), seq: None, snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;
