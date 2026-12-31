@@ -18,9 +18,9 @@
 //!   * cosmic-settings-daemon: Session.SetBrightness, Manager.PrepareForSleep.
 //!
 //! What is real: sessions/seat/user, idle and locked hints, Lock/Unlock
-//! signals, inhibitors (tracked until the client closes its fd, listed by
-//! ListInhibitors and folded into BlockInhibited/DelayInhibited), and
-//! SetBrightness on /sys/class/{backlight,leds}.
+//! signals (unlocking is refused to a caller in a sandbox), inhibitors
+//! (tracked until the client closes its fd, listed by ListInhibitors and
+//! folded into BlockInhibited/DelayInhibited), and SetBrightness on /sys/class/{backlight,leds}.
 //!
 //! PowerOff/Reboot/Halt: this process is not root, so it cannot call
 //! reboot(2) itself. It forwards the request to init over `/run/user/initctl`
@@ -35,7 +35,7 @@
 //! org.freedesktop.DBus.Error.NotSupported and their Can* answer "na" --
 //! logind's own answer on a system that cannot do it.
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use zbus::message::Header;
@@ -153,6 +153,61 @@ async fn caller_creds(conn: &zbus::Connection, hdr: &Header<'_>) -> (u32, u32) {
     let uid = dbus.get_connection_unix_user(bus_name.clone()).await.unwrap_or(0);
     let pid = dbus.get_connection_unix_process_id(bus_name).await.unwrap_or(0);
     (uid, pid)
+}
+
+/// Whether process `pid` is in the user and mount namespaces of this one, the session's.
+pub(crate) fn in_our_namespaces(pid: u32) -> std::io::Result<bool> {
+    for ns in ["user", "mnt"] {
+        if std::fs::read_link(format!("/proc/{pid}/ns/{ns}"))? != std::fs::read_link(format!("/proc/self/ns/{ns}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Unlocking is for the user's own programs, as with logind, but not for those in a sandbox: Flatpak, its bus proxy and
+/// bwrap give each a mount namespace of its own. A caller that cannot be looked at is refused.
+async fn refuse_sandboxed(conn: &zbus::Connection, hdr: &Header<'_>) -> zbus::fdo::Result<()> {
+    let refused = |why: String, answer: &str| {
+        log(format_args!("unlock refused: {why}"));
+        Err(zbus::fdo::Error::AccessDenied(answer.into()))
+    };
+    let unknown = "the caller cannot be identified";
+    let Some(sender) = hdr.sender() else { return refused("no sender".into(), unknown) };
+    // One answer for all of it, so that it is about one process.
+    let creds = match zbus::fdo::DBusProxy::new(conn).await?.get_connection_credentials(sender.clone().into()).await {
+        Ok(c) => c,
+        Err(e) => return refused(format!("{sender}: {e}"), unknown),
+    };
+    // Root is in no sandbox of the user, and its links cannot be read from here.
+    if creds.unix_user_id() == Some(0) {
+        return Ok(());
+    }
+    let (Some(pid), Some(pidfd)) = (creds.process_id(), creds.process_fd()) else {
+        return refused(format!("{sender}: the bus does not say which process it is"), unknown);
+    };
+    match may_unlock(pid, pidfd.as_fd()) {
+        Ok(()) => Ok(()),
+        Err(answer) => refused(format!("{sender}, process {pid}: {answer}"), answer),
+    }
+}
+
+/// To be asked after a look at /proc: a process that still runs had its number all the time, so it was the one looked at.
+pub(crate) fn still_runs(pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
+    let mut p = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    if unsafe { libc::poll(&mut p, 1, 0) } != 0 { Err("the calling process has ended") } else { Ok(()) }
+}
+
+/// Whether the process that `pid` and `pidfd` stand for may unlock; if not, the answer it gets.
+pub(crate) fn may_unlock(pid: u32, pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
+    let ours = in_our_namespaces(pid);
+    still_runs(pidfd)?;
+    match ours {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("not from a sandbox"),
+        Err(_) => Err("the calling process cannot be looked at"),
+    }
 }
 
 // ── Manager ──────────────────────────────────────────────────────────────────
@@ -377,16 +432,24 @@ impl Manager {
         &self,
         session_id: &str,
         #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
     ) -> zbus::fdo::Result<()> {
         self.get_session(session_id)?;
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
         Ok(())
     }
     async fn lock_sessions(&self, #[zbus(connection)] conn: &zbus::Connection) {
         emit_session_signal(conn, true).await;
     }
-    async fn unlock_sessions(&self, #[zbus(connection)] conn: &zbus::Connection) {
+    async fn unlock_sessions(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
+        Ok(())
     }
     fn activate_session(&self, session_id: &str) -> zbus::fdo::Result<()> {
         self.get_session(session_id).map(|_| ())
@@ -540,8 +603,14 @@ impl Session {
     async fn lock(&self, #[zbus(connection)] conn: &zbus::Connection) {
         emit_session_signal(conn, true).await;
     }
-    async fn unlock(&self, #[zbus(connection)] conn: &zbus::Connection) {
+    async fn unlock(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        refuse_sandboxed(conn, &hdr).await?;
         emit_session_signal(conn, false).await;
+        Ok(())
     }
     fn activate(&self) {}
     fn terminate(&self) -> zbus::fdo::Result<()> {
@@ -842,7 +911,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
     for p in [user_path.as_str(), "/org/freedesktop/login1/user/auto", "/org/freedesktop/login1/user/self"] {
         b = b.serve_at(p.to_owned(), User { s: shared.clone() })?;
     }
-    let conn = b.name(NAME)?.build().await?;
+    let conn = b.name(NAME)?.allow_name_replacements(false).build().await?;
     log(format_args!("session {SESSION_ID} user {} ({uid})", shared.user_name));
     Ok(conn)
 }

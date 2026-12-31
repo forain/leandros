@@ -225,6 +225,8 @@ def main():
 try:
     main()
 finally:
+    if SER:
+        SER.close()  # `stop` reads the session log over the serial line
     drv("stop", t=120)
 ok = bool(VERDICT) and all(VERDICT.values()) and len(VERDICT) >= 5
 log("RESULT", VERDICT)

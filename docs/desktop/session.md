@@ -37,13 +37,25 @@ bus. All of it works on both architectures.
    `COSMIC_DISABLE_DIRECT_SCANOUT` (in smithay that also turns the cursor plane off) and
    leaves `SMITHAY_USE_LEGACY` unset (only the atomic path can program a cursor plane);
 7. starts PipeWire once per runtime directory, unless `LEANDROS_NO_PIPEWIRE=1`;
-8. sends its own stderr, which the compositor, the panel and the applets inherit, to
-   `$XDG_RUNTIME_DIR/cosmic-session.log` (one earlier log is kept as `.1`);
+8. sends the output of the session and of all programs that inherit it to
+   `$XDG_RUNTIME_DIR/cosmic-session.log` ([below](#the-session-log));
 9. execs `dbus-run-session -- /bin/cosmic-session /bin/cosmic-comp --no-xwayland`.
 
 Under greetd the same environment arrives through `/etc/profile`, and `gpu-env` does not
 probe a second time. `sh /bin/start-cosmic-leandros` from a root shell starts a session by
 hand; while the greeter runs, such a compositor never gets DRM master on VT 1.
+
+### The session log
+
+`leandros-sysbus logrun` ([`logrun.rs`](../../ports/sysbus/src/logrun.rs)) writes
+`cosmic-session.log`, mode 0600, in the user's runtime directory. The file holds at most
+4 MiB (`LEANDROS_SESSION_LOG_MAX`, in bytes; a value that is no number means the default),
+one older part is kept as `.1`, and a new session starts a new file. The directory is in
+memory, so nothing survives a reboot. Without `leandros-sysbus` the script keeps the log
+itself with the same limit and drops what comes after it.
+
+It holds what the programs report at the level of `RUST_LOG` (default `info`), with the
+questions PAM asks but not the answers: what is typed is not logged.
 
 ### cosmic-session's choreography
 
@@ -138,9 +150,46 @@ It serves what cannot run as the session user:
   and fprintd's `verify` and `enroll` to a user whose process belongs to the active local
   session (init knows the sessions), and everything else to root only.
 
+Clients such as `pam_fprintd` trust a service by its name and do not ask who owns it, so the
+policy protects the names, also while a service is not running. Only root or the service's own
+account may take one, apart from applet names under `com.system76.CosmicSettings.Applet`, which
+no login uses. A new policy file must not change that. `net.reactivated.Fprint.leandros.conf`
+adds that only the service's owner sends the signals of `net.reactivated.Fprint.Device`, and only
+the bus those of `org.freedesktop.DBus`.
+
+`sudo` and `su` find the bus at its fixed path: libbasu, the module's bus library, reads the
+address variables with `secure_getenv`, which gives nothing to a set-user-ID program.
+`fprint-login-test` (suite `lockbus`) checks the names, the signals and the address.
+
 `/bin/systembus-test` (suite `sysbus`) checks round trips, activation as a non-root user
 and the policy denials; suite `udisks` checks removable media, and `udevhot` a USB
 keyboard plugged into a running session.
+
+### Lock screen
+
+Super+Escape, the panel's Lock entry, `loginctl lock-session` and cosmic-idle (after the screen
+went off) lock the session. The parts:
+
+| Part | What it does |
+|---|---|
+| `/usr/bin/loginctl` | `leandros-sysbus loginctl`: what `system_actions` runs for Super+Escape and idle; lock and unlock only |
+| login1 (`leandros-sysbus login1`) | sends `Session.Lock`; the panel calls it directly over D-Bus |
+| `/bin/cosmic-greeter` | the greeter's binary run by the session user is the lock screen; cosmic-session starts it and restarts it |
+| `/etc/pam.d/cosmic-greeter` | the finger (if `fprint-login enable` is on), else the password (`unix_chkpwd`) |
+| `net.reactivated.Fprint` on the session bus | `leandros-sysbus fprint`, a relay to fprintd on the real system bus, one connection per client; it passes on signals of the owner of fprintd's name only, takes the news that a client has left from the bus itself only, and allows 16 clients and 64 open calls per client |
+| `XDG_SESSION_ID=c1` | set by `start-cosmic-leandros`, which also removes a lock file left by an earlier session |
+
+The compositor holds the lock (ext-session-lock): if the lock screen dies, the outputs stay
+covered, and the restarted one finds its file in `$XDG_RUNTIME_DIR` and takes the lock over.
+
+What it protects: the screen and the keyboard of an unattended session against a person in front
+of the machine. What it does not: programs already running as the session user (they can ask
+login1 to unlock, as with systemd-logind, or take the name of one of these services on their own
+session bus while the service is not running), root, remote logins of the same user, the text consoles, and the disk, which is not
+encrypted by locking. login1 refuses to unlock for a program with a mount or user namespace of its
+own: a Flatpak app, also through its bus proxy, or a container; and for a caller whose process has
+ended. A `leandros-sysbus` service that runs keeps its name: no other client can replace it. The `lockscreen` suite checks the
+lock (GPU host; no finger), and `lockbus` the bus services alone.
 
 ### System services: `leandros-sysbus`
 
@@ -154,7 +203,7 @@ service, and busd starts each from a `.service` file in
 | `org.freedesktop.locale1` | reading; `SetX11Keyboard` | `SetLocale` is `AccessDenied` when the user cannot write `/etc/locale.conf` |
 | `org.freedesktop.UPower` | batteries and chargers from `/sys/class/power_supply`, read every 10 s; `OnBattery`; a DisplayDevice; `WarningLevel` ([below](#battery-levels)); `KbdBacklight` where `/sys/class/leds` has a `*kbd_backlight*` LED | on a machine without a battery: no devices, as upower reports there |
 | `org.freedesktop.UPower.PowerProfiles`, `net.hadess.PowerProfiles` | Settings shows three modes | a placeholder: the mode changes nothing |
-| `org.freedesktop.PolicyKit1` | the registry of authentication agents (cosmic-osd registers); the password dialog of the PackageKit facade | on the session bus only root is authorised |
+| `org.freedesktop.PolicyKit1` | the registry of authentication agents (only cosmic-osd may register: no other program, none in a sandbox, none whose process has ended); the password dialog of the PackageKit facade | on the session bus only root is authorised |
 | `org.freedesktop.RealtimeKit1` | answers, so PipeWire does not warn | zero limits; every request is `NotSupported` |
 | `org.freedesktop.timedate1` | `Timezone`, `TimeUSec`, `ListTimezones`; `SetTimezone` writes `/etc/timezone` and the `/etc/localtime` link | `AccessDenied` as a normal user; `SetNTP(true)`, `SetLocalRTC(true)`, `SetTime` are `NotSupported` |
 | `org.freedesktop.PackageKit` | cosmic-store's package backend over `apk` ([flatpak.md](flatpak.md#the-packagekit-facade)) | `InstallFiles`, `GetDetailsLocal`, repository operations |
@@ -175,7 +224,7 @@ Other subcommands and tools:
 | `leandros-sysbus portal …` | probes the portal; `portal screenshot` takes a screenshot |
 | `leandros-sysbus power <PowerOff\|Reboot\|Halt\|CanPowerOff\|CanReboot\|CanHalt>` | a login1 client, as `systemctl poweroff` is on Linux |
 | `leandros-sysbus activate NAME SECONDS` | starts a service and waits for its name |
-| `busctl call`, `--user`/`--system`, `-q` | scripted D-Bus calls (`/usr/bin/busctl`) |
+| `busctl call`, `--user`/`--system`, `-q` | scripted D-Bus calls (`/usr/bin/busctl`); replies are printed as systemd's `busctl` prints them |
 | `/usr/libexec/leandros-seat` | the seat process of a login with `seat=1` ([../servers/tty-and-vt.md](../servers/tty-and-vt.md)) |
 
 The image build refuses an image whose `leandros-sysbus` is older than its sources, lacks
@@ -276,7 +325,7 @@ What stands behind the applets:
 | battery | UPower; shows data only where the kernel has a battery |
 | network | the NetworkManager service |
 | Bluetooth | the `org.bluez` service over btd; the user must be in group `bluetooth` ([../servers/bluetooth.md](../servers/bluetooth.md)) |
-| power | login1: Shut down and Restart work; Lock does nothing (there is no screen locker) and Suspend is `NotSupported` |
+| power | login1: Shut down and Restart work; Lock starts the [lock screen](#lock-screen); Suspend is `NotSupported` |
 
 Programs started by hand from a shell need `WAYLAND_DISPLAY=wayland-1`. The Print key
 takes a screenshot through the portal (suite `portalshot`). The suite `minimize`
@@ -339,8 +388,8 @@ user (fprintd, udisks2) is on the real system bus.
 
 ## Limitations & open work
 
-See [limitations.md](limitations.md). In short: no document portal, no sleep states, no
-screen locker, `SetLocale` only as root, shutdown inhibitors not enforced.
+See [limitations.md](limitations.md). In short: no document portal, no sleep states,
+`SetLocale` only as root, shutdown inhibitors not enforced.
 
 ## Code & tests
 

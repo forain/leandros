@@ -161,8 +161,10 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | Program or suite | Coverage |
 |---|---|
 | `drmsmoke` (suite `drm`), `drmfmts`, `vrr`, `i915multi`, `i915hotplug`, `i915infence`, `amdfake` | DRM ioctls and KMS, formats, simulated sinks and the fake i915 and AMD backends |
-| `gpuq`, `venustest`, `vkwl`, `gpugl` | virtio-gpu 3D transport, Vulkan on Wayland; need a host GPU |
+| `gpuq`, `venustest`, `venusgate` (`venustest` and `drmsmoke` on a Venus device), `vkwl`, `gpugl` | virtio-gpu 3D transport, Vulkan on Wayland; need a host GPU |
 | `virgl` (`audio-session`, `video`, `clickmove`, `udevhot`), `gpuev`, `gpuevneg`, `seatdesk`, `autologin`, `portalshot`, `portalloop`, `storeclick`, `flathub`, `ccterm` | Live COSMIC sessions (`virglsessiontest.py`): each boots one and checks one thing |
+| `lockscreen` | The lock screen: Super+Escape, the panel, `loginctl` and idle lock; a wrong password and an unlock call from a sandbox are refused; a killed lock screen leaves the session locked. Needs a host GPU |
+| `lockbus` | The bus services behind it on private buses, without a GPU: the fingerprint relay, login1's unlock calls, services keep their names; and a fingerprint login on the system bus with a stand-in for fprintd |
 | `flatpak`, `appstream`, `cosmicapk`, `ffreq`, `pktest` | Packages: Flatpak, the app catalogue, the Alpine and LeandrOS package sets |
 | `v4l2comp`, `vdec`, `uvc`, `evtest2`, `hdmiaud` | V4L2, a fake camera, evdev, the Pi 5 HDMI audio logic |
 | `kexectest`, `kexecfdt`, `kexecblk`, `kexectryboot`, `kexecel2`, `el2boot` | kexec chains and the EL2 hand-down |

@@ -86,8 +86,9 @@ Options:
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|seatdesk|lockscreen|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
+                             lockbus  the buses behind the lock screen: whose signals the fprint relay acts on and its limits, unlock calls refused to a sandboxed caller, services keep their names; a fingerprint login on the system bus (stand-in service); no GPU, seconds
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              portalloop host:portallooptest.py alone (live COSMIC session: the portal is started again and again, dump on a hang; by hand)
                              stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
@@ -346,6 +347,9 @@ _CA_TESTS = (
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
     ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | grep -E '^(ERROR|WARNING)'; echo "$o" | tail -n 3)"; n=1; fi; done; [ $n = 0 ] || echo "marked broken: $(awk '/^P:/ {p = substr($0, 3)} /^f:.*[fs]/ {print p}' /lib/apk/db/installed)"; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
+    # the default wallpaper of each of the three settings names an installed picture (the first data directory that has the
+    # component's v1 counts, as for cosmic-config)
+    ("wallpaper", r"""for c in CosmicBackground CosmicBackground.Dark CosmicBackground.Light; do f=; for d in /usr/local/share /usr/share; do [ -d $d/cosmic/com.system76.$c/v1 ] && { f=$d/cosmic/com.system76.$c/v1/all; break; }; done; p=$(grep -o 'Path("[^"]*")' "$f"); p=${p#*\"}; p=${p%\"*}; [ -f "$p" ] || { echo "$c: $f names '$p', which is not there"; exit 1; }; done"""),
     ("initial_setup_closed", r"""grep -q '^Hidden=true' /etc/xdg/autostart/com.system76.CosmicInitialSetup.desktop"""),
 )
 import shlex as _shlex
@@ -578,6 +582,9 @@ BTHID_STATS_CHECK = (
     "cat $O; grep -q \"^bthid counts\" $O && grep -qx 600 $O; __r=$?; rm -f $O /tmp/bthidstats.keys; exit $__r'"
 )
 BLUEZ_CHECK = "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test"
+# busctl prints the contents of a reply, not its signature alone.
+BUSCTL_CHECK = ("/bin/sh /usr/bin/dbus-run-session -- /bin/sh -c '/usr/bin/busctl --user call org.freedesktop.DBus /org/freedesktop/DBus "
+                "org.freedesktop.DBus NameHasOwner s org.freedesktop.DBus | grep -x \"b true\"'")
 # Minimum end-to-end serial input rate (bytes/s) on KVM/HVF; divided by
 # wait_scale on TCG. Fixed x86_64/KVM measures ~1 KB/s and up; the unfixed one
 # well under 400 B/s.
@@ -1118,14 +1125,22 @@ SUITES = {
                 # that claims its name after 40 s is waited for, one that exits
                 # unclaimed fails at once (Spawn.ChildExited), one that never claims
                 # fails at the 120 s cap with TimedOut, an unknown name is ServiceUnknown.
-                "/usr/libexec/leandros-sysbus activation-test",
+                "/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK,
                 # PackageKit facade over apk (cosmic-store backend): activation,
                 # resolve/search/install/remove through pkcon's client code,
                 # refusal of the helper to anybody but root. Needs network.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test",
                 # The password question of package changes: own users, agent and a stand-in for apk in
-                # a mount namespace of its own. No network, no package is changed.
+                # a mount namespace of its own. No network, no package is changed. Also who may register as
+                # the session's password dialog.
                 "/usr/libexec/leandros-sysbus pk-auth-test",
+                # The fprint relay and login1's unlock calls on private buses, with a
+                # stand-in for fprintd and callers in and out of a sandbox. The services keep their names.
+                "/usr/libexec/leandros-sysbus lockbus-test",
+                # A login by fingerprint on the real system bus: only the service's owner sends its signals,
+                # only the bus says that it has left, sudo and su do not take the bus address from their
+                # caller, and users without rights cannot take a service's name.
+                "/usr/libexec/leandros-sysbus fprint-login-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).
                 "host:evherdtest.py",
@@ -1241,7 +1256,8 @@ SUITES = {
     # /etc/resolv.conf, so it runs unchanged on slirp (10.0.2.x) and on
     # socket_vmnet (192.168.105.x); LEANDROS_NET=user forces slirp. Its DNS
     # cases resolve example.com, so the host needs internet access.
-    "busdact": ["/usr/libexec/leandros-sysbus activation-test"],
+    "busdact": ["/usr/libexec/leandros-sysbus activation-test", BUSCTL_CHECK],
+    "lockbus": ["/usr/libexec/leandros-sysbus lockbus-test", "/usr/libexec/leandros-sysbus fprint-login-test"],
     "leakdns": ["/bin/leakns 16", "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
@@ -1574,6 +1590,9 @@ SUITES = {
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
     "seatdesk": ["host:virglsessiontest.py seatdesk"],
+    "lockscreen": ["host:virglsessiontest.py lockscreen"],
+    # The two graphics tests on a Venus device, each in a guest of its own (the farm passes no --venus): needs a host with Venus.
+    "venusgate": ["host:suitetest.py venustest --venus", "host:suitetest.py drm --venus"],
     "coreutils": ["host:virglsessiontest.py coreutils"],
     "flathub": ["host:virglsessiontest.py flathub"],
     "storeclick": ["host:virglsessiontest.py storeclick"],
@@ -3219,7 +3238,7 @@ _PLAIN = "also in plain memtest, which is in regress"
 BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
-                     "storeclick", "seatdesk"), _GL),
+                     "storeclick", "seatdesk", "lockscreen", "venusgate"), _GL),
     **dict.fromkeys(("fposbench", "fsspeed", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "mnttree": f"boots with vfs.mnttree={1 - MNTTREE_DEFAULT}, which is not the default; run it after a change to the mount trees",

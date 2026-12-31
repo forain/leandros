@@ -298,7 +298,8 @@ search for a program does not go on from one `PATH` entry to the next (`/usr/bin
 | `gpuprobe` | [ports/gputests](../../ports/gputests) | reports what the GPU offers; `/bin/gpu-env` decides the renderer from it |
 | `kmscube`, `disktester` | Alpine package; sibling `../disks-rs` | a KMS/GL smoke test; AerynOS's provisioning tester |
 
-Scripts that run in the guest may rely on `grep`, but not on `awk` or `sed`.
+Scripts that run in the guest may rely on `grep` and `sed` (Alpine's GNU sed, checked by the
+`coreutils` suite), but not on `awk`.
 
 ## Applications
 
