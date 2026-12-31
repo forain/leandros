@@ -596,7 +596,7 @@ fn copy_parent(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace, crate::
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn copy_parent_at_limit(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace, crate::aswalk::ForkMark, usize), isize> {
     mm::memcg::forget_refusal();
-    let (mut end, mut laps) = (0, 0);
+    let (mut end, mut laps, mut ended) = (0, 0, 0);
     loop {
         let r = copy_parent(parent_pid);
         if !matches!(r, Err(-12)) { return r; }
@@ -608,6 +608,7 @@ fn copy_parent_at_limit(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace
         laps += 1;
         if laps == 1 {
             end = super::monotonic_ns() + 5_000_000_000;
+            ended = crate::oom::memcg_victim_gone(cg);
             // Whatever an earlier look found.
             mm::memcg::cache_gives(cg);
             mm::memcg::make_cache_room_of(cg, need);
@@ -617,6 +618,14 @@ fn copy_parent_at_limit(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace
             if super::signal::fatal_signal_pending() || super::monotonic_ns() > end { return r; }
             crate::kthread::msleep(1);
             if !mm::memcg::full(cg, need) { break; }
+            // One more process has ended: copy again before the next one has to, the guess may be too high. Its last pages come
+            // back a little after its address space is gone.
+            let v = crate::oom::memcg_victim_gone(cg);
+            if v != 0 && v != ended {
+                ended = v;
+                crate::kthread::msleep(10);
+                break;
+            }
             if !crate::oom::memcg_step(cg, need) { return r; }
         }
     }
