@@ -222,6 +222,7 @@ RESET_HOME="${LEANDROS_RESET_HOME:-}"
 SCRATCH_HOME=""
 INSTALL_TARGET=""
 BOOT_DISK=""
+FW_DISK=""
 while [[ "$#" -gt 0 ]]; do
     case $1 in
         x86_64|aarch64) ARCH="$1"; shift ;;
@@ -241,6 +242,9 @@ while [[ "$#" -gt 0 ]]; do
         # attached too, but not as the boot device. See "Installer disks".
         --install-target=*) INSTALL_TARGET="${1#--install-target=}"; shift ;;
         --boot-disk=*) BOOT_DISK="${1#--boot-disk=}"; shift ;;
+        # --fw-disk=<img>: with --boot-disk, a small virtio disk the firmware
+        # starts from instead, for a bus the firmware has no driver for.
+        --fw-disk=*) FW_DISK="${1#--fw-disk=}"; shift ;;
         --usb-input) USB_INPUT="kbd,mouse"; shift ;;
         --usb-input=*) USB_INPUT="${1#--usb-input=}"; shift ;;
         --no-i8042) NO_I8042=1; shift ;;
@@ -899,7 +903,14 @@ if [ -n "$BOOT_DISK" ]; then
     _img="${BOOT_DISK%%,*}"; _bus=virtio
     [[ "$BOOT_DISK" == *,* ]] && _bus="${BOOT_DISK#*,}"
     [ -f "$_img" ] || { echo "❌ --boot-disk: no such image: $_img"; exit 1; }
-    while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$_img" bootdisk "$_bus" ",bootindex=0")
+    _idx=",bootindex=0"
+    if [ -n "$FW_DISK" ]; then
+        [ -f "$FW_DISK" ] || { echo "❌ --fw-disk: no such image: $FW_DISK"; exit 1; }
+        while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$FW_DISK" fwdisk virtio "$_idx")
+        _idx=""
+        echo "💿 firmware starts from: $FW_DISK (virtio)"
+    fi
+    while IFS= read -r _l; do BOOTDISK_ARGS+=("$_l"); done < <(disk_spec_args "$_img" bootdisk "$_bus" "$_idx")
     echo "💿 boot disk: $_img ($_bus), fresh UEFI vars"
 fi
 

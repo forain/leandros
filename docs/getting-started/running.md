@@ -39,6 +39,7 @@ The architecture token can appear anywhere in the argument list; the default is 
 | `--no-i8042` | x86-64: remove q35's PS/2 controller, so USB is the only keyboard path |
 | `--reset-home`, `--scratch-home` | Recreate the `/home` volume first, or boot a throwaway clone of it ([below](#disks)) |
 | `--install-target=<img>[,nvme\|virtio]`, `--boot-disk=<img>[,nvme\|virtio]` | Attach a disk for the installer (24 GiB, sparse, made when missing), or boot from such a disk alone |
+| `--fw-disk=<img>` | With `--boot-disk`: a virtio disk with the boot loader, for a bus the firmware has no driver for (SATA on aarch64) |
 | `--hda[=output\|duplex\|micro]` | Intel HD Audio (ICH9 plus QEMU's `hda-*` codec) instead of virtio-sound, to exercise the PC's audio driver ([audio](../audio.md#the-intel-hd-audio-driver)). `LEANDROS_AUDIO_WAV=<file>` records everything the guest plays |
 
 ## Accelerators

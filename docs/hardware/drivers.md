@@ -204,7 +204,9 @@ read-only.
 Hot plug, port multipliers and a change of the disc are not supported. The driver has run in QEMU only,
 and not with 4096-byte sectors. Suites: `ahci`, and `ahciinst` for an installation onto a SATA disk. For a
 manual boot from SATA see `LEANDROS_ROOT_BUS=ahci`, `LEANDROS_ROOTFS_BUS=ahci` and the `,ahci` suffix of
-`--install-target` and `--boot-disk` in the launchers.
+`--install-target` and `--boot-disk` in the launchers. To start from a SATA disk the firmware needs a SATA
+driver of its own. The ARM firmware for virtual machines has none: there add `--fw-disk=<img>`, a virtio disk
+with the boot loader.
 
 ## Firmware loading
 
