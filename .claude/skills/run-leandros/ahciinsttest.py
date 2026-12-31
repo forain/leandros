@@ -21,7 +21,7 @@ if not built:
     sys.exit(0)
 r = subprocess.run(["bash", os.path.join(REPO, "scripts", "installer-test.sh"), arch, "ahci"], cwd=REPO,
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-print(r.stdout[-8000:])
+print(r.stdout[-12000:])
 ok = r.returncode == 0 and f"PASS: installer-test {arch} ahci" in r.stdout
 print(f"ahciinst: {'PASS' if ok else 'FAIL'} ({arch}, rc={r.returncode})")
 sys.exit(0 if ok else 1)

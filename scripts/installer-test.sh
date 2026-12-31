@@ -66,6 +66,8 @@ boot_vm() {
         if $REMOTE run true >/dev/null 2>&1; then ok "ssh up (${i}x2s) log=$log"; return 0; fi
         sleep 2
     done
+    # The log stays on the machine that ran the test: show its end.
+    tr -d '\r' < "$log" | grep -av '^[[:space:]]*$' | tail -40 | cut -c1-200
     fail "no ssh within 240 s ($log)"
 }
 
