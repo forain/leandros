@@ -1,6 +1,6 @@
 # Builds the four release images (PC: USB stick with live system and installer; Raspberry Pi 5: the same, and two SD
-# cards with LeandrOS installed, text only and full desktop), tests them and puts them into a DRAFT release; a person
-# reads the draft and publishes it. GitHub-hosted runners only (the repository is public).
+# cards with LeandrOS installed, text only and full desktop) and the source archive of the Pi 5 device tree files, tests them
+# and puts them into a DRAFT release; a person reads the draft and publishes it. GitHub-hosted runners only (the repository is public).
 #   - a tag v<version> is pushed: build, test, draft release
 #   - manual run: the same for the version typed in; "dry run" (the default) stops after the tests. The images are then
 #     thrown away unless "keep images" is on: anyone signed in to GitHub can download a public repository's artifacts
@@ -62,6 +62,8 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: .github/scripts/release-version.sh
+      - name: Are the pinned Alpine packages still served
+        run: .github/scripts/release-pins.sh
 
   pc:
     name: PC image (x86_64)
@@ -142,6 +144,7 @@ jobs:
       USB: leandros-${{ needs.version.outputs.version }}-rpi5-usb-installer.img.xz
       SD_TEXT: leandros-${{ needs.version.outputs.version }}-rpi5-sdcard-text.img.xz
       SD_DESKTOP: leandros-${{ needs.version.outputs.version }}-rpi5-sdcard-desktop.img.xz
+      DTS: leandros-${{ needs.version.outputs.version }}-rpi5-device-tree-source.tar.xz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,6 +159,12 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Fetch and build the inputs
         run: .github/scripts/run-script.sh scripts/release/inputs.sh aarch64
+      - name: Source of the device tree files
+        # GPL-2.0: the source goes out beside the images. The script builds the files from it and compares them with the
+        # ones in the images
+        run: |
+          .github/scripts/run-script.sh scripts/release/rpi5/dts-source.sh "$VERSION" out
+          .github/scripts/release-asset.sh "out/$DTS"
       - name: SD card, installed, full desktop
         # this one builds the tree; the two after it make their root file system from the same build (--skip-build)
         run: |
@@ -200,6 +209,8 @@ jobs:
             out/${{ env.SD_TEXT }}.sha256
             out/${{ env.SD_DESKTOP }}
             out/${{ env.SD_DESKTOP }}.sha256
+            out/${{ env.DTS }}
+            out/${{ env.DTS }}.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

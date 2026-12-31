@@ -86,5 +86,5 @@ alone, no renamed copies under the reserved names); the texts are the `LICENSE` 
 ## Left out
 
 - NVIDIA's GSP firmware (`/lib/firmware/nvidia/*`): it is taken out of NVIDIA's driver installer. The release kernel
-  has no NVIDIA driver.
+  has no NVIDIA driver; both stay out until work on NVIDIA support goes on.
 - DOOM's data files and SoundFont, arcade ROMs: not for redistribution, or not needed.

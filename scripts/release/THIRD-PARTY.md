@@ -20,7 +20,9 @@ Its README says: "The dtbs, overlays and associated README are built from Linux 
 under the GPL (see `boot/COPYING.linux`)". The kernel sources they were built from:
 <https://github.com/raspberrypi/linux>, commit `7bc8e3ebb16d7287ad155d8d33c01c04dda1ee3d` (6.18.58, named in
 `extra/git_hash` of the firmware commit); the device tree sources are below `arch/arm64/boot/dts/broadcom/`
-and `arch/arm/boot/dts/overlays/` there.
+and `arch/arm/boot/dts/overlays/` there. Every release carries that source as
+`leandros-<version>-rpi5-device-tree-source.tar.xz`; `scripts/release/rpi5/dts-source.sh` makes the archive and checks
+that it builds the three files byte for byte.
 
 | File in the image | What | Source URL | sha256 | Licence |
 |---|---|---|---|---|

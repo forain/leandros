@@ -34,7 +34,15 @@ The cargo registry and the target directories are cached under a key made of `ru
 ## Cutting a release
 
 1. Make sure `main` is what you want to release and `docs/overview/release-notes.md` describes it.
-2. Try it first without publishing anything: **Actions → Release → Run workflow**, type the version (`0.3.0`, or `0.3.0-rc1` for a pre-release), leave **dry run** ticked. Or from a shell:
+2. Move the Alpine package versions to what Alpine serves today, just before the release:
+
+   ```sh
+   scripts/alpine-pins.py follow --dry-run    # what would change
+   scripts/alpine-pins.py follow              # rewrite ports/alpine/*.lock
+   ```
+
+   Test and merge the new locks like any other change, then go on at once. A release is built from exactly the committed versions, and Alpine edge keeps only the newest version of each package, so locks go stale within days. There is no copy of the packages of our own. When `ports/alpine/firmware.lock` changed, bring the tables in `scripts/release/THIRD-PARTY.md` in line; `scripts/release/rpi5/image-test.sh` fails when they differ.
+3. Try it first without publishing anything: **Actions → Release → Run workflow**, type the version (`0.3.0`, or `0.3.0-rc1` for a pre-release), leave **dry run** ticked. Or from a shell:
 
    ```sh
    gh workflow run release.yml -f version=0.3.0 -f dry_run=true
@@ -42,14 +50,14 @@ The cargo registry and the target directories are cached under a key made of `ru
    ```
 
    The run builds the four images, tests them and throws them away; only the test logs stay. To try the images themselves, tick **keep images** (`-f keep_images=true`): they are then workflow artifacts (`image-pc`, and `image-rpi5` with the three Pi 5 images) for 14 days, which anyone signed in to GitHub can download.
-3. When the dry run is green, tag and push:
+4. When the dry run is green, tag and push:
 
    ```sh
    git tag -a v0.3.0 -m "LeandrOS 0.3.0" && git push origin v0.3.0
    ```
 
    The same run now ends with a **draft** release named after the tag.
-4. Open the draft, read the notes, download one image and check it (below), then press **Publish**. Nothing is public before that.
+5. Open the draft, read the notes, download one image and check it (below), then press **Publish**. Nothing is public before that.
 
 A version is three numbers, optionally followed by `-` and a short suffix of letters and digits, at most 41 characters in all (the limit of `pc-iso.sh`). A tag that does not fit fails the first job. A version with a suffix is marked as a pre-release.
 
@@ -57,12 +65,12 @@ The jobs:
 
 | Job | Runner | Steps |
 |---|---|---|
-| `version` | x86_64 | takes the version from the tag or the input and validates it |
+| `version` | x86_64 | takes the version from the tag or the input and validates it; `release-pins.sh` stops the run when Alpine no longer serves a pinned package version |
 | `pc` | x86_64 | frees disk space and stops when less than 32 GiB are free, `scripts/release/deps-ubuntu.sh` and `xorriso`, `inputs.sh x86_64`, `pc-iso.sh --version V --out out`, size limit and SHA-256, `smoke.sh` |
-| `rpi5` | arm64 | the same preparation with `f2fs-tools`, `mtools` and `inputs.sh aarch64`, then the three Pi 5 images in turn: `rpi5-image.sh --variant sd-desktop` builds the tree, `sd-text` and `usb` reuse that build with `--skip-build`. Then an aarch64 kernel for QEMU, and `smoke.sh` on each image. One job, because a matrix would fetch and build the same inputs three times. A native arm64 runner, because some ports are staged in a container of the target architecture |
-| `release` | x86_64 | downloads the images, stops when one of the four is missing or another file is there, checks them against their `.sha256` again, writes `SHA256SUMS`, signs the build provenance, creates the draft |
+| `rpi5` | arm64 | the same preparation with `f2fs-tools`, `mtools` and `inputs.sh aarch64`, `dts-source.sh` for the source of the device tree files, then the three Pi 5 images in turn: `rpi5-image.sh --variant sd-desktop` builds the tree, `sd-text` and `usb` reuse that build with `--skip-build`. Then an aarch64 kernel for QEMU, and `smoke.sh` on each image. One job, because a matrix would fetch and build the same inputs three times. A native arm64 runner, because some ports are staged in a container of the target architecture |
+| `release` | x86_64 | downloads the images and the source archive, stops when one of the five files is missing or another file is there, checks them against their `.sha256` again, writes `SHA256SUMS`, signs the build provenance, creates the draft |
 
-A release has four images, each with a `.sha256`:
+A release has four images and one source archive, each with a `.sha256`:
 
 | File | For |
 |---|---|
@@ -70,6 +78,7 @@ A release has four images, each with a `.sha256`:
 | `leandros-V-rpi5-usb-installer.img.xz` | a Raspberry Pi 5: USB stick with the live desktop and the installer |
 | `leandros-V-rpi5-sdcard-desktop.img.xz` | a Raspberry Pi 5: SD card, installed system with the COSMIC desktop |
 | `leandros-V-rpi5-sdcard-text.img.xz` | a Raspberry Pi 5: SD card, installed system, text only |
+| `leandros-V-rpi5-device-tree-source.tar.xz` | nobody who only wants to use an image: the source (GPL-2.0) of the device tree files in the Pi 5 images |
 
 A release file must be smaller than 2 GiB. The PC image goes out as the plain `.iso` when it is below that, otherwise as `.iso.xz`. A larger file fails its job with a clear message; nothing is uploaded.
 
@@ -92,7 +101,7 @@ The deeper test of the PC image is [`iso-test.py`](testing.md#release-images). T
 
 ## Verifying a download
 
-Each image comes with a `.sha256` file, and the release has one `SHA256SUMS` for all of them:
+Each file comes with a `.sha256` file, and the release has one `SHA256SUMS` for all of them:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
