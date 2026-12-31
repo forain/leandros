@@ -30,10 +30,8 @@ The `mm` crate owns physical memory (buddy allocator, slab heap, a pool for inte
 | `mm.prefarr=0` | on | Reference counts in a tree instead of one counter per frame |
 | `mm.refaudit=1` | off | `/proc/lockstat` recounts page-table references against the counters |
 | `mm.forkskip=0` | on | Fork shares clean file pages too instead of leaving them to the child's faults |
-| `mm.fawin=N` | 16 | Fault-around window of file mappings, in pages |
+| `mm.fawin=N` | 16 | Fault-around window of file mappings, in pages; it doubles up to 64 while a mapping that is not executable is read in order |
 | `mm.faalign=1` | off | Align that window |
-| `mm.faadapt=1` | off | The window grows with sequential faults, up to 64 pages; not for executable mappings |
-| `mm.farun=1` | off | A file fault maps its page and the cached neighbours as one run; a private store to a cached page takes one fault |
 | `mm.tmplazy=1` | off | Every private mapping of a tmpfs file is copy-on-write and demand-paged (otherwise only those above 256 MiB) |
 | `mm.copytrack=0` | on | Writes to a private copy of a tmpfs file are not noted ([below](#shared-tmpfs-and-memfd-mappings-vmos)) |
 | `memfd.memfs=1` | off | Memfds are files of memfs and use the page cache ([servers/vfs.md](../servers/vfs.md)) |

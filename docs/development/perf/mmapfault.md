@@ -55,22 +55,25 @@ Sweep of 2026-12-13 (x86_64 KVM, 3 to 5 repetitions, host load average 4 to 10, 
 | 64 / 1 | 113 | 78 to 80 | 3413 | 64 |
 | 128 / 0 | 117 | 89 | | |
 
-The default stays at 16 pages without alignment. A window of 32 pages makes the dense row 12 to 25% faster, but a program that touches one page in every MiB (`mmap_sparse1m`) pays for the pages it never uses: 1.4 to 2 times the time and twice the resident memory. `exec_small` gets slower from 64 pages on for the same reason. `mm.faadapt=1` grows the window only on sequential faults and would avoid that cost; it acts on cached pages only and is not measured yet.
+The default stays at 16 pages without alignment. A window of 32 pages makes the dense row 12 to 25% faster, but a program that touches one page in every MiB (`mmap_sparse1m`) pays for the pages it never uses: 1.4 to 2 times the time and twice the resident memory. `exec_small` gets slower from 64 pages on for the same reason. The window therefore grows only while faults come in order (below).
 
-## Deciding about `mm.farun` and `mm.faadapt`
+## Runs and the growing window
 
-`mm.farun=1` installs the page of a read fault and its cached neighbours as one run (`install_cached_run`): one page-table walk for each leaf table and, on aarch64, one barrier for the run instead of one for each page. It also covers the pages a fault has just read and the writable neighbours of a store to a tmpfs file or a memfd. A shared mapping of a memfd on memfs (`memfd.memfs=1`) is always mapped as runs. The first store to a cached page of a private mapping makes its copy in that one fault instead of two. With `mm.faalign=1` or a window over 64 pages, and for shared stores to a file on disk, the faulting page is still mapped alone.
+A read fault installs its page and the cached neighbours as one run (`install_cached_run`): one page-table walk for each leaf table and, on aarch64, one barrier for the run instead of one for each page. The same holds for the pages a fault has just read and for the writable neighbours of a store to a tmpfs file or a memfd. The first store to a cached page of a private mapping makes its copy in that one fault instead of two. With `mm.faalign=1` or a window over 64 pages, and for shared stores to a file on disk, the faulting page is still mapped alone.
 
-`mm.faadapt=1` doubles the window up to 64 pages while faults come in order. A page that had to be read keeps the window; it does not grow there. Executable mappings grow only with `MADV_SEQUENTIAL`.
+The window doubles up to 64 pages while faults come in order. A page that had to be read keeps the window; it does not grow there. Executable mappings grow only with `MADV_SEQUENTIAL`.
 
-Neither option has been measured. The plan:
+Both were options (`mm.farun`, `mm.faadapt`) until they were measured on 2026-12-31 with `/bin/mmapbench file`, seven pairs, x86_64 under KVM on a laptop and aarch64 on a Pi 5. Change in time for a file of the root file system:
 
-- Rows `mmap_fault_cached`, `mmap_sparse`, `mmap_sparse1m` and `exec_small` on the root, f2fs, xfs and tmpfs, one run for each cell: `PERFAB_L_CMDLINE="mm.farun=1" FSROWS="mmap_cached mmap_sparse mmap_sparse1m exec" scripts/perfab/perfab.sh --no-a --groups fs --reps 5 all`.
-- Rows `memfd_map`, `memfd_rfault`, `memfd_fault` and `memfd_shm` of `/bin/memfdbench`: boot the image with the words of the cell, five boots of each cell in turn.
-- Rows of `/bin/mmapbench file [rounds]`: `f_*` on a file of the root, `m_*` on a memfd. `read`, `sread`, `sparse`, `store`, `store1` and `map1` are faults, `pread` and `preadnew` cached reads (for `fscore.readpin`); `sparse_rss` is pages for each sparse touch, not a time.
-- Cells: `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, and both; the memfd rows also with `memfd.memfs=1`.
-- Machines: x86_64 under KVM and a Pi 5, where one barrier for a run counts most.
-- Turn `mm.farun` on if the fault rows gain and no row loses more than 2%. Turn `mm.faadapt` on only if `mmap_sparse1m` (time and `rss_pages_per_touch`) also stays level.
+| Row | Runs, x86_64 | Runs, aarch64 | Window on top, x86_64 | Window on top, aarch64 |
+|---|---:|---:|---:|---:|
+| `f_read` | -13% | -53% | -8% | -20% |
+| `f_sread` | -14% | -54% | -9% | -42% |
+| `f_sparse` | -37% | -56% | level | level |
+| `f_store` | -41% | -22% | level | level |
+| `f_store1` | -56% | -49% | level | level |
+
+The pages mapped for each sparse touch (`sparse_rss`) stayed the same. In `mmapbench`, `f_*` is a file of the root and `m_*` a memfd; `read`, `sread`, `sparse`, `store`, `store1` and `map1` are faults, `pread` and `preadnew` cached reads.
 
 ## Checking the reference counts
 

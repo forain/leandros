@@ -72,8 +72,6 @@ Each of these is a word on the kernel command line. The default is what `main` d
 | `mm.prefarr=` | `1` | `0` keeps page references in the old tree ([Mapped-file faults](mmapfault.md)) |
 | `mm.fawin=` | `16` | fault-around window in pages, rounded down to a power of two, 1 to 128 |
 | `mm.faalign=` | `0` | `1` aligns the window to a multiple of its size in the file |
-| `mm.faadapt=` | `0` | `1` grows the window on sequential faults, not for executable mappings |
-| `mm.farun=` | `0` | `1` maps the faulting page and its cached neighbours as one run; a private store to a cached page takes one fault |
 | `mm.refaudit=` | `0` | `1` recounts page references at every read of `/proc/lockstat` |
 | `mm.mag=` | on | `0` turns the per-CPU slab magazines off |
 | `vfs.fastopen=` | `1` | `0` turns the typed `open` off |
@@ -89,7 +87,6 @@ Nobody has measured these on a quiet host yet. The defaults in the table above w
 
 - **File-system baseline.** No full run against Linux exists since 2026-12-10; the [baseline](fs-baseline.md) is put together from later partial runs.
 - **Process start and wake-up** against Linux on a quiet x86_64 machine and a quiet Pi 5: `scripts/perfab/perfab.sh --groups micro --cases "fork forkx futex ctxsw" --reps 5 all`, the table of [Process start](forkexec.md), and `/bin/wakelat` over five boots (aim: a pipe round trip under 20 µs). On x86_64 run the perfab line once with `PERFAB_CPUS` naming two cores of one cache and once with two cores of different caches.
-- **`mm.farun` and `mm.faadapt`**: the plan is in [Mapped-file faults](mmapfault.md#deciding-about-mmfarun-and-mmfaadapt).
 - **`vfs.fast=1`** and the sharded table of open files: `FSROWS="stat_hot1 open_close1 open_close4"` with `vfs.fast=0` against `1`, after the verify runs named in [Fast stat and open paths](vfast.md#before-the-default-can-be-1).
 - **`fscore.onecopy`**: the four `overwrite` rows with `0`, `1` and `2`.
 - **f2fs `write_fsync_4k`** since the second flush went away (2026-12-13).

@@ -257,7 +257,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `pcache=`, `pcache.max_mb=N` | `1`, half of RAM | `pcache=0`: no page cache for `read(2)`; the cache's cap | [memory](memory.md) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md) |
-| `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, `0`, `0`, `0` | fault-around window in pages, its alignment, adaptive growth, fault mapped as one run with its neighbours | [memory](memory.md) |
+| `mm.fawin=`, `mm.faalign=` | `16`, `0` | fault-around window in pages, its alignment | [memory](memory.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand instead of a copy made at mmap time | [memory](memory.md) |
 | `mm.copytrack=` | on | `0`: writes to a private copy of a tmpfs file are not noted, so `smaps` shows them as file pages; saves the fault of each page's first write | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |

@@ -50,7 +50,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
-        // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
+        // `memtest farun`: fault-around runs at their edges (suite `farun`).
         if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' {
             let (edges, shared, store) = (test_fault_run_edges(), test_fault_run_shared(), test_fault_run_store());
             let (adapt, advice) = (test_fault_adapt(), test_shared_store_advice());
@@ -1089,11 +1089,8 @@ unsafe fn test_proc_rss_file_lazy() -> bool {
     say_kb(b" unmapped=", f3); say_kb(b" map_kib=", size >> 10); say_kb(b" sum=", sum as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let grew = f2.saturating_sub(f1);
-    // One fault-around window of 16 pages. With mm.faadapt it doubles for a reader in order, up to 64 pages.
-    let mut cmd = [0u8; 4096];
-    let n = slurp(b"/proc/cmdline\0", &mut cmd);
-    let adapts = cmd[..n].split(|c| c.is_ascii_whitespace()).any(|w| w.strip_prefix(b"mm.faadapt=").is_some_and(|v| v != b"0"));
-    let window = if adapts { 256 } else { 64 };
+    // One fault-around window of 16 pages. It doubles for a reader in order, up to 64 pages.
+    let window = 256;
     report(name,
         f1 <= f0 + 64                               // nothing read at mmap
         && grew >= TOUCH >> 10 && grew <= (TOUCH >> 10) + window // what was touched, and the window behind it
@@ -2681,8 +2678,8 @@ unsafe fn min_faults() -> usize {
     buf[close + 1..n].split(|&b| b == b' ').filter(|f| !f.is_empty()).nth(7).and_then(parse_num).unwrap_or(usize::MAX)
 }
 
-/// `mm.faadapt=1`: the window of a mapping that is read in order doubles from 16 to 64 pages, so 256 cached pages take six faults;
-/// touches with gaps bring in 16 pages each, and an executable mapping stays at 16. Without the option only the data is checked.
+/// The window of a mapping that is read in order doubles from 16 to 64 pages, so 256 cached pages take six faults;
+/// touches with gaps bring in 16 pages each, and an executable mapping stays at 16. With `mm.fawin` or `mm.faalign` only the data is checked.
 unsafe fn test_fault_adapt() -> bool {
     let name = b"fault_adapt\0";
     const PAGES: usize = 256;
@@ -2692,7 +2689,7 @@ unsafe fn test_fault_adapt() -> bool {
     let path = b"/root/.memtest-faadapt\0";
     let fd = pc_make_file(path, PAGES, SEED);
     if fd < 0 { return report(name, false); }
-    let on = cmdline_on(b"mm.faadapt=") && !cmdline_on(b"mm.fawin=") && !cmdline_on(b"mm.faalign=");
+    let on = !cmdline_on(b"mm.fawin=") && !cmdline_on(b"mm.faalign=");
     let mut ok = true;
     let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
     let len = PAGES * PAGE;
@@ -2772,7 +2769,7 @@ unsafe fn test_shared_store_advice() -> bool {
 
 /// The first store to a cached page of a private file mapping that is not mapped yet: only this mapping sees it, the rest of the
 /// page is the file's, it counts as the process's own memory, a mapping that may not be written still ends in SIGSEGV, and
-/// MADV_DONTNEED gives the file's page back. With mm.farun=1 it is one fault, not two.
+/// MADV_DONTNEED gives the file's page back. It is one fault, not two.
 unsafe fn test_fault_run_store() -> bool {
     let name = b"fault_run_store\0";
     const PAGES: usize = 96;
@@ -2800,7 +2797,7 @@ unsafe fn test_fault_run_store() -> bool {
     let (f1, a1) = (min_faults(), proc_kb(0, b"status", b"RssAnon:").unwrap_or(0));
     say_kb(b"  store_faults=", f1.wrapping_sub(f0)); say_kb(b" rss_anon_grew_kib=", a1.saturating_sub(a0));
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    if cmdline_on(b"mm.farun=") { chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0"); }
+    chk(f1.wrapping_sub(f0) == 1, b"  the store took more than one fault\0");
     chk(a1 >= a0 + 4, b"  the copy is not counted as anonymous\0");
     chk(stored(p, 50), b"  wrong data in the stored page\0");
     chk((0..PAGES).all(|pg| pg == 50 || pc_page_ok(p, SEED, pg)), b"  wrong data beside the stored page\0");

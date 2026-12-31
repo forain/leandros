@@ -950,7 +950,7 @@ SUITES = {
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
-    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 memfd.memfs=1 (set below): file fault-around installed as one run
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # memfd.memfs=1 (set below): file fault-around installed as one run
     "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, a page copied on write and then made executable, or written over after its mprotect, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
@@ -3552,8 +3552,8 @@ def main(argv, _claimed=False):
         cmdline = " ".join(x for x in (cmdline, "a64.zeroroot=0") if x)
     if "a64asid" in suites and "a64.asid" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "a64.asid=1") if x)
-    if "farun" in suites and "mm.farun" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
+    if "farun" in suites and "memfd.memfs" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "memfd.memfs=1") if x)
     # A failure of these is often a CPU that stood still: its late tick then tells whether it executed meanwhile (aarch64).
     if any(c in ("/bin/smpwaketest", "/bin/cgtest cpu") for c in cmds) and "sched.tickcyc" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.tickcyc=1") if x)
