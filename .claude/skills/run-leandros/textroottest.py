@@ -71,7 +71,7 @@ def make_root():
     env = dict(os.environ, LEANDROS_IMAGE_PROFILE="text", LEANDROS_IMAGE_LIST="1", LEANDROS_BUILD_REV="textroottest",
                SOURCE_DATE_EPOCH="1700000000", LEANDROS_COSMIC_FROM_SOURCE="0")
     env.pop("LEANDROS_IMAGE_REMOVE", None)
-    ship = subprocess.run([f"{SRC}/scripts/m5-ship-dir.sh", SRC], capture_output=True, text=True).stdout.strip()
+    ship = subprocess.run([f"{SRC}/scripts/m5-ship-dir.sh", SRC], capture_output=True, text=True, errors="replace").stdout.strip()
     if ship:
         env["LEANDROS_M5_SHIP"] = ship
     t = time.time()
