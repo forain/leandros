@@ -505,6 +505,9 @@ fn log_event(e: Event) {
     }
 }
 
+/// The firmware stopped answering and [`log_history`] has not run since.
+static HISTORY_DUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// What the firmware answered before it stopped: the only trace of what led there.
 fn log_history(total: usize, last: &[Option<Answered>], now: u64) {
     log("[MBOX] messages answered before: ");
@@ -513,8 +516,9 @@ fn log_history(total: usize, last: &[Option<Answered>], now: u64) {
     for a in last.iter().flatten() {
         log("[MBOX]   tag ");
         log_h32(a.tag);
-        log(" took ");
-        log_dec((a.took / 1000) as u32);
+        // Until the reply was collected, which may be later than it came.
+        log(" took at most ");
+        log_dec((a.took / 1000).min(u32::MAX as u64) as u32);
         log(" us, ");
         log_dec((now.saturating_sub(a.at) / 1_000_000) as u32);
         log(" ms ago\n");
@@ -633,12 +637,11 @@ unsafe fn call(hhdm_offset: usize, words: &[u32], ctx: Ctx, early: bool) -> Resu
         let Some((ev, done)) = step else { break Err(MboxError::Unavailable) };
         if let Some(e) = ev {
             log_event(e);
-            // Copied under the lock, printed outside it.
-            if matches!(e, Event::Died { .. }) {
-                if let Some((total, last)) = with_state(ctx == Ctx::Masked, |s| s.link.history()) {
-                    log_history(total, &last, now_ns());
-                }
-            }
+            if matches!(e, Event::Died { .. }) { HISTORY_DUE.store(true, core::sync::atomic::Ordering::Relaxed); }
+        }
+        // Too long for a caller with interrupts masked: the next other call prints it. Copied under the lock, printed outside it.
+        if ctx != Ctx::Masked && HISTORY_DUE.load(core::sync::atomic::Ordering::Relaxed) && HISTORY_DUE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            if let Some((total, last)) = with_state(false, |s| s.link.history()) { log_history(total, &last, now_ns()); }
         }
         match done {
             Some(true) => break Ok(()),
