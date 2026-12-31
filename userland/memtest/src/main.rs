@@ -2753,9 +2753,10 @@ unsafe fn test_shared_store_advice() -> bool {
         let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if p as isize == -1 { chk(false, b"  mmap failed\0"); continue; }
         chk(madvise_raw(p, len, advice) == 0, b"  madvise failed\0");
-        let r0 = proc_kb(0, b"status", b"RssFile:").unwrap_or(0);
+        proc_kb(0, b"status", b"VmRSS:");
+        let r0 = proc_kb(0, b"status", b"VmRSS:").unwrap_or(0);
         core::ptr::write_volatile(p, pc_byte(SEED, 0, 0));
-        grew[n] = proc_kb(0, b"status", b"RssFile:").unwrap_or(0).saturating_sub(r0);
+        grew[n] = proc_kb(0, b"status", b"VmRSS:").unwrap_or(0).saturating_sub(r0);
         chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data\0");
         munmap(p, len);
     }
