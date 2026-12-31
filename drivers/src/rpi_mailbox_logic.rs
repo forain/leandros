@@ -10,6 +10,7 @@
 //! - The first timeout declares the firmware dead. From then on calls are refused at once; a probe that
 //!   nobody waits for goes out rarely, and only once the firmware has taken everything sent before.
 //!   Any late reply brings the link back.
+//! - The last [`HISTORY`] answered messages are kept, to be logged when the firmware stops answering.
 
 pub const WORDS: usize = 64;
 /// Buffers; number 0 is only used for the probe.
@@ -64,6 +65,13 @@ struct Flight { slot: usize, tag: u32, at: u64, limit: u64 }
 
 struct Dead { since: u64, refused: u32, next_probe: u64, backoff: u64 }
 
+/// How many answered messages are kept.
+pub const HISTORY: usize = 8;
+
+/// One answered message: its first tag, when it was sent and how long the reply took.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Answered { pub tag: u32, pub at: u64, pub took: u64 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
     Died { tag: u32, st0: u32, st1: u32, ms: u64 },
@@ -84,14 +92,29 @@ pub struct Link {
     flight: Option<Flight>,
     busy_since: Option<u64>,
     dead: Option<Dead>,
+    history: [Answered; HISTORY],
+    /// Messages answered since boot; the next one goes into `history[answered % HISTORY]`.
+    answered: usize,
 }
 
 impl Link {
     pub const fn new() -> Self {
-        Link { slots: [Slot::Free; SLOTS], flight: None, busy_since: None, dead: None }
+        Link { slots: [Slot::Free; SLOTS], flight: None, busy_since: None, dead: None,
+               history: [Answered { tag: 0, at: 0, took: 0 }; HISTORY], answered: 0 }
     }
 
     pub fn is_dead(&self) -> bool { self.dead.is_some() }
+
+    /// The number of messages answered since boot and the last of them, oldest first (`None` fills the end).
+    /// Probes are not counted.
+    pub fn history(&self) -> (usize, [Option<Answered>; HISTORY]) {
+        let n = self.answered.min(HISTORY);
+        let mut out = [None; HISTORY];
+        for (k, o) in out.iter_mut().take(n).enumerate() {
+            *o = Some(self.history[(self.answered - n + k) % HISTORY]);
+        }
+        (self.answered, out)
+    }
 
     fn die(&mut self, p: &mut impl Port, tag: u32, now: u64, since: u64) -> Event {
         self.dead = Some(Dead { since, refused: 0, next_probe: now + PROBE_MIN_NS, backoff: PROBE_MIN_NS });
@@ -117,7 +140,11 @@ impl Link {
             // untouched this is its reply, and ours is still to come.
             if !p.answered(i) { continue; }
             self.slots[i] = next;
-            if self.flight.is_some_and(|f| f.slot == i) { self.flight = None; }
+            if let Some(f) = self.flight.filter(|f| f.slot == i) {
+                self.history[self.answered % HISTORY] = Answered { tag: f.tag, at: f.at, took: p.now_ns().saturating_sub(f.at) };
+                self.answered = self.answered.wrapping_add(1);
+                self.flight = None;
+            }
             alive = true;
         }
         let now = p.now_ns();

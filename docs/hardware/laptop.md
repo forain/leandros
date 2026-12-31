@@ -126,6 +126,8 @@ training with fallback to lower rates, retraining on a short hotplug pulse, the 
 **but not verified on the machine.** COSMIC's extended and mirrored layouts and lid handling have not
 been tried by a person.
 
+`scripts/laptop-display-trial.py` helps with trials on the machine: `snapshot` and `compare` show what a step (a replug, a pointer on the second screen) changed in `/proc/i915`, `boots` boots an armed `i915.ccs=1` trial several times, and `crc` judges the pipe CRCs of `i915test ytc`.
+
 How it behaves:
 
 - **Hotplug.** A plug or unplug probes the port again and sends the `change` uevent so the compositor
@@ -169,6 +171,8 @@ provides:
   very slow disk can be lost then, as in a power failure; that is intended, because the battery would
   do the same a little later. A critical temperature uses the same path
   ([drivers.md](drivers.md#temperature-sensors-and-emergency-power-off)). Suite `batlow`.
+  [`scripts/battery-trial.sh`](../../scripts/battery-trial.sh) tests this on a real laptop: it shows the values
+  to compare with Linux, records the run down to the power-off and judges it after the next start.
 
 | Option | Meaning |
 |---|---|

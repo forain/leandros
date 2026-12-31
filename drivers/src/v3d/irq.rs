@@ -230,6 +230,12 @@ pub fn line_stuck(regs: &dyn V3dRegs, b: Block, env: &dyn LineStuckEnv, clock: &
     env.gic_state() & 1 != 0
 }
 
+/// `v3d.irq=poll`: run as with a stuck line (no line requested, the tick polls), to measure what
+/// that costs on a board whose lines work.
+static FORCE_POLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_force_poll(on: bool) { FORCE_POLL.store(on, core::sync::atomic::Ordering::Relaxed); }
+pub fn force_poll() -> bool { FORCE_POLL.load(core::sync::atomic::Ordering::Relaxed) }
+
 /// The driver runs polled unless both lines proved themselves end to end.
 pub fn polled_for(hub: LineResult, core: LineResult) -> bool { !(hub == LineResult::Ok && core == LineResult::Ok) }
 
@@ -350,6 +356,11 @@ mod hw {
         VA_WIDTH.store(va_width, Ordering::Relaxed);
         READY.store(true, Ordering::Release);
         enable(regs, ver);
+        if force_poll() {
+            POLLED.store(true, Ordering::Relaxed);
+            let _ = write!(out, "irq hub={} off core={} off mode=poll", HUB_INTID, CORE_INTID);
+            return;
+        }
         let clock = super::super::mmu::CntClock;
         let hub_stuck = line_stuck(regs, Block::Hub, &StuckEnv(HUB_INTID), &clock);
         let core_stuck = line_stuck(regs, Block::Core, &StuckEnv(CORE_INTID), &clock);

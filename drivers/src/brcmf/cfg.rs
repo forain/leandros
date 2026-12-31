@@ -1798,6 +1798,9 @@ impl<F: Fwil> Brcmf<F> {
                         if self.step(&alloc::format!("iovar wsec_key (group {})", key_id), r).is_err() {
                             if let Some(s) = h.sup.as_mut() { s.group_key_refused(key_id); }
                             refused = true;
+                        } else {
+                            // As the other drivers: a group key change shows in the log.
+                            self.log(&alloc::format!("host supplicant: group key {} installed", key_id));
                         }
                     }
                     HsEvent::InstallIgtk { key_id, key, ipn } => {

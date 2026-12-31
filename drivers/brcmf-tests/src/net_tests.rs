@@ -1460,6 +1460,7 @@ fn a_refused_group_key_gets_no_answer_and_goes_in_when_repeated() {
         Frame::Data(eth(STA, AP, &m))
     };
     d.fw.on_tx = None;
+    LOGS.with(|l| l.borrow_mut().clear());
     // Refused: asked once, no answer. Repeated: in, answered. Repeated again: an answer only.
     for (counter, refuse, keys, answers) in [(3, true, 1, 0), (4, false, 1, 1), (5, false, 0, 1)] {
         d.fw.refuse = if refuse { vec!["wsec_key".into()] } else { vec![] };
@@ -1469,6 +1470,9 @@ fn a_refused_group_key_gets_no_answer_and_goes_in_when_repeated() {
         assert_eq!(wsec_keys(&d.fw), vec![wsec_key(2, &[0x44; 16], None).to_vec(); keys], "message {counter}");
         assert_eq!(d.fw.calls.iter().filter(is_tx).count(), answers, "message {counter}");
     }
+    // One line for the change, none for the refusal or the repetition: what a trial counts.
+    let lines = LOGS.with(|l| l.borrow().iter().filter(|m| m.ends_with("group key 2 installed")).count());
+    assert_eq!(lines, 1);
 }
 
 #[test]

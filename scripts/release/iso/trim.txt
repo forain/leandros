@@ -44,6 +44,6 @@
 ?/*.WAD
 ?/captcomm.zip
 
-# NVIDIA's GSP firmware: taken out of NVIDIA's installer; whether an image may carry it is an open question
-# (scripts/release/iso/THIRD-PARTY-pc.md). The release kernel has no NVIDIA driver.
+# NVIDIA's GSP firmware: left out until work on NVIDIA support goes on. The release kernel has no NVIDIA driver, and
+# the firmware comes out of NVIDIA's installer, so its terms need a check first.
 ?/lib/firmware/nvidia/*

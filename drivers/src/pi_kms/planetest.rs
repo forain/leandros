@@ -1,8 +1,70 @@
 //! `pi.kms.planetest=<delay s>`: boot-time overlay + cursor plane exercise on the live channel (the
 //! compositor keeps flipping underneath). Logs `[pikms] planetest ...` lines and one PASS/FAIL verdict.
+//! First it shows the picture of `pattern.rs` for a person to judge, on HDMI0 and, when the
+//! compositor has lit it, on HDMI1: `[pikms] planetest look:` lines say what should be on screen.
 
 use crate::fx16::Fx16;
 use super::*;
+
+/// How long each picture stays up for the person looking.
+const LOOK_NS: u64 = 5_000_000_000;
+
+/// The two buffers of the picture: ARGB8888 and NV12.
+fn pictures() -> Option<(u64, u64)> {
+    use super::pattern::{self as pat, H, W};
+    let argb = contiguous(7, (W * H * 4) as usize)?;
+    fill_argb(argb, W, H, pat::argb);
+    let nv = contiguous(6, pat::NV12_BYTES)?;
+    let p = mm::phys_to_virt(nv as usize) as *mut u8;
+    for i in 0..pat::NV12_BYTES { unsafe { p.add(i).write(pat::nv12(i)); } }
+    dc_clean(p as usize, pat::NV12_BYTES);
+    Some((argb, nv))
+}
+
+/// Show the picture on one output through `set` (overlay index, request or `None` to hide it):
+/// overlay 0 is ARGB, overlay 1 is NV12 (with `pi.kms.yuv=1`). `sw` x `sh` is the mode.
+fn look(name: &str, (sw, sh): (u32, u32), (argb, nv): (u64, u64), fail: &mut Vec<String>,
+        set: &dyn Fn(usize, Option<(u32, plane::Req)>) -> Result<(), DriverError>) {
+    use super::pattern::{H, W};
+    let yuv_on = yuv_planes();
+    let fbs = [
+        plane::Fb { phys: argb, pitch: W * 4, w: W, h: H, argb: true, yuv: None },
+        plane::Fb { phys: nv, pitch: W, w: W, h: H, argb: false, yuv: Some(yuv::Fb { fmt: yuv::Format::Nv12, layout: yuv::Layout::Linear,
+            phys: [nv, nv + (W * H) as u64], pitch: [W, W], w: W, h: H }) },
+    ];
+    // (what should be seen, width, height, mirrored)
+    let mut steps: Vec<(&str, u32, u32, [bool; 2])> = Vec::new();
+    steps.push(("bars with an F top left", W, H, [false, false]));
+    if scaled_planes() {
+        steps.push(("mirrored left to right: F top right, facing left", W, H, [true, false]));
+        steps.push(("mirrored top to bottom: F bottom left, upside down", W, H, [false, true]));
+        steps.push(("turned by 180 degrees: F bottom right", W, H, [true, true]));
+        let (bw, bh) = ((W * 2).min(sw / 2 - 16), (H * 2).min(sh - 96));
+        steps.push(("enlarged, sharp bar edges, no stripes or shifted colours", bw, bh, [false, false]));
+        steps.push(("reduced to a quarter", W / 4, H / 4, [false, false]));
+    } else {
+        log(&format!("[pikms] planetest look: {}: no scaled or mirrored pictures without pi.kms.scale=1\n", name));
+    }
+    if !yuv_on { log(&format!("[pikms] planetest look: {}: no NV12 picture without pi.kms.yuv=1\n", name)); }
+    for (what, w, h, flip) in steps {
+        let mut ok = true;
+        for (i, fb) in fbs.iter().enumerate() {
+            if i == 1 && !yuv_on { continue; }
+            let x = 16 + i as u32 * (w + 16);
+            let req = plane::Req {
+                fb: *fb, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(W), Fx16::px(H)], x: x as i32, y: 64, w, h, alpha: 0xffff, blend: 0,
+                flip, ..Default::default()
+            };
+            let r = set(i, Some((0, req)));
+            if r.is_err() { fail.push(format!("{} {} overlay {} {:?}", name, what, i, r)); ok = false; }
+        }
+        log(&format!("[pikms] planetest look: {}: {}{}{}\n", name, what,
+            if yuv_on { " (left ARGB, right NV12: the same colours)" } else { "" }, if ok { "" } else { " REFUSED" }));
+        sched::kthread::sleep_ns(LOOK_NS);
+    }
+    let _ = set(0, None);
+    let _ = set(1, None);
+}
 
 fn contiguous(order: usize, bytes: usize) -> Option<u64> {
     let phys = mm::buddy::alloc(order)? as u64;
@@ -37,6 +99,23 @@ pub fn run(delay_s: u64) {
         fill_argb(ph, w, h, |x, y| 0xff00_0000 | ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | 0x40);
         log(&format!("[pikms] planetest own primary flip: {:?}\n", queue(0, ph, w, h, w * 4, 0)));
         sched::kthread::sleep_ns(200_000_000);
+    }
+    match pictures() {
+        Some(bufs) => {
+            look("hdmi0", (w, h), bufs, &mut fail, &|i, r| {
+                if let Some((_, q)) = &r { overlay_check(i, q)?; }
+                overlay_set(i, r)
+            });
+            match crtcb::mode() {
+                Some((bw, bh, _)) => look("hdmi1", (bw, bh), bufs, &mut fail,
+                    &|i, r| {
+                        if let Some((_, q)) = &r { crtcb::overlay_check(i, q)?; }
+                        crtcb::overlay_stage(i, r, None).and_then(|_| crtcb::overlay_show())
+                    }),
+                None => log("[pikms] planetest look: hdmi1: not lit, no pictures there\n"),
+            }
+        }
+        None => fail.push(String::from("no memory for the pictures")),
     }
     let (ow, oh) = (400u32, 300u32);
     let Some(ovp) = contiguous(8, (ow * oh * 4) as usize) else { log("[pikms] planetest FAIL no memory\n"); return };

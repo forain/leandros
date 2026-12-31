@@ -209,6 +209,17 @@ own test is in [releases](releases.md#the-smoke-test).
 - **Root.** Most suites are meant to run as root. A failed non-root run can leave residue on the image that makes a later root run fail.
 - **Network.** `nettest` resolves `example.com`; `cosmicapk`, `kvmqemu*`, `flathub` and `sshfs` install packages.
 
+### Trials on real hardware
+
+A person runs these at the machine; `scripts/hw_trial_test.py` checks them against stand-ins.
+
+| Script | What it does |
+|---|---|
+| `wifi-trial.sh` (on LeandrOS) | Connect, move data, count group key changes, reconnect |
+| `bt-trial.sh` (on LeandrOS) | The pairing rules with one keyboard or gamepad, with prompts |
+| `mt7921-trial.py` (on Linux) | Command line of each MT7921 stage and the verdict on its kernel log (kernel built with `--kconfig mt7921`) |
+| `wifibench.py` (over SSH) | Throughput, retries and the rate controller's counts |
+
 ## Fresh images
 
 Run the suites against a fresh disk image when the result matters. A suite that already ran against an image can leave state that changes the next run: `vfstest` leaves `/tmp/jail` and xattr files, and `O_TRUNC` clears a file's data but not its xattrs.
