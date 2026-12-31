@@ -5303,7 +5303,15 @@ pub fn net_daemon() -> ! {
             if shard::idle(sid) { continue; }
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
-                if let Some(mut dev) = take_lo_dev(s) {
+                if shard::settled(s, sid) {
+                    // Nothing due: the pairs there poll their stack themselves. Only the upkeep.
+                    wake_mask |= listen::maintain(s, sched::monotonic_ns(), &mut wake_keys);
+                    reap_orphans(s);
+                    shard::refresh(sid, &s.socket_set);
+                    if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
+                        next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
+                    }
+                } else if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, sid, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;

@@ -41,6 +41,15 @@ pub(crate) fn idle(sid: Sid) -> bool {
     k() == 0 && SHARD_LOAD[i].load(Ordering::Relaxed) == 0
 }
 
+/// True for a shard with no timer due, no socket to look at and no frame queued: a daemon pass need
+/// not poll it. A pass polls every built shard otherwise, under the lock its pairs run on, for
+/// traffic that is none of its business.
+pub(crate) fn settled(s: &mut NetStack, sid: Sid) -> bool {
+    if (sid as usize) < iface::SHARD_BASE || s.loopback_dev.as_ref().map_or(true, |d| d.queued() != 0) { return false; }
+    apply_tcp_limits(s);
+    s.interface.poll_delay(stack_now(), &s.socket_set).map_or(true, |d| d.total_micros() > 0)
+}
+
 /// Big (2 MiB) TCP sockets a stack's set may hold: the usual 48, a share of it per shard.
 pub(crate) fn big_cap(sid: Sid) -> usize {
     if (sid as usize) < iface::SHARD_BASE { return TCP_BIG_SOCKETS; }
