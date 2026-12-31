@@ -1278,7 +1278,7 @@ fn bench_lo() {
             for c in done { c.0.store(0, SeqCst); }
             let before = sharded();
             let links: Vec<[i32; 2]> = (0..n).map(|_| link(INET, ty)).collect();
-            if ty == STREAM && !rr { placed.push(format!("{} of {}", sharded().saturating_sub(before), 2 * n)); }
+            if ty == STREAM { placed.push(format!("{name}_p{n} {} of {}", sharded().saturating_sub(before), 2 * n)); }
             let mut kids = Vec::new();
             for (i, l) in links.iter().enumerate() {
                 for end in 0..2 {
@@ -1341,6 +1341,18 @@ fn bench_lo() {
         }
         best = best.min(t.elapsed().as_nanos() as f64 / 200.0);
     }
+    // Not timed: where those connections go.
+    let mut on = 0;
+    for _ in 0..200 {
+        let before = sharded();
+        let c = conn(INET, STREAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+        let s = unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert!(s >= 0, "accept: errno {}", errno());
+        on += sharded().saturating_sub(before).min(2);
+        shut(c);
+        shut(s);
+    }
+    placed.push(format!("conn {on} of 400"));
     shut(l);
     println!("lo: loshard {}, TCP ends on a shard: {}", std::fs::read_to_string("/proc/sys/net/core/loshard").unwrap_or("-".into()).trim(), placed.join(", "));
     println!("{line} conn={best:.1}");
