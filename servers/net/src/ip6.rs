@@ -75,15 +75,25 @@ fn prefix_match(a: &[u8; 16], p: &[u8; 16], len: u8) -> bool {
     rem == 0 || (a[full] ^ p[full]) >> (8 - rem) == 0
 }
 
-/// Route steps 4-5 of D7 for a non-link-local destination: longest on-link
-/// prefix (ties to the lower metric), else the lowest-metric default router,
-/// on stacks with carrier. `None` is ENETUNREACH.
-fn route(dst: Ipv6Address) -> Option<Sid> {
-    best(&dst.0, None).filter(|b| b.2 >= 2).map(|b| (b.2 - 1) as Sid)
+/// The stack of the initial namespace that leads to `dst`, a NIC's or a virtual link's. `None` is ENETUNREACH.
+pub(crate) fn route_any(dst: Ipv6Address) -> Option<Sid> { hop(&dst.0).map(|h| h.0) }
+
+/// Route steps 4-5 of D7 for a non-link-local destination, `(stack, interface, gateway)`: a NIC's own address stays on that
+/// NIC, else the longest prefix, then the lowest metric, over the virtual links and the NICs with carrier.
+fn hop(dst: &[u8; 16]) -> Option<(Sid, u32, Option<[u8; 16]>)> {
+    let own = nic_holding(dst);
+    if let Some(s) = own.filter(|&s| iface::rt(s - 1).carrier) { return Some((s, s as u32 + 1, None)); }
+    if let Some(l) = if own.is_none() { over_link(dst) } else { None } { return Some((l.sid, l.ifindex, l.gw)); }
+    best(dst, None).filter(|b| b.2 >= 2).map(|b| ((b.2 - 1) as Sid, b.2, b.3))
 }
 
-/// The stack of the initial namespace that leads to `dst`, a NIC's or a virtual link's.
-pub(crate) fn route_any(dst: Ipv6Address) -> Option<Sid> { over_link(&dst.0).map(|r| r.sid).or_else(|| route(dst)) }
+/// The stack of the NIC that has the address `a`, once that has passed duplicate detection.
+fn nic_holding(a: &[u8; 16]) -> Option<Sid> {
+    netdev::iter().map(|n| n.id).find(|&id| dad_ok(id, a) && (ll_cfg(id) == Some(*a)
+        || SLAAC.lock()[id as usize].addrs.iter().flatten().any(|s| s.0 == *a)
+        || STATIC_A.lock().iter().any(|e| e.0 == id as u32 + 2 && e.1 == *a)
+        || crate::dhcp6::addrs_of(id).contains(a))).map(iface::sid_of)
+}
 
 /// The route to `dst` over a virtual link of the initial namespace, unless a NIC has a better one: a longer prefix, then a
 /// lower metric.
@@ -864,7 +874,7 @@ pub(crate) fn lookup6(dst: [u8; 16]) -> Option<(u32, Option<[u8; 16]>)> {
     if is_link_local(&dst) {
         return netdev::iter().find(|n| ll_of(n.id).is_some()).map(|n| (n.id as u32 + 2, None));
     }
-    over_link(&dst).map(|l| (l.ifindex, l.gw)).or_else(|| best(&dst, None).map(|b| (b.2, b.3)))
+    hop(&dst).map(|h| (h.1, h.2))
 }
 
 fn nic_name(id: usize) -> alloc::string::String { netdev::get(id).map(|n| alloc::string::String::from(n.name())).unwrap_or_default() }
