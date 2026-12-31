@@ -243,7 +243,7 @@ def main():
 
         with open(cb.driver.SERIAL_FULL_LOG, "rb") as f:
             log = cb.driver._strip_ansi(f.read()).decode(errors="replace")
-        log = log[max(0, log.find("limine: Loading")):]   # the firmware's own complaints come before
+        log = log[max(0, log.rfind("BdsDxe: starting")):]   # the firmware's own complaints come before
         check("init_says_text_only", "no greetd in this image; text login only" in log)
         bad = [ln.strip()[:200] for ln in log.splitlines() if re.search(BAD_LOG, ln)]
         check("no_failing_service", not bad, "".join("\n      " + b for b in bad[:30]))
