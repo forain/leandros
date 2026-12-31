@@ -37,7 +37,7 @@ Each table has its own lock; `FD_TABLES` is only the map from process to table, 
 Every descriptor created from nothing gets a description ([`ofd.rs`](../../servers/vfs/src/ofd.rs)); every copy shares it. Ids carry a generation, so a reused slot never matches a stale id. The description holds:
 
 - the **status flags** (`O_NONBLOCK`, `O_APPEND`, `O_DIRECT`): `F_SETFL` and `FIONBIO` change every descriptor of it, for sockets too;
-- the **file position**, shared by all copies. `read`, `write`, `lseek` and `getdents64` hold a sleeping lock of the description from reading the position to storing the new one (Linux `f_pos_lock`), so two threads never get the same bytes. It is skipped while only one task can reach the description and never taken for pipes, sockets, terminals and devices;
+- the **file position**, shared by all copies. `read`, `write`, `lseek` and `getdents64` hold a sleeping lock of the description from reading the position to storing the new one (Linux `f_pos_lock`), so two threads never get the same bytes. It is skipped while only one task can reach the description (`getdents64` takes it even then, because of `pidfd_getfd`) and never taken for pipes, sockets, terminals and devices;
 - the **mount it was opened through**, which decides `noexec` for `mmap` and the mount flags of later calls.
 
 A call looks its descriptor up once and keeps the open file: when another thread closes the number meanwhile, the call finishes on the old file. epoll keys registrations by (description, number), and a description dies with its last reference, wherever that is: another descriptor, a child, or an `SCM_RIGHTS` message in flight.
@@ -186,17 +186,11 @@ A dup of a console descriptor, `/dev/console`, and `/dev/tty` in the console's s
 
 `/proc` is generated when it is opened; nothing is stored. The [`procfs`](../../servers/procfs) mount on fscore's [synthetic tree](fscore.md#synthetic-trees-fscoresynth) answers the paths that `vfs_server::proc_claim` names: the root listing, `self` and `thread-self`, the per-process files, all of `/proc/sys`, `/proc/net`, `/proc/sysvipc`, and system files such as `meminfo`, `stat`, `cpuinfo`, `mounts`, `partitions` and `diskstats`. The VFS generates the rest. Nodes have stable inode numbers, and files that need it are gated at open.
 
-| Knob | Default | Moves to the synthetic tree |
-|---|---|---|
-| `procfs.fd=1`, `procfs.fdinfo=1`, `procfs.ns=1` | off | the listings `/proc/<pid>/fd`, `fdinfo`, `ns` |
-| `procfs.exe=1`, `procfs.cwd=1`, `procfs.root=1` | off | `lstat` and `readlink` of these links |
-| `procfs.cmdline=1` | off | `/proc/<pid>/cmdline` |
-
 What is there:
 
 - **System**: `uptime`, `loadavg`, `meminfo`, `stat`, `cpuinfo`, `version`, `filesystems`, `mounts`, `partitions`, `diskstats`, `interrupts`, `kmsg`, `sys/*`, `net/*` (per network namespace, see [networking](networking.md#procnet)), `bus/input/devices`. LeandrOS's own counters (`lockstat`, `kobjcount`, `f2fsstat`, `pcache`, `leandros_*`) are described in [debugging](../development/debugging.md#procfs-counters).
-- **Per process**: `/proc` lists thread-group ids; `/proc/<pid>/` has `stat`, `status`, `statm`, `cmdline`, `environ`, `comm`, `maps`, `smaps`, `smaps_rollup`, `exe`, `cwd`, `root`, `fd/`, `fdinfo/`, `ns/`, `mountinfo`, `mounts`, `wchan`, `syscall` and `task/<tid>/` with the same files per thread. A process directory belongs to one pid namespace; a listing never shows a task whose pid cannot be translated.
-- **Permissions**: `environ`, `maps` and `smaps` need the ptrace-read right, as on Linux, and a handle opened before an `execve` of the target reads empty. `/proc/sys` writes check privilege at open.
+- **Per process**: `/proc` lists thread-group ids; `/proc/<pid>/` has `stat`, `status`, `statm`, `cmdline`, `environ`, `comm`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `exe`, `cwd`, `root`, `fd/`, `fdinfo/`, `ns/`, `mountinfo`, `mounts`, `wchan`, `syscall` and `task/<tid>/` with the same files per thread. A process directory belongs to one pid namespace; a listing never shows a task whose pid cannot be translated.
+- **Permissions**: `environ`, `maps`, `smaps` and `pagemap` need the ptrace-read right, as on Linux, and a handle opened before an `execve` of the target reads empty. `/proc/sys` writes check privilege at open.
 - **`/proc/self` and `/proc/thread-self`** are symlinks.
 - **`cmdline` and `environ`** are read from the target's stack, so a program that retitles itself shows the new title; `prctl(PR_SET_MM_ARG_*/ENV_*)` moves what they read.
 - **`stat`** follows Linux field by field: `tty_nr` and `tpgid` from the controlling terminal, `ppid` the parent process, `starttime` the task's creation time, `utime`/`stime` split, fault counts, and children's times.

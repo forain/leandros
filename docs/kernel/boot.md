@@ -260,6 +260,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, `0`, `0`, `0` | fault-around window in pages, its alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand instead of a copy made at mmap time | [memory](memory.md) |
+| `mm.copytrack=` | on | `0`: writes to a private copy of a tmpfs file are not noted, so `smaps` shows them as file pages; saves the fault of each page's first write | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
 | `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md) |
 | `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
 | `memcg=` | `0` | `1` counts the memory of each cgroup and enforces `memory.max` | [memory](memory.md) |
@@ -293,7 +294,6 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `fs.sharedmnt=1` | off | further mounts of one xfs, vfat, exfat or ext4/3/2 volume are handled as those of f2fs | [fscore mounts](../design/fscore-mount.md) |
 | `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
-| `procfs.fd=`, `procfs.fdinfo=`, `procfs.ns=`, `procfs.cwd=`, `procfs.exe=`, `procfs.root=`, `procfs.cmdline=` | see page | which `/proc/<pid>` entries come from the synthetic tree | [procfs](../design/fscore-procfs.md) |
 | `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file | [overlay](../design/overlay.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `xfs.rw=`, `xfs.rw_uuid=`, `xfs.rw_data=`, `xfs.rw_recover=`, `xfs.rw_parent=`, `xfs.rw_reflink=` | `0`, none, `0`, `0`, `0`, `0` | read-write xfs mounts of the listed volumes, and what they may do | [filesystems](../servers/filesystems.md#xfs) |

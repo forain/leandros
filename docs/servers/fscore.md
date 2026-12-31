@@ -79,7 +79,6 @@ A synthetic file system is a tree of attributes and providers declared in tables
 | `vfs.cwdref=1` | off | tasks hold their working and root directory open, so a lazily unmounted mount lives while a task is in it |
 | `vfs.inotify=0` | on | no inotify or fanotify events ([vfs.md](vfs.md#inotify)) |
 | `tmpfs.memfs=`, `tmpfs.builtin=`, `memfd.memfs=` | `1`, none, `0` | see [tmpfs](vfs.md#tmpfs) |
-| `procfs.fd=`, `fdinfo=`, `ns=`, `exe=`, `cwd=`, `root=`, `cmdline=` | `0` | see [/proc](vfs.md#proc) |
 | `mm.kshrink=1` | off | shrink names and metadata under memory pressure |
 | `ovl.stage=N` | | not a user knob: the token the kernel passes to the overlay module |
 

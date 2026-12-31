@@ -153,7 +153,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | `nettxtest.py`, `netidle`, `linkmon`, `netmetric`, `udppeer`, `inload`, `v6inject`, `leakdns` | The net daemon under load and idle, link changes, injected router advertisements |
 | `ssh`, `sshfull`, `sshwhole` | The guest sshd from the host's client, in parts and whole |
 | `podsmoke`, `podbridge`, `podpasta`, `podpause`, `podovl` | podman: root and rootless, bridge, pasta, overlay storage |
-| `bttest`, `bluetooth`, `mt7921sim`, `wifimod` | Bluetooth, the MT7921 simulator, the Wi-Fi stack as a module |
+| `bluetooth`, `mt7921sim`, `wifimod` | Bluetooth, the MT7921 simulator, the Wi-Fi stack as a module |
 | `trialwatch`, `netwatchtest.py`, `psklog` | The trial-kernel watchdog ([remote](remote.md#the-network-watchdog-netwatch)); no Wi-Fi passphrase in logs |
 
 ### Graphics, sessions and devices
@@ -163,6 +163,7 @@ The tables below name the suites people look up; `runtests.py --help` and `--lis
 | `drmsmoke` (suite `drm`), `drmfmts`, `vrr`, `i915multi`, `i915hotplug`, `i915infence`, `amdfake` | DRM ioctls and KMS, formats, simulated sinks and the fake i915 and AMD backends |
 | `gpuq`, `venustest`, `venusgate` (`venustest` and `drmsmoke` on a Venus device), `vkwl`, `gpugl` | virtio-gpu 3D transport, Vulkan on Wayland; need a host GPU |
 | `virgl` (`audio-session`, `video`, `clickmove`, `udevhot`), `gpuev`, `gpuevneg`, `seatdesk`, `autologin`, `portalshot`, `portalloop`, `storeclick`, `flathub`, `ccterm` | Live COSMIC sessions (`virglsessiontest.py`): each boots one and checks one thing |
+| `bttest` | The monitor `btm` with all six widgets in `cosmic-term`, and that its columns of glyphs line up on the screen (`termalign.py`; `termalign.py selftest` needs no guest) |
 | `lockscreen` | The lock screen: Super+Escape, the panel, `loginctl` and idle lock; a wrong password and an unlock call from a sandbox are refused; a killed lock screen leaves the session locked. Needs a host GPU |
 | `lockbus` | The bus services behind it on private buses, without a GPU: the fingerprint relay, login1's unlock calls, services keep their names; and a fingerprint login on the system bus with a stand-in for fprintd |
 | `flatpak`, `appstream`, `cosmicapk`, `ffreq`, `pktest` | Packages: Flatpak, the app catalogue, the Alpine and LeandrOS package sets |
