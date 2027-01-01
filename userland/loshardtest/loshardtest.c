@@ -458,10 +458,11 @@ static int large_now(void) {
     char *q = strstr(big, "lo busy"); if (q) sscanf(q, "lo busy %d open %d large %d", &b, &o, &n);
     return n;
 }
-// The bytes a pair takes while nobody reads.
-static long room(struct pair p) {
-    long n = 0; fcntl(p.c, F_SETFL, fcntl(p.c, F_GETFL) | O_NONBLOCK);
-    for (int idle = 0; idle < 5 && n < (4 << 20); ) { ssize_t w = write(p.c, sbuf, sizeof sbuf); if (w > 0) { n += w; idle = 0; } else { idle++; usleep(50000); } }
+// The bytes `fd` takes while its peer does not read: its send buffer (256 KiB, or 64 KiB in a small socket) and the
+// first receive window (64 KiB; it grows only for a reader).
+static long room(int fd) {
+    long n = 0; fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (int idle = 0; idle < 5 && n < (4 << 20); ) { ssize_t w = write(fd, sbuf, sizeof sbuf); if (w > 0) { n += w; idle = 0; } else { idle++; usleep(50000); } }
     return n;
 }
 static void case_buffers(int k) {
@@ -478,8 +479,8 @@ static void case_buffers(int k) {
     int g1 = large_now(); for (int i = 0; i < 50 && g1 > g0; i++) { usleep(100000); g1 = large_now(); }
     CHECK(g1 <= g0, "buffers: %d large with %d listener copies and no connection, %d before", g1, copies, g0);
     long least = 1L << 40;
-    for (int i = 0; i < 8; i++) { struct pair p = pair_open(l[i], port[i]); long r = room(p); if (r < least) least = r; reset_close(p.c); reset_close(p.s); }
-    CHECK(least >= 1 << 20, "buffers: a later connection takes only %ld bytes", least);
+    for (int i = 0; i < 8; i++) { struct pair p = pair_open(l[i], port[i]); long r = room(p.c), q = room(p.s); if (q < r) r = q; if (r < least) least = r; reset_close(p.c); reset_close(p.s); }
+    CHECK(least >= 256 << 10, "buffers: a later connection takes only %ld bytes", least);
     // More connections than the budget: the rest gets small ones, and every one works.
     static struct pair many[N]; for (int i = 0; i < N; i++) many[i] = pair_open(l[i % L], port[i % L]);
     int g2 = large_now(); CHECK(g2 > g0 && g2 <= 48, "buffers: %d large with %d pairs, want at most 48", g2, N);
