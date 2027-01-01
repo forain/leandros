@@ -522,14 +522,35 @@ static void case_buffers(int k) {
     printf("buffers: loshard %d: large %d, %d beside %d listener copies, %d with %d pairs, %d after; a later connection takes %ld bytes\n", k, g0, g1, copies, g2, N, g3, least);
 }
 
+// A listener open all the time, as an sshd's: connections at once give it a copy on every shard. The copies stay while it is
+// open, the other cases do not count them, and they go when it closes.
+static int open_listener, open_port;
+static void open_fill(int k) {
+    int c[32], s[32], n = 4 * k > 32 ? 32 : 4 * k;
+    for (int i = 0; i < n; i++) {
+        c[i] = connect_to(open_port, 0); s[i] = accept_wait(open_listener, 3000); CHECK(c[i] >= 0 && s[i] >= 0, "open: pair %d", i);
+        char x = 'o'; if (c[i] >= 0) CHECK(write(c[i], &x, 1) == 1, "open: write errno %d", errno);
+    }
+    for (int i = 0; i < n; i++) { if (c[i] >= 0) reset_close(c[i]); if (s[i] >= 0) reset_close(s[i]); }
+    int left, armed; copies(&left, &armed);
+    printf("open: %d copies of listeners open before the test, %d others\n", armed, left);
+    CHECK(k == 0 || armed >= k, "open: only %d copies with %d shards", armed, k);
+}
+static void open_end(int k) {
+    int t0, l0, t1, l1; shard_counts(&t0, &l0); close(open_listener); usleep(300000); shard_counts(&t1, &l1);
+    printf("open: %d copies, %d after the listener closed\n", l0, l1);
+    CHECK(k == 0 || l0 - l1 == k, "open: %d of %d copies went with their listener", l0 - l1, k);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
     alarm(560);
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
-    note_others();
+    open_listener = mk_listener(&open_port); note_others();
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
+    open_fill(k); copies_left("open");
     case_tuple(0); case_tuple(k); copies_left("tuple");
     case_place(k); copies_left("place");
     keep_start();
@@ -541,6 +562,7 @@ int main(int argc, char **argv) {
     case_lrace(300); copies_left("lrace");
     case_leak(iters);
     keep_stop();
+    open_end(k);
     sysctl_set(old);
     printf(fails ? "loshardtest: %d FAILED\n" : "loshardtest: PASS\n", fails);
     return fails != 0;
