@@ -141,7 +141,7 @@ All in [`.claude/skills/run-leandros/`](../../.claude/skills/run-leandros) unles
 | `liveness-run.py <label> "<cmd>" [--wav] [--timeout S]` | Run one guest command with a persistent timestamped serial reader, a userspace heartbeat and, only on a stall, a host-side sample of the QEMU process. Use it where "it hung" is a possible outcome |
 | `clockdrift.py <secs> <label>` | Guest clock against host wall time. Expect an error below 0.5 % idle; use windows of 30 s |
 | `ffsession.py`, `doomsession.py`, `coldstart-bench.py` | Scripted desktop sessions: greeter login, `cosmic-term`, Firefox (`--noterm`, `--nofirefox` skip steps); DOOM under COSMIC; launch latency |
-| `virglsessiontest.py <name>`, `blanktest.py`, `portalshottest.py` | One live GPU session and one check each |
+| `virglsessiontest.py <name>`, `blanktest.py`, `cornertest.py`, `portalshottest.py` | One live GPU session and one check each |
 | `gpu-session-loop.py <n> <tag> [virgl\|venus]` | Soak N sessions and count host GPU faults per boot |
 | `audio-glitch-test.sh`, `coreutils-test.py`, `magcount.py` | Audio stall detection; the coreutils conformance run; counting undrawn-texture pixels in a capture |
 | [`scripts/zinkbench.py`](../../scripts/zinkbench.py) | A `--venus` guest with a fixed input script: fps and flip counters, host QEMU thread CPU |

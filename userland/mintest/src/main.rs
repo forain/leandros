@@ -1,8 +1,11 @@
 //! mintest -- COSMIC toplevel probe over zcosmic_toplevel_info / _manager.
 //!   mintest list                 one line per toplevel: app_id, title, states
 //!   mintest min|unmin <app_id>   zcosmic_toplevel_manager set/unset_minimized, then list
+//!   mintest corner               a corner radius too large for its surface keeps the connection (corner.rs)
 //! Output lines start with `TL ` (state names: maximized minimized activated fullscreen sticky).
 //! Exit 0 on success, 1 if the target toplevel was not found, 2 on setup failure.
+mod corner;
+
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -113,6 +116,9 @@ fn list(st: &St) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("list");
+    if cmd == "corner" {
+        corner::main();
+    }
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => { println!("mintest: SETUP no compositor: {e}"); std::process::exit(2) }
@@ -156,6 +162,6 @@ fn main() {
             settle(&mut q, &mut st, 1500);
             list(&st);
         }
-        _ => { println!("usage: mintest list | min <app_id> | unmin <app_id>"); std::process::exit(2) }
+        _ => { println!("usage: mintest list | min <app_id> | unmin <app_id> | corner"); std::process::exit(2) }
     }
 }

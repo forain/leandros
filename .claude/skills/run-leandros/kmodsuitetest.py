@@ -420,10 +420,10 @@ def main():
         o = run("modprobe -r virtio_net; echo 'blacklist virtio_net' > /tmp/mpd/b.conf; modprobe -C /tmp/mpd my-net-0; echo BA_RC=$?; grep -c '^virtio_net ' /proc/modules; modprobe -C /tmp/mpd virtio_net; echo BN_RC=$?; "
                 "modprobe -C /tmp/mpd --first-time virtio_net; echo FT_RC=$?; grep -c '^virtio_net ' /proc/modules; echo MT11_END")
         check("modprobe.d blacklist stops the alias, not the name; --first-time of a loaded module fails", re.search(r"^BA_RC=0\s*\n0\s*\nBN_RC=0\s*\n", o.replace("\r", ""), re.M) is not None and "Module already in kernel" in o and re.search(r"FT_RC=1\s*\n1\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
-        # -r also removes a soft dependency nobody needs any more.
+        # -r also removes a soft dependency nobody needs any more. The driver's late log line can land behind the count.
         o = run(rr + "modprobe -r virtio_net; rr -r nvme; rm /tmp/mpd/b.conf; echo 'softdep nvme pre: virtio_net' > /tmp/mpd/s.conf; modprobe -C /tmp/mpd nvme; grep -c '^virtio_net ' /proc/modules; "
                 "rr -C /tmp/mpd -r nvme; echo SR_RC=$?; grep -c '^virtio_net ' /proc/modules; rm -r /tmp/mpd; echo MT12_END")
-        check("modprobe -r removes the unused soft dependency", re.search(r"^1\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
+        check("modprobe -r removes the unused soft dependency", re.search(r"^1(?:\[ *\d+\.\d+\].*)?\s*\nSR_RC=0\s*\n0\s*$", o.replace("\r", ""), re.M) is not None, o.strip()[-300:])
         # Parameters reach the module (nvme with disable=1 takes no device) and sysfs shows them, from options lines and arguments.
         # A disk that has just appeared is held open for a moment by whoever looks at it, and the removal is refused (EAGAIN):
         # nr waits until the module is gone.

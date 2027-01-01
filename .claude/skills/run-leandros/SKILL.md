@@ -163,6 +163,9 @@ QEMU's stderr goes to `/tmp/leandros-qemu-stderr.log`.
   - The test checks that frame callbacks continue at about 1/s, that a window mapped while the outputs are off gets its first callback, and that an idle inhibitor there does not resume idle. The outputs must stay off throughout.
   - Exit 0 iff `blanktest: PASS`. Without the ports/cosmic-comp 0002/0003 patches it fails.
   - `blanktest --off`, `--on` and `--status` blank, wake or report the outputs of a running session. They also work on the laptop over SSH.
+- `cornertest.py <arch> [tag]` (`--suite corner`): a corner radius or padding that is too large for its surface.
+  - It boots the same session and runs `/bin/mintest corner` as root against `wayland-1`. Eight clients, layer surfaces and windows, must keep their connection and their frame callbacks.
+  - Exit 0 iff `mintest: corner PASS`. Without the ports/cosmic-comp 0005 patch it fails.
 - `udppeertest.py [arch] [--keep]` (`--suite udppeer`, last in `net-e2e`):
   `udptest peer 10.9.0.1 10.9.0.2` against a real wire. A host-side Python
   peer (MAC 02:50:45:45:52:01, 10.9.0.1/24) speaks raw Ethernet to a second

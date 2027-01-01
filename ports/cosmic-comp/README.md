@@ -3,7 +3,7 @@
 > The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
 > `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
 
-Three patches on cosmic-comp `dec1ee86`. Each fixes a bug that upstream has too; neither
+Four patches on cosmic-comp `dec1ee86`. Each fixes a bug that upstream has too; neither
 dodges a cost of our own. COSMIC is otherwise built unmodified.
 
 | Patch | Bug | Approved |
@@ -11,8 +11,9 @@ dodges a cost of our own. COSMIC is otherwise built unmodified.
 | `0001-toplevel-info-weak-window.patch` | a closed window's last texture leaks | 2026-09-27, for this leak only |
 | `0002-kms-frame-callbacks-while-dpms-off.patch` | no frame callbacks while an output is powered off | lane blankplay 2026-10-18, as an upstream bug (the brief allows those) |
 | `0003-idle-inhibit-ignores-powered-off-outputs.patch` | an idle inhibitor wakes a powered-off screen | lane blankplay 2026-10-18, as above |
+| `0005-corner-radius-reduce-instead-of-error.patch` | a corner radius too large for its surface ends the client | lane w10/panel 2027-01-01, as an upstream bug |
 
-The package `cosmic-comp-leandros` has these three and three more, for the speed on tile-based GPUs (Raspberry Pi 5). They are
+The package `cosmic-comp-leandros` has these four and three more, for the speed on tile-based GPUs (Raspberry Pi 5). They are
 files of the package only, because they do not apply to `dec1ee86` and its smithay:
 
 | Patch | What it changes |
@@ -109,6 +110,32 @@ Firefox takes its wakelock over D-Bus (`org.freedesktop.ScreenSaver`, see
 
 `blanktest` step 4 checks it: an `ext_idle_notification_v1` that went idle must not be
 resumed by an inhibitor on a window of a powered-off output.
+
+# 0005: a too large corner radius is reduced, not an error
+
+## The bug
+A client tells `cosmic_corner_radius_manager_v1` how round its corners are, so that the blur
+behind the surface matches. A radius above half of the smaller side of the surface is a fatal
+protocol error, checked at every commit. The client sets the radius in one place and the size
+in another, so a surface that shrinks for a moment (a panel that collapses, a change of scale)
+can break the rule without asking for anything new. The error ends the whole connection: for
+cosmic-panel that is the panel, the dock and all their applets.
+
+For layer surfaces there is also a padding. A padding with both sides of one axis larger than
+the surface is not always caught, and then the blur gets a negative size: the texture cannot be
+made and the output is not drawn any more.
+
+## The patch
+- The two commit hooks write one warning per surface ("Reduced to fit the surface") instead of
+  posting `RadiusTooLarge` or `PaddingTooLarge`.
+- The values the client asked for stay stored. They are reduced where they are read, against the
+  size at that moment, so a surface that grows again gets its full radius back.
+- The padded rectangle never gets smaller than empty. A negative padding stays allowed.
+
+The errors for a wrong use of the protocol (two objects for one surface) are unchanged.
+
+Test: `/bin/mintest corner` in a session (`.claude/skills/run-leandros/cornertest.py <arch>`,
+suite `corner`).
 
 ## Build
 ```sh
