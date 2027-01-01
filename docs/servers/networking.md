@@ -34,7 +34,7 @@ All are kernel command-line options, read once. [../kernel/boot.md](../kernel/bo
 | `tcp.iw=`, `tcp.rto_min_ms=`, `tcp.sndbuf_kb=` | | Initial window (1 to 1000 segments), smallest retransmission timeout (1 to 5000 ms), send buffer (64 to 16384 KiB) |
 | `net.cadence_us=` | | Time between daemon passes while frames flow (50 to 100000) |
 | `net.lopoll=` | 1 | 0: the daemon polls loopback instead of the caller |
-| `net.loshard=` | 0 | Number of loopback shard stacks ([Loopback](#loopback)) |
+| `net.loshard=` | 4 | Number of loopback shard stacks, 0 = none, at most 16 ([Loopback](#loopback)) |
 | `net.txresv=`, `net.rxresv=` | 4096 | Smallest TCP send or receive that is copied outside the stack lock; 0 turns it off, other values are at least 512 |
 | `net.rxall=1` | off | Lets e1000e, r8169 and macb receive frames for other addresses, for MACVLAN links |
 | `net.nl80211=1` | off | The read-only `nl80211` netlink family |
@@ -90,7 +90,7 @@ Different for AF_UNIX: a socket shared by fork or `dup` *before* it is bound or 
 - `lo` owns all of 127.0.0.0/8 and sends to it without ARP. It takes further addresses of that block (`RTM_NEWADDR`, up to 64 a namespace); other addresses on `lo` are `EOPNOTSUPP`.
 - No checksums are computed on `lo`. A TCP segment is copied once, from the sender's ring into the receiver's.
 - `send` and `recv` poll the loopback stack themselves instead of waking the daemon (`net.lopoll`).
-- With loopback shards (`net.loshard=K`, default off) connected loopback pairs are placed on one of `K` stacks, so independent connections do not share one lock. `/proc/net/loshard` shows the placement.
+- With loopback shards (`net.loshard=K`, default 4, 0 = off) connected loopback pairs are placed on one of `K` stacks, so independent connections do not share one lock. A connection stays on `lo` while no other TCP connection there has moved data in the last 5 s, so a single one runs as without shards. A shard is built when it is first picked and never freed; it gives large buffers (2 MiB receive, 256 KiB send) to 48/K sockets (at least 4) and 256 KiB and 64 KiB to the others; `lo` has 48 large ones of its own. `/proc/net/loshard` shows the placement, and in its `lo busy B open O` line the busy and open TCP sockets of `lo`.
 
 ### netshape link emulator
 

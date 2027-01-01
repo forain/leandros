@@ -1,12 +1,12 @@
 //! Netns-0 loopback shards (lane loshardB, design `loshard.md`).
 //!
 //! One `Interface` + `SocketSet` is one lock, and every loopback TCP pair in netns 0 used to share
-//! it. With `/proc/sys/net/core/loshard` = K > 0 a `connect()` to a registered loopback listener,
+//! it. With `/proc/sys/net/core/loshard` = K > 0 (4 by default) a `connect()` to a registered loopback listener,
 //! made while `LO` has another busy connection, picks one of K extra loopback stacks (sids
 //! `SHARD_BASE + k`), puts a copy of that listener on it and creates the client socket there: the
 //! SYN, SYN-ACK and the accepted child never leave the shard's `LoopDev`, so each pair contends only
 //! with itself. Nothing ever migrates: a connection that was idle on `LO` and turns busy shares `LO`.
-//! K = 0 (the default) means every pair is born on `LO`. Shards are built when first picked and never
+//! K = 0 means every pair is born on `LO`. Shards are built when first picked and never
 //! freed; lowering K only stops new placements.
 
 use super::*;
