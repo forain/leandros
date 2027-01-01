@@ -60,12 +60,33 @@ static void shard_counts(int *tcp, int *listens) {
         if (sscanf(l, "shard %d sid %d tcp %d load %d listens %d", &sh, &sid, &t, &ld, &li) == 5) { *tcp += t; *listens += li; }
     }
 }
-// Listener copies in the shards after a case that closed its listeners: say once after which case, and whose they are. A lid
-// that is still registered belongs to a listener somebody holds open; one that is not was left behind.
+// Listeners other programs of the guest (an sshd) had open before the test: their copies in the shards are not leftovers.
+static int others[256], nothers;
+static void note_others(void) {
+    if (read_file("/proc/net/listen", big, sizeof big) < 0) { printf("FAIL: no /proc/net/listen\n"); fails++; return; }
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int lid; if (sscanf(l, "registered lid %d", &lid) == 1 && nothers < 256) others[nothers++] = lid;
+    }
+    int t, l; shard_counts(&t, &l);
+    printf("before the test: %d listeners open, %d copies, %d TCP sockets in the shards\n", nothers, l, t);
+}
+// The copies in the shards that are not of those listeners, and the TCP sockets that wait for connections to those that are.
+static void copies(int *left, int *others_armed) {
+    *left = *others_armed = 0;
+    if (read_file("/proc/net/listen", big, sizeof big) < 0) { printf("FAIL: no /proc/net/listen\n"); fails++; return; }
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int sh, lid, port, i; char arm[32];
+        if (sscanf(l, "lo#%d lid %d port %d arm %31s", &sh, &lid, &port, arm) != 4) continue;
+        for (i = 0; i < nothers && others[i] != lid; i++);
+        if (i == nothers) ++*left; else if (strcmp(arm, "none")) ++*others_armed;
+    }
+}
+// Copies left after a case that closed its listeners: say once after which case, and whose they are. A lid that is still
+// registered belongs to a listener somebody holds open; one that is not was left behind.
 static void copies_left(const char *after) {
-    static int said; int t, l = 0; if (said) return;
-    for (int i = 0; i < 20; i++) { shard_counts(&t, &l); if (l == 0) return; usleep(50000); }
-    said = 1; printf("after %s: %d listener copies, %d TCP sockets in the shards\n", after, l, t);
+    static int said; int l = 0, o; if (said) return;
+    for (int i = 0; i < 20; i++) { copies(&l, &o); if (l == 0) return; usleep(50000); }
+    said = 1; printf("after %s: %d listener copies left in the shards\n", after, l);
     if (read_file("/proc/net/listen", big, sizeof big) >= 0) printf("%s", big);
 }
 // Wait until the shard TCP count is back at `base`.
@@ -167,7 +188,7 @@ static void case_leak(int iters) {
     CHECK(done >= 100, "leak: only %d iterations", done);
     close(l);
     int t1 = settle(t0, 90);
-    int t, ln; shard_counts(&t, &ln);
+    int ln, o; copies(&ln, &o);
     printf("leak: shard tcp baseline %d, after %d, listener copies %d\n", t0, t1, ln);
     CHECK(t1 <= t0, "leak: shard TCP sockets %d > baseline %d", t1, t0);
     CHECK(ln == 0, "leak: %d shard listener copies remain", ln);
@@ -277,9 +298,9 @@ static void case_lrace(int iters) {
         pthread_join(t, 0);
     }
     usleep(300000);
-    int t, ln; shard_counts(&t, &ln);
+    int ln, base; copies(&ln, &base);
     CHECK(ln == 0, "lrace: %d shard listener copies remain after %d iterations", ln, iters);
-    int base = 0; int t1 = settle(base, 90);
+    int t1 = settle(base, 90);
     CHECK(t1 <= base, "lrace: %d shard TCP sockets remain", t1);
     printf("lrace: %d iterations, copies %d, sockets left %d\n", iters, ln, t1);
 }
@@ -506,6 +527,7 @@ int main(int argc, char **argv) {
     int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
     alarm(560);
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
+    note_others();
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
     case_tuple(0); case_tuple(k); copies_left("tuple");
