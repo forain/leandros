@@ -116,6 +116,7 @@ proved otherwise. Patches are accepted only for upstream bugs, and they live in 
 | [cosmic-comp 0001](../../ports/cosmic-comp/0001-toplevel-info-weak-window.patch) | each closed window left one GL texture alive, because a toplevel handle held a strong reference to its window (a port of Smithay#1562 / cosmic-comp#2084; remove when upstream merges it) |
 | [cosmic-comp 0002](../../ports/cosmic-comp/0002-kms-frame-callbacks-while-dpms-off.patch) | clients stalled while an output was powered off, because nothing drove frame callbacks; a throttled timer sends them |
 | [cosmic-comp 0003](../../ports/cosmic-comp/0003-idle-inhibit-ignores-powered-off-outputs.patch) | an idle inhibitor on a powered-off output no longer switches the outputs back on |
+| [cosmic-comp 0005](../../ports/cosmic-comp/0005-corner-radius-reduce-instead-of-error.patch) | a corner radius or blur padding too large for its surface is reduced to fit; before, the compositor ended the client, and the panel and the dock stayed away |
 | [cosmic-idle 0001](../../ports/cosmic-idle/0001-screen-off-inhibit-no-wake.patch) | cosmic-idle no longer powers the outputs on when Firefox takes its screensaver inhibitor after screen-off |
 
 The packages also carry the patches that lower the cost of a frame on the Pi 5

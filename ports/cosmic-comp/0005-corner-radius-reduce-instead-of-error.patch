@@ -1,0 +1,215 @@
+corner-radius: reduce a too large radius or padding, keep the client
+
+A commit whose corner radius was larger than half the shorter side of the
+surface (or, for a layer, of what the padding leaves) ended the client with
+radius_too_large / padding_too_large. For the panel that is the panel and the
+dock at once: it goes on with a dead connection and nothing restarts it.
+
+The radius was already reduced where it is used, against the size of that
+moment. Now the padding is as well, neither can become negative there, and the
+commit only logs the request, once per surface.
+
+diff --git a/src/wayland/handlers/corner_radius.rs b/src/wayland/handlers/corner_radius.rs
+index 9618e77..c5dac04 100644
+--- a/src/wayland/handlers/corner_radius.rs
++++ b/src/wayland/handlers/corner_radius.rs
+@@ -72,7 +72,7 @@ pub fn surface_corners(states: &SurfaceData, size: Size<i32, Logical>) -> Option
+     let mut guard = states.cached_state.get::<CacheableCorners>();
+ 
+     // guard against corner radius being too large, potentially disconnecting the outline
+-    let half_min_dim = u8::try_from(size.w.min(size.h) / 2).unwrap_or(u8::MAX);
++    let half_min_dim = u8::try_from((size.w.min(size.h) / 2).max(0)).unwrap_or(u8::MAX);
+     let corners = guard.current().0?;
+ 
+     Some([
+@@ -109,12 +109,18 @@ pub fn pad_rect(
+     mut rect: Rectangle<i32, Logical>,
+     padding: &[i32; 4],
+ ) -> Option<Rectangle<i32, Logical>> {
+-    rect.size.h = rect.size.h.checked_sub(padding[0])?;
+-    rect.loc.x += padding[3];
+-    rect.size.w = rect.size.w.checked_sub(padding[1])?;
+-    rect.size.h = rect.size.h.checked_sub(padding[2])?;
+-    rect.size.w = rect.size.w.checked_sub(padding[3])?;
+-    rect.loc.y += padding[0];
++    // Reduce what does not fit: first the top and left padding, then the opposite side. Negative
++    // padding is allowed and grows the rectangle.
++    let top = padding[0].min(rect.size.h.max(0));
++    let left = padding[3].min(rect.size.w.max(0));
++    rect.loc.x = rect.loc.x.checked_add(left)?;
++    rect.loc.y = rect.loc.y.checked_add(top)?;
++    rect.size.h = rect.size.h.checked_sub(top)?;
++    rect.size.w = rect.size.w.checked_sub(left)?;
++    let bottom = padding[2].min(rect.size.h.max(0));
++    let right = padding[1].min(rect.size.w.max(0));
++    rect.size.h = rect.size.h.checked_sub(bottom)?;
++    rect.size.w = rect.size.w.checked_sub(right)?;
+     Some(rect)
+ }
+ 
+diff --git a/src/wayland/protocols/corner_radius.rs b/src/wayland/protocols/corner_radius.rs
+index be6f9ca..62cc424 100644
+--- a/src/wayland/protocols/corner_radius.rs
++++ b/src/wayland/protocols/corner_radius.rs
+@@ -24,6 +24,7 @@ use smithay::{
+     wayland::shell::xdg::XdgShellHandler,
+ };
+ use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use wayland_backend::server::GlobalId;
+ 
+ type ToplevelHookId = Mutex<Option<(HookId, Weak<CosmicCornerRadiusToplevelV1>)>>;
+@@ -607,36 +608,51 @@ where
+     }
+ }
+ 
+-fn xdg_radius_hook<D: 'static>(_state: &mut D, _dh: &DisplayHandle, surface: &WlSurface) {
++/// Set once a surface asked for more than it has room for.
++#[derive(Default)]
++struct OversizeLogged(AtomicBool);
++
++/// A corner radius or padding larger than the surface is reduced where it is used
++/// (`surface_corners`, `pad_rect` in the handler): a resize that crosses a commit is enough to get
++/// here, and a protocol error would end the client with all its windows. Logged once per surface.
++fn log_oversize(
++    dh: &DisplayHandle,
++    surface: &WlSurface,
++    surface_data: &smithay::wayland::compositor::SurfaceData,
++    what: std::fmt::Arguments<'_>,
++) {
++    let logged = surface_data
++        .data_map
++        .get_or_insert_threadsafe(OversizeLogged::default);
++    if !logged.0.swap(true, Ordering::Relaxed) {
++        let pid = surface
++            .client()
++            .and_then(|client| client.get_credentials(dh).ok())
++            .map(|credentials| credentials.pid);
++        tracing::warn!(?surface, ?pid, "Reduced to fit the surface: {what}");
++    }
++}
++
++fn xdg_radius_hook<D: 'static>(_state: &mut D, dh: &DisplayHandle, surface: &WlSurface) {
+     with_states(surface, |surface_data| {
+         let corners = *surface_data
+             .cached_state
+             .get::<CacheableCorners>()
+             .pending();
+-        if surface_data
++        let geometry = surface_data
+             .cached_state
+             .get::<SurfaceCachedState>()
+             .pending()
+-            .geometry
+-            .zip(corners.0.as_ref())
+-            .is_some_and(|(geo, corners)| {
+-                let half_min_dim = (geo.size.w.min(geo.size.h) / 2) as u32;
+-                corners.top_right > half_min_dim
+-                    || corners.top_left > half_min_dim
+-                    || corners.bottom_right > half_min_dim
+-                    || corners.bottom_left > half_min_dim
+-            })
+-            && let Some(hook) = surface_data.data_map.get::<ToplevelHookId>()
++            .geometry;
++        if let Some((geo, corners)) = geometry.zip(corners.0)
++            && corners.exceed(geo.size)
+         {
+-            let hook_ref = hook.lock().unwrap();
+-            if let Some((_, obj)) = hook_ref.as_ref()
+-                && let Ok(obj) = obj.upgrade()
+-            {
+-                obj.post_error(
+-                    cosmic_corner_radius_toplevel_v1::Error::RadiusTooLarge as u32,
+-                    format!("{obj:?} corner radius too large"),
+-                );
+-            }
++            log_oversize(
++                dh,
++                surface,
++                surface_data,
++                format_args!("{corners:?} in a window of {:?}", geo.size),
++            );
+         }
+     });
+ }
+@@ -654,7 +670,7 @@ fn pad_rect(
+     Some(rect)
+ }
+ 
+-fn layer_radius_hook<D: 'static>(_state: &mut D, _dh: &DisplayHandle, surface: &WlSurface) {
++fn layer_radius_hook<D: 'static>(_state: &mut D, dh: &DisplayHandle, surface: &WlSurface) {
+     let bbox = bbox_from_surface_tree(surface, Point::default());
+     with_states(surface, |surface_data| {
+         let corners = *surface_data
+@@ -666,38 +682,26 @@ fn layer_radius_hook<D: 'static>(_state: &mut D, _dh: &DisplayHandle, surface: &
+             .get::<CacheablePadding>()
+             .pending();
+         let empty = Padding::default();
++        let log_padding = || {
++            log_oversize(dh, surface, surface_data, format_args!("{padding:?}"));
++        };
+         let Some(padded_box) = pad_rect(bbox, padding.0.as_ref().unwrap_or(&empty)) else {
+-            if let Some(hook) = surface_data.data_map.get::<LayerHookId>() {
+-                let hook_ref = hook.lock().unwrap();
+-                if let Some((_, obj)) = hook_ref.as_ref()
+-                    && let Ok(obj) = obj.upgrade()
+-                {
+-                    obj.post_error(
+-                        cosmic_corner_radius_layer_v1::Error::PaddingTooLarge as u32,
+-                        format!("{obj:?} padding too large"),
+-                    );
+-                }
+-            }
++            log_padding();
+             return;
+         };
++        if padded_box.size.w < 0 || padded_box.size.h < 0 {
++            log_padding();
++        }
+ 
+-        if corners.0.as_ref().is_some_and(|corners| {
+-            let half_min_dim = (padded_box.size.w.min(padded_box.size.h) / 2) as u32;
+-            corners.top_right > half_min_dim
+-                || corners.top_left > half_min_dim
+-                || corners.bottom_right > half_min_dim
+-                || corners.bottom_left > half_min_dim
+-        }) && let Some(hook) = surface_data.data_map.get::<LayerHookId>()
++        if let Some(corners) = corners.0
++            && corners.exceed(padded_box.size)
+         {
+-            let hook_ref = hook.lock().unwrap();
+-            if let Some((_, obj)) = hook_ref.as_ref()
+-                && let Ok(obj) = obj.upgrade()
+-            {
+-                obj.post_error(
+-                    cosmic_corner_radius_layer_v1::Error::RadiusTooLarge as u32,
+-                    format!("{obj:?} corner radius too large"),
+-                );
+-            }
++            log_oversize(
++                dh,
++                surface,
++                surface_data,
++                format_args!("{corners:?} in a layer of {:?}", padded_box.size),
++            );
+         }
+     });
+ }
+@@ -726,6 +730,17 @@ pub struct Corners {
+     pub bottom_left: u32,
+ }
+ 
++impl Corners {
++    /// Whether a corner is larger than half of the shorter side of `size`.
++    fn exceed(&self, size: smithay::utils::Size<i32, Logical>) -> bool {
++        let half_min_dim = (size.w.min(size.h) / 2).max(0) as u32;
++        self.top_right > half_min_dim
++            || self.top_left > half_min_dim
++            || self.bottom_right > half_min_dim
++            || self.bottom_left > half_min_dim
++    }
++}
++
+ #[derive(Debug, Copy, Clone, Default)]
+ pub struct Padding {
+     pub top: i32,
