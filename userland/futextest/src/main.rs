@@ -579,7 +579,12 @@ fn wake_cost() -> bool {
         for _ in 0..N { futex(word(a), op, 1, core::ptr::null(), 0); }
         t0.elapsed().as_nanos() as u64 / N as u64 };
     let _ = time(FUTEX_WAKE);                       // warm
-    let shared = time(FUTEX_WAKE); let private = time(FUTEX_WAKE | FUTEX_PRIVATE);
+    // In turn, and the fastest round of each: a pause of the host in one round must not count for its kind.
+    let (mut shared, mut private) = (u64::MAX, u64::MAX);
+    for _ in 0..5 {
+        shared = shared.min(time(FUTEX_WAKE));
+        private = private.min(time(FUTEX_WAKE | FUTEX_PRIVATE));
+    }
     println!("wake_cost: vmas={} shared={}ns private={}ns", fill.len() + 1, shared, private);
     for p in fill { unsafe { munmap(p, 4096); } }
     unsafe { munmap(a, 4096); }

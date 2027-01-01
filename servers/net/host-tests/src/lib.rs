@@ -46,6 +46,9 @@ pub(crate) mod edgeseq;
 #[path = "../../src/pollwake.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;
+#[path = "../../src/parkdue.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod parkdue;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
@@ -149,6 +152,8 @@ mod loplace_tests;
 mod edgeseq_tests;
 #[cfg(test)]
 mod pollwake_tests;
+#[cfg(test)]
+mod parkdue_tests;
 #[cfg(test)]
 mod rxnext_tests;
 #[cfg(test)]

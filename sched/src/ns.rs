@@ -1365,7 +1365,7 @@ pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize 
 
 pub struct NetCtl { pub path: &'static str, pub def: u32, pub max: u32, pub pair: bool }
 pub const NETCTL_N: usize = 51;
-/// Slot of `core/loshard` (netns-0 loopback shard count, 0 = off; lane loshardB).
+/// Slot of `core/loshard` (netns-0 loopback shard count, default 4, 0 = off; lane loshardB).
 pub const NETCTL_LOSHARD: usize = 45;
 /// Slot of `ipv4/tcp_keepalive_time`; `_intvl` and `_probes` follow.
 pub const NETCTL_KEEPALIVE: usize = 46;
@@ -1422,7 +1422,7 @@ pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "ipv6/bindv6only", def: 0, max: 1, pair: false },
     NetCtl { path: "ipv4/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "ipv6/route/mtu_expires", def: 600, max: 2147483, pair: false },
-    NetCtl { path: "core/loshard", def: 0, max: 16, pair: false },
+    NetCtl { path: "core/loshard", def: 4, max: 16, pair: false },
     NetCtl { path: "ipv4/tcp_keepalive_time", def: 7200, max: 32767, pair: false },
     NetCtl { path: "ipv4/tcp_keepalive_intvl", def: 75, max: 32767, pair: false },
     NetCtl { path: "ipv4/tcp_keepalive_probes", def: 9, max: 127, pair: false },
