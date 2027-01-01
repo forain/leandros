@@ -60,6 +60,14 @@ static void shard_counts(int *tcp, int *listens) {
         if (sscanf(l, "shard %d sid %d tcp %d load %d listens %d", &sh, &sid, &t, &ld, &li) == 5) { *tcp += t; *listens += li; }
     }
 }
+// Listener copies in the shards after a case that closed its listeners: say once after which case, and whose they are. A lid
+// that is still registered belongs to a listener somebody holds open; one that is not was left behind.
+static void copies_left(const char *after) {
+    static int said; int t, l = 0; if (said) return;
+    for (int i = 0; i < 20; i++) { shard_counts(&t, &l); if (l == 0) return; usleep(50000); }
+    said = 1; printf("after %s: %d listener copies, %d TCP sockets in the shards\n", after, l, t);
+    if (read_file("/proc/net/listen", big, sizeof big) >= 0) printf("%s", big);
+}
 // Wait until the shard TCP count is back at `base`.
 static int settle(int base, int secs) {
     int t, l;
@@ -500,13 +508,15 @@ int main(int argc, char **argv) {
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
-    case_tuple(0); case_tuple(k);
-    case_place(k);
+    case_tuple(0); case_tuple(k); copies_left("tuple");
+    case_place(k); copies_left("place");
     keep_start();
-    case_tuple(0); case_tuple(k);
-    case_backlog(k); case_rawtcp(k); case_buffers(0); case_buffers(k);
-    case_identscan(); case_nettestlike(); case_forkfd(); case_procnet(); case_rawicmp();
-    case_lrace(300);
+    case_tuple(0); case_tuple(k); copies_left("tuple beside a busy connection");
+    case_backlog(k); copies_left("backlog"); case_rawtcp(k); copies_left("rawtcp");
+    case_buffers(0); case_buffers(k); copies_left("buffers");
+    case_identscan(); copies_left("identscan"); case_nettestlike(); copies_left("nettestlike"); case_forkfd(); copies_left("forkfd");
+    case_procnet(); copies_left("procnet"); case_rawicmp(); copies_left("rawicmp");
+    case_lrace(300); copies_left("lrace");
     case_leak(iters);
     keep_stop();
     sysctl_set(old);
