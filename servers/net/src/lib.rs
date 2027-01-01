@@ -12,6 +12,7 @@ mod procstat;
 pub(crate) mod shard;
 mod edgeseq;
 pub mod pollwake;
+pub mod parkdue;
 pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
@@ -3510,9 +3511,12 @@ static INET_SEQ_GEN: AtomicU64 = AtomicU64::new(1);
 /// server ~250 ms away (4464 frames in 24.7 s, none dropped) and a CDN at
 /// ~20 ms at ~25 Mbit/s. 2 MiB (window scale 6, negotiated by smoltcp from
 /// the capacity) allows ~64 Mbit/s at 250 ms and the link rate nearby.
-/// The buffers are allocated up front, so past `TCP_BIG_SOCKETS` TCP sockets
-/// on a stack new ones get the small sizes, and an allocation that fails
-/// falls back by halves (a 2 MiB buffer is one physically contiguous block).
+/// The buffers are allocated up front, so at most `TCP_BIG_SOCKETS` TCP sockets
+/// of a stack (`shard::big_of`) have them and others get the small sizes, and
+/// an allocation that fails falls back by halves (a 2 MiB buffer is one
+/// physically contiguous block). That is 48 x (2 MiB + 256 KiB) = 108 MiB for
+/// each NIC and namespace loopback, and the same for `LO` with all its shards.
+/// A socket in LISTEN does not count and has `TCP_BUF_MIN`.
 const TCP_RX_BUF: usize = 2 * 1024 * 1024;
 const TCP_TX_BUF_DEFAULT: usize = 256 * 1024;
 /// Send buffer of a big TCP socket: `tcp.sndbuf_kb=` on the kernel command line.
@@ -3656,20 +3660,50 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<tcp::Socket<'static>> {
-    let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
-    let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
+/// The buffers of a TCP socket that carries data: large ones with a place in the budget `big`.
+fn tcp_bufs(big: &'static core::sync::atomic::AtomicUsize, by: For) -> Option<(tcp::SocketBuffer<'static>, tcp::SocketBuffer<'static>, Option<smoltcp::storage::Permit>)> {
+    let permit = smoltcp::storage::Permit::take(big, TCP_BIG_SOCKETS);
+    let (rx, tx) = if permit.is_some() { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
     let rxb = alloc_net_buf(rx, TCP_BUF_MIN, TCP_BUF_MIN / 4, by)?;
     let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4, rxb.len(), by)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
-    let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
+    Some((tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb), permit))
+}
+
+/// A socket for connect(2) on a stack with the budget `big`.
+fn new_tcp_socket(big: &'static core::sync::atomic::AtomicUsize, by: For) -> Option<tcp::Socket<'static>> {
+    let (rx, tx, permit) = tcp_bufs(big, by)?;
+    let mut s = tcp_socket(rx, tx, by);
+    if let Some(p) = permit { s.hold_permit(p); }
+    Some(s)
+}
+
+/// A socket for a listener. Its SYN-ACK has the window scale of the large buffer that the connection may get.
+fn new_tcp_arm(by: For) -> Option<tcp::Socket<'static>> {
+    let rx = alloc_net_buf(TCP_BUF_MIN, TCP_BUF_MIN, TCP_BUF_MIN / 4, by)?;
+    let tx = alloc_net_buf(TCP_BUF_MIN / 4, TCP_BUF_MIN / 4, rx.len(), by)?;
+    let mut s = tcp_socket(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx), by);
+    s.plan_rx_capacity(TCP_RX_BUF);
+    Some(s)
+}
+
+/// The connection that an arm became is complete. Without memory it keeps the buffers it has.
+fn grow_tcp_socket(s: &mut tcp::Socket<'static>, big: &'static core::sync::atomic::AtomicUsize, by: For) {
+    let Some((rx, tx, permit)) = tcp_bufs(big, by) else { return };
+    if !s.grow_buffers(rx, tx) { return; }
+    s.count_for(by.cgroup(), sock_count);
+    if let Some(p) = permit { s.hold_permit(p); }
+}
+
+fn tcp_socket(rx: tcp::SocketBuffer<'static>, tx: tcp::SocketBuffer<'static>, by: For) -> tcp::Socket<'static> {
+    let mut s = tcp::Socket::new(rx, tx);
     s.count_for(by.cgroup(), sock_count);
     // Receive-window autotuning: advertise TCP_RX_WIN_INIT first and grow
     // toward the buffer only while the reader drains a window per RTT, so a
     // sender's slow start cannot overshoot a slow link's queue (a 256-frame
     // driver RX queue, an AP) by the whole 2 MiB.
     s.set_rx_autotune(Some(TCP_RX_WIN_INIT));
-    Some(s)
+    s
 }
 
 /// What the packet lists of a UDP socket take, in whole pages: room for `rx` and `tx` datagrams.
@@ -5044,7 +5078,7 @@ fn poll_down(s: &mut NetStack, timestamp: Instant, sid: Sid, keys: &mut sched::W
     readiness_sigs(&mut s.socket_set, &mut s.rdy, sid);
     let changed = nicdown::pass(&mut s.interface, &mut s.socket_set, timestamp);
     let mut mask = readiness_moved(&mut s.socket_set, &mut s.rdy, sid, keys);
-    mask |= listen::maintain(s, sched::monotonic_ns(), keys);
+    mask |= listen::maintain(s, sid, sched::monotonic_ns(), keys);
     sched::preempt_enable_no_resched();
     (changed, mask)
 }
@@ -5072,10 +5106,11 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     let (mut changed, mut mask) = (false, 0u64);
     let mut repolls = 0;
     loop {
+        mask |= listen::refresh(s, sid, sched::monotonic_ns(), keys);
         readiness_sigs(&mut s.socket_set, &mut s.rdy, sid);
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
         mask |= readiness_moved(&mut s.socket_set, &mut s.rdy, sid, keys);
-        mask |= listen::maintain(s, sched::monotonic_ns(), keys);
+        mask |= listen::maintain(s, sid, sched::monotonic_ns(), keys);
         syngate::diag::check(&s.socket_set);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
         repolls += 1;
@@ -5098,7 +5133,7 @@ pub fn net_daemon() -> ! {
     read_net_knobs();
     let (mut prev_tx, mut prev_rx) = (0u64, 0u64);
     loop {
-        NETD_PLANNED_NS.store(0, Ordering::Release);
+        NETD_DUE.running();
         vif::daemon_pass();
         nlsock::poll_notify();
         // This task runs with IRQs masked between parks: let the tick in on
@@ -5106,7 +5141,8 @@ pub fn net_daemon() -> ! {
         // and the wedge scan / watchdog can still run on it (1-CPU boots).
         sched::kthread::cond_resched();
         if !busy_marked { busy_marked = true; sched::wedge::mark(sched::wedge::SLOT_NETD, 1, 0); }
-        if drivers::netdev::take_kick() { procnet::NETD_KICK_PASSES.fetch_add(1, Ordering::Relaxed); }
+        let was_kicked = drivers::netdev::take_kick();
+        if was_kicked { procnet::NETD_KICK_PASSES.fetch_add(1, Ordering::Relaxed); }
         procnet::NETD_PASSES.fetch_add(1, Ordering::Relaxed);
         {
             // Per-pass histograms of frames sent / received since the last pass began.
@@ -5301,16 +5337,39 @@ pub fn net_daemon() -> ! {
         // Every other netns's loopback stack, polled the same way.
         for sid in vif::all_dyn_sids().into_iter().chain(shard::built_sids()) {
             if shard::idle(sid) { continue; }
+            let look_ns = sched::monotonic_ns();
+            if let Some(due) = shard::due_of(sid).and_then(|r| r.rests(look_ns, was_kicked)) {
+                // Not even its lock: the connections there are using it.
+                if due != u64::MAX {
+                    let d = smoltcp::time::Duration::from_micros((due - look_ns).div_ceil(1000));
+                    next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
+                }
+                continue;
+            }
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
-                if let Some(mut dev) = take_lo_dev(s) {
+                if shard::settled(s, sid) {
+                    // What changed since the last pass is published by who changed it, or is listed as dirty for the next.
+                    debug_assert!(sigs_match(&s.socket_set, &s.rdy), "net: shard {} has an edge nobody published", sid);
+                    // Nothing due: the pairs there poll their stack themselves. Only the upkeep.
+                    wake_mask |= listen::maintain(s, sid, sched::monotonic_ns(), &mut wake_keys);
+                    reap_orphans(s);
+                    shard::refresh(sid, &s.socket_set);
+                    let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+                    if let Some(r) = shard::due_of(sid) { r.looked(look_ns, shard::due_ns(delay)); }
+                    if let Some(d) = delay {
+                        next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
+                    }
+                } else if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, sid, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
                     wake_mask |= mask;
                     reap_orphans(s);
                     if sid as usize >= iface::SHARD_BASE { shard::refresh(sid, &s.socket_set); }
-                    if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
+                    let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+                    if let Some(r) = shard::due_of(sid) { r.looked(look_ns, shard::due_ns(delay)); }
+                    if let Some(d) = delay {
                         next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
                     }
                 }
@@ -5410,6 +5469,16 @@ pub fn net_daemon() -> ! {
             if immediate_streak < 8 { continue; }
             sleep_ns = 200_000;
         }
+        let planned = sched::monotonic_ns() + sleep_ns;
+        let mut deadline = NETD_DUE.park(planned);
+        let now = sched::monotonic_ns();
+        if deadline < planned && deadline <= now {
+            // A loopback poll left a timer that is due already: the same rule.
+            immediate_streak += 1;
+            procnet::NETD_IMMEDIATE.fetch_add(1, Ordering::Relaxed);
+            if immediate_streak < 8 { continue; }
+            deadline = now + 200_000;
+        }
         immediate_streak = 0;
         // Keyed park: every kick is a keyed wake of NETD_KEY, so the daemon
         // refines its bit to that key's fingerprint and a keyed wake of some
@@ -5418,8 +5487,6 @@ pub fn net_daemon() -> ! {
         rearm.parked();
         busy_marked = false;
         sched::wedge::mark(sched::wedge::SLOT_NETD, 0, 0);
-        let deadline = sched::monotonic_ns() + sleep_ns;
-        NETD_PLANNED_NS.store(deadline, Ordering::Release);
         sched::block_on_poll_prepare_tag(deadline, &NETD_PARK);
         if drivers::netdev::kicked() {
             sched::block_on_poll_cancel();
@@ -5560,6 +5627,14 @@ fn readiness_sigs(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid) {
         if let Some((_, sk)) = set.slot(i as usize) { if let Some(e) = rdy.sigs.get_mut(i as usize) { *e = sig_of(sk); } }
     }
     rx_fired(sid).lock().reset(n);
+}
+
+/// Every socket that is not dirty is as the last poll recorded it (a check for debug builds).
+fn sigs_match(set: &SocketSet<'static>, rdy: &Rdy) -> bool {
+    (0..set.slot_count()).all(|i| match (set.slot(i), rdy.sigs.get(i)) {
+        (Some((_, sk)), Some(&e)) => e == sig_of(sk) || set.dirty_slots().contains(&(i as u32)),
+        _ => true,
+    })
 }
 
 /// The tags of the sockets whose readiness moved during the poll, or that
@@ -7166,8 +7241,12 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
 
     // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
     // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
+    // Held until this call returns: by then the socket is on its stack, or never will be.
+    let mut _hold = None;
     let sid = if sid == LO && cns == 0 && shard::k() > 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
-        shard::place(remote_endpoint).unwrap_or(sid)
+        let (at, h) = shard::place(remote_endpoint);
+        _hold = h;
+        at
     } else { sid };
 
     // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.
@@ -7258,13 +7337,17 @@ fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockA
         }
     };
 
+    // Two sockets may share a port they bound (SO_REUSEADDR), not a connection: EADDRNOTAVAIL, as in Linux
+    // (`__inet_check_established`). A port picked here is nobody else's.
+    if sock_type == SOCK_STREAM as u8 && !portless && shard::tuple_used(sid, local_port, remote_endpoint) { return err_reply(-99); }
+
     // No plain return in here: the old socket may be gone already (above), and `share_state` below tells the other
     // holders of the description, which would keep its handle.
     let reply = 'r: {
     let mut stack = stack_for(sid);
     if let Some(ref mut s) = *stack {
         if sock_type == SOCK_STREAM as u8 {
-            let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid), For::Caller) else { break 'r err_reply(-12) };
+            let Some(mut socket) = new_tcp_socket(shard::big_of(sid), For::Caller) else { break 'r err_reply(-12) };
 
             // A caller-supplied address must never panic the kernel: an
             // unroutable or malformed endpoint is EINVAL, not unwrap().
@@ -8655,8 +8738,8 @@ pub(crate) fn uninit_vec_upto(want: usize) -> Option<alloc::vec::Vec<u8>> {
 /// softirq too. The daemon is kicked only when the poll left a timer due
 /// before the one the daemon is parked on.
 static LO_INLINE: AtomicBool = AtomicBool::new(true);
-/// The deadline the daemon is parked until (monotonic ns); 0 while it runs.
-static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
+/// Until when the daemon is parked, and the timers it must see before it parks.
+static NETD_DUE: parkdue::ParkDue = parkdue::ParkDue::new();
 
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
@@ -8688,11 +8771,12 @@ fn lo_inline_poll(s: &mut NetStack, sid: Sid) -> Option<InlinePoll> {
     reap_orphans(s);
     if pt != 0 { sched::prof::nadd(8, sched::prof::cyc().wrapping_sub(pt)); sched::prof::nadd(9, 1); }
     let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+    if let Some(r) = shard::due_of(sid) { r.polled(shard::due_ns(delay)); }
     Some(InlinePoll { mask, keys, delay })
 }
 
 /// Publish an inline poll's wakes (no lock held) and wake the daemon only if
-/// its parked deadline is later than the stack's next timer.
+/// its parked deadline is later than the stack's next timer (`parkdue`).
 fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
     let Some(p) = p else { drivers::netdev::kick(); return };
     if p.mask != 0 {
@@ -8704,7 +8788,7 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
     if listen::short() { drivers::netdev::kick(); }
     if let Some(d) = p.delay {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
-        if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
+        if NETD_DUE.note(due) { drivers::netdev::kick(); }
     }
 }
 

@@ -321,7 +321,7 @@ Read once at boot (`/proc/cmdline` shows the line); an unknown or malformed valu
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `net.maxmem_mb=` | `0` (no limit) | the most memory the buffers of all sockets take, in MiB; at the limit new sockets get smaller buffers, then `ENOMEM` | [networking](../servers/networking.md) |
-| `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
+| `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `4`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `net.rxall=` | off | lets `e1000e`, `r8169` and `macb` hand over frames for other addresses (macvlan) | [networking](../servers/networking.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling | [networking](../servers/networking.md) |
 | `net.bcastnet=` | `0` | `1` brings back a wake of every socket waiter at most every 100 ms while the stack is active; for comparisons | [networking](../servers/networking.md#boot-options) |

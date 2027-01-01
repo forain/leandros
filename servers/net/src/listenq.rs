@@ -1,4 +1,6 @@
 //! The queue rules of a TCP listener on one stack (`listen.rs` has the rest).
+//! A listener has a queue on every stack it is on; the completed connections of
+//! all of them count together ([`Share`]), so the backlog holds for the listener.
 //!
 //! Handshakes in progress and completed connections are counted apart:
 //!
@@ -13,13 +15,18 @@
 //! * without cookies (sysctl 0, loopback) one more pushes out the oldest of the
 //!   sender with the most of them, without a reset.
 //!
+//! A socket in LISTEN has small buffers; the connection gets large ones when it
+//! completes (`Host::grow`).
+//!
 //! While nothing can be taken the listener has no socket in LISTEN, and the
 //! interface drops a SYN for its port (`Interface::add_listening`): the client
 //! sends it again and is served once there is room.
 //!
 //! No kernel dependency: the host tests run it on smoltcp interfaces.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::wire::{IpAddress, IpListenEndpoint, IpVersion};
@@ -49,16 +56,40 @@ pub struct Pending {
     pub told: bool,
 }
 
+/// How many completed connections a listener has on all stacks, and how many of them on this one.
+pub struct Share { total: Arc<AtomicUsize>, mine: usize }
+
+impl Share {
+    pub fn new(total: Arc<AtomicUsize>) -> Share { Share { total, mine: 0 } }
+    fn set(&mut self, n: usize) {
+        if n == self.mine { return; }
+        self.total.fetch_add(n.wrapping_sub(self.mine), Ordering::Relaxed);
+        self.mine = n;
+    }
+    pub fn total(&self) -> usize { self.total.load(Ordering::Relaxed) }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) { self.set(0); }
+}
+
+impl Listen {
+    /// No new handshake is taken.
+    fn full(&self) -> bool { self.share.total() > self.backlog }
+    /// Connections came or went on another stack since the last [`maintain_one`]: it has to run before a SYN is looked at.
+    pub(crate) fn stale(&self) -> bool { self.full() == self.arm.is_some() }
+}
+
 /// One listener on one stack (see `listen.rs`).
 pub struct Listen {
     pub lid: u32,
     pub ep: IpListenEndpoint,
     /// The family a wildcard listener is restricted to (None: both).
     pub fam: Option<IpVersion>,
-    /// Big-socket cap of the stack it lives on (`shard::big_cap`).
-    pub cap: usize,
     /// See [`backlog`].
     pub backlog: usize,
+    /// The completed connections of the listener.
+    pub share: Share,
     pub arm: Option<SocketHandle>,
     /// Oldest first.
     pub queue: Vec<Pending>,
@@ -77,6 +108,8 @@ pub struct Listen {
 pub(crate) trait Host {
     /// A fresh LISTEN socket for `l`, None without memory.
     fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle>;
+    /// The connection `h` of listener `lid` is complete: give it large buffers if there is room for them.
+    fn grow(&mut self, set: &mut SocketSet<'static>, lid: u32, h: SocketHandle);
     fn next_seq(&mut self) -> u64;
     /// `net.ipv4.tcp_syncookies`: 0 never, 1 when the handshakes are full, 2 always.
     fn syncookies(&mut self) -> u32;
@@ -181,7 +214,8 @@ pub(crate) fn maintain_one(set: &mut SocketSet<'static>, dead: &mut Vec<SocketHa
         crate::sockfree::remove(set, dead, p.h);
         half -= 1;
     }
-    if ready > l.backlog {
+    l.share.set(ready);
+    if l.full() {
         // Full: the interface drops SYNs until accept() takes one. Handshakes
         // that are in progress still complete, HALF_OPEN of them at most.
         if let Some(a) = l.arm.take() { crate::sockfree::remove(set, dead, a); }
@@ -212,6 +246,7 @@ pub(crate) fn maintain_one(set: &mut SocketSet<'static>, dead: &mut Vec<SocketHa
     for p in l.queue.iter_mut() {
         if !p.told && ready_state(set.get::<tcp::Socket>(p.h).state()) {
             p.told = true;
+            host.grow(set, l.lid, p.h);
             l.seq = host.next_seq();
             moved = true;
         }

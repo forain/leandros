@@ -271,7 +271,7 @@ use crate::iface::TcpStat;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer, RingSpan};
+use crate::storage::{Assembler, Permit, RingBuffer, RingSpan};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, TcpControl, TcpRepr, TcpSeqNumber,
@@ -812,6 +812,11 @@ pub struct Socket<'a> {
     /// LEANDROS: ring generation, bumped by `reset()`. A reservation taken
     /// under an older generation must not touch the rings on commit.
     buf_gen: u32,
+    /// LEANDROS: the place its large buffers take in the caller's budget; given back with them.
+    permit: Option<Permit>,
+    /// LEANDROS: the receive capacity the window scale is chosen for when that is more than the buffer has
+    /// (`plan_rx_capacity`).
+    rx_cap_plan: usize,
     /// LEANDROS: a send / receive reservation is outstanding (single writer,
     /// single reader). Not cleared by `reset()`; only the matching commit
     /// clears it, so a stale commit cannot release a newer reservation.
@@ -987,6 +992,8 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             buf_gen: 0,
+            permit: None,
+            rx_cap_plan: 0,
             tx_resv: false,
             rx_resv: false,
             #[cfg(feature = "tcp-loan")]
@@ -1486,8 +1493,8 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+        let rx_cap = self.rx_buffer.capacity().max(self.rx_cap_plan);
+        let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_cap.leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -1748,7 +1755,45 @@ impl<'a> Socket<'a> {
         let (rx, tx): (&'static mut [u8], &'static mut [u8]) = (&mut [], &mut []);
         self.rx_buffer = SocketBuffer::new(rx);
         self.tx_buffer = SocketBuffer::new(tx);
+        self.permit = None;
         self.buf_gen = self.buf_gen.wrapping_add(1);
+    }
+
+    /// LEANDROS: keep `permit` for as long as the socket has its large buffers.
+    pub fn hold_permit(&mut self, permit: Permit) { self.permit = Some(permit); }
+
+    /// LEANDROS: the receive buffer may grow to `capacity` later (`grow_buffers`): from the next `listen` or `connect` on
+    /// choose the window scale for that, which the SYN fixes for the connection.
+    pub fn plan_rx_capacity(&mut self, capacity: usize) { self.rx_cap_plan = capacity.min(1 << 30); }
+
+    /// LEANDROS: move to larger buffers, with what has arrived, in order or not. False, and nothing changed, if a
+    /// reservation points into the old ones (`pins`), something waits to be sent, or a new one is smaller.
+    pub fn grow_buffers(&mut self, mut rx: SocketBuffer<'a>, tx: SocketBuffer<'a>) -> bool {
+        if self.pins != 0 || cfg!(feature = "tcp-loan") || !self.tx_buffer.is_empty()
+            || rx.capacity() < self.rx_buffer.capacity() || tx.capacity() < self.tx_buffer.capacity() {
+            return false;
+        }
+        let len = self.rx_buffer.len();
+        if !self.assembler.is_empty() {
+            // Bytes past a hole lie in the free part, at the same distance from the in-order data.
+            let free = self.rx_buffer.window();
+            let mut off = 0;
+            while off < free {
+                let part = self.rx_buffer.get_unallocated(off, free - off);
+                let n = part.len();
+                if n == 0 { break; }
+                let _ = rx.write_unallocated(len + off, part);
+                off += n;
+            }
+        }
+        while !self.rx_buffer.is_empty() {
+            let part = self.rx_buffer.dequeue_many(usize::MAX);
+            let _ = rx.enqueue_slice(part);
+        }
+        self.rx_buffer = rx;
+        self.tx_buffer = tx;
+        self.buf_gen = self.buf_gen.wrapping_add(1);
+        true
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -2175,6 +2220,10 @@ impl<'a> Socket<'a> {
             rto_recovery: self.rto_recover.is_some(),
         }
     }
+
+    /// LEANDROS: when the peer was last heard (a fresh connect: when its SYN went out). `None`:
+    /// nothing was sent or received yet.
+    pub fn last_heard(&self) -> Option<Instant> { self.remote_last_ts }
 
     pub fn send_queue(&self) -> usize {
         self.tx_buffer.len()
@@ -9268,6 +9317,81 @@ mod test {
             (buffer.len(), ())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn test_grow_buffers() {
+        let mut s = socket_established_with_buffer_sizes(8, 16);
+        // Move the start of the data to the middle of the ring, so that what follows wraps.
+        s.rx_buffer.enqueue_slice(&[0; 12]);
+        s.rx_buffer.dequeue_many(12);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"ghi"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 16,
+                ..RECV_TEMPL
+            })
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 13,
+                ..RECV_TEMPL
+            })
+        );
+        // Smaller ones are refused.
+        assert!(!s.grow_buffers(SocketBuffer::new(vec![0; 15]), SocketBuffer::new(vec![0; 8])));
+        assert!(!s.grow_buffers(SocketBuffer::new(vec![0; 16]), SocketBuffer::new(vec![0; 7])));
+        assert!(s.grow_buffers(SocketBuffer::new(vec![0; 64]), SocketBuffer::new(vec![0; 32])));
+        assert_eq!((s.recv_capacity(), s.send_capacity(), s.recv_queue()), (64, 32, 3));
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 3,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"def"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 9),
+                window_len: 55,
+                ..RECV_TEMPL
+            })
+        );
+        s.recv(|buffer| {
+            assert_eq!(buffer, b"abcdefghi");
+            (buffer.len(), ())
+        })
+        .unwrap();
+        // Not while data waits to be sent.
+        s.send_slice(b"x").unwrap();
+        assert!(!s.grow_buffers(SocketBuffer::new(vec![0; 128]), SocketBuffer::new(vec![0; 64])));
+    }
+
+    #[test]
+    fn test_plan_rx_capacity() {
+        let mut s = socket_with_buffer_sizes(64, 64);
+        s.plan_rx_capacity(1 << 20);
+        s.listen(LISTEN_END).unwrap();
+        assert_eq!(s.remote_win_shift, 5);
+        assert_eq!(s.recv_capacity(), 64);
     }
 
     #[test]

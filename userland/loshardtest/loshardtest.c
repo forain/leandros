@@ -5,7 +5,11 @@
 // SO_LINGER{1,0}; /proc/net/loshard TCP counts return to baseline), forkfd (a shard socket shared
 // by a forked child), procnet (/proc/net/tcp lists the shard sockets with our uid), rawicmp (raw
 // ICMP echo to 127.0.0.1 while a stream runs; the stream stays byte-exact), lrace (listen/close
-// race loop; no listener copy left in /proc/net/listen).
+// race loop; no listener copy left in /proc/net/listen), place (a connection stays on LO while LO has
+// no other busy one), and with K = 0 and K alike: backlog (one limit for a listener on all stacks), tuple
+// (EADDRNOTAVAIL for a second live connection between the same two ports), rawtcp (what a raw TCP socket sees);
+// buffers (listeners take none of the large buffers, and there are no more of them than TCP_BIG_SOCKETS).
+// The other cases run beside a busy connection on LO, so theirs go to shards.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -272,6 +276,223 @@ static void case_lrace(int iters) {
     printf("lrace: %d iterations, copies %d, sockets left %d\n", iters, ln, t1);
 }
 
+// The busy and open TCP sockets of LO, and the load of the emptiest of `k` shards.
+static void lo_counts(int *busy, int *open_, int *least, int k) {
+    int n = 0; *busy = *open_ = -1; *least = 1 << 30;
+    if (read_file("/proc/net/loshard", big, sizeof big) < 0) return;
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int sh, sid, t, ld;
+        if (sscanf(l, "shard %d sid %d tcp %d load %d", &sh, &sid, &t, &ld) == 4) { if (sh < k) { n++; if (ld < *least) *least = ld; } }
+        else sscanf(l, "lo busy %d open %d", busy, open_);
+    }
+    if (n < k) *least = 0;
+}
+// Wait until LO has no busy socket and `open_` open ones.
+static int lo_quiet(int open_) {
+    int b, o, ld;
+    for (int i = 0; i < 300; i++) { lo_counts(&b, &o, &ld, 0); if (b == 0 && o == open_) return 1; usleep(50000); }
+    printf("lo busy %d open %d, want 0 and %d\n", b, o, open_);
+    return 0;
+}
+struct pair { int c, s; };
+static struct pair pair_open(int l, int port) {
+    struct pair p = {connect_to(port, 0), -1};
+    if (p.c >= 0) p.s = accept_wait(l, 3000);
+    CHECK(p.c >= 0 && p.s >= 0, "place: no pair (%d %d)", p.c, p.s);
+    return p;
+}
+static void pair_close(struct pair p) { if (p.c >= 0) close(p.c); if (p.s >= 0) close(p.s); }
+
+struct cj { int port, fd; pthread_barrier_t *b; };
+static void *conn_at_once(void *a) { struct cj *j = a; pthread_barrier_wait(j->b); j->fd = connect_to(j->port, 0); return 0; }
+
+static void case_place(int k) {
+    if (k <= 0) return;
+    int port, l = mk_listener(&port), b, o, ld; if (l < 0) return;
+    if (!lo_quiet(0)) { CHECK(0, "place: LO is not free at the start"); close(l); return; }
+    // Alone: LO. Beside a busy one: a shard. Alone again: LO.
+    struct pair p1 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == 2 && b == 2, "place: the only pair, LO busy %d open %d, want 2 2", b, o);
+    struct pair p2 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == 2, "place: a second pair, LO open %d, want 2", o);
+    pair_close(p2); pair_close(p1);
+    CHECK(lo_quiet(0), "place: LO is not free after the pairs closed");
+    // Short ones, each made right after the one before was closed: all on LO.
+    int away = 0;
+    for (int i = 0; i < 50; i++) { p1 = pair_open(l, port); lo_counts(&b, &o, &ld, k); if (o != 2) away++; pair_close(p1); }
+    CHECK(away == 0, "place: %d of 50 short connections in a row not on LO", away);
+    // Half closed, data still coming: busy.
+    p1 = pair_open(l, port); shutdown(p1.c, SHUT_WR);
+    char h = 'h'; CHECK(write(p1.s, &h, 1) == 1 && read(p1.c, &h, 1) == 1, "place: no byte to the half-closed end");
+    lo_counts(&b, &o, &ld, k); int was = o;
+    p2 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == was, "place: beside a half-closed pair in use, LO open %d, want %d", o, was);
+    pair_close(p2); pair_close(p1);
+    CHECK(lo_quiet(0), "place: LO is not free after the half-closed pair");
+    // Idle connections do not count as busy, and LO does not collect them.
+    p1 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == 2, "place: alone again, LO open %d, want 2", o);
+    CHECK(lo_quiet(2), "place: an idle pair stays busy");
+    p2 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    CHECK(o == 4 && b == 2, "place: beside an idle pair, LO busy %d open %d, want 2 4", b, o);
+    CHECK(lo_quiet(4), "place: two idle pairs stay busy");
+    lo_counts(&b, &o, &ld, k); int least = ld;
+    struct pair p3 = pair_open(l, port); lo_counts(&b, &o, &ld, k);
+    if (least < 2) CHECK(o == 4, "place: a third pair beside two idle ones, LO open %d, want 4", o);
+    char x = 'x', y = 0;
+    CHECK(write(p1.c, &x, 1) == 1 && read(p1.s, &y, 1) == 1 && y == 'x', "place: the idle pair lost its byte");
+    pair_close(p3); pair_close(p2); pair_close(p1);
+    // Connects at the same moment: at most one takes LO.
+    int most = 0;
+    for (int r = 0; r < 20; r++) {
+        if (!lo_quiet(0)) { CHECK(0, "place: LO is not free before round %d", r); break; }
+        pthread_barrier_t bar; pthread_barrier_init(&bar, 0, 8);
+        pthread_t th[8]; struct cj j[8]; int ss[8];
+        for (int i = 0; i < 8; i++) { j[i] = (struct cj){port, -1, &bar}; pthread_create(&th[i], 0, conn_at_once, &j[i]); }
+        for (int i = 0; i < 8; i++) ss[i] = accept_wait(l, 3000);
+        for (int i = 0; i < 8; i++) { pthread_join(th[i], 0); CHECK(j[i].fd >= 0 && ss[i] >= 0, "place: round %d connect %d failed", r, i); }
+        lo_counts(&b, &o, &ld, k); if (o > most) most = o;
+        for (int i = 0; i < 8; i++) { if (j[i].fd >= 0) close(j[i].fd); if (ss[i] >= 0) close(ss[i]); }
+        pthread_barrier_destroy(&bar);
+    }
+    CHECK(most <= 2, "place: %d open sockets on LO after 8 connects at once, want at most 2", most);
+    close(l);
+    printf("place done, at most %d sockets on LO\n", most);
+}
+
+// A connection on LO with a byte each half second, until `stop`.
+static struct { struct pair p; int l; volatile int stop; pthread_t t; } keep;
+static void *keeper(void *a) {
+    (void)a; char x = 'k';
+    while (!keep.stop) { if (write(keep.p.c, &x, 1) != 1 || read(keep.p.s, &x, 1) != 1) { CHECK(0, "keeper pair broke: %d", errno); break; } usleep(500000); }
+    return 0;
+}
+static void keep_start(void) {
+    int port; keep.l = mk_listener(&port); if (keep.l < 0) return;
+    keep.p = pair_open(keep.l, port); pthread_create(&keep.t, 0, keeper, 0);
+}
+static void keep_stop(void) { if (keep.l < 0) return; keep.stop = 1; pthread_join(keep.t, 0); pair_close(keep.p); close(keep.l); }
+
+static void reset_close(int fd) { struct linger lg = {1, 0}; if (fd < 0) return; setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg); close(fd); }
+static int connected(int fd) {
+    struct sockaddr_in a; socklen_t sl = sizeof a;
+    struct pollfd p = {fd, POLLOUT, 0};
+    return poll(&p, 1, 0) == 1 && !(p.revents & (POLLERR | POLLHUP)) && !getpeername(fd, (void *)&a, &sl);
+}
+
+// 20 connects to a listener with a backlog of 1 that accepts nothing: how many complete, or -1. They are 30 ms apart, and so
+// are their SYNs sent again: handshakes that are in progress together may all complete, also past the backlog (listenq.rs).
+static int backlog_count(int k) {
+    sysctl_set(k);
+    int port, l = mk_listener(&port), c[20], n = 0; if (l < 0) return -1;
+    CHECK(listen(l, 1) == 0, "backlog: listen %d", errno);
+    for (int i = 0; i < 20; i++) { c[i] = connect_to(port, 1); usleep(30000); }
+    // Two rounds of SYN retransmissions.
+    sleep(4);
+    for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) n++;
+    // An accept() makes room for one more, wherever it was.
+    int s = accept_wait(l, 1000), m = 0; CHECK(s >= 0, "backlog: accept %d", errno);
+    for (int j = 0; j < 100 && m <= n; j++) { m = 0; for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) m++; usleep(100000); }
+    CHECK(m > n, "backlog: loshard %d: %d connections after an accept, want %d or more", k, m, n + 1);
+    for (int i = 0; i < 20; i++) reset_close(c[i]);
+    reset_close(s); close(l);
+    return n;
+}
+static void case_backlog(int k) {
+    int a = backlog_count(0), b = backlog_count(k);
+    printf("backlog: %d completed with loshard 0, %d with %d\n", a, b, k);
+    CHECK(a == 2 && b == a, "backlog: %d completed with loshard 0, %d with %d, want 2 (backlog 1)", a, b, k);
+}
+
+static int bound_to(int *port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(*port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t sl = sizeof a;
+    CHECK(bind(s, (void *)&a, sl) == 0, "tuple: bind to port %d: %d", *port, errno);
+    getsockname(s, (void *)&a, &sl); *port = ntohs(a.sin_port);
+    return s;
+}
+static void case_tuple(int k) {
+    sysctl_set(k);
+    int lp, lp2, p = 0, l = mk_listener(&lp), l2 = mk_listener(&lp2); if (l < 0 || l2 < 0) return;
+    int a = bound_to(&p), b = bound_to(&p);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(lp), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, to2 = to;
+    to2.sin_port = htons(lp2);
+    CHECK(connect(a, (void *)&to, sizeof to) == 0, "tuple: loshard %d: first connect %d", k, errno);
+    int s = accept_wait(l, 3000); CHECK(s >= 0, "tuple: accept");
+    errno = 0; int r = connect(b, (void *)&to, sizeof to);
+    CHECK(r < 0 && errno == EADDRNOTAVAIL, "tuple: loshard %d: second connect %d errno %d, want EADDRNOTAVAIL", k, r, errno);
+    char x = 'x', y = 0;
+    CHECK(write(a, &x, 1) == 1 && read(s, &y, 1) == 1 && y == 'x', "tuple: loshard %d: the first connection lost its byte", k);
+    // The same port to another listener is another connection.
+    CHECK(connect(b, (void *)&to2, sizeof to2) == 0, "tuple: loshard %d: connect to another port %d", k, errno);
+    reset_close(a); reset_close(b); reset_close(s); close(l); close(l2);
+    printf("tuple: loshard %d done\n", k);
+}
+
+// How many segments of a connection a raw TCP socket opened after it sees; -1 if there is no such socket.
+static int rawtcp_count(int k) {
+    sysctl_set(k);
+    int port, l = mk_listener(&port), n = 0; if (l < 0) return -1;
+    struct pair p = pair_open(l, port);
+    int r = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP);
+    for (int i = 0; i < 20 && p.c >= 0 && p.s >= 0; i++) { char x = 'r'; CHECK(write(p.c, &x, 1) == 1 && read(p.s, &x, 1) == 1, "rawtcp: the pair lost a byte"); }
+    usleep(200000);
+    if (r < 0) n = -1;
+    else for (;;) {
+        unsigned char b[256]; ssize_t g = recv(r, b, sizeof b, MSG_DONTWAIT); if (g < 0) break;
+        int ih = (b[0] & 15) * 4; if (g >= ih + 4 && ((b[ih + 2] << 8 | b[ih + 3]) == port || (b[ih] << 8 | b[ih + 1]) == port)) n++;
+    }
+    if (r >= 0) close(r);
+    pair_close(p); close(l);
+    return n;
+}
+static void case_rawtcp(int k) {
+    int a = rawtcp_count(0), b = rawtcp_count(k);
+    printf("rawtcp: %d segments with loshard 0, %d with %d\n", a, b, k);
+    CHECK((a > 0) == (b > 0) && (a < 0) == (b < 0), "rawtcp: %d segments with loshard 0, %d with %d", a, b, k);
+}
+
+static int large_now(void) {
+    int b, o, n = -1;
+    if (read_file("/proc/net/loshard", big, sizeof big) < 0) return -1;
+    char *q = strstr(big, "lo busy"); if (q) sscanf(q, "lo busy %d open %d large %d", &b, &o, &n);
+    return n;
+}
+// The bytes `fd` takes while its peer does not read: its send buffer (256 KiB, or 64 KiB in a small socket) and the
+// first receive window (64 KiB; it grows only for a reader).
+static long room(int fd) {
+    long n = 0; fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (int idle = 0; idle < 5 && n < (4 << 20); ) { ssize_t w = write(fd, sbuf, sizeof sbuf); if (w > 0) { n += w; idle = 0; } else { idle++; usleep(50000); } }
+    return n;
+}
+static void case_buffers(int k) {
+    enum { L = 16, C = 8, N = 40 }; int l[L], port[L], t0, li;
+    sysctl_set(k); shard_counts(&t0, &li);
+    int g0 = large_now(); CHECK(g0 >= 0 && g0 <= 48, "buffers: %d large at the start", g0);
+    // 16 listeners, each with a copy in every shard.
+    for (int i = 0; i < L; i++) {
+        struct pair p[C]; l[i] = mk_listener(&port[i]); if (l[i] < 0) return;
+        for (int j = 0; j < C; j++) p[j] = pair_open(l[i], port[i]);
+        for (int j = 0; j < C; j++) { reset_close(p[j].c); reset_close(p[j].s); }
+    }
+    int copies; shard_counts(&t0, &copies); CHECK(k == 0 || copies >= L, "buffers: only %d listener copies", copies);
+    int g1 = large_now(); for (int i = 0; i < 50 && g1 > g0; i++) { usleep(100000); g1 = large_now(); }
+    CHECK(g1 <= g0, "buffers: %d large with %d listener copies and no connection, %d before", g1, copies, g0);
+    long least = 1L << 40;
+    for (int i = 0; i < 8; i++) { struct pair p = pair_open(l[i], port[i]); long r = room(p.c), q = room(p.s); if (q < r) r = q; if (r < least) least = r; reset_close(p.c); reset_close(p.s); }
+    CHECK(least >= 256 << 10, "buffers: a later connection takes only %ld bytes", least);
+    // More connections than the budget: the rest gets small ones, and every one works.
+    static struct pair many[N]; for (int i = 0; i < N; i++) many[i] = pair_open(l[i % L], port[i % L]);
+    int g2 = large_now(); CHECK(g2 > g0 && g2 <= 48, "buffers: %d large with %d pairs, want at most 48", g2, N);
+    for (int i = 0; i < N; i++) { char x = 'b', y = 0; CHECK(write(many[i].c, &x, 1) == 1 && read(many[i].s, &y, 1) == 1 && y == 'b', "buffers: pair %d lost its byte", i); }
+    for (int i = 0; i < N; i++) { reset_close(many[i].c); reset_close(many[i].s); }
+    for (int i = 0; i < L; i++) close(l[i]);
+    int g3 = large_now(); for (int i = 0; i < 100 && g3 > g0; i++) { usleep(100000); g3 = large_now(); }
+    CHECK(g3 <= g0, "buffers: %d large after all closed, %d before", g3, g0);
+    printf("buffers: loshard %d: large %d, %d beside %d listener copies, %d with %d pairs, %d after; a later connection takes %ld bytes\n", k, g0, g1, copies, g2, N, g3, least);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
@@ -279,9 +500,15 @@ int main(int argc, char **argv) {
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
+    case_tuple(0); case_tuple(k);
+    case_place(k);
+    keep_start();
+    case_tuple(0); case_tuple(k);
+    case_backlog(k); case_rawtcp(k); case_buffers(0); case_buffers(k);
     case_identscan(); case_nettestlike(); case_forkfd(); case_procnet(); case_rawicmp();
     case_lrace(300);
     case_leak(iters);
+    keep_stop();
     sysctl_set(old);
     printf(fails ? "loshardtest: %d FAILED\n" : "loshardtest: PASS\n", fails);
     return fails != 0;
