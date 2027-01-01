@@ -1278,6 +1278,8 @@ SUITES = {
                 "host:vkwltest.py",
                 # Wayland frame callbacks while outputs are off (lane regresscov2; own boot, ~1.5 min).
                 "host:blanktest.py",
+                # A corner radius or padding too large for the surface must not end the client, the panel for one (own boot, ~1.5 min).
+                "host:cornertest.py",
                 # xdg-desktop-portal Screenshot in a live COSMIC session: response 0 + non-empty PNG (lane portalreg; own boot).
                 "host:portalshottest.py",
                 # pid-ns zap timeout log + recovery via the pidns.zaptest=1 hook (own boot).
@@ -1570,6 +1572,7 @@ SUITES = {
     "f2fsdio": ["host:f2fsdiotest.py", "host:f2fsdiotest.py --dev nvme"],
     "a64acpi": ["host:a64acpitest.py"],
     "blank": ["host:blanktest.py"],
+    "corner": ["host:cornertest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
     # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
@@ -2114,7 +2117,7 @@ HOST_ARCH_ONLY = {"textroottest.py": "aarch64", "pcmodtest.py": "x86_64", "kvmvh
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
 EXCLUSIVE_GUEST = {"/bin/smpwaketest"}   # its limits are on a wakeup while every CPU of the guest is busy (FleetCI: tasks.exclusive_commands)
-HOST_NEEDS_GL = {"blanktest.py", "portallooptest.py", "portalshottest.py", "powerctltest.py"}
+HOST_NEEDS_GL = {"blanktest.py", "cornertest.py", "portallooptest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
