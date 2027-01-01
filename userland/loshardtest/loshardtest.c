@@ -380,19 +380,20 @@ static int connected(int fd) {
     return poll(&p, 1, 0) == 1 && !(p.revents & (POLLERR | POLLHUP)) && !getpeername(fd, (void *)&a, &sl);
 }
 
-// 20 connects to a listener with a backlog of 1 that accepts nothing: how many complete, or -1.
+// 20 connects to a listener with a backlog of 1 that accepts nothing: how many complete, or -1. They are 30 ms apart, and so
+// are their SYNs sent again: handshakes that are in progress together may all complete, also past the backlog (listenq.rs).
 static int backlog_count(int k) {
     sysctl_set(k);
     int port, l = mk_listener(&port), c[20], n = 0; if (l < 0) return -1;
     CHECK(listen(l, 1) == 0, "backlog: listen %d", errno);
-    for (int i = 0; i < 20; i++) c[i] = connect_to(port, 1);
+    for (int i = 0; i < 20; i++) { c[i] = connect_to(port, 1); usleep(30000); }
     // Two rounds of SYN retransmissions.
     sleep(4);
     for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) n++;
     // An accept() makes room for one more, wherever it was.
     int s = accept_wait(l, 1000), m = 0; CHECK(s >= 0, "backlog: accept %d", errno);
     for (int j = 0; j < 100 && m <= n; j++) { m = 0; for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) m++; usleep(100000); }
-    CHECK(m == n + 1, "backlog: loshard %d: %d connections after an accept, want %d", k, m, n + 1);
+    CHECK(m > n, "backlog: loshard %d: %d connections after an accept, want %d or more", k, m, n + 1);
     for (int i = 0; i < 20; i++) reset_close(c[i]);
     reset_close(s); close(l);
     return n;
