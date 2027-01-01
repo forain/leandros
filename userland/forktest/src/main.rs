@@ -136,6 +136,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_pthread_atfork_hooks_run() { failures += 1; }
     if !test_cow_isolation() { failures += 1; }
     if !test_cow_kernel_write() { failures += 1; }
+    if !test_cow_runs() { failures += 1; }
     if !test_madv_dontfork() { failures += 1; }
     if !test_madv_wipeonfork() { failures += 1; }
     if !test_cow_threads_fork() { failures += 1; }
@@ -539,6 +540,67 @@ unsafe fn test_madv_dontfork() -> bool {
     ok = ok && code == 0
         && check(p, LEN, 0x5151_5151);
     munmap(p as *mut c_void, LEN);
+    report(name, ok)
+}
+
+// Fork maps consecutive shared pages in runs. Runs of every length around the run size, cut by pages nobody touched, by a
+// page without access rights in between and by the end of a page table (2 MiB): the child finds every page in its place, a
+// hole reads as zeros, and what one side writes afterwards the other does not see. A shared mapping next to it stays shared.
+unsafe fn test_cow_runs() -> bool {
+    let name = b"cow_runs\0";
+    const N: usize = 1100; // over two ends of a page table
+    let p = private_region(N * PAGE);
+    let s = mmap(core::ptr::null_mut(), N * PAGE, 3, 0x21, -1, 0) as *mut u8; // MAP_SHARED | MAP_ANONYMOUS
+    if p.is_null() || s as isize == -1 { return report(name, false); }
+    // Runs of 1, 2, .. 45 touched pages with one untouched page after each.
+    let mut there = [false; N];
+    let (mut i, mut len) = (0usize, 1usize);
+    while i < N {
+        for k in i..(i + len).min(N) { there[k] = true; }
+        i += len + 1;
+        len += 1;
+    }
+    let word = |b: *mut u8, i: usize| b.add(i * PAGE + (i % 500) * 8) as *mut u64;
+    for i in 0..N { if there[i] {
+        word(p, i).write_volatile(0xC0_0000 + i as u64);
+        word(s, i).write_volatile(0x5A_0000 + i as u64);
+    } }
+    const SHUT: usize = 1000; // inside a run
+    let mut ok = there[SHUT - 1] && there[SHUT] && there[SHUT + 1] && mprotect(p.add(SHUT * PAGE) as *mut c_void, PAGE, 0) == 0;
+    let want = |i: usize, base: u64| if there[i] { base + i as u64 } else { 0 };
+    // Twice: the first fork converts the mapping, the second finds it shared page by page already.
+    for round in 0..2u64 {
+        let pid = fork();
+        if pid == 0 {
+            if mprotect(p.add(SHUT * PAGE) as *mut c_void, PAGE, 3) != 0 { _exit(1); }
+            for i in 0..N { if word(p, i).read_volatile() != want(i, 0xC0_0000) { _exit(2); } }
+            for i in 0..N { if there[i] && word(s, i).read_volatile() != 0x5A_0000 + i as u64 + round { _exit(3); } }
+            for i in 0..N { word(p, i).write_volatile(7); if there[i] { word(s, i).write_volatile(0x5A_0000 + i as u64 + round + 1); } }
+            _exit(0);
+        }
+        ok = pid > 0 && wait_exit_code(pid) == 0 && ok;
+        for i in 0..N { if there[i] {
+            if i != SHUT && word(p, i).read_volatile() != want(i, 0xC0_0000) { ok = false; }
+            if word(s, i).read_volatile() != 0x5A_0000 + i as u64 + round + 1 { ok = false; }
+        } }
+    }
+    // The parent's side: its writes after a fork do not reach a child that has not looked yet.
+    let mut fds = [0 as c_int; 2];
+    if pipe(fds.as_mut_ptr()) != 0 { return report(name, false); }
+    let pid = fork();
+    if pid == 0 {
+        let mut b = 0u8;
+        if read(fds[0], &mut b as *mut u8 as *mut c_void, 1) != 1 { _exit(1); }
+        for i in 0..N { if i != SHUT && word(p, i).read_volatile() != want(i, 0xC0_0000) { _exit(2); } }
+        _exit(0);
+    }
+    for i in 0..N { if i != SHUT { word(p, i).write_volatile(8); } }
+    ok = write(fds[1], b"x".as_ptr() as *const c_void, 1) == 1 && ok;
+    ok = pid > 0 && wait_exit_code(pid) == 0 && ok;
+    close(fds[0]);
+    close(fds[1]);
+    munmap(p as *mut c_void, N * PAGE);
+    munmap(s as *mut c_void, N * PAGE);
     report(name, ok)
 }
 

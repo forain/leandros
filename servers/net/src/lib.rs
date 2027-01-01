@@ -7578,6 +7578,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
     let sock_domain = tbl.socks[slot].domain as usize;
     let sock_is_raw = tbl.socks[slot].sock_type & 0xf == SOCK_RAW as u8;
     let ofd = tbl.socks[slot].ofd;
+    let ns = tbl.socks[slot].netns();
 
     // An AF_UNIX datagram socket that is not a socketpair end (bound or not):
     // the inbox path (`unixdg`).
@@ -7648,8 +7649,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         SockState::InetConnected { socket_handle, remote_endpoint, sid } => {
             let unported = sock_type == SOCK_DGRAM as u8 && tbl.socks[slot].bound_port == 0;
             drop(tbls);
+            let opts = if sock_type == SOCK_DGRAM as u8 { sock_opts(ofd) } else { SockOpts::DEFAULT };
             // shutdown(SHUT_WR) of a UDP socket: EPIPE, as on Linux.
-            if sock_type == SOCK_DGRAM as u8 && sock_opts(ofd).shut & SHUT_WR_BIT != 0 { return err_reply(-32); }
+            if opts.shut & SHUT_WR_BIT != 0 { return err_reply(-32); }
             // A port connect(AF_UNSPEC) gave up: bind a new one, then send.
             if unported {
                 if let Err(e) = udp_rebind_port(pid, slot) { return err_reply(e); }
@@ -7708,7 +7710,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 remote_endpoint
             };
 
-            let opts = if sock_type == SOCK_DGRAM as u8 { sock_opts(ofd) } else { SockOpts::DEFAULT };
             if sock_type == SOCK_DGRAM as u8 {
                 if let Some(ep) = dest {
                     // A broadcast destination needs SO_BROADCAST (Linux:
@@ -7719,7 +7720,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // Bound to an interface, the socket is on its stack (`bounddev`): it sends there or not at all.
             let to_dev = opts.dev != 0;
             if to_dev {
-                let ns = sock_netns(pid, slot);
                 match dest.map_or_else(|| bounddev::sid(ns, ofd).map(|s| s.unwrap_or(sid)), |ep| bounddev::route(ns, ofd, ep.addr)) {
                     Ok(s) if s == sid => {}
                     Ok(_) => return err_reply(-101), // being moved by another thread
@@ -7727,23 +7727,23 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 }
             } else if let Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) = dest.filter(|_| sock_type == SOCK_DGRAM as u8) {
                 // A policy rule that refuses the destination: no other interface is tried.
-                if iface::policy(sock_netns(pid, slot), [0; 4], a.0, None) == Some(None) { return err_reply(-101); }
+                if iface::policy(ns, [0; 4], a.0, None) == Some(None) { return err_reply(-101); }
             }
             // IPV6_PKTINFO's source address and interface.
             let way = match (&pi, dest) {
                 (Some(p), Some(ep)) => {
                     let oif = if to_dev { opts.dev } else if !ip6::needs_scope(ep.addr) { 0 } else if addr_ptr != 0 { dscope } else { vif::ifindex(sid) };
-                    match p.way(sock_netns(pid, slot), oif, ep.addr) { Ok(w) => w, Err(e) => return err_reply(e) }
+                    match p.way(ns, oif, ep.addr) { Ok(w) => w, Err(e) => return err_reply(e) }
                 }
                 _ => pktinfo6::Way::default(),
             };
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
-            let mc_sid = if way.sid.is_some() && dest.is_some_and(|ep| ep.addr.is_multicast()) { way.sid } else if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
+            let mc_sid = if way.sid.is_some() && dest.is_some_and(|ep| ep.addr.is_multicast()) { way.sid } else if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| ns, ofd, ep.addr)) } else { None };
             // A link-local destination is on the interface its scope id names (0: none named, as before).
             let scoped = match dest {
                 _ if way.sid.is_some() => way.sid,
                 Some(ep) if sock_type == SOCK_DGRAM as u8 && !to_dev && remote_endpoint.is_none() && dscope != 0 && ip6::needs_scope(ep.addr) =>
-                    match ip6::scope_sid(sock_netns(pid, slot), dscope) { Ok(s) => Some(s), Err(e) => return err_reply(e) },
+                    match ip6::scope_sid(ns, dscope) { Ok(s) => Some(s), Err(e) => return err_reply(e) },
                 _ => None,
             };
             // A wildcard UDP server answers from the stack the destination
@@ -7752,7 +7752,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let (sid, socket_handle) = match (&mirrors, dest, mc_sid) {
                 (Some(hs), Some(_), Some(m)) if hs[m as usize].is_some() => (m, hs[m as usize].unwrap()),
                 (Some(hs), ..) if scoped.is_some_and(|m| hs[m as usize].is_some()) => scoped.and_then(|m| Some((m, hs[m as usize]?))).unwrap_or((sid, socket_handle)),
-                (Some(hs), Some(ep), _) => udpany::send_via(sock_netns(pid, slot), hs, (sid, socket_handle), ep.addr),
+                (Some(hs), Some(ep), _) => udpany::send_via(ns, hs, (sid, socket_handle), ep.addr),
                 _ => (sid, socket_handle),
             };
             if way.sid.is_some_and(|t| t != sid) {
@@ -7768,7 +7768,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // datagram leaves there, and answers are heard on both.
             if let (true, None, false, None, None, Some(ep)) = (sock_type == SOCK_DGRAM as u8, &mirrors, to_dev, remote_endpoint, mc_sid, dest) {
                 if !ep.addr.is_multicast() && !iface::is_broadcast(ep.addr) && !(iface::is_lo0(sid) && is_loopback_addr(ep.addr)) {
-                    let to = scoped.or_else(|| iface::route_select(sock_netns(pid, slot), ep.addr));
+                    let to = scoped.or_else(|| iface::route_select(ns, ep.addr));
                     if to.is_some_and(|t| t != sid) && udp_spread(pid, slot, socket_handle, sid) {
                         let Some(d) = try_copy(data) else { return err_reply(-105) };
                         return handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, Some(d), pi);
@@ -7786,7 +7786,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                         // The interface was named: by the scope of a link-local peer, or by IPV6_PKTINFO.
                         None if way.sid.is_some() || (remote_endpoint.is_some() && ip6::needs_scope(ep.addr)) => None,
                         None if sid != LO && !iface::can_route(sid, ep.addr) =>
-                            iface::route_select(sock_netns(pid, slot), ep.addr).filter(|&t| t != sid),
+                            iface::route_select(ns, ep.addr).filter(|&t| t != sid),
                         None => None,
                     };
                     if let Some(to) = to {
@@ -7801,7 +7801,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // Linux. In the socket the datagram would wait for a route, and its sender for an answer.
             if let Some(IpEndpoint { addr: IpAddress::Ipv6(a), .. }) = dest.filter(|_| sock_type == SOCK_DGRAM as u8 && !to_dev) {
                 if !a.is_multicast() && !ip6::needs_scope(IpAddress::Ipv6(a)) && !iface::can_route(sid, IpAddress::Ipv6(a)) {
-                    let ns = sock_netns(pid, slot);
                     if iface::route_select(ns, IpAddress::Ipv6(a)).is_none() { return err_reply(if ns != 0 { -101 } else { no_route_err() }); }
                 }
             }

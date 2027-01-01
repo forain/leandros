@@ -158,13 +158,20 @@ pub unsafe fn exit_wake_main() -> i32 {
 }
 
 unsafe fn exit_wake_twice() -> bool {
-    // One instance across both tries: a retry on a fresh epoll fd could get
-    // the closed one's number and read its stale /proc/epollstat row.
     let ep = epoll_create1(0);
-    let ok = ep >= 0 && (exit_wake_keyed(ep) || exit_wake_keyed(ep));
     // Never closed: a later guard's instance must not reuse this fd and
     // handle, whose /proc/epollstat row outlives the close.
-    ok
+    if ep >= 0 && exit_wake_keyed(ep) { return true; }
+    // The second try runs in a process of its own: the wake names the parent,
+    // and for about one process number in 700 its fingerprint is that of one
+    // of the eventfds, so every child of that parent wakes the wait.
+    let pid = crate::cost::fork();
+    if pid == 0 {
+        let ep = epoll_create1(0);
+        _exit(if ep >= 0 && exit_wake_keyed(ep) { 0 } else { 1 });
+    }
+    let mut st = -1;
+    pid > 0 && crate::cost::waitpid(pid, &mut st, 0) == pid && st == 0
 }
 
 unsafe fn exit_wake_keyed(ep: c_int) -> bool {

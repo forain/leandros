@@ -360,10 +360,13 @@ impl TidWords {
         if self.tries > 1 {
             // Not there after an ordinary prefault: now like a real store, which waits for memory.
             for w in self.words.iter_mut().filter(|w| w.0 != 0) {
-                if super::prefault_user_page_for(w.0, true) && super::prefault_user_page_for(w.0.saturating_add(3), true) { continue; }
-                if mm::buddy::below_reserve(64) { return false; }
-                // A page past the end of its file, a read error: Linux ignores the failed store.
-                w.0 = 0;
+                match super::prefault_user_range_why(w.0, 4, true) {
+                    Ok(()) => {}
+                    // Of the machine, or a cgroup at its limit with nothing to end.
+                    Err(super::NoPage::Memory) => return false,
+                    // A page past the end of its file, a read error: Linux ignores the failed store.
+                    Err(super::NoPage::Access) => w.0 = 0,
+                }
             }
         }
         self.keep_writable();
@@ -439,6 +442,195 @@ fn refused_locked(rq: &crate::runqueue::RunQueue, parent: u32, new_process: bool
         || (pidns != 0 && crate::ns::pid_dead_in_chain(pidns))
 }
 
+/// A copy-on-write copy of the parent's address space, with the mark that tells which walks over all address spaces it is up to
+/// date with, and the number of holds of the parent's lock it took. Nothing is locked before or after.
+/// Err: the errno of the fork. -12: no memory; what was copied is free again.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn copy_parent(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace, crate::aswalk::ForkMark, usize), isize> {
+    // ── The child's page-table root ───────────────────────────────────────
+    let child_pt = unsafe { super::arch_alloc_page_table_root() };
+    if child_pt == 0 {
+        return Err(-12);
+    }
+
+    // ── Clone the parent's address space (COW) ────────────────────────────
+    // A mutable pointer is required (not just `&`): sharing a page
+    // copy-on-write means downgrading the *parent's* own page-table
+    // entries to read-only too, and marking its own VmaRegions as
+    // CoW-tracked, not just the child's.  Exclusive access for the
+    // whole clone comes from the per-address-space busy flag, NOT the
+    // run-queue lock: the clone walks and remaps every VMA and ends in
+    // a TLB-shootdown broadcast, far too long to pin every other CPU's
+    // scheduler loop (see sched::lock_leader_address_space).  It also
+    // serializes against concurrent page faults and mm syscalls by
+    // other threads of the parent, which the old
+    // pointer-with-lock-dropped scheme raced with on SMP.
+    //
+    // Distinguish "no such task" (-3) from "kernel task without an
+    // address space" (-38) before taking the lock, since the lock
+    // helper folds both into None.
+    let parent_tgid_for_quiesce;
+    {
+        let rq = super::RUN_QUEUE.lock();
+        match rq.find_pid(parent_pid).and_then(|t| rq.find_pid(t.tgid)) {
+            Some(leader) => {
+                if leader.address_space.is_none() {
+                    drop(rq);
+                    mm::buddy::free(child_pt, 0);
+                    return Err(-38); // kernel task → can't fork
+                }
+                parent_tgid_for_quiesce = leader.pid;
+            }
+            None => {
+                drop(rq);
+                mm::buddy::free(child_pt, 0);
+                return Err(-3); // ESRCH
+            }
+        }
+    }
+    // Stop-the-world across the CoW clone: sibling threads with stale
+    // writable TLB entries must not run between the PTE downgrades and
+    // the final broadcast shootdown (see quiesce_thread_group's doc).
+    let quiesced =
+        super::quiesce_thread_group(parent_tgid_for_quiesce, parent_pid);
+    let as_raw_ptr: *mut mm::vmm::AddressSpace =
+        match super::lock_leader_address_space(parent_pid) {
+            Some(p) => p,
+            None => {
+                if quiesced { super::unquiesce_thread_group(); }
+                mm::buddy::free(child_pt, 0);
+                return Err(-3); // ESRCH — task vanished since the check above
+            }
+        };
+
+    crate::prof::stamp(46);
+    let clone_t0 = super::monotonic_ns();
+    // Chunked: drop the AS lock (and open an IRQ window) every
+    // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
+    // so only a foreign locker can touch the AS in between; the lock
+    // epoch catches that and the clone restarts (a dropped partial
+    // child undoes its own refcounts). From the third attempt on only a
+    // change of the VMAs does that: others may lock this address space
+    // all the time (`/proc`). Pages they touch in between are copied as
+    // they are found; what a walk over all address spaces did meanwhile
+    // is done to the child again, by a mark taken before the copy.
+    const CLONE_CHUNK_PAGES: usize = 2048;
+    let mut as_raw_ptr = as_raw_ptr;
+    let mut root = child_pt;
+    let mut restarts = 0u32;
+    let mut holds = 0usize;
+    let mut redo = false;
+    let mut vanished = false;
+    let mut early_mark = None;
+    let cloned = 'outer: loop {
+        let lenient = restarts >= 2;
+        drop(early_mark.take());
+        if lenient { early_mark = Some(crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr })); }
+        let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
+        let stale = loop {
+            match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, CLONE_CHUNK_PAGES) } {
+                Ok(true) => {
+                    holds += cur.steps;
+                    break 'outer Some(unsafe { mm::cow::clone_as_finish(&*as_raw_ptr, cur) });
+                }
+                Ok(false) => {}
+                // A pinned page had no frame to be copied into: fail the fork (ENOMEM);
+                // dropping the half-built child undoes its references and frees its root.
+                Err(mm::cow::CloneErr::Oom) => { drop(cur); break 'outer None; }
+                Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; restarts += 1; break cur; }
+            }
+            let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
+            let shape = unsafe { (*as_raw_ptr).shape() };
+            unsafe { super::unlock_address_space(as_raw_ptr); }
+            super::irq_window();
+            // Being killed: nobody will see the child or this answer.
+            if super::signal::fatal_signal_pending() { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
+            as_raw_ptr = match super::lock_leader_address_space(parent_pid) {
+                Some(p) => p,
+                None => { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
+            };
+            let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
+                else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
+            redo = restarts < 3 && mm::failinj::fail(mm::failinj::FORK_REDO);
+            let changed = changed || redo;
+            if changed {
+                holds += cur.steps; restarts += 1; break cur;
+            }
+        };
+        // Restart: the child given up frees its root with everything else, so a fresh one is needed. It is taken first: then it is
+        // always another page, and whoever still uses the old one is found at once, not only when the page is not given out again.
+        root = unsafe { super::arch_alloc_page_table_root() };
+        drop(stale);
+        // Out of memory: what the child given up has just returned may do.
+        if root == 0 { root = unsafe { super::arch_alloc_page_table_root() }; }
+        if root == 0 {
+            unsafe { super::unlock_address_space(as_raw_ptr); }
+            if quiesced { super::unquiesce_thread_group(); }
+            return Err(-12);
+        }
+        // Test only: the copy never ends on the page it began with, so that whoever still uses that one uses a free page.
+        if redo && root == child_pt {
+            let other = unsafe { super::arch_alloc_page_table_root() };
+            if other != 0 { mm::buddy::free(root, 0); root = other; }
+        }
+    };
+    if vanished {
+        if quiesced { super::unquiesce_thread_group(); }
+        return Err(-3); // ESRCH — the task exited while the clone was unlocked
+    }
+    // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
+    let walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
+    unsafe { super::unlock_address_space(as_raw_ptr); }
+    if quiesced { super::unquiesce_thread_group(); }
+    FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
+    report_large_fork(parent_tgid_for_quiesce, super::monotonic_ns().saturating_sub(clone_t0));
+    // `None`: the copy given up has freed its root and every page of its own when it was dropped. A second free here would be
+    // a double free, which corrupts the buddy free list.
+    cloned.map(|a| (a, walks, holds)).ok_or(-12)
+}
+
+/// [`copy_parent`], and if the limit of a cgroup refused a page of it: make room there and copy again, for up to 5 s. The copy
+/// itself cannot: it runs with the parent's address space locked and the other threads stopped. First only page cache goes; if that
+/// was not enough, the policy of the limit decides (`oom::memcg_step`), as Linux does for the page tables of a fork.
+/// Short of memory in the whole machine a fork fails at once.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn copy_parent_at_limit(parent_pid: super::Pid) -> Result<(mm::vmm::AddressSpace, crate::aswalk::ForkMark, usize), isize> {
+    mm::memcg::forget_refusal();
+    let (mut end, mut laps, mut ended) = (0, 0, 0);
+    loop {
+        let r = copy_parent(parent_pid);
+        if !matches!(r, Err(-12)) { return r; }
+        let Some((cg, need)) = crate::oom::take_refusal() else { return r };
+        // The copy given up freed its tables, so there is room for the refused page again. What it takes to get past the same
+        // place is room for all tables: about as many as the parent has. If that did not do (copies of pinned pages, others that
+        // took the room), a little more each time.
+        let need = need + super::proc_page_tables(parent_pid) + 1 + 64 * laps;
+        laps += 1;
+        if laps == 1 {
+            end = super::monotonic_ns() + 5_000_000_000;
+            ended = crate::oom::memcg_victim_gone(cg);
+            // Whatever an earlier look found.
+            mm::memcg::cache_gives(cg);
+            mm::memcg::make_cache_room_of(cg, need);
+        }
+        // After the first refusal the count above, which is a guess, ends nobody.
+        while laps > 1 {
+            if super::signal::fatal_signal_pending() || super::monotonic_ns() > end { return r; }
+            crate::kthread::msleep(1);
+            if !mm::memcg::full(cg, need) { break; }
+            // One more process has ended: copy again before the next one has to, the guess may be too high. Its last pages come
+            // back a little after its address space is gone.
+            let v = crate::oom::memcg_victim_gone(cg);
+            if v != 0 && v != ended {
+                ended = v;
+                crate::kthread::msleep(10);
+                break;
+            }
+            if !crate::oom::memcg_step(cg, need) { return r; }
+        }
+    }
+}
+
 /// [`fork_current`] with clone flags applied (see [`ForkOpts`]).
 pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl FnOnce(u32) -> isize, undo: impl FnOnce(u32)) -> isize {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -473,163 +665,12 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         };
         let stack_size = super::KERNEL_STACK_SIZE;
 
-        // ── Step 2: allocate child page-table root ────────────────────────────
-        let child_pt = unsafe { super::arch_alloc_page_table_root() };
-        if child_pt == 0 {
-            super::free_kstack(stack_base_virt);
-            return -12;
-        }
-
-        // ── Step 3: clone the parent's address space (COW) ────────────────────
-        // A mutable pointer is required (not just `&`): sharing a page
-        // copy-on-write means downgrading the *parent's* own page-table
-        // entries to read-only too, and marking its own VmaRegions as
-        // CoW-tracked, not just the child's.  Exclusive access for the
-        // whole clone comes from the per-address-space busy flag, NOT the
-        // run-queue lock: the clone walks and remaps every VMA and ends in
-        // a TLB-shootdown broadcast, far too long to pin every other CPU's
-        // scheduler loop (see sched::lock_leader_address_space).  It also
-        // serializes against concurrent page faults and mm syscalls by
-        // other threads of the parent, which the old
-        // pointer-with-lock-dropped scheme raced with on SMP.
-        //
-        // Distinguish "no such task" (-3) from "kernel task without an
-        // address space" (-38) before taking the lock, since the lock
-        // helper folds both into None.
-        let parent_tgid_for_quiesce;
-        {
-            let rq = super::RUN_QUEUE.lock();
-            match rq.find_pid(parent_pid).and_then(|t| rq.find_pid(t.tgid)) {
-                Some(leader) => {
-                    if leader.address_space.is_none() {
-                        drop(rq);
-                        super::free_kstack(stack_base_virt);
-                        mm::buddy::free(child_pt, 0);
-                        return -38; // kernel task → can't fork
-                    }
-                    parent_tgid_for_quiesce = leader.pid;
-                }
-                None => {
-                    drop(rq);
-                    super::free_kstack(stack_base_virt);
-                    mm::buddy::free(child_pt, 0);
-                    return -3; // ESRCH
-                }
-            }
-        }
-        // Stop-the-world across the CoW clone: sibling threads with stale
-        // writable TLB entries must not run between the PTE downgrades and
-        // the final broadcast shootdown (see quiesce_thread_group's doc).
-        let quiesced =
-            super::quiesce_thread_group(parent_tgid_for_quiesce, parent_pid);
-        let as_raw_ptr: *mut mm::vmm::AddressSpace =
-            match super::lock_leader_address_space(parent_pid) {
-                Some(p) => p,
-                None => {
-                    if quiesced { super::unquiesce_thread_group(); }
-                    super::free_kstack(stack_base_virt);
-                    mm::buddy::free(child_pt, 0);
-                    return -3; // ESRCH — task vanished since the check above
-                }
-            };
-
-        crate::prof::stamp(46);
-        let clone_t0 = super::monotonic_ns();
-        // Chunked: drop the AS lock (and open an IRQ window) every
-        // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
-        // so only a foreign locker can touch the AS in between; the lock
-        // epoch catches that and the clone restarts (a dropped partial
-        // child undoes its own refcounts). From the third attempt on only a
-        // change of the VMAs does that: others may lock this address space
-        // all the time (`/proc`). Pages they touch in between are copied as
-        // they are found; what a walk over all address spaces did meanwhile
-        // is done to the child again, by a mark taken before the copy.
-        const CLONE_CHUNK_PAGES: usize = 2048;
-        let mut as_raw_ptr = as_raw_ptr;
-        let mut root = child_pt;
-        let mut restarts = 0u32;
-        let mut holds = 0usize;
-        let mut redo = false;
-        let mut vanished = false;
-        let mut early_mark = None;
-        let cloned = 'outer: loop {
-            let lenient = restarts >= 2;
-            drop(early_mark.take());
-            if lenient { early_mark = Some(crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr })); }
-            let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
-            let stale = loop {
-                match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, CLONE_CHUNK_PAGES) } {
-                    Ok(true) => {
-                        holds += cur.steps;
-                        break 'outer Some(unsafe { mm::cow::clone_as_finish(&*as_raw_ptr, cur) });
-                    }
-                    Ok(false) => {}
-                    // A pinned page had no frame to be copied into: fail the fork (ENOMEM);
-                    // dropping the half-built child undoes its references and frees its root.
-                    Err(mm::cow::CloneErr::Oom) => { drop(cur); break 'outer None; }
-                    Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; restarts += 1; break cur; }
-                }
-                let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
-                let shape = unsafe { (*as_raw_ptr).shape() };
-                unsafe { super::unlock_address_space(as_raw_ptr); }
-                super::irq_window();
-                // Being killed: nobody will see the child or this answer.
-                if super::signal::fatal_signal_pending() { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
-                as_raw_ptr = match super::lock_leader_address_space(parent_pid) {
-                    Some(p) => p,
-                    None => { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
-                };
-                let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
-                    else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
-                redo = restarts < 3 && mm::failinj::fail(mm::failinj::FORK_REDO);
-                let changed = changed || redo;
-                if changed {
-                    holds += cur.steps; restarts += 1; break cur;
-                }
-            };
-            // Restart: the child given up frees its root with everything else, so a fresh one is needed. It is taken first: then it is
-            // always another page, and whoever still uses the old one is found at once, not only when the page is not given out again.
-            root = unsafe { super::arch_alloc_page_table_root() };
-            drop(stale);
-            // Out of memory: what the child given up has just returned may do.
-            if root == 0 { root = unsafe { super::arch_alloc_page_table_root() }; }
-            if root == 0 {
-                unsafe { super::unlock_address_space(as_raw_ptr); }
-                if quiesced { super::unquiesce_thread_group(); }
+        // ── Steps 2 and 3: copy the parent's address space (COW) ──────────────
+        let (child_as, mut walks, holds) = match copy_parent_at_limit(parent_pid) {
+            Ok(c) => c,
+            Err(e) => {
                 super::free_kstack(stack_base_virt);
-                return -12;
-            }
-            // Test only: the copy never ends on the page it began with, so that whoever still uses that one uses a free page.
-            if redo && root == child_pt {
-                let other = unsafe { super::arch_alloc_page_table_root() };
-                if other != 0 { mm::buddy::free(root, 0); root = other; }
-            }
-        };
-        if vanished {
-            if quiesced { super::unquiesce_thread_group(); }
-            super::free_kstack(stack_base_virt);
-            return -3; // ESRCH — the task exited while the clone was unlocked
-        }
-        // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let mut walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
-        unsafe { super::unlock_address_space(as_raw_ptr); }
-        if quiesced { super::unquiesce_thread_group(); }
-        FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
-        report_large_fork(parent_tgid_for_quiesce, super::monotonic_ns().saturating_sub(clone_t0));
-        let child_as = match cloned {
-            Some(a) => a,
-            None    => {
-                // `clone_as` builds the child around `child_pt` as a local
-                // `AddressSpace`; on OOM it returns None having already
-                // dropped that AddressSpace, whose `Drop` freed `child_pt`
-                // (and every child page it had mapped). Freeing `child_pt`
-                // again here is a double free that corrupts the buddy free
-                // list — the latent cause of the intermittent `Vector=0xE`
-                // in a later `buddy::free` on a large guest, where the OOM
-                // rollback path actually runs. Only the kernel stack, which
-                // no AddressSpace owns, is freed here.
-                super::free_kstack(stack_base_virt);
-                return -12;
+                return e;
             }
         };
 

@@ -89,6 +89,14 @@ pub mod host {
     }
     /// How many requests the journal of disk `dev` holds.
     pub fn events(dev: usize) -> usize { disk(dev).journal.lock().unwrap().as_ref().map_or(0, |j| j.len()) }
+    /// What the journal holds from request `from` on: the flushes of their own, and whether the last request is a write that
+    /// flushes first and is written through, as a commit record is.
+    pub fn flushes_since(dev: usize, from: usize) -> (usize, bool) {
+        let d = disk(dev);
+        let g = d.journal.lock().unwrap();
+        let j = g.as_ref().map_or(&[][..], |j| &j[from..]);
+        (j.iter().filter(|e| matches!(e, Ev::Flush)).count(), matches!(j.last(), Some(Ev::Write { preflush: true, fua: true, .. })))
+    }
     /// The disk `from` (see [`record`]) after the first `cut` requests of `dev`'s journal and a power loss: what a completed flush
     /// covers is there, FUA writes too, and of every other write each sector is there when `luck` says so. The request at
     /// the cut may have landed in part.

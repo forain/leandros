@@ -62,7 +62,7 @@ def main():
     data = defaultdict(lambda: defaultdict(list))
     for r in raw:
         name = r["bench"]
-        if r.get("case", "").startswith(("blk_", "udp_", "lo_")):
+        if r.get("case", "").startswith(("blk_", "udp_", "lo_", "nothp_")):
             name = r["case"] + "/" + name
         for k, v in r.items():
             if k in SKIP or not isinstance(v, (int, float)):

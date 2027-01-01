@@ -186,8 +186,9 @@ pub unsafe fn map_page(
     arch_map_page(page_table_root, virt, phys, flags.bits())
 }
 
-/// [`map_page`] for `frames.len()` consecutive absent pages from `virt`, walking down once per page table. Returns how many
-/// of them, from the first on, are mapped; fewer than asked: no memory for a page table.
+/// [`map_page`] for `frames.len()` consecutive pages from `virt`, walking down once per page table: absent ones, or ones that
+/// keep their frame and lose rights (fork; the caller flushes afterwards). Returns how many of them, from the first on, are
+/// mapped; fewer than asked: no memory for a page table.
 pub unsafe fn map_run(page_table_root: usize, virt: usize, frames: &[usize], flags: PageFlags) -> usize {
     arch_map_run(page_table_root, virt, frames.as_ptr(), frames.len(), flags.bits())
 }

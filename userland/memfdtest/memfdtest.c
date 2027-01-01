@@ -3,12 +3,14 @@
 // With argument "child" it is the re-exec'd image: it checks /proc/self/exe
 // names a memfd and the seals, then exits 0 ("MEMFD-CHILD-OK").
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
@@ -332,6 +334,85 @@ static void route(void)
     close(fd);
 }
 
+/// Is there anything in /tmp whose name begins with "memfd:"?
+static int in_tmp(void)
+{
+    DIR *d = opendir("/tmp");
+    struct dirent *e;
+    int found = 0;
+    while (d && (e = readdir(d))) found |= !strncmp(e->d_name, "memfd:", 6);
+    if (d) closedir(d);
+    return !d || found;
+}
+
+/// A memfd is a file without a name from the start: what its maker asked for, and nothing of /tmp.
+static void anonymous(void)
+{
+    struct stat a, b;
+    mode_t um = umask(077);
+    int w = inotify_init1(IN_NONBLOCK);
+    ok("anon_watch_tmp", w >= 0 && inotify_add_watch(w, "/tmp", IN_ALL_EVENTS & ~IN_ACCESS & ~IN_OPEN & ~IN_CLOSE) >= 0);
+    int x = syscall(SYS_memfd_create, "same/name", 0), y = syscall(SYS_memfd_create, "same/name", 1 | 8 /*NOEXEC_SEAL*/);
+    ok("anon_same_name_twice", x >= 0 && y >= 0 && fstat(x, &a) == 0 && fstat(y, &b) == 0 && a.st_ino != b.st_ino);
+    ok("anon_mode_is_not_masked", (a.st_mode & 07777) == 0777 && (b.st_mode & 07777) == 0666);
+    ok("anon_is_an_empty_file", S_ISREG(a.st_mode) && a.st_size == 0 && a.st_blocks == 0 && a.st_nlink == 0);
+    ok("anon_owner", a.st_uid == geteuid() && a.st_gid == getegid());
+    ok("anon_cloexec", fcntl(x, F_GETFD) == 0 && fcntl(y, F_GETFD) == FD_CLOEXEC);
+    ok("anon_open_mode", (fcntl(x, F_GETFL) & O_ACCMODE) == O_RDWR);
+    ok("anon_noexec_seal", fcntl(y, F_GET_SEALS) == 0x20);
+    errno = 0;
+    ok("anon_noexec_stays", fchmod(y, 0777) == -1 && errno == EPERM);
+    ok("anon_write_one", write(x, "one", 3) == 3 && fstat(y, &b) == 0 && b.st_size == 0);
+    char ev[4096] __attribute__((aligned(8)));
+    int seen = 0;
+    ssize_t n = w >= 0 ? read(w, ev, sizeof ev) : 0;
+    for (ssize_t at = 0; at < n; ) {
+        struct inotify_event *e = (void *)(ev + at);
+        if (e->len && !strncmp(e->name, "memfd:", 6)) seen++;
+        at += sizeof *e + e->len;
+    }
+    ok("anon_nothing_seen_in_tmp", !seen && !in_tmp());
+    close(w); close(x); close(y);
+    umask(um);
+
+    // A user without rights in /tmp makes its own as well.
+    pid_t p = fork();
+    if (p == 0) {
+        struct stat st;
+        if (geteuid() == 0 && (setgid(1234) || setuid(1234))) _exit(2);
+        int f = syscall(SYS_memfd_create, "user", 1);
+        _exit(!(f >= 0 && fstat(f, &st) == 0 && st.st_uid == geteuid() && st.st_gid == getegid() && ftruncate(f, 8192) == 0));
+    }
+    int st = -1;
+    ok("anon_other_user", p > 0 && waitpid(p, &st, 0) == p && st == 0);
+
+    // No descriptor left: the call fails, and what it had taken is given back (more rounds than the pool has files).
+    p = fork();
+    if (p == 0) {
+        struct rlimit rl = { 0, 0 };
+        int top = dup(0);
+        if (top < 0) _exit(2);
+        rl.rlim_cur = rl.rlim_max = top; // none free
+        if (setrlimit(RLIMIT_NOFILE, &rl)) _exit(3);
+        for (int i = 0; i < 40000; i++) {
+            errno = 0;
+            if (syscall(SYS_memfd_create, "none", 0) != -1 || errno != EMFILE) _exit(4);
+        }
+        close(top);
+        _exit(0);
+    }
+    st = -1;
+    ok("anon_no_descriptor", p > 0 && waitpid(p, &st, 0) == p && st == 0);
+    int good = 0;
+    for (int i = 0; i < 40000; i++) {
+        int f = syscall(SYS_memfd_create, "many", 1);
+        if (f < 0) break;
+        good += close(f) == 0;
+    }
+    if (good != 40000) printf("anon: %d of 40000, errno %d\n", good, errno);
+    ok("anon_made_and_closed", good == 40000);
+}
+
 int main(int argc, char **argv, char **envp)
 {
     if (argc > 2 && !strcmp(argv[1], "namechild")) return namechild(argv[2]);
@@ -535,6 +616,7 @@ int main(int argc, char **argv, char **envp)
     names(self, envp);
 
     first_touch();
+    anonymous();
     route();
 
     printf(fails ? "memfdtest: %d FAILED\n" : "memfdtest: ALL PASS\n", fails);

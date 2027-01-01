@@ -540,8 +540,18 @@ const MAP_MAIN_STACK: u32 = 1 << 16;
 pub const LOCK_BITS: u32 = MAP_MLOCKED | MAP_LOCK_ONFAULT | MAP_LOCK_STACK;
 /// The size of a new stack on Linux (`stack_guard_gap` aside): 132 KiB. A stack counts for at least this much.
 const STACK_LOCKED: usize = 33;
-/// Did any program ever lock its future mappings? Else a new mapping has nothing to look for.
-pub static ANY_LOCK_FUTURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How many address spaces lock their future mappings (mlockall(MCL_FUTURE)). At 0 a new mapping has nothing to look for.
+pub static LOCK_FUTURE_SPACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// What [`AddressSpace::look`] saw of a range.
+pub struct RangeLook {
+    /// It looked up to here: the end of the range, a locked mapping, or as far as one bounded hold goes.
+    pub to: usize,
+    /// Part of what it looked at is not mapped.
+    pub hole: bool,
+    /// The mapping at `to` is locked.
+    pub locked: bool,
+}
 
 /// Range-invalidate hook (KVM stage 2): `fn(as_id, va, len)`, `as_id` being the
 /// address space's page-table root. Called with the address space's `busy`
@@ -1402,6 +1412,7 @@ impl AddressSpace {
     /// for every other last reference.
     pub fn release_contents(&mut self) {
         if self.contents_released { return; }
+        self.set_lock_future(0, 0);
         self.contents_released = true;
         let f = SPACE_END_HOOK.load(Ordering::Acquire);
         if f != 0 {
@@ -3724,7 +3735,7 @@ impl AddressSpace {
     /// calloc returned stale data: hash tables with live-looking slots holding
     /// a NULL key, double frees ("Scudo ERROR: invalid chunk state").
     ///
-    /// The whole range in one hold: for ranges the caller knows to be small. `madvise` uses [`Self::covers`] and
+    /// The whole range in one hold: for ranges the caller knows to be small. `madvise` uses [`Self::look`] and
     /// [`Self::drop_pages`] with an interrupt window between holds.
     pub fn discard_range(&mut self, virt: usize, len: usize) -> bool {
         let virt = virt & !(PAGE_SIZE - 1);
@@ -5200,7 +5211,7 @@ impl AddressSpace {
     /// back those they had. After an install the caller drops the pages ([`Self::drop_pages`]) and after both it brings the
     /// page-table entries in line ([`Self::mprotect_pages`]). Holes are passed over. Unlike on Linux a guard is a VMA of its own.
     pub fn set_guard(&mut self, addr: usize, end: usize, on: bool) -> isize {
-        if !self.only_private_anon(addr, end) || (on && self.first_locked(addr, end).is_some()) { return -22; }
+        if !self.only_private_anon(addr, end) || (on && self.any_locked(addr, end)) { return -22; }
         // Only a guard is cut for a removal: the rest stays as it is.
         let cut = |s: &Self, b: usize| on || s.find(b).is_some_and(|r| r.map_flags & MAP_GUARD != 0);
         for b in [addr, end] { if cut(self, b) && self.try_split_at(b).is_err() { return -12; } }
@@ -5243,7 +5254,12 @@ impl AddressSpace {
 
     /// `limit`: how many pages the caller may lock, for a new mapping whose maker did not know that it needs its own.
     pub fn set_lock_future(&mut self, bits: u32, limit: usize) {
-        if bits != 0 { ANY_LOCK_FUTURE.store(true, Ordering::SeqCst); }
+        if self.contents_released { return; } // its share of the count is given back
+        match (self.lock_future != 0, bits != 0) {
+            (false, true) => { LOCK_FUTURE_SPACES.fetch_add(1, Ordering::SeqCst); }
+            (true, false) => { LOCK_FUTURE_SPACES.fetch_sub(1, Ordering::SeqCst); }
+            _ => {}
+        }
         self.lock_future = bits;
         self.future_limit = limit;
     }
@@ -5286,10 +5302,25 @@ impl AddressSpace {
         (pages, at)
     }
 
-    /// The first address in `[at, end)` whose mapping is locked.
-    pub fn first_locked(&self, at: usize, end: usize) -> Option<usize> {
-        if self.locked == 0 { return None; }
-        self.overlapping(at, end).find(|r| r.map_flags & MAP_MLOCKED != 0).map(|r| r.start.max(at))
+    /// Is a mapping in `[at, end)` locked? In one hold, for a caller that visits every mapping of the range in it anyway.
+    fn any_locked(&self, at: usize, end: usize) -> bool {
+        self.locked != 0 && self.overlapping(at, end).any(|r| r.map_flags & MAP_MLOCKED != 0)
+    }
+
+    /// What a walk over `[at, end)` must know before it changes anything, as far as one bounded hold goes, or up to the first
+    /// locked mapping if `keep_locked`. What it says holds until the address space is let go: the change belongs into the same hold.
+    pub fn look(&self, at: usize, end: usize, keep_locked: bool) -> RangeLook {
+        let (mut to, mut hole) = (at, false);
+        for _ in 0..WALK_BUDGET / 2 {
+            if to >= end { break; }
+            let Some(e) = self.index.from(to).filter(|e| e.start < end) else { return RangeLook { to: end, hole: true, locked: false } };
+            hole |= e.start > to;
+            if keep_locked && self.locked != 0 && self.regions[e.slot as usize].as_ref().is_some_and(|r| r.map_flags & MAP_MLOCKED != 0) {
+                return RangeLook { to: e.start.max(to), hole, locked: true };
+            }
+            to = e.end.min(end);
+        }
+        RangeLook { to, hole, locked: false }
     }
 
     /// mlock, munlock and mlockall: give the mappings of `[at, end)` (page aligned) the lock markers `bits`, as far as one bounded

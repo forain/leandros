@@ -297,6 +297,7 @@ fn zombie_loop(n: &str, contend: bool) {
             break 'out;
         }
         if c == 0 {
+            unsafe { libc::setpgid(0, 0); }
             if contend { for _ in 0..6 { if pipe().is_none() { break; } unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0); } } }
             exit_(0);
         }
@@ -322,6 +323,13 @@ fn zombie_loop(n: &str, contend: bool) {
         if kr != 0 {
             let was = bad_kill; bad_kill += 1;
             if was == 0 && first.is_empty() { first = trunc(format!("iter {} pid {}: kill(pid,0)={}", it, c, strerror(ke)), 160); }
+        }
+        // The zombie is the only member of its group: a signal to the group succeeds too.
+        for sig in [0, libc::SIGKILL] {
+            if unsafe { libc::kill(-c, sig) } == 0 { continue; }
+            let e = errno();
+            bad_kill += 1;
+            if first.is_empty() { first = trunc(format!("iter {} pid {}: kill(-pid,{})={}", it, c, sig, strerror(e)), 160); }
         }
         close(fd);
         if waitpid(c, None, 0) != c { fail!(n, "iter {}: waitpid: {}", it, strerror(errno())); break 'out; }

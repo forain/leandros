@@ -466,6 +466,170 @@ fn table_at_limit() -> Result<(), String> {
     Ok(())
 }
 
+/// clone(flags) without a stack of its own, with `word` as the place of the number the flags ask for.
+fn raw_clone(flags: i64, word: *mut u32) -> i32 {
+    // Argument order: x86_64 has the child's word fourth, aarch64 fifth.
+    unsafe { crate::syscall(if cfg!(target_arch = "x86_64") { 56 } else { 220 }, flags, 0usize, word, word, word) as i32 }
+}
+
+/// Untouched memory: a page of it needs a table too.
+fn untouched() -> *mut u8 {
+    let p = unsafe { mmap(std::ptr::null_mut(), 4 * MIB, 3, 0x22, -1, 0) };
+    if p as isize == -1 { unsafe { _exit(20) } }
+    ((p as usize).next_multiple_of(2 * MIB)) as *mut u8
+}
+
+/// A fork at the limit takes page cache away, like every other use of memory, and does not fail. The room left is moved page by page
+/// past each step of the fork: the root of the copy, its tables, the page of the child's tid word.
+fn fork_in_cache() -> Result<(), String> {
+    const FILE: &str = "/root/oommemcgf.bin";
+    const TABLES: usize = 96;
+    let g = Cg::new(ROOT, "oomt12")?;
+    let (max, d) = (g.f("memory.max"), g.0.clone());
+    put(&max, "24M")?;
+    let st = reap(g.child(|| {
+        use std::io::{Read, Seek, Write};
+        let mut buf = vec![7u8; MIB];
+        let Ok(mut f) = fs::File::create(FILE) else { return 1 };
+        for _ in 0..32 { if f.write_all(&buf).is_err() { return 2; } }
+        if f.sync_all().is_err() { return 3; }
+        drop(f);
+        let Ok(mut f) = fs::File::open(FILE) else { return 4 };
+        // One page in each of many tables: the copy needs as many.
+        let p = unsafe { mmap(std::ptr::null_mut(), TABLES * 2 * MIB, 3, 0x22, -1, 0) };
+        if p as isize == -1 { return 5; }
+        for i in 0..TABLES { unsafe { p.add(i * 2 * MIB).write_volatile(1); } }
+        for k in 0..64usize {
+            if put(&max, &(24 * MIB + k * 4096).to_string()).is_err() { return 6; }
+            // Fill what is free with cache again: the file is larger than the limit, so what is read next is not there.
+            if (k % 8 == 1 || k == 0) && f.rewind().is_err() { return 7; }
+            for _ in 0..if k == 0 { 32 } else { 4 } { if f.read_exact(&mut buf).is_err() { return 8; } }
+            if stat(&d, "file") < M { return 9; }
+            let word = untouched() as *mut u32;
+            const CHILD_SETTID: i64 = 0x0100_0000;
+            let pid = raw_clone(CHILD_SETTID | 17, word);
+            if pid == 0 { unsafe {
+                let me = crate::syscall(if cfg!(target_arch = "x86_64") { 39 } else { 172 }) as u32;
+                _exit(if word.read_volatile() == me { 0 } else { 1 })
+            } }
+            if pid < 0 { println!("memcg_fork_cache: {k} pages more: errno {}", errno()); return 10; }
+            let st = reap(pid);
+            if st != 0 { println!("memcg_fork_cache: {k} pages more: child {st:#x}"); return 11; }
+        }
+        0
+    }));
+    let _ = fs::remove_file(FILE);
+    let killed = event(&g.0, "oom_kill");
+    want(st == 0 && killed == 0, || format!("forks in a cgroup full of page cache: status {st:#x} (9: no page cache, 10: a fork failed, 11: its child has no tid word), oom_kill {killed}"))
+}
+
+/// Run `f` in a child that is a member of `g` and may not be ended. When it has written a byte to its pipe, the limit is put to what
+/// the cgroup has, and it gets a byte back.
+fn squeezed(g: &Cg, f: impl FnOnce(&dyn Fn()) -> i32) -> Result<i32, String> {
+    let (mut a, mut b) = ([0i32; 2], [0i32; 2]);
+    if unsafe { crate::pipe(a.as_mut_ptr()) != 0 || crate::pipe(b.as_mut_ptr()) != 0 } { return Err(format!("pipe: errno {}", errno())); }
+    let pid = g.child(|| {
+        if put("/proc/self/oom_score_adj", "-1000").is_err() { return 22; }
+        unsafe { crate::alarm(30); crate::close(a[0]); crate::close(b[1]); }
+        f(&|| unsafe {
+            let mut c = 1u8;
+            if crate::write(a[1], &c, 1) != 1 || crate::read(b[0], &mut c, 1) != 1 { _exit(23) }
+        })
+    });
+    let mut c = 0u8;
+    unsafe { crate::close(a[1]); crate::close(b[0]); }
+    let ready = unsafe { crate::read(a[0], &mut c, 1) } == 1;
+    let set = if ready { put(&g.f("memory.max"), &g.current().to_string()) } else { Ok(()) };
+    unsafe { crate::write(b[1], &c, 1); crate::close(a[0]); crate::close(b[1]); }
+    let st = reap(pid);
+    let _ = put(&g.f("memory.max"), "max");
+    set.map(|()| st)
+}
+
+/// No room and nobody to end: clone says ENOMEM, not that the address of the pidfd is bad.
+fn pidfd_at_limit() -> Result<(), String> {
+    const PIDFD: i64 = 0x1000;
+    let mut last = 0;
+    for _ in 0..8 {
+        let g = Cg::new(ROOT, "oomt13")?;
+        last = squeezed(&g, |squeeze| {
+            touch(2);
+            let word = untouched() as *mut u32;
+            // Also brings in what the call itself needs.
+            if raw_clone(PIDFD | 17, 16 as *mut u32) != -1 || errno() != 14 { return 1; }
+            squeeze();
+            let r = raw_clone(PIDFD | 17, word);
+            if r == -1 && errno() == crate::ENOMEM { return 0; }
+            if r == -1 { errno() } else { 100 }
+        })?;
+        // 100: there was still room for the page. A signal: there was, and none for what the program did next.
+        if last != 100 << 8 && signaled(last) != Some(crate::SIGSEGV) { break; }
+    }
+    want(last == 0, || format!("clone with CLONE_PIDFD at the limit: status {last:#x} (0xe00: EFAULT, 0x6400: always room)"))
+}
+
+/// The word of a thread that ends is cleared even if that takes a copy of its page and the limit is reached: somebody else goes for
+/// it, as long as the process of the thread goes on. A thread that waits for the word would sleep for ever.
+fn exit_word_at_limit() -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    const MODE: &str = "/proc/leandros_killunwind";
+    const TID: i64 = if cfg!(target_arch = "x86_64") { 218 } else { 96 };
+    const EXIT: i64 = if cfg!(target_arch = "x86_64") { 60 } else { 93 };
+    let was_on = fs::read_to_string(MODE).map_or(false, |t| t.starts_with("mode on"));
+    let mut seen = 0;
+    let mut r = Ok(());
+    for mode in ["on", "off"] {
+        // Linux has no such file, and ends threads in one way.
+        let _ = fs::write(MODE, mode);
+        for _ in 0..8 {
+            let g = match Cg::new(ROOT, "oomt14") { Ok(g) => g, Err(e) => { r = Err(e); break; } };
+            let st = squeezed(&g, |squeeze| {
+                let p = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 0x22, -1, 0) };
+                if p as isize == -1 { return 1; }
+                let (word, go) = unsafe { (&*(p as *const AtomicU32), &*(p.add(4096) as *const AtomicU32)) };
+                word.store(1, SeqCst);
+                std::thread::spawn(move || {
+                    unsafe { crate::syscall(TID, word as *const AtomicU32); }
+                    go.store(1, SeqCst);
+                    while go.load(SeqCst) != 2 { std::thread::yield_now(); }
+                    // This stack is its own again, and the page of the flag.
+                    go.store(3, SeqCst);
+                    while go.load(SeqCst) != 4 { std::thread::yield_now(); }
+                    unsafe { crate::syscall(EXIT, 0); }
+                });
+                while go.load(SeqCst) != 1 { std::thread::yield_now(); }
+                // It shares the page of the word, and is the one to go.
+                let hog = unsafe { fork() };
+                if hog == 0 {
+                    if put("/proc/self/oom_score_adj", "1000").is_err() { unsafe { _exit(24) } }
+                    touch(4);
+                    go.store(9, SeqCst);
+                    loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300)); // for the hog's 4 MiB; short of that the test only sees less
+                go.store(2, SeqCst);
+                while go.load(SeqCst) != 3 { std::thread::yield_now(); }
+                squeeze();
+                go.store(4, SeqCst);
+                let t0 = std::time::Instant::now();
+                while word.load(SeqCst) != 0 && t0.elapsed().as_secs() < 10 { std::thread::yield_now(); }
+                let left = word.load(SeqCst);
+                unsafe { crate::kill(hog, 9); }
+                reap(hog);
+                if left == 0 { 0 } else { 2 }
+            });
+            let ended = event(&g.0, "oom_kill");
+            r = st.and_then(|st| want(st == 0, || format!("killunwind {mode}: status {st:#x} (2: the word is not cleared), oom_kill {ended}")));
+            if r.is_err() { break; }
+            if ended > 0 { seen += 1; break; }
+        }
+        if r.is_err() { break; }
+    }
+    let _ = fs::write(MODE, if was_on { "on" } else { "off" });
+    r?;
+    want(seen == 2, || "the store never met the limit".into())
+}
+
 /// The page cache counts, and makes room when the limit is reached: nobody is ended for it.
 fn cache_makes_room() -> Result<(), String> {
     const FILE: &str = "/root/oommemcg.bin";
@@ -604,7 +768,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_memfd", memfd_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_listener", listener_at_limit), ("memcg_unix", unix_at_limit), ("memcg_udp_server", udp_server_at_limit), ("memcg_dying", dying_counted), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_memfd", memfd_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_fork_cache", fork_in_cache), ("memcg_pidfd", pidfd_at_limit), ("memcg_exit_word", exit_word_at_limit), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_listener", listener_at_limit), ("memcg_unix", unix_at_limit), ("memcg_udp_server", udp_server_at_limit), ("memcg_dying", dying_counted), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

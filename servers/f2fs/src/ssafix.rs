@@ -14,6 +14,9 @@
 //!   block that the SIT has as free, a node among data or data among nodes: that is damage, and stays as it is.
 //! - A commit block says that the entries are right only when nothing was passed over and nothing left. The mark is tied to the version and
 //!   Linux carries it on. It saves the next walk, nothing else.
+//! - A walk that does not get to the end leaves its place in the commit block: all nodes in front of that block of the file table were
+//!   looked at, and nothing was passed over or left. The corrections up to there are in the same checkpoint or an older one. The next
+//!   walk begins there. The first block with something passed over or left holds the place back, so it is looked at again.
 //!
 //! A block that no file has is not looked at.
 
@@ -23,6 +26,32 @@ use alloc::vec::Vec;
 /// u32: CRC over the checkpoint version and a tag. In the private area, after `resv::CP_RESV_SIG`.
 pub(crate) const CP_SSA_SIG: usize = 2076;
 const _: () = assert!(CP_SSA_SIG == resv::CP_RESV_SIG + 4);
+
+/// u32: how many blocks of the file table a walk that is not done has behind it (none: 0), and after it a u32: CRC over the checkpoint
+/// version, that number and a tag. An older kernel ignores both and writes zeros.
+pub(crate) const CP_SSA_AT: usize = CP_SSA_SIG + 4;
+
+fn at_sig(ver: &[u8], at: &[u8]) -> [u8; 4] {
+    let mut f = *b"\0\0\0\0\0\0\0\0\0\0\0\0SSA-PART";
+    f[..8].copy_from_slice(&ver[..8]);
+    f[8..12].copy_from_slice(&at[..4]);
+    lxchain::linux_crc(&f).to_le_bytes()
+}
+
+/// Write the place `at` into commit block `b` (its version is in place).
+pub(crate) fn set_place(b: &mut [u8; BLOCK_SIZE], at: u32) {
+    if at == 0 { return; }
+    w32(b, CP_SSA_AT, at);
+    let s = at_sig(&b[CP_VER..], &b[CP_SSA_AT..]);
+    b[CP_SSA_AT + 4..CP_SSA_AT + 8].copy_from_slice(&s);
+}
+
+/// The place in commit block `b`; 0: none. `foreign` and `big_cp` as for [`known_good`].
+pub(crate) fn place_in(b: &[u8; BLOCK_SIZE], foreign: bool, big_cp: bool) -> u32 {
+    if foreign && big_cp { return 0; }
+    let ver = &b[if foreign { CP_OWN_VER } else { CP_VER }..];
+    if b[CP_SSA_AT + 4..CP_SSA_AT + 8] == at_sig(ver, &b[CP_SSA_AT..]) { r32(b, CP_SSA_AT) } else { 0 }
+}
 
 fn sig(ver: &[u8]) -> [u8; 4] {
     let mut f = *b"\0\0\0\0\0\0\0\0SSA-GOOD";
@@ -64,6 +93,8 @@ const MOVES_MAX: usize = 8;
 struct Walk {
     port: u32,
     rep: Report,
+    /// The block of the file table it began with.
+    from: u32,
     /// Blocks that could not be read. Never asked for again: a bad sector may take seconds each time.
     bad: Vec<u64>,
     /// Blocks of the SIT and the SSA seen last, and the next place to use.
@@ -215,13 +246,16 @@ impl Walk {
     }
 
     fn all(&mut self) -> Result<(), Stop> {
-        let (sb, ssa0) = {
-            let g = lock_vol(self.port).ok_or(Stop)?;
+        let (sb, ssa0, from) = {
+            let mut g = lock_vol(self.port).ok_or(Stop)?;
             if !wanted(&g) { return Err(Stop); }
-            (g.sb, ssa_blk(&g, 0).ok_or(Stop)?)
+            // (a place behind the end is none; at the end only the mark was missing)
+            if g.ssa_at as u64 > nids(&g.sb) / NAT_ENTRY_PER_BLK as u64 { g.ssa_at = 0; }
+            (g.sb, ssa_blk(&g, 0).ok_or(Stop)?, g.ssa_at)
         };
+        self.from = from;
         // (1 and 2 in front of the root are not files: Linux's names for its own tables)
-        for block in 0..(nids(&sb) / NAT_ENTRY_PER_BLK as u64) as u32 {
+        for block in from..(nids(&sb) / NAT_ENTRY_PER_BLK as u64) as u32 {
             let first = block * NAT_ENTRY_PER_BLK as u32;
             let Some(nat) = self.look(sb.nat_addr(block) as u64, false)? else { continue };
             for (nid, e) in (first..).zip(nat.chunks_exact(NAT_ENTRY_SIZE)).skip(if block == 0 { sb.root_ino.min(3) as usize } else { 0 }) {
@@ -233,6 +267,12 @@ impl Walk {
                     if self.suspect(&sb, ssa0, nid, ver, Some(i), a)? { self.settle(nid, Some(i), a)?; }
                 }
                 sched::kthread::cond_resched();
+            }
+            // Under the lock, as the corrections were made: no checkpoint has the place without them.
+            if self.rep.unread + self.rep.left == 0 {
+                let mut g = lock_vol(self.port).ok_or(Stop)?;
+                if !wanted(&g) { return Err(Stop); }
+                g.ssa_at = g.ssa_at.max(block + 1);
             }
         }
         Ok(())
@@ -270,15 +310,17 @@ fn icsum_fits(seed: u32, b: &[u8; BLOCK_SIZE]) -> bool {
 /// Walk the volume on `port`. None: not wanted, or it ended early.
 pub(crate) fn run(port: u32) -> Option<Report> {
     let t0 = sched::monotonic_ns();
-    let mut w = Walk { port, rep: Report::default(), bad: Vec::new(), tables: [const { (0, Vec::new()) }; 16], turn: 0 };
+    let mut w = Walk { port, rep: Report::default(), from: 0, bad: Vec::new(), tables: [const { (0, Vec::new()) }; 16], turn: 0 };
     if !wanted(&*lock_vol(port)?) { return None; }
     let done = w.all().is_ok();
     let r = w.rep;
-    if done && r.unread == 0 && r.left == 0 { if let Some(mut g) = lock_vol(port) { if wanted(&g) { g.ssa_ok = true; } } }
+    if done && r.unread == 0 && r.left == 0 { if let Some(mut g) = lock_vol(port) { if wanted(&g) { (g.ssa_ok, g.ssa_at) = (true, 0); } } }
     dbg_str(if done { "[F2FS] ssafix: " } else { "[F2FS] ssafix: ended early; " }); dbg_dec(r.fixed as usize);
     dbg_str(" owner(s) corrected, not readable "); dbg_dec(r.unread as usize);
     dbg_str(", damaged and left alone "); dbg_dec(r.left as usize);
-    dbg_str(", ms "); dbg_dec((sched::monotonic_ns().saturating_sub(t0) / 1_000_000) as usize); dbg_str("\n");
+    dbg_str(", ms "); dbg_dec((sched::monotonic_ns().saturating_sub(t0) / 1_000_000) as usize);
+    if w.from > 0 { dbg_str(", went on at block "); dbg_dec(w.from as usize); dbg_str(" of the file table"); }
+    dbg_str("\n");
     done.then_some(r)
 }
 

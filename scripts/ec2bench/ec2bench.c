@@ -971,7 +971,7 @@ static void fs_pwrite4k(double secs) {
     emit("pwrite_4k", "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, err);
 }
 // Overwrites of a cached 1 MiB file, `len` bytes a call, by `nt` threads with a file each (kernel knob `fscore.onecopy=`).
-struct ow { char p[480]; size_t len; double secs; uint64_t ops; int err; };
+struct ow { char p[480]; size_t len; double secs; uint64_t ops, ns; int err; };
 static void *ow_worker(void *x) {
     struct ow *w = x;
     const size_t size = 1u << 20;
@@ -986,21 +986,77 @@ static void *ow_worker(void *x) {
             size_t at = (size_t)(w->ops % (size / w->len)) * w->len;
             if (pwrite(fd, buf + at, w->len, (off_t)at) != (ssize_t)w->len) w->err = errno ? errno : EIO;
         }
+    w->ns = now_ns() - t0;
     close(fd); unlink(w->p); free(buf);
     return 0;
 }
-static void fs_overwrite(const char *name, size_t len, int nt, double secs) {
+// Runs the `nt` (up to 4) writers for `secs`. Returns an errno; *ops = what they did together, *ns = what one operation of one took.
+static int ow_run(size_t len, int nt, double secs, uint64_t *ops, double *ns) {
     pthread_t t[4]; struct ow w[4];
+    uint64_t took = 0; int err = 0, up = 0;
     memset(w, 0, sizeof w);
     for (int i = 0; i < nt; i++) {
         char rel[32]; snprintf(rel, sizeof rel, "work/ow%d", i); fs_path(w[i].p, sizeof w[i].p, rel);
         w[i].len = len; w[i].secs = secs;
     }
-    uint64_t t0 = now_ns(), ops = 0; int err = 0;
-    for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, ow_worker, &w[i]);
-    for (int i = 0; i < nt; i++) { pthread_join(t[i], 0); ops += w[i].ops; if (w[i].err) err = w[i].err; }
+    *ops = 0;
+    while (up < nt && !(err = pthread_create(&t[up], 0, ow_worker, &w[up]))) up++;
+    for (int i = 0; i < up; i++) { pthread_join(t[i], 0); *ops += w[i].ops; took += w[i].ns; if (w[i].err) err = w[i].err; }
+    *ns = (double)took / (double)(*ops ? *ops : 1);
+    return err;
+}
+static void fs_overwrite(const char *name, size_t len, int nt, double secs) {
+    uint64_t t0 = now_ns(), ops; double ns;
+    int err = ow_run(len, nt, secs, &ops, &ns);
     double e = (double)(now_ns() - t0) / 1e9;
     emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 * nt / (double)(ops ? ops : 1), err);
+}
+// O_DIRECT overwrites of blocks that are on the disk already, `len` bytes a call one after the other, by `nt` threads with a 16 MiB
+// file each. The files are written, synced and part of a checkpoint before the clock starts, so a call is only the transfer and what
+// the file system does around it. `len` 0: 4 KiB pwrite + fsync instead, over a 1 MiB window of each file, through the page cache.
+#define DW_SIZE ((size_t)16 << 20)
+struct dw { char p[480]; size_t len; double secs; uint64_t ops; int err, fd; char *buf; };
+static void dw_setup(struct dw *w) {
+    w->fd = -1;
+    if (posix_memalign((void **)&w->buf, 4096, 1u << 20)) { w->buf = 0; w->err = ENOMEM; return; }
+    memset(w->buf, 0x3d, 1u << 20);
+    int fd = open(w->p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) { w->err = errno; return; }
+    for (size_t o = 0; o < DW_SIZE && !w->err; o += 1u << 20) if (pwrite(fd, w->buf, 1u << 20, (off_t)o) != 1 << 20) w->err = errno ? errno : EIO;
+    if (!w->err && fsync(fd)) w->err = errno;
+    close(fd);
+    if (!w->err && (w->fd = open(w->p, O_WRONLY | (w->len ? O_DIRECT : 0))) < 0) w->err = errno;
+}
+static void *dw_worker(void *x) {
+    struct dw *w = x;
+    size_t len = w->len ? w->len : 4096, span = w->len ? DW_SIZE : 1u << 20;
+    uint64_t t0 = now_ns(), lim = (uint64_t)(w->secs * 1e9);
+    for (; !w->err && now_ns() - t0 < lim; w->ops++) {
+        errno = 0;
+        if (pwrite(w->fd, w->buf, len, (off_t)(w->ops % (span / len) * len)) != (ssize_t)len || (!w->len && fsync(w->fd))) { w->err = errno ? errno : EIO; break; }
+    }
+    return 0;
+}
+static void fs_dwrite(const char *name, size_t len, int nt, double secs) {
+    pthread_t t[4]; struct dw w[4];
+    memset(w, 0, sizeof w);
+    uint64_t ops = 0; int err = 0;
+    for (int i = 0; i < nt; i++) {
+        char rel[32]; snprintf(rel, sizeof rel, "work/dw%d", i); fs_path(w[i].p, sizeof w[i].p, rel);
+        w[i].len = len; w[i].secs = secs; dw_setup(&w[i]);
+        if (w[i].err) err = w[i].err;
+    }
+    sync();
+    uint64_t t0 = now_ns();
+    if (!err) {
+        for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, dw_worker, &w[i]);
+        for (int i = 0; i < nt; i++) { pthread_join(t[i], 0); ops += w[i].ops; if (w[i].err) err = w[i].err; }
+    }
+    double e = (double)(now_ns() - t0) / 1e9;
+    for (int i = 0; i < nt; i++) { if (w[i].fd >= 0) close(w[i].fd); unlink(w[i].p); free(w[i].buf); }
+    if (!ops) { emit(name, "\"errno\":%d", err ? err : EIO); return; }
+    if (len) emit(name, "\"mb_per_s\":%.1f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops * (double)len / e / 1e6, e * 1e6 * nt / (double)ops, err);
+    else emit(name, "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 * nt / (double)ops, err);
 }
 static void fs_fstat_hot(double secs) {
     char p[512]; fs_path(p, sizeof p, "mid");
@@ -1237,6 +1293,10 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("randread_cached")) fs_rand("randread_4k_cached", 0, secs);
     else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
     else if (FC("write_fsync")) fs_write_fsync(secs);
+    else if (FC("write_fsync4")) fs_dwrite("write_fsync_4k_t4", 0, 4, secs);
+    else if (FC("dwrite128k")) fs_dwrite("dwrite_128k_t1", 128u << 10, 1, secs);
+    else if (FC("dwrite128k4")) fs_dwrite("dwrite_128k_t4", 128u << 10, 4, secs);
+    else if (FC("dwrite1m")) fs_dwrite("dwrite_1m_t1", 1u << 20, 1, secs);
     else if (FC("bigappend")) fs_bigappend_fsync(secs);
     else if (FC("pwrite4k")) fs_pwrite4k(secs);
     else if (FC("overwrite256")) fs_overwrite("overwrite_256_t1", 256, 1, secs);
@@ -1270,15 +1330,19 @@ static void fs_bench(int argc, char **argv) {
 static volatile sig_atomic_t sp_stop;
 static void sp_signal(int s) { sp_stop = s; }
 static const char *const sp_cases[] = {"seqread_cached", "seqread_cold", "randread_cached", "stat_hot", "stat_cold",
-                                       "stat_missing", "create_unlink", "write_fsync", "copy"};
+                                       "stat_missing", "create_unlink", "write_fsync", "copy",
+                                       "overwrite256", "overwrite4k", "overwrite64k", "overwrite4k4"};
 #define SP_NCASES (sizeof sp_cases / sizeof *sp_cases)
+#define SP_NDEFAULT 9         // the cases that run when none is named; the others only when asked for
 static const char sp_help[] =
-    "usage: ec2bench speed DIR [case...]     (cases may also be comma separated; default: all)\n"
+    "usage: ec2bench speed DIR [case...]     (cases may also be comma separated; default: those of the first line)\n"
     "  cases: seqread_cached seqread_cold randread_cached stat_hot stat_cold stat_missing create_unlink write_fsync copy\n"
+    "         overwrite256 overwrite4k overwrite64k overwrite4k4\n"
     "  Prints `BENCH <fs>_<case>_ns=<n>`, lower is better, median of up to 7 repetitions. The operation is: 4 KiB read\n"
     "  (seqread_*, randread_cached) or copied and synced (copy), one stat (stat_*), one create plus unlink, one 4 KiB pwrite plus\n"
-    "  fsync. Needs about 140 MiB free in DIR; works in DIR/pfspeed.<pid> and removes it. The cold cases drop all caches and\n"
-    "  need root; on a file system in memory (tmpfs) they read the same as the cached ones.\n"
+    "  fsync, one pwrite of that size over cached data (overwrite*; overwrite4k4: 4 threads, each its own file). Needs about\n"
+    "  140 MiB free in DIR; works in DIR/pfspeed.<pid> and removes it. The cold cases drop all caches and need root; on a file system\n"
+    "  in memory (tmpfs) they read the same as the cached ones.\n"
     "  Speed test: fleet perf --arch <arch> <base sha> <head sha> -- /bin/ec2bench speed /tmp\n"
     "  Both sides must have this command. To compare an older version, commit this file on top of it and take that commit as\n"
     "  the base: git checkout <newer> -- scripts/ec2bench/ec2bench.c\n";
@@ -1387,6 +1451,9 @@ static int sp_rep(int c, double *ns) {
         } while (!err && !sp_stop && now_ns() - t0 < SP_SLICE);
         *ns = (double)(now_ns() - t0) / (double)ops;
         close(fd); unlink(p);
+    } else if (c >= SP_NDEFAULT) {
+        static const size_t len[] = {256, 4096, 65536, 4096};
+        err = ow_run(len[c - SP_NDEFAULT], c == SP_NDEFAULT + 3 ? 4 : 1, (double)SP_SLICE / 1e9, &ops, ns);
     } else {
         fs_path(p, sizeof p, "big"); fs_path(q, sizeof q, "work/copy");
         int in = open(p, O_RDONLY);
@@ -1417,7 +1484,7 @@ static int speed(int argc, char **argv) {
             if (c == SP_NCASES) { fprintf(stderr, "speed: unknown case %s\n%s", s, sp_help); return 2; }
             cases |= 1 << c;
         }
-    if (!cases) cases = (1 << SP_NCASES) - 1;
+    if (!cases) cases = (1 << SP_NDEFAULT) - 1;
     char type[64];
     sp_fstype(argv[2], type, sizeof type);
     if (snprintf(fs_root, sizeof fs_root, "%s/pfspeed.%d", argv[2], (int)getpid()) >= (int)sizeof fs_root - 32) { fprintf(stderr, "speed: DIR is too long\n"); return 2; }

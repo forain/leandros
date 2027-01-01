@@ -296,7 +296,10 @@ fn find(mqs: &[Option<Mq>], ns: u64, name: &[u8]) -> Option<usize> {
 /// mqd. `attr` = (mq_maxmsg, mq_msgsize) when the caller passed one.
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false, None)
+    let number = match crate::OpenNumber::take(pid, oflag) { Ok(n) => n, Err(e) => return e as isize };
+    let r = open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false, None);
+    number.end(r as i64);
+    r
 }
 
 /// `ask`: asked with the queue there and its rights checked, before there is a descriptor. A refusal leaves a new queue in
@@ -313,7 +316,7 @@ fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Optio
     // Linux reserves the descriptor first: without one nobody is asked and no queue is made.
     if ask.is_some() {
         let mut tbls = TblSlot::new();
-        if let Err(e) = get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| t.alloc_fd().map(|_| ()).ok_or(t.no_fd)) { return e as isize; }
+        if let Err(e) = get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| if t.can_open() { Ok(()) } else { Err(t.no_fd) }) { return e as isize; }
     }
     // Before the lock: memory for a queue that may have to be made.
     let mut own = Vec::new();
@@ -390,7 +393,7 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     let access = if oflag & O_PATH != 0 { O_PATH } else { oflag & O_ACCMODE };
     let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | access;
     let mut tbls = TblSlot::new();
-    let fd = match get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| match t.alloc_fd() { Some(f) => Ok((t, f)), None => Err(t.no_fd) }) {
+    let fd = match get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| match t.alloc_opened() { Some(f) => Ok((t, f)), None => Err(t.no_fd) }) {
         Ok((tbl, fd)) => {
             tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd

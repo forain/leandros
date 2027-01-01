@@ -8,7 +8,7 @@
 
 use super::*;
 use core::sync::atomic::Ordering;
-use mm::vmm::{AddressSpace, LockFill, LockPopulate, ANY_LOCK_FUTURE, MAP_LOCK_ONFAULT, MAP_MLOCKED};
+use mm::vmm::{AddressSpace, LockFill, LockPopulate, LOCK_FUTURE_SPACES, MAP_LOCK_ONFAULT, MAP_MLOCKED};
 
 const PAGE: usize = mm::buddy::PAGE_SIZE;
 const EPERM: isize = -1;
@@ -49,7 +49,7 @@ pub struct NewLock {
 impl NewLock {
     #[inline]
     pub fn new(asked: bool) -> Self {
-        let limit = if asked || ANY_LOCK_FUTURE.load(Ordering::Relaxed) { Some(limit()) } else { None };
+        let limit = if asked || LOCK_FUTURE_SPACES.load(Ordering::Relaxed) != 0 { Some(limit()) } else { None };
         NewLock { asked, limit, bits: 0, refused: false }
     }
 
@@ -80,6 +80,18 @@ impl NewLock {
     pub fn fill(&self, at: usize, len: usize) {
         if self.bits != 0 { fill(at, at + len.next_multiple_of(PAGE), LockFill::Range, true); }
     }
+}
+
+/// Is a mapping in `[at, end)` locked? In bounded holds: what another thread does meanwhile may be seen or not.
+pub fn any_locked(at: usize, end: usize) -> bool {
+    let mut at = at;
+    while at < end {
+        let Some(Some(s)) = with_current_address_space(|a| (a.locked_pages() != 0).then(|| a.look(at, end, true))) else { return false };
+        if s.locked { return true; }
+        at = s.to;
+        if at < end { irq_window(); if sched::signal::fatal_signal_pending() { return false; } }
+    }
+    false
 }
 
 /// Set the lock markers of `[at, end)` in bounded holds, each of which checks `limit` for what it locks.
