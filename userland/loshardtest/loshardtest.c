@@ -60,6 +60,35 @@ static void shard_counts(int *tcp, int *listens) {
         if (sscanf(l, "shard %d sid %d tcp %d load %d listens %d", &sh, &sid, &t, &ld, &li) == 5) { *tcp += t; *listens += li; }
     }
 }
+// Listeners other programs of the guest (an sshd) had open before the test: their copies in the shards are not leftovers.
+static int others[256], nothers;
+static void note_others(void) {
+    if (read_file("/proc/net/listen", big, sizeof big) < 0) { printf("FAIL: no /proc/net/listen\n"); fails++; return; }
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int lid; if (sscanf(l, "registered lid %d", &lid) == 1 && nothers < 256) others[nothers++] = lid;
+    }
+    int t, l; shard_counts(&t, &l);
+    printf("before the test: %d listeners open, %d copies, %d TCP sockets in the shards\n", nothers, l, t);
+}
+// The copies in the shards that are not of those listeners, and the TCP sockets that wait for connections to those that are.
+static void copies(int *left, int *others_armed) {
+    *left = *others_armed = 0;
+    if (read_file("/proc/net/listen", big, sizeof big) < 0) { printf("FAIL: no /proc/net/listen\n"); fails++; return; }
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int sh, lid, port, i; char arm[32];
+        if (sscanf(l, "lo#%d lid %d port %d arm %31s", &sh, &lid, &port, arm) != 4) continue;
+        for (i = 0; i < nothers && others[i] != lid; i++);
+        if (i == nothers) ++*left; else if (strcmp(arm, "none")) ++*others_armed;
+    }
+}
+// Copies left after a case that closed its listeners: say once after which case, and whose they are. A lid that is still
+// registered belongs to a listener somebody holds open; one that is not was left behind.
+static void copies_left(const char *after) {
+    static int said; int l = 0, o; if (said) return;
+    for (int i = 0; i < 20; i++) { copies(&l, &o); if (l == 0) return; usleep(50000); }
+    said = 1; printf("after %s: %d listener copies left in the shards\n", after, l);
+    if (read_file("/proc/net/listen", big, sizeof big) >= 0) printf("%s", big);
+}
 // Wait until the shard TCP count is back at `base`.
 static int settle(int base, int secs) {
     int t, l;
@@ -159,7 +188,7 @@ static void case_leak(int iters) {
     CHECK(done >= 100, "leak: only %d iterations", done);
     close(l);
     int t1 = settle(t0, 90);
-    int t, ln; shard_counts(&t, &ln);
+    int ln, o; copies(&ln, &o);
     printf("leak: shard tcp baseline %d, after %d, listener copies %d\n", t0, t1, ln);
     CHECK(t1 <= t0, "leak: shard TCP sockets %d > baseline %d", t1, t0);
     CHECK(ln == 0, "leak: %d shard listener copies remain", ln);
@@ -269,9 +298,9 @@ static void case_lrace(int iters) {
         pthread_join(t, 0);
     }
     usleep(300000);
-    int t, ln; shard_counts(&t, &ln);
+    int ln, base; copies(&ln, &base);
     CHECK(ln == 0, "lrace: %d shard listener copies remain after %d iterations", ln, iters);
-    int base = 0; int t1 = settle(base, 90);
+    int t1 = settle(base, 90);
     CHECK(t1 <= base, "lrace: %d shard TCP sockets remain", t1);
     printf("lrace: %d iterations, copies %d, sockets left %d\n", iters, ln, t1);
 }
@@ -493,22 +522,47 @@ static void case_buffers(int k) {
     printf("buffers: loshard %d: large %d, %d beside %d listener copies, %d with %d pairs, %d after; a later connection takes %ld bytes\n", k, g0, g1, copies, g2, N, g3, least);
 }
 
+// A listener open all the time, as an sshd's: connections at once give it a copy on every shard. The copies stay while it is
+// open, the other cases do not count them, and they go when it closes.
+static int open_listener, open_port;
+static void open_fill(int k) {
+    int c[32], s[32], n = 4 * k > 32 ? 32 : 4 * k;
+    for (int i = 0; i < n; i++) {
+        c[i] = connect_to(open_port, 0); s[i] = accept_wait(open_listener, 3000); CHECK(c[i] >= 0 && s[i] >= 0, "open: pair %d", i);
+        char x = 'o'; if (c[i] >= 0) CHECK(write(c[i], &x, 1) == 1, "open: write errno %d", errno);
+    }
+    for (int i = 0; i < n; i++) { if (c[i] >= 0) reset_close(c[i]); if (s[i] >= 0) reset_close(s[i]); }
+    int left, armed; copies(&left, &armed);
+    printf("open: %d copies of listeners open before the test, %d others\n", armed, left);
+    CHECK(k == 0 || armed >= k, "open: only %d copies with %d shards", armed, k);
+}
+static void open_end(int k) {
+    int t0, l0, t1, l1; shard_counts(&t0, &l0); close(open_listener); usleep(300000); shard_counts(&t1, &l1);
+    printf("open: %d copies, %d after the listener closed\n", l0, l1);
+    CHECK(k == 0 || l0 - l1 == k, "open: %d of %d copies went with their listener", l0 - l1, k);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
     alarm(560);
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
+    open_listener = mk_listener(&open_port); note_others();
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
-    case_tuple(0); case_tuple(k);
-    case_place(k);
+    open_fill(k); copies_left("open");
+    case_tuple(0); case_tuple(k); copies_left("tuple");
+    case_place(k); copies_left("place");
     keep_start();
-    case_tuple(0); case_tuple(k);
-    case_backlog(k); case_rawtcp(k); case_buffers(0); case_buffers(k);
-    case_identscan(); case_nettestlike(); case_forkfd(); case_procnet(); case_rawicmp();
-    case_lrace(300);
+    case_tuple(0); case_tuple(k); copies_left("tuple beside a busy connection");
+    case_backlog(k); copies_left("backlog"); case_rawtcp(k); copies_left("rawtcp");
+    case_buffers(0); case_buffers(k); copies_left("buffers");
+    case_identscan(); copies_left("identscan"); case_nettestlike(); copies_left("nettestlike"); case_forkfd(); copies_left("forkfd");
+    case_procnet(); copies_left("procnet"); case_rawicmp(); copies_left("rawicmp");
+    case_lrace(300); copies_left("lrace");
     case_leak(iters);
     keep_stop();
+    open_end(k);
     sysctl_set(old);
     printf(fails ? "loshardtest: %d FAILED\n" : "loshardtest: PASS\n", fails);
     return fails != 0;
