@@ -54,7 +54,8 @@ pub(crate) fn due_of(sid: Sid) -> Option<&'static StackDue> {
 /// A shard that holds no socket and may get no new one (switched off): nothing to poll.
 pub(crate) fn idle(sid: Sid) -> bool {
     let Some(i) = (sid as usize).checked_sub(iface::SHARD_BASE) else { return false };
-    k() == 0 && SHARD_LOAD[i].load(Ordering::Relaxed) == 0
+    // The order matters: a `Hold` raises the load before it goes.
+    k() == 0 && PENDING[1 + i].load(Ordering::Acquire) == 0 && SHARD_LOAD[i].load(Ordering::Relaxed) == 0
 }
 
 /// True for a shard with no timer due, no socket to look at and no frame queued: a daemon pass need
@@ -66,10 +67,11 @@ pub(crate) fn settled(s: &mut NetStack, sid: Sid) -> bool {
     s.interface.poll_delay(stack_now(), &s.socket_set).map_or(true, |d| d.total_micros() > 0)
 }
 
-/// Big (2 MiB) TCP sockets a stack's set may hold: the usual 48, a share of it per shard.
-pub(crate) fn big_cap(sid: Sid) -> usize {
-    if (sid as usize) < iface::SHARD_BASE { return TCP_BIG_SOCKETS; }
-    (TCP_BIG_SOCKETS / k().max(1)).max(4)
+/// How many TCP sockets with large buffers there are, of `TCP_BIG_SOCKETS` at most: `LO` and the shards count together, so that
+/// shards take no more memory than `LO` alone, and every other stack for itself.
+pub(crate) fn big_of(sid: Sid) -> &'static core::sync::atomic::AtomicUsize {
+    static BIG: [core::sync::atomic::AtomicUsize; iface::MAX_STACKS] = [const { core::sync::atomic::AtomicUsize::new(0) }; iface::MAX_STACKS];
+    &BIG[if sid as usize >= iface::SHARD_BASE { LO } else { sid } as usize]
 }
 
 /// Record the TCP socket count of shard `sid` after a poll.
@@ -93,13 +95,21 @@ fn ensure(k: usize) -> bool {
     true
 }
 
-/// Connects that chose `LO` and have not put their socket there yet.
-static LO_PENDING: AtomicU32 = AtomicU32::new(0);
+/// Connects that chose `LO` (0) or shard k (1 + k) and have not put their socket there yet.
+static PENDING: [AtomicU32; 1 + iface::MAX_STACKS - iface::SHARD_BASE] = [const { AtomicU32::new(0) }; 1 + iface::MAX_STACKS - iface::SHARD_BASE];
 
-/// One connect counted in `LO_PENDING`, until dropped.
-pub(crate) struct LoHold(());
-impl Drop for LoHold {
-    fn drop(&mut self) { LO_PENDING.fetch_sub(1, Ordering::Release); }
+/// One connect counted in `PENDING`, until dropped. A shard's poll may have stored a load of 0 before the
+/// socket was added, and with the switch off nothing would poll it again: the SYN would stay unsent.
+pub(crate) struct Hold(usize);
+impl Hold {
+    fn take(i: usize) -> Hold { PENDING[i].fetch_add(1, Ordering::Relaxed); Hold(i) }
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // One too many if the connect failed: the poll it allows corrects that.
+        if let Some(k) = self.0.checked_sub(1) { SHARD_LOAD[k].fetch_max(1, Ordering::Relaxed); }
+        PENDING[self.0].fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// A connection on `LO` that heard nothing from its peer for this long is not busy.
@@ -125,31 +135,28 @@ fn lo_use(set: &SocketSet<'static>, now: Instant) -> (usize, usize) {
 /// no other connect on its way. Idle connections may turn busy later, so `LO` does not collect them:
 /// it holds at most one connection more than the emptiest shard. Decided and counted under the lock
 /// of `LO`, under which the socket is added too, so two connects at once cannot both take it.
-fn take_lo() -> Option<LoHold> {
+fn take_lo() -> Option<Hold> {
     let least = (0..k()).map(|i| SHARD_LOAD[i].load(Ordering::Relaxed)).min().unwrap_or(0) as usize;
     let lo = stack_for(LO);
     let s = lo.as_ref()?;
-    if LO_PENDING.load(Ordering::Acquire) != 0 { return None; }
+    if PENDING[0].load(Ordering::Acquire) != 0 { return None; }
     let (busy, open) = lo_use(&s.socket_set, stack_now());
     if busy != 0 || open > least + 2 { return None; }
-    LO_PENDING.fetch_add(1, Ordering::Relaxed);
-    Some(LoHold(()))
+    Some(Hold::take(0))
 }
-
-/// Where a new connection is born.
-pub(crate) enum Place { Shard(Sid), Lo(Option<LoHold>) }
 
 /// The stack a new TCP connect to `remote` (netns 0, routed to `LO`) is born on. `LO` while it has no
 /// other busy connection: a shard gains nothing then, and none need be built. Else a shard, unless the
-/// switch is off, no registered listener covers `remote`, or a copy could not be made.
-pub(crate) fn place(remote: IpEndpoint) -> Place {
-    if k() == 0 || lotap::lo_observed() { return Place::Lo(None); }
-    if let Some(h) = take_lo() { return Place::Lo(Some(h)); }
-    pick(remote).map_or(Place::Lo(None), Place::Shard)
+/// switch is off, no registered listener covers `remote`, or a copy could not be made. The caller keeps the
+/// `Hold` until the socket is there, or never will be.
+pub(crate) fn place(remote: IpEndpoint) -> (Sid, Option<Hold>) {
+    if k() == 0 || lotap::lo_observed() { return (LO, None); }
+    if let Some(h) = take_lo() { return (LO, Some(h)); }
+    pick(remote).map_or((LO, None), |(s, h)| (s, Some(h)))
 }
 
 /// The least loaded shard, with a copy of every listener that covers `remote`.
-fn pick(remote: IpEndpoint) -> Option<Sid> {
+fn pick(remote: IpEndpoint) -> Option<(Sid, Hold)> {
     let kk = k();
     if kk == 0 { return None; }
     let start = RR.fetch_add(1, Ordering::Relaxed) as usize;
@@ -158,6 +165,7 @@ fn pick(remote: IpEndpoint) -> Option<Sid> {
         let c = (start + j) % kk;
         if SHARD_LOAD[c].load(Ordering::Relaxed) < SHARD_LOAD[best].load(Ordering::Relaxed) { best = c; }
     }
+    let hold = Hold::take(1 + best);
     let mut placed = false;
     for _ in 0..4 {
         let lids = listen::covering(remote);
@@ -177,16 +185,30 @@ fn pick(remote: IpEndpoint) -> Option<Sid> {
     if !placed { return None; }
     let sid = sid_of(best);
     SHARD_LOAD[best].fetch_add(1, Ordering::Relaxed);
-    Some(sid)
+    Some((sid, hold))
 }
 
-/// `/proc/net/loshard`: the switch, the busy and open TCP sockets of `LO`, then one line per built shard with its live TCP socket count
+/// True if a live TCP socket (one without a descriptor too) has this local and remote endpoint already: on `sid`, or for `LO`
+/// and the shards on any of them, as they are one host. The SYN of a second one would reach another listener copy
+/// than the first, which refuses it only on its own stack. Takes stack locks, one at a time.
+pub(crate) fn tuple_used(sid: Sid, local_port: u16, remote: IpEndpoint) -> bool {
+    let used = |sid: Sid| stack_for(sid).as_ref().map_or(false, |s| {
+        let Some(addr) = s.interface.get_source_address(&remote.addr) else { return false };
+        s.socket_set.iter().any(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(t)
+            if t.remote_endpoint() == Some(remote) && t.local_endpoint() == Some(IpEndpoint::new(addr, local_port))
+                && !matches!(t.state(), tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait)))
+    });
+    if sid != LO && (sid as usize) < iface::SHARD_BASE { return used(sid); }
+    used(LO) || built_sids().any(used)
+}
+
+/// `/proc/net/loshard`: the switch, the busy and open TCP sockets of `LO` and the sockets with large buffers on it and the shards, then one line per built shard with its live TCP socket count
 /// (what the leak check in `loshardtest` compares), the placement load and its listener copies.
 pub(crate) fn proc_loshard(w: &mut dyn core::fmt::Write) {
     let _ = writeln!(w, "k {}", k());
     let _ = writeln!(w, "observed {}", lotap::lo_observed() as u8);
     let (busy, open) = stack_for(LO).as_ref().map_or((0, 0), |s| lo_use(&s.socket_set, stack_now()));
-    let _ = writeln!(w, "lo busy {} open {}", busy, open);
+    let _ = writeln!(w, "lo busy {} open {} large {}", busy, open, big_of(LO).load(Ordering::Relaxed));
     for sid in built_sids() {
         let i = sid as usize - iface::SHARD_BASE;
         let (tcp, listens) = {

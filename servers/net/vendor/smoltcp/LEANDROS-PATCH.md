@@ -504,3 +504,10 @@ A socket with a peer accepts messages from that address only (a connected raw so
 - `ROUTE_CAPACITY` tells the user of the crate how many routes an interface holds. With `alloc` the entries are on the heap
   (`Table`): 64 of them in place made `init_nic`'s stack frame too large for the kernel stack.
 - Test: `test_longer_than_the_subnet`.
+
+## Buffers that grow (2027-01-01)
+
+- `tcp::Socket::grow_buffers` moves an open socket to larger buffers, with its data in and out of order.
+  `plan_rx_capacity` chooses the window scale for the later size, as the SYN fixes it: a listener waits with small buffers.
+- `storage::Permit`: a place in a limited budget that a socket holds together with its large buffers (`hold_permit`).
+- Tests: `test_grow_buffers`, `test_plan_rx_capacity`.

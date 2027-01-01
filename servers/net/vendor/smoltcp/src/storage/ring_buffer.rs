@@ -39,6 +39,22 @@ impl<T> RingSpan<T> {
     }
 }
 
+/// LEANDROS: one place of a limited number, counted in a counter of the caller's, until dropped.
+#[derive(Debug)]
+pub struct Permit(&'static core::sync::atomic::AtomicUsize);
+
+impl Permit {
+    /// A place, unless `cap` of them are taken.
+    pub fn take(counter: &'static core::sync::atomic::AtomicUsize, cap: usize) -> Option<Permit> {
+        use core::sync::atomic::Ordering::Relaxed;
+        counter.fetch_update(Relaxed, Relaxed, |n| (n < cap).then_some(n + 1)).ok().map(|_| Permit(counter))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) { self.0.fetch_sub(1, core::sync::atomic::Ordering::Relaxed); }
+}
+
 /// LEANDROS: bytes counted as socket buffer memory for as long as the value lives. Every ring has one for its storage, so a
 /// socket's memory is given back wherever the socket is dropped.
 #[derive(Debug)]

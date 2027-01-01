@@ -6,7 +6,10 @@
 // by a forked child), procnet (/proc/net/tcp lists the shard sockets with our uid), rawicmp (raw
 // ICMP echo to 127.0.0.1 while a stream runs; the stream stays byte-exact), lrace (listen/close
 // race loop; no listener copy left in /proc/net/listen), place (a connection stays on LO while LO has
-// no other busy one). The other cases run beside a busy connection on LO, so theirs go to shards.
+// no other busy one), and with K = 0 and K alike: backlog (one limit for a listener on all stacks), tuple
+// (EADDRNOTAVAIL for a second live connection between the same two ports), rawtcp (what a raw TCP socket sees);
+// buffers (listeners take none of the large buffers, and there are no more of them than TCP_BIG_SOCKETS).
+// The other cases run beside a busy connection on LO, so theirs go to shards.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -370,6 +373,124 @@ static void keep_start(void) {
 }
 static void keep_stop(void) { if (keep.l < 0) return; keep.stop = 1; pthread_join(keep.t, 0); pair_close(keep.p); close(keep.l); }
 
+static void reset_close(int fd) { struct linger lg = {1, 0}; if (fd < 0) return; setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg); close(fd); }
+static int connected(int fd) {
+    struct sockaddr_in a; socklen_t sl = sizeof a;
+    struct pollfd p = {fd, POLLOUT, 0};
+    return poll(&p, 1, 0) == 1 && !(p.revents & (POLLERR | POLLHUP)) && !getpeername(fd, (void *)&a, &sl);
+}
+
+// 20 connects to a listener with a backlog of 1 that accepts nothing: how many complete, or -1.
+static int backlog_count(int k) {
+    sysctl_set(k);
+    int port, l = mk_listener(&port), c[20], n = 0; if (l < 0) return -1;
+    CHECK(listen(l, 1) == 0, "backlog: listen %d", errno);
+    for (int i = 0; i < 20; i++) c[i] = connect_to(port, 1);
+    // Two rounds of SYN retransmissions.
+    sleep(4);
+    for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) n++;
+    // An accept() makes room for one more, wherever it was.
+    int s = accept_wait(l, 1000), m = 0; CHECK(s >= 0, "backlog: accept %d", errno);
+    for (int j = 0; j < 100 && m <= n; j++) { m = 0; for (int i = 0; i < 20; i++) if (c[i] >= 0 && connected(c[i])) m++; usleep(100000); }
+    CHECK(m == n + 1, "backlog: loshard %d: %d connections after an accept, want %d", k, m, n + 1);
+    for (int i = 0; i < 20; i++) reset_close(c[i]);
+    reset_close(s); close(l);
+    return n;
+}
+static void case_backlog(int k) {
+    int a = backlog_count(0), b = backlog_count(k);
+    printf("backlog: %d completed with loshard 0, %d with %d\n", a, b, k);
+    CHECK(a == 2 && b == a, "backlog: %d completed with loshard 0, %d with %d, want 2 (backlog 1)", a, b, k);
+}
+
+static int bound_to(int *port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(*port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t sl = sizeof a;
+    CHECK(bind(s, (void *)&a, sl) == 0, "tuple: bind to port %d: %d", *port, errno);
+    getsockname(s, (void *)&a, &sl); *port = ntohs(a.sin_port);
+    return s;
+}
+static void case_tuple(int k) {
+    sysctl_set(k);
+    int lp, lp2, p = 0, l = mk_listener(&lp), l2 = mk_listener(&lp2); if (l < 0 || l2 < 0) return;
+    int a = bound_to(&p), b = bound_to(&p);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(lp), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, to2 = to;
+    to2.sin_port = htons(lp2);
+    CHECK(connect(a, (void *)&to, sizeof to) == 0, "tuple: loshard %d: first connect %d", k, errno);
+    int s = accept_wait(l, 3000); CHECK(s >= 0, "tuple: accept");
+    errno = 0; int r = connect(b, (void *)&to, sizeof to);
+    CHECK(r < 0 && errno == EADDRNOTAVAIL, "tuple: loshard %d: second connect %d errno %d, want EADDRNOTAVAIL", k, r, errno);
+    char x = 'x', y = 0;
+    CHECK(write(a, &x, 1) == 1 && read(s, &y, 1) == 1 && y == 'x', "tuple: loshard %d: the first connection lost its byte", k);
+    // The same port to another listener is another connection.
+    CHECK(connect(b, (void *)&to2, sizeof to2) == 0, "tuple: loshard %d: connect to another port %d", k, errno);
+    reset_close(a); reset_close(b); reset_close(s); close(l); close(l2);
+    printf("tuple: loshard %d done\n", k);
+}
+
+// How many segments of a connection a raw TCP socket opened after it sees; -1 if there is no such socket.
+static int rawtcp_count(int k) {
+    sysctl_set(k);
+    int port, l = mk_listener(&port), n = 0; if (l < 0) return -1;
+    struct pair p = pair_open(l, port);
+    int r = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP);
+    for (int i = 0; i < 20 && p.c >= 0 && p.s >= 0; i++) { char x = 'r'; CHECK(write(p.c, &x, 1) == 1 && read(p.s, &x, 1) == 1, "rawtcp: the pair lost a byte"); }
+    usleep(200000);
+    if (r < 0) n = -1;
+    else for (;;) {
+        unsigned char b[256]; ssize_t g = recv(r, b, sizeof b, MSG_DONTWAIT); if (g < 0) break;
+        int ih = (b[0] & 15) * 4; if (g >= ih + 4 && ((b[ih + 2] << 8 | b[ih + 3]) == port || (b[ih] << 8 | b[ih + 1]) == port)) n++;
+    }
+    if (r >= 0) close(r);
+    pair_close(p); close(l);
+    return n;
+}
+static void case_rawtcp(int k) {
+    int a = rawtcp_count(0), b = rawtcp_count(k);
+    printf("rawtcp: %d segments with loshard 0, %d with %d\n", a, b, k);
+    CHECK((a > 0) == (b > 0) && (a < 0) == (b < 0), "rawtcp: %d segments with loshard 0, %d with %d", a, b, k);
+}
+
+static int large_now(void) {
+    int b, o, n = -1;
+    if (read_file("/proc/net/loshard", big, sizeof big) < 0) return -1;
+    char *q = strstr(big, "lo busy"); if (q) sscanf(q, "lo busy %d open %d large %d", &b, &o, &n);
+    return n;
+}
+// The bytes a pair takes while nobody reads.
+static long room(struct pair p) {
+    long n = 0; fcntl(p.c, F_SETFL, fcntl(p.c, F_GETFL) | O_NONBLOCK);
+    for (int idle = 0; idle < 5 && n < (4 << 20); ) { ssize_t w = write(p.c, sbuf, sizeof sbuf); if (w > 0) { n += w; idle = 0; } else { idle++; usleep(50000); } }
+    return n;
+}
+static void case_buffers(int k) {
+    enum { L = 16, C = 8, N = 40 }; int l[L], port[L], t0, li;
+    sysctl_set(k); shard_counts(&t0, &li);
+    int g0 = large_now(); CHECK(g0 >= 0 && g0 <= 48, "buffers: %d large at the start", g0);
+    // 16 listeners, each with a copy in every shard.
+    for (int i = 0; i < L; i++) {
+        struct pair p[C]; l[i] = mk_listener(&port[i]); if (l[i] < 0) return;
+        for (int j = 0; j < C; j++) p[j] = pair_open(l[i], port[i]);
+        for (int j = 0; j < C; j++) { reset_close(p[j].c); reset_close(p[j].s); }
+    }
+    int copies; shard_counts(&t0, &copies); CHECK(k == 0 || copies >= L, "buffers: only %d listener copies", copies);
+    int g1 = large_now(); for (int i = 0; i < 50 && g1 > g0; i++) { usleep(100000); g1 = large_now(); }
+    CHECK(g1 <= g0, "buffers: %d large with %d listener copies and no connection, %d before", g1, copies, g0);
+    long least = 1L << 40;
+    for (int i = 0; i < 8; i++) { struct pair p = pair_open(l[i], port[i]); long r = room(p); if (r < least) least = r; reset_close(p.c); reset_close(p.s); }
+    CHECK(least >= 1 << 20, "buffers: a later connection takes only %ld bytes", least);
+    // More connections than the budget: the rest gets small ones, and every one works.
+    static struct pair many[N]; for (int i = 0; i < N; i++) many[i] = pair_open(l[i % L], port[i % L]);
+    int g2 = large_now(); CHECK(g2 > g0 && g2 <= 48, "buffers: %d large with %d pairs, want at most 48", g2, N);
+    for (int i = 0; i < N; i++) { char x = 'b', y = 0; CHECK(write(many[i].c, &x, 1) == 1 && read(many[i].s, &y, 1) == 1 && y == 'b', "buffers: pair %d lost its byte", i); }
+    for (int i = 0; i < N; i++) { reset_close(many[i].c); reset_close(many[i].s); }
+    for (int i = 0; i < L; i++) close(l[i]);
+    int g3 = large_now(); for (int i = 0; i < 100 && g3 > g0; i++) { usleep(100000); g3 = large_now(); }
+    CHECK(g3 <= g0, "buffers: %d large after all closed, %d before", g3, g0);
+    printf("buffers: loshard %d: large %d, %d beside %d listener copies, %d with %d pairs, %d after; a later connection takes %ld bytes\n", k, g0, g1, copies, g2, N, g3, least);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
@@ -377,8 +498,11 @@ int main(int argc, char **argv) {
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
+    case_tuple(0); case_tuple(k);
     case_place(k);
     keep_start();
+    case_tuple(0); case_tuple(k);
+    case_backlog(k); case_rawtcp(k); case_buffers(0); case_buffers(k);
     case_identscan(); case_nettestlike(); case_forkfd(); case_procnet(); case_rawicmp();
     case_lrace(300);
     case_leak(iters);
