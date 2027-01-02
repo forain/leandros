@@ -13501,6 +13501,20 @@ fn gen_nvme() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.nvme", s.as_bytes(), false)
 }
 
+/// `/proc/kbdled`: the LED commands of the PS/2 keyboard (`arch_x86_64::keyboard::led_proc_text`, registered at boot).
+static PROC_KBDLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_kbdled(f: fn() -> Option<alloc::string::String>) {
+    PROC_KBDLED.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn gen_kbdled() -> Option<VnodeKind> {
+    let f = PROC_KBDLED.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return None; }
+    let f: fn() -> Option<alloc::string::String> = unsafe { core::mem::transmute(f) };
+    proc_snapshot(b"/tmp/.kbdled", f()?.as_bytes(), false)
+}
+
 fn gen_i915() -> Option<VnodeKind> {
     let f = PROC_I915.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -14624,14 +14638,14 @@ fn proc_ns_file(path: &[u8], caller: u32) -> Option<Option<(u32, usize)>> {
 /// Synthesized at open (see handle_open_m) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd", b"/proc/leandros_mnttree",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
-                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
+                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/kbdled", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_prev", b"/proc/klog_ram", b"/proc/kmsg", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// Files of ours that Linux has in debugfs or not at all: what every process does, kernel addresses, the contents of a screen,
 /// self-tests. Mode 0400, and an open needs CAP_SYS_ADMIN in the initial user namespace (a container's root has not).
 const PROC_ROOT_FILES: &[&[u8]] = &[b"/proc/klog_prev", b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/epollstat", b"/proc/pollfds",
                                     b"/proc/rqhold", b"/proc/pcsample", b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/vtstat", b"/proc/vtgrid",
                                     b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/leandros_shrink", b"/proc/leandros_hvs", b"/proc/leandros_v3d", b"/proc/syscall_trace_pid",
-                                    b"/proc/i915", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
+                                    b"/proc/i915", b"/proc/kbdled", b"/proc/nvme", b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold",
                                     b"/proc/v3d_headless", b"/proc/v3d_headless_fb", b"/proc/mntselftest", b"/proc/sys/fs/ovl_selftest"];
 
 /// The regular files `handle_open_m` generates through `gen_proc_system` (and
@@ -15709,6 +15723,11 @@ fn handle_open_once(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut O
             }
         } else if lookup_path == b"/proc/nvme" {
             match gen_nvme() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/kbdled" {
+            match gen_kbdled() {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }

@@ -3,6 +3,8 @@
 #![no_std]
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 
+extern crate alloc;
+
 pub mod gdt;
 pub mod idt;
 #[cfg(target_arch = "x86_64")]

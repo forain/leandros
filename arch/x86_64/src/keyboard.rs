@@ -33,7 +33,7 @@
 //! This is the only code that turns i8042 bytes into input, so with no
 //! controller no PS/2 key event can ever be produced.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use evdev_server;
 use super::kbd_led::{self, KbdLed};
 
@@ -57,6 +57,14 @@ static LED_BUSY: AtomicBool = AtomicBool::new(false);
 static LED_RESET: AtomicBool = AtomicBool::new(false);
 /// The last answer of the keyboard, 0 = none since the last write.
 static LED_REPLY: AtomicU8 = AtomicU8::new(0);
+/// For `/proc/kbdled`: bytes written, ACKs, resend requests, answers with an error flag, other bytes during a command.
+static LED_STAT: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+/// The last bytes written and answers, `tick << 24 | kind << 16 | status << 8 | byte`; no key codes.
+static LED_TRACE: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static LED_TRACE_N: AtomicU32 = AtomicU32::new(0);
+/// Written by [`led_tick`]: timeouts, given up, wanted LEDs (0xED order).
+static LED_SEEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static LED_NOW: AtomicU64 = AtomicU64::new(0);
 /// Only [`led_tick`] touches it (boot CPU, timer interrupt).
 static mut LED: KbdLed = KbdLed::new();
 /// Keyboard bytes read by the polled AUX probe (only while `AUX_BUSY`, one
@@ -237,7 +245,9 @@ pub(crate) fn led_tick(now: u64, hid: u8) {
     if !present() || AUX_BUSY.load(Ordering::SeqCst) { return; }
     let led = unsafe { &mut *core::ptr::addr_of_mut!(LED) };
     if LED_RESET.swap(false, Ordering::SeqCst) {
+        let (t, g) = (led.timeouts, led.gave_up);
         *led = KbdLed::new();
+        (led.timeouts, led.gave_up) = (t, g);
         LED_BUSY.store(false, Ordering::SeqCst);
     }
     let want = kbd_led::from_hid(hid);
@@ -250,8 +260,51 @@ pub(crate) fn led_tick(now: u64, hid: u8) {
     }
     let st = unsafe { inb(STATUS) };
     let reply = match LED_REPLY.swap(0, Ordering::Relaxed) { 0 => None, b => Some(b) };
-    if let Some(b) = led.step(now, want, reply, st != 0xFF && st & ST_IBF == 0) { unsafe { outb(DATA, b) }; }
+    LED_NOW.store(now, Ordering::Relaxed);
+    LED_SEEN[2].store(want as u32, Ordering::Relaxed);
+    if let Some(b) = led.step(now, want, reply, st != 0xFF && st & ST_IBF == 0) {
+        led_trace(0, b'W', st, b);
+        unsafe { outb(DATA, b) };
+    }
+    LED_SEEN[0].store(led.timeouts, Ordering::Relaxed);
+    LED_SEEN[1].store(led.gave_up, Ordering::Relaxed);
     if led.idle() { LED_BUSY.store(false, Ordering::SeqCst); }
+}
+
+fn led_trace(stat: usize, kind: u8, st: u8, byte: u8) {
+    LED_STAT[stat].fetch_add(1, Ordering::Relaxed);
+    let v = LED_NOW.load(Ordering::Relaxed) << 24 | (kind as u64) << 16 | (st as u64) << 8 | byte as u64;
+    LED_TRACE[LED_TRACE_N.fetch_add(1, Ordering::Relaxed) as usize % LED_TRACE.len()].store(v, Ordering::Relaxed);
+}
+
+/// The keyboard's answer to an LED command: kept for [`led_tick`]. An answer flagged as late is still an answer
+/// (Linux atkbd takes it too); one with a parity error is not, and the command is sent again after the timeout.
+fn led_answer(st: u8, byte: u8) {
+    if !LED_BUSY.load(Ordering::Relaxed) { return; }
+    let err = st & (ST_TIMEOUT | ST_PARITY) != 0;
+    if err { LED_STAT[3].fetch_add(1, Ordering::Relaxed); }
+    match byte {
+        kbd_led::ACK => led_trace(1, b'A', st, byte),
+        kbd_led::RESEND => led_trace(2, b'R', st, byte),
+        _ => { LED_STAT[4].fetch_add(1, Ordering::Relaxed); return; }
+    }
+    if st & ST_PARITY == 0 { LED_REPLY.store(byte, Ordering::Relaxed); }
+}
+
+/// `/proc/kbdled`: how the keyboard answers the LED commands.
+pub fn led_proc_text() -> Option<alloc::string::String> {
+    use core::fmt::Write;
+    let (r, n) = (Ordering::Relaxed, LED_TRACE_N.load(Ordering::Relaxed));
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "present {} aux_busy {} hold {} busy {}", present() as u8, AUX_BUSY.load(r) as u8,
+        LED_HOLD.load(r) as u8, LED_BUSY.load(r) as u8);
+    for (name, v) in ["written", "ack", "resend", "error_flagged", "other"].iter().zip(&LED_STAT)
+        .chain(["timeouts", "gave_up", "wanted"].iter().zip(&LED_SEEN)) { let _ = writeln!(s, "{name} {}", v.load(r)); }
+    for i in n.saturating_sub(LED_TRACE.len() as u32)..n {
+        let v = LED_TRACE[i as usize % LED_TRACE.len()].load(r);
+        let _ = writeln!(s, "{} {} status {:#04x} byte {:#04x}", v >> 24, (v >> 16) as u8 as char, (v >> 8) as u8, v as u8);
+    }
+    Some(s)
 }
 
 /// Drain stale output. False if it never empties (a stuck/absent device).
@@ -394,6 +447,7 @@ pub fn on_irq() {
                 drivers::psmouse::on_byte(drivers::psmouse::LEGACY, byte, err);
                 continue;
             }
+            led_answer(st, byte);
             // Error-flagged bytes are garbage.
             if err { continue; }
             handle_scancode(byte);
@@ -405,9 +459,6 @@ fn handle_scancode(scancode: u8) {
     // Controller/keyboard protocol bytes, never key codes in set 1: overrun
     // (00/FF), self-test failure (FC/FD), echo (EE), ACK (FA), resend (FE).
     // (AA is also LShift-up and is kept.)
-    if matches!(scancode, kbd_led::ACK | kbd_led::RESEND) && LED_BUSY.load(Ordering::Relaxed) {
-        LED_REPLY.store(scancode, Ordering::Relaxed);
-    }
     if matches!(scancode, 0x00 | 0xFF | 0xEE | 0xFA | 0xFC | 0xFD | 0xFE) { return; }
     let skip = SKIP.load(Ordering::Relaxed);
     if skip > 0 { SKIP.store(skip - 1, Ordering::Relaxed); return; }

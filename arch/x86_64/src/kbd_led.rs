@@ -22,13 +22,16 @@ pub struct KbdLed {
     sending: u8,
     tries: u8,
     since: u64,
+    /// Waits that ran out, and LED states given up on.
+    pub timeouts: u32,
+    pub gave_up: u32,
 }
 
 /// HID bit order (Num 1, Caps 2, Scroll 4) to that of 0xED (Scroll 1, Num 2, Caps 4).
 pub fn from_hid(hid: u8) -> u8 { (hid & 3) << 1 | (hid >> 2) & 1 }
 
 impl KbdLed {
-    pub const fn new() -> Self { Self { state: State::Idle, shown: None, sending: 0, tries: 0, since: 0 } }
+    pub const fn new() -> Self { Self { state: State::Idle, shown: None, sending: 0, tries: 0, since: 0, timeouts: 0, gave_up: 0 } }
 
     /// Nothing to send and nothing under way.
     pub fn settled(&self, want: u8) -> bool { self.idle() && self.shown == Some(want) }
@@ -48,7 +51,7 @@ impl KbdLed {
                 return None;
             }
             (State::WaitCmd | State::WaitArg, Some(RESEND)) => self.again(now, want),
-            _ if now.wrapping_sub(self.since) >= TIMEOUT => self.again(now, want),
+            _ if now.wrapping_sub(self.since) >= TIMEOUT => { self.timeouts += 1; self.again(now, want); }
             _ => {}
         }
         if !ready { return None; }
@@ -65,6 +68,7 @@ impl KbdLed {
     fn again(&mut self, now: u64, want: u8) {
         self.tries += 1;
         if self.tries < TRIES { self.enter(State::SendCmd, now); return; }
+        self.gave_up += 1;
         self.shown = Some(want);
         self.state = State::Idle;
     }
