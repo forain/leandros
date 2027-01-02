@@ -1503,12 +1503,16 @@ def _input_args():
     kbd,mouse) or a comma list of kbd/mouse/tablet - USB HID devices on the
     xHCI controller instead (the sticks' controller when LEANDROS_USB_STICK
     is set, else a new one). Device ids usbkbd/usbmouse/usbtablet.
+    LEANDROS_USB_INPUT=ps2 (x86_64): no keyboard but the PS/2 one, which then
+    gets the keys sent through the monitor.
     LEANDROS_NO_I8042=1 (x86_64) also removes q35's PS/2 controller.
     LEANDROS_NITRO=1 (x86_64) = EC2 Nitro-like platform: no PIT, HPET, i8042
     and no display device at all (serial console only)."""
     spec = os.environ.get("LEANDROS_USB_INPUT", "")
     if not spec:
         return ["-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci"]
+    if spec == "ps2":
+        return ["-device", "virtio-tablet-pci"]
     if spec == "1":
         spec = "kbd,mouse"
     args = [] if os.environ.get("LEANDROS_USB_STICK") else ["-device", "qemu-xhci,id=xhci"]

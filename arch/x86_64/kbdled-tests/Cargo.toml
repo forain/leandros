@@ -1,0 +1,13 @@
+# Host unit tests for the LED commands of the PS/2 keyboard (arch/x86_64/src/kbd_led.rs).
+#
+#   cd arch/x86_64/kbdled-tests && cargo test
+[package]
+name = "kbdled-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

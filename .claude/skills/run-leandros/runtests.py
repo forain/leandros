@@ -127,6 +127,7 @@ Options:
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              ahci     host:ahcitest.py and host:s3guesttest.py ... ahci (SATA disks behind AHCI: data, root with kexec, polled, errors, timeouts, failed flush, changed disc, S3; --kcfg ahci or ahcimod)
+                             ps2led   host:ps2ledtest.py alone (x86_64: lock LEDs of a PS/2 keyboard)
                              ahciinst host:ahciinsttest.py alone (scripts/installer-test.sh onto a SATA disk; --kcfg ahci or ahcimod, by hand, slow)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              piinstall host:piinstalltest.py alone (leandros-install the way of a Raspberry Pi 5: from a stick laid out for the board to an empty USB disk, whose root is then started; aarch64 only, slow)
@@ -916,7 +917,7 @@ FULL_GUEST = [
                 "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn", "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --ro",
 ]
 FULL_HOST = [
-                "host:ttyhanguptest.py", "host:blkeventtest.py", "host:nmrealtest.py",
+                "host:ttyhanguptest.py", "host:blkeventtest.py", "host:nmrealtest.py", "host:ps2ledtest.py",
                 "host:netflaptest.py",
 ]
 
@@ -1725,6 +1726,7 @@ SUITES = {
     # display and input before init goes on, nothing loaded for absent hardware, the command line's blacklist.
     "pcmod": ["host:pcmodtest.py"],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
+    "ps2led": ["host:ps2ledtest.py"],  # x86_64: the LEDs of a PS/2 keyboard follow the lock keys, no key is lost around a change
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
     # With --venus: a Venus session leaves no context, buffer or handle behind (the gpu_ lines of /proc/kobjcount).

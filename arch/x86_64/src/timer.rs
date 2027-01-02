@@ -976,6 +976,7 @@ pub fn on_tick() {
         // USB HID keyboards/mice: harvest the reports the xHCI queued since
         // the last tick (try_lock only; see drivers::usb_hid).
         drivers::usb_hid::poll();
+        super::keyboard::led_tick(t0 + elapsed, drivers::usb_hid::wanted_leds());
 
         // Poll UART for keyboard input and push to evdev.
         // NOTE: This consumes bytes that would otherwise go to fd 0 (stdin).

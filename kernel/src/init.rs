@@ -546,6 +546,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         boot_info.framebuffer_base, boot_info.framebuffer_width,
         boot_info.framebuffer_height, boot_info.framebuffer_pitch_bytes() as u32,
     );
+    #[cfg(target_arch = "x86_64")]
+    vfs_server::set_proc_kbdled(arch_x86_64::keyboard::led_proc_text);
     // NVMe SSDs (read-only unless nvme.rw=1): registered before klog::init so
     // the bring-up diagnostics reach the stick's log partition.
     if drivers::nvme::init(crate::boot_cmdline().unwrap_or("")) != 0 { vfs_server::set_proc_nvme(drivers::nvme::proc_text); }

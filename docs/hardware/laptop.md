@@ -22,7 +22,7 @@ reader have no driver.
 | Panel backlight, brightness keys | `i915/backlight.rs`, PS/2 keys | Work |
 | Keyboard backlight | Firmware (Fn key) | Not controlled by the system |
 | Touchpad | `i2c_hid.rs`, `hid_ptp.rs` | Works (multitouch); polled |
-| Keyboard, pointing stick | PS/2 | Work |
+| Keyboard and its lock LEDs, pointing stick | PS/2 | Work |
 | Webcam | `drivers/usb/src/uvc.rs`, `/dev/video0` | Works, 30 frames per second |
 | Sound, microphone | `hda.rs`, `hda_capture.rs` ([audio.md](../audio.md)) | Work; no HDMI or DisplayPort audio |
 | Temperature sensors | `coretemp`, `intel-pch-thermal`, ACPI thermal zones ([drivers.md](drivers.md#temperature-sensors-and-emergency-power-off)) | Work |
