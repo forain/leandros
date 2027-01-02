@@ -73,8 +73,10 @@ def main():
         seen = leds()
         check("boot: Num Lock is lit", seen and seen[-1] == NUM and seen.count(NUM) == 1, str(seen))
         n = len(seen)
-        # In keypad application mode (set by the shell) Num Lock sends a sequence instead of changing the state, as on Linux.
-        sh("printf '\\033>' >/dev/tty1")
+        # In keypad application mode Num Lock sends a sequence instead of changing the state, as on Linux. The shell sets that
+        # mode with each prompt, so it is left after the prompt has come back.
+        sh("(sleep 3; printf '\\033>' >/dev/tty1; printf '\\033>' >/dev/tty0) >/dev/null 2>&1 &")
+        time.sleep(5)
         for key, want in (("caps_lock", CAPS | NUM), ("num_lock", CAPS), ("caps_lock", 0), ("num_lock", NUM)):
             press(key)
             seen = wait_leds(n + 1)
