@@ -19,7 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 # Keypad, the key beside the left Shift, Super, Menu and Print Screen: QEMU name -> Linux key code.
-MORE = {"kp_7": 71, "kp_decimal": 83, "less": 86, "meta_l": 125, "compose": 127, "print": 99}
+# Backspace takes the "<" away again: the shell reads these keys too, and "<" would spoil the next command.
+MORE = {"kp_7": 71, "kp_decimal": 83, "less": 86, "backspace": 14, "meta_l": 125, "compose": 127, "print": 99}
 NUM, CAPS = 2, 4  # bit order of command 0xED
 ROUNDS = 12
 
