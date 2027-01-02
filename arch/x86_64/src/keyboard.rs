@@ -447,6 +447,15 @@ fn handle_scancode(scancode: u8) {
             0x51 => 109, // KEY_PAGEDOWN
             0x52 => 110, // KEY_INSERT
             0x53 => 111, // KEY_DELETE
+            0x37 => 99,  // KEY_SYSRQ (Print Screen)
+            0x46 => 119, // KEY_PAUSE (Ctrl+Pause)
+            0x5B => 125, // KEY_LEFTMETA
+            0x5C => 126, // KEY_RIGHTMETA
+            0x5D => 127, // KEY_COMPOSE (Menu)
+            0x10 => 165, // KEY_PREVIOUSSONG
+            0x19 => 163, // KEY_NEXTSONG
+            0x22 => 164, // KEY_PLAYPAUSE
+            0x24 => 166, // KEY_STOPCD
             _ => 0,
         }
     } else {
@@ -519,6 +528,8 @@ fn handle_scancode(scancode: u8) {
             0x42 => 66,  // KEY_F8
             0x43 => 67,  // KEY_F9
             0x44 => 68,  // KEY_F10
+            0x45..=0x53 => code as u16 + 24, // KEY_NUMLOCK, KEY_SCROLLLOCK, keypad KEY_KP7..KEY_KPDOT
+            0x56 => 86,  // KEY_102ND
             0x57 => 87,  // KEY_F11
             0x58 => 88,  // KEY_F12
             _ => 0,

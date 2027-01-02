@@ -18,6 +18,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+# Keypad, the key beside the left Shift, Super, Menu and Print Screen: QEMU name -> Linux key code.
+MORE = {"kp_7": 71, "kp_decimal": 83, "less": 86, "meta_l": 125, "compose": 127, "print": 99}
 NUM, CAPS = 2, 4  # bit order of command 0xED
 ROUNDS = 12
 
@@ -88,6 +90,8 @@ def main():
             press("x")
             if re.search(r"^SZ [1-9]", sh("sleep 1; echo SZ $(wc -c </tmp/ev)"), re.M):
                 break
+        for key in MORE:  # one by one: the emulated keyboard holds 16 bytes
+            press(key)
         for _ in range(ROUNDS):
             press("a", "caps_lock", "b")
         seen = wait_leds(n + ROUNDS)
@@ -101,7 +105,7 @@ def main():
         check("the recorded events were read completely", whole and raw and len(raw) % 24 == 0, f"{len(raw)} bytes")
         ev = [struct.unpack_from("<qqHHi", raw, o)[2:] for o in range(0, len(raw) - 23, 24)]
         got = [(c, v) for t, c, v in ev if t == 1 and v != 2 and c != 45]
-        want = [(c, v) for c in (30, 58, 48) for v in (1, 0)] * ROUNDS
+        want = [(c, v) for c in [*MORE.values()] + [30, 58, 48] * ROUNDS for v in (1, 0)]
         check("no key is lost or out of order", got == want, f"{len(got)} of {len(want)} events, first difference at {next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))}: {got[:12]}")
         time.sleep(5)
         check("nothing is sent while nothing changes", len(leds()) == n, str(leds()[n:]))
