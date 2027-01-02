@@ -18,9 +18,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
-# Keypad, the key beside the left Shift, Super, Menu and Print Screen: QEMU name -> Linux key code.
+# Keypad, the key beside the left Shift, Menu and Print Screen: QEMU name -> Linux key code.
 # Backspace takes the "<" away again: the shell reads these keys too, and "<" would spoil the next command.
-MORE = {"kp_7": 71, "kp_decimal": 83, "less": 86, "backspace": 14, "meta_l": 125, "compose": 127, "print": 99}
+MORE = {"kp_7": 71, "kp_decimal": 83, "less": 86, "backspace": 14, "compose": 127, "print": 99}
 NUM, CAPS = 2, 4  # bit order of command 0xED
 ROUNDS = 12
 
@@ -98,6 +98,9 @@ def main():
         seen = wait_leds(n + ROUNDS)
         check(f"{ROUNDS} changes while typing", seen[n:] == [CAPS | NUM, NUM] * (ROUNDS // 2), str(seen[n:]))
         n = len(seen)
+        # Super last: on a text console it means "previous console" (Decr_Console, as on Linux), and the reader gets no keys
+        # while its console is not on the screen.
+        press("meta_l")
         # Each line carries its offset, so that a line lost on the serial console is not taken for a lost key.
         raw, whole = b"", True
         for off, h in re.findall(r"HX ([0-9a-f]+) ([0-9a-f ]+)$", sh("sleep 1; od -Ax -v -tx1 /tmp/ev | while read l; do echo HX $l; done", 60), re.M):
@@ -106,7 +109,7 @@ def main():
         check("the recorded events were read completely", whole and raw and len(raw) % 24 == 0, f"{len(raw)} bytes")
         ev = [struct.unpack_from("<qqHHi", raw, o)[2:] for o in range(0, len(raw) - 23, 24)]
         got = [(c, v) for t, c, v in ev if t == 1 and v != 2 and c != 45]
-        want = [(c, v) for c in [*MORE.values()] + [30, 58, 48] * ROUNDS for v in (1, 0)]
+        want = [(c, v) for c in [*MORE.values()] + [30, 58, 48] * ROUNDS + [125] for v in (1, 0)]
         check("no key is lost or out of order", got == want, f"{len(got)} of {len(want)} events, first difference at {next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))}: {got[:12]}")
         time.sleep(5)
         check("nothing is sent while nothing changes", len(leds()) == n, str(leds()[n:]))
