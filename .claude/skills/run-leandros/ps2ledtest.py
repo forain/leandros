@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ps2ledtest - suite `ps2led` (x86_64): the lock LEDs of a PS/2 keyboard follow Caps Lock and Num Lock.
 
-The guest has no keyboard but the one on the i8042. QEMU's trace tells what the keyboard was asked to show. Checked: the LEDs are set once
+The guest has no keyboard but the one on the i8042. QEMU's trace tells what the keyboard was asked to show. Checked: Num Lock is lit once
 at boot, each press of a lock key changes them, keys typed around a change arrive completely and in order, and nothing is sent while
 nothing changes.
 
@@ -66,27 +66,41 @@ def main():
         if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
             print("FAIL ps2led: boot or login")
             return 1
-        seen = wait_leds(1)
-        # QEMU itself clears the LEDs at a reset of the keyboard without this trace line.
-        check("the LEDs are set at boot, all off", seen and set(seen) == {0}, str(seen))
+        # The firmware clears the LEDs; Num Lock starts on in LeandrOS.
+        end = time.time() + 20
+        while (not leds() or leds()[-1] != NUM) and time.time() < end:
+            time.sleep(0.2)
+        seen = leds()
+        check("boot: Num Lock is lit", seen and seen[-1] == NUM and seen.count(NUM) == 1, str(seen))
         n = len(seen)
-        for key, want in (("caps_lock", CAPS), ("num_lock", CAPS | NUM), ("caps_lock", NUM), ("num_lock", 0)):
+        # In keypad application mode (set by the shell) Num Lock sends a sequence instead of changing the state, as on Linux.
+        sh("printf '\\033>' >/dev/tty1")
+        for key, want in (("caps_lock", CAPS | NUM), ("num_lock", CAPS), ("caps_lock", 0), ("num_lock", NUM)):
             press(key)
             seen = wait_leds(n + 1)
             check(f"{key}: LEDs {want}", seen[n:] == [want], str(seen[n:]))
             n = len(seen)
-        sh("rm -f /tmp/ev; (timeout 60 cat /dev/input/event0 >/tmp/ev 2>/dev/null &); sleep 1")
+        sh("rm -f /tmp/ev; (timeout 120 cat /dev/input/event0 >/tmp/ev 2>/dev/null &); sleep 1")
+        # The reader is ready once a key arrives there; these keys are left out below.
+        for _ in range(20):
+            press("x")
+            if re.search(r"^SZ [1-9]", sh("sleep 1; echo SZ $(wc -c </tmp/ev)"), re.M):
+                break
         for _ in range(ROUNDS):
             press("a", "caps_lock", "b")
         seen = wait_leds(n + ROUNDS)
-        check(f"{ROUNDS} changes while typing", seen[n:] == [CAPS, 0] * (ROUNDS // 2), str(seen[n:]))
+        check(f"{ROUNDS} changes while typing", seen[n:] == [CAPS | NUM, NUM] * (ROUNDS // 2), str(seen[n:]))
         n = len(seen)
-        hexs = "".join(re.findall(r"^HX ([0-9a-f ]+)$", sh("sleep 1; od -An -v -tx1 /tmp/ev | while read l; do echo HX $l; done", 60), re.M))
-        raw = bytes.fromhex(hexs.replace(" ", ""))
+        # Each line carries its offset, so that a line lost on the serial console is not taken for a lost key.
+        raw, whole = b"", True
+        for off, h in re.findall(r"HX ([0-9a-f]+) ([0-9a-f ]+)$", sh("sleep 1; od -Ax -v -tx1 /tmp/ev | while read l; do echo HX $l; done", 60), re.M):
+            whole = whole and int(off, 16) == len(raw)
+            raw += bytes.fromhex(h.replace(" ", ""))
+        check("the recorded events were read completely", whole and raw and len(raw) % 24 == 0, f"{len(raw)} bytes")
         ev = [struct.unpack_from("<qqHHi", raw, o)[2:] for o in range(0, len(raw) - 23, 24)]
-        got = [(c, v) for t, c, v in ev if t == 1 and v != 2]
+        got = [(c, v) for t, c, v in ev if t == 1 and v != 2 and c != 45]
         want = [(c, v) for c in (30, 58, 48) for v in (1, 0)] * ROUNDS
-        check("no key is lost or out of order", got == want, f"{len(got)} of {len(want)} events: {got[:12]}")
+        check("no key is lost or out of order", got == want, f"{len(got)} of {len(want)} events, first difference at {next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))}: {got[:12]}")
         time.sleep(5)
         check("nothing is sent while nothing changes", len(leds()) == n, str(leds()[n:]))
     finally:
