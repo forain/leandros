@@ -123,6 +123,8 @@ Boot-protocol keyboards and mice work over xHCI interrupt pipes, on real machine
 
 The driver decides as Linux does whether a controller exists (the ACPI 8042 flag, the status port, a flush, a self-test with timeouts) and checks again after the xHCI hand-off from the BIOS, because firmware often only emulates the controller for USB keyboards. The devices have Linux's names and ids on `BUS_I8042`; a trackstick has the `POINTING_STICK` property. The mouse port (mouse, Synaptics touchpad, trackstick) feeds `event1` like a USB mouse.
 
+The lock LEDs follow the same state as those of a USB keyboard: the text console's while it owns the keyboard, else what the compositor wrote to the node. The timer tick of the boot CPU sends command 0xED when that state changes and never waits for the answer, which comes through IRQ 1; a keyboard that does not answer is left alone after three tries. Code that polls the data port itself (mouse setup, sleep) takes it with `aux_take` first, and the LEDs are sent again afterwards. Test: suite `ps2led`.
+
 ### Touchpads and multitouch
 
 The laptop's pad is an I2C-HID Precision Touchpad ([laptop](hardware/laptop.md#touchpad-i2c-hid-precision-touchpad)). It is a node of its own on `BUS_I2C`, which libinput takes for a touchpad because it has `BTN_TOOL_FINGER` and no `INPUT_PROP_DIRECT`.

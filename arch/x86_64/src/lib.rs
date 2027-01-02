@@ -9,6 +9,7 @@ pub mod idt;
 pub mod early_idt;
 pub mod ioapic;
 pub mod amdvi;
+mod kbd_led;
 pub mod keyboard;
 pub mod psmouse;
 pub mod paging;

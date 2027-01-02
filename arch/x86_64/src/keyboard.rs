@@ -24,11 +24,18 @@
 //! it cannot trust: a status of `0xFF`, an empty output buffer, bytes flagged with a parity/timeout error, and the controller's
 //! protocol bytes (ACK, resend, overrun, echo, self-test codes).
 //!
+//! # LEDs
+//!
+//! [`led_tick`] (timer tick of the boot CPU, which also takes IRQ 1) compares the lock LEDs wanted now with those the
+//! keyboard shows and sends command 0xED with the new ones (`kbd_led.rs`). Only the tick writes to the keyboard; the
+//! IRQ path notes the answers. Code that polls the data port itself first takes it with [`aux_take`].
+//!
 //! This is the only code that turns i8042 bytes into input, so with no
 //! controller no PS/2 key event can ever be produced.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use evdev_server;
+use super::kbd_led::{self, KbdLed};
 
 static mut EXTENDED: bool = false;
 
@@ -41,7 +48,17 @@ static SKIP: AtomicU8 = AtomicU8::new(0);
 /// The PS/2 mouse probe owns the data port (polled, task context): the IRQ
 /// handler must not read it. Keyboard bytes the probe reads meanwhile are
 /// held ([`hold_key`]) and replayed when it finishes ([`replay_held`]).
-pub(crate) static AUX_BUSY: AtomicBool = AtomicBool::new(false);
+static AUX_BUSY: AtomicBool = AtomicBool::new(false);
+/// No new LED command may start ([`aux_take`], and from suspend to resume).
+static LED_HOLD: AtomicBool = AtomicBool::new(false);
+/// An LED command is under way, so an ACK or resend byte is its answer.
+static LED_BUSY: AtomicBool = AtomicBool::new(false);
+/// The keyboard may have lost its LED state, or a command was cut off: send again.
+static LED_RESET: AtomicBool = AtomicBool::new(false);
+/// The last answer of the keyboard, 0 = none since the last write.
+static LED_REPLY: AtomicU8 = AtomicU8::new(0);
+/// Only [`led_tick`] touches it (boot CPU, timer interrupt).
+static mut LED: KbdLed = KbdLed::new();
 /// Keyboard bytes read by the polled AUX probe (only while `AUX_BUSY`, one
 /// task, so plain atomics suffice). 64 bytes = 32 make/break pairs: a
 /// second of fast typing.
@@ -196,6 +213,47 @@ pub(crate) unsafe fn flush_keep_keys() -> bool {
     inb(STATUS) & ST_OBF == 0
 }
 
+/// Take the data port for polled use: the IRQ handler leaves it alone, and no LED command is under way, whose ACK would
+/// be read as an answer to something else. Waits up to about 50 ms for one to finish. Task context.
+pub(crate) fn aux_take() {
+    LED_HOLD.store(true, Ordering::SeqCst);
+    for _ in 0..WAIT_POLLS / 2 {
+        if !LED_BUSY.load(Ordering::SeqCst) || unsafe { inb(STATUS) } == 0xFF { break; }
+        core::hint::spin_loop();
+    }
+    AUX_BUSY.store(true, Ordering::SeqCst);
+}
+
+/// End of [`aux_take`]; the LEDs are sent again, as the command may have reset the keyboard.
+pub(crate) fn aux_release() {
+    AUX_BUSY.store(false, Ordering::SeqCst);
+    LED_RESET.store(true, Ordering::SeqCst);
+    LED_HOLD.store(false, Ordering::SeqCst);
+}
+
+/// Timer-tick hook (boot CPU, IRQ context): bring the keyboard's LEDs in line with `hid`, the lock LEDs in HID bit
+/// order. Writes at most one byte and waits for nothing.
+pub(crate) fn led_tick(now: u64, hid: u8) {
+    if !present() || AUX_BUSY.load(Ordering::SeqCst) { return; }
+    let led = unsafe { &mut *core::ptr::addr_of_mut!(LED) };
+    if LED_RESET.swap(false, Ordering::SeqCst) {
+        *led = KbdLed::new();
+        LED_BUSY.store(false, Ordering::SeqCst);
+    }
+    let want = kbd_led::from_hid(hid);
+    if led.settled(want) { return; }
+    if led.idle() {
+        // BUSY first, then HOLD; `aux_take` does it the other way round, so one of the two sees the other.
+        LED_BUSY.store(true, Ordering::SeqCst);
+        if LED_HOLD.load(Ordering::SeqCst) { LED_BUSY.store(false, Ordering::SeqCst); return; }
+        LED_REPLY.store(0, Ordering::Relaxed);
+    }
+    let st = unsafe { inb(STATUS) };
+    let reply = match LED_REPLY.swap(0, Ordering::Relaxed) { 0 => None, b => Some(b) };
+    if let Some(b) = led.step(now, want, reply, st != 0xFF && st & ST_IBF == 0) { unsafe { outb(DATA, b) }; }
+    if led.idle() { LED_BUSY.store(false, Ordering::SeqCst); }
+}
+
 /// Drain stale output. False if it never empties (a stuck/absent device).
 pub(crate) unsafe fn flush() -> bool {
     for _ in 0..16 {
@@ -274,6 +332,7 @@ pub fn recheck(when: &str) {
         // controller may only be reachable now that USB legacy emulation is
         // off. Probing is bounded and safe on absent hardware.
         if unsafe { probe() }.is_ok() {
+            LED_RESET.store(true, Ordering::SeqCst);
             PRESENT.store(true, Ordering::Release);
             evdev_server::note_ps2_keyboard();
             unsafe { super::ioapic::set_isa_irq(1, super::cpus::bsp_apic_id().min(0xFF) as u8, 33) };
@@ -346,6 +405,9 @@ fn handle_scancode(scancode: u8) {
     // Controller/keyboard protocol bytes, never key codes in set 1: overrun
     // (00/FF), self-test failure (FC/FD), echo (EE), ACK (FA), resend (FE).
     // (AA is also LShift-up and is kept.)
+    if matches!(scancode, kbd_led::ACK | kbd_led::RESEND) && LED_BUSY.load(Ordering::Relaxed) {
+        LED_REPLY.store(scancode, Ordering::Relaxed);
+    }
     if matches!(scancode, 0x00 | 0xFF | 0xEE | 0xFA | 0xFC | 0xFD | 0xFE) { return; }
     let skip = SKIP.load(Ordering::Relaxed);
     if skip > 0 { SKIP.store(skip - 1, Ordering::Relaxed); return; }
@@ -481,11 +543,12 @@ static PM_CTR: AtomicU32 = AtomicU32::new(0);
 /// System-sleep suspend hook (kernel pm): disable the keyboard and AUX ports
 /// so no byte arrives while the devices are quiesced; the devices themselves
 /// keep their state (no reset), as on a Linux freeze. The polled reads run
-/// with `AUX_BUSY` set so the IRQ handler leaves the output buffer alone.
+/// with the port taken ([`aux_take`]) so the IRQ handler leaves the output
+/// buffer alone. LED commands stay held until [`pm_resume`].
 /// Ok(None): no controller; Ok(Some(ctr)): ports disabled.
 pub fn pm_suspend() -> Result<Option<u8>, &'static str> {
     if !present() { return Ok(None); }
-    AUX_BUSY.store(true, Ordering::SeqCst);
+    aux_take();
     let r = unsafe {
         if !command(0xAD) { Err("timeout disabling the keyboard port") } else {
             for _ in 0..32 { if inb(STATUS) & 1 == 0 { break; } let _ = inb(DATA); }
@@ -511,7 +574,7 @@ pub fn pm_suspend() -> Result<Option<u8>, &'static str> {
             }
         }
     };
-    AUX_BUSY.store(false, Ordering::SeqCst);
+    if r.is_ok() { AUX_BUSY.store(false, Ordering::SeqCst); } else { aux_release(); }
     r.map(Some)
 }
 
@@ -523,6 +586,7 @@ pub fn pm_resume() -> Result<Option<bool>, &'static str> {
     if saved & 0x100 == 0 { return Ok(None); }
     let aux = saved & 0x20 == 0;
     let ok = unsafe { command(0xAE) && (!aux || command(0xA8)) };
+    aux_release();
     if !ok { return Err("timeout re-enabling the ports"); }
     Ok(Some(aux))
 }

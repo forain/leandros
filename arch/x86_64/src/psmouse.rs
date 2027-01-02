@@ -173,10 +173,10 @@ pub fn init() {
     if !kb::present() { log("[PSMOUSE] no i8042 controller: no PS/2 pointer\n"); return; }
     let forced = pm::forced_protocol();
     if forced == Some(pm::PROTO_OFF) { log("[PSMOUSE] psmouse.proto=off: AUX port left alone\n"); return; }
-    kb::AUX_BUSY.store(true, Ordering::Release);
+    kb::aux_take();
     let r = unsafe { setup(forced) };
     unsafe { let _ = kb::flush_keep_keys(); }
-    kb::AUX_BUSY.store(false, Ordering::Release);
+    kb::aux_release();
     let held = kb::replay_held();
     if held != 0 || kb::HELD_LOST.load(Ordering::Relaxed) != 0 {
         log("[PSMOUSE] keyboard bytes during the probe: "); dec(held as u32);
@@ -193,11 +193,11 @@ pub fn init() {
             // AUX clock off again (and its IRQ): an unread stray byte from a
             // device we could not set up would block the keyboard.
             unsafe {
-                kb::AUX_BUSY.store(true, Ordering::Release);
+                kb::aux_take();
                 let _ = kb::command(0xA7);
                 let _ = ctr_update(0x20, 0x02);
                 let _ = kb::flush_keep_keys();
-                kb::AUX_BUSY.store(false, Ordering::Release);
+                kb::aux_release();
                 let _ = kb::replay_held();
             }
             log("[PSMOUSE] no PS/2 pointer: "); log(why); log("\n");

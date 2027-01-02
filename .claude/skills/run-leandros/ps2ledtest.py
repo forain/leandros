@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""ps2ledtest - suite `ps2led` (x86_64): the lock LEDs of a PS/2 keyboard follow Caps Lock and Num Lock.
+
+The guest has no keyboard but the one on the i8042. QEMU's trace tells what the keyboard was asked to show. Checked: the LEDs are set once
+at boot, each press of a lock key changes them, keys typed around a change arrive completely and in order, and nothing is sent while
+nothing changes.
+
+Usage: LEANDROS_RUN_ID=<id> ps2ledtest.py [x86_64|aarch64]
+"""
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+NUM, CAPS = 2, 4  # bit order of command 0xED
+ROUNDS = 12
+
+
+def main():
+    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    if arch != "x86_64":
+        print("not applicable: no PS/2 controller on this architecture")
+        return 0
+    caller = os.environ.get("LEANDROS_RUN_ID", "")
+    rid = f"{caller}-ps2led" if caller else "ps2led"
+    trace = os.path.join(REPO, f"ps2led-{rid}.log")
+    env = dict(os.environ, LEANDROS_RUN_ID=rid, LEANDROS_USB_INPUT="ps2")
+    env["LEANDROS_QEMU_EXTRA"] = f"-trace enable=ps2_set_ledstate,file={trace}"
+    fails = []
+
+    def d(*a, timeout=200):
+        p = subprocess.run(DRV + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
+        return p.returncode, p.stdout + p.stderr
+
+    def sh(c, t=30):
+        return d("run", c, str(t), timeout=t + 60)[1].replace("\r", "")
+
+    def check(name, ok, detail=""):
+        print(f"  {'ok  ' if ok else 'FAIL'} {name} {detail if not ok else ''}", flush=True)
+        if not ok:
+            fails.append(name)
+
+    def leds():
+        with open(trace, errors="replace") as f:
+            return [int(x) for x in re.findall(r"ps2_set_ledstate .*ledstate (\d+)", f.read())]
+
+    def wait_leds(n, secs=20):
+        end = time.time() + secs
+        while len(leds()) < n and time.time() < end:
+            time.sleep(0.2)
+        return leds()
+
+    def press(*keys):
+        """All keys one after the other, in one go."""
+        ev = [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": k}}} for k in keys for down in (True, False)]
+        d("qmp", "input-send-event", json.dumps({"events": ev}), timeout=60)
+
+    try:
+        d("stop", timeout=60)
+        if d("start", arch, timeout=300)[0] or d("login", "root", "root", "240", timeout=400)[0]:
+            print("FAIL ps2led: boot or login")
+            return 1
+        seen = wait_leds(1)
+        # QEMU itself clears the LEDs at a reset of the keyboard without this trace line.
+        check("the LEDs are set at boot, all off", seen and set(seen) == {0}, str(seen))
+        n = len(seen)
+        for key, want in (("caps_lock", CAPS), ("num_lock", CAPS | NUM), ("caps_lock", NUM), ("num_lock", 0)):
+            press(key)
+            seen = wait_leds(n + 1)
+            check(f"{key}: LEDs {want}", seen[n:] == [want], str(seen[n:]))
+            n = len(seen)
+        sh("rm -f /tmp/ev; (timeout 60 cat /dev/input/event0 >/tmp/ev 2>/dev/null &); sleep 1")
+        for _ in range(ROUNDS):
+            press("a", "caps_lock", "b")
+        seen = wait_leds(n + ROUNDS)
+        check(f"{ROUNDS} changes while typing", seen[n:] == [CAPS, 0] * (ROUNDS // 2), str(seen[n:]))
+        n = len(seen)
+        hexs = "".join(re.findall(r"^HX ([0-9a-f ]+)$", sh("sleep 1; od -An -v -tx1 /tmp/ev | while read l; do echo HX $l; done", 60), re.M))
+        raw = bytes.fromhex(hexs.replace(" ", ""))
+        ev = [struct.unpack_from("<qqHHi", raw, o)[2:] for o in range(0, len(raw) - 23, 24)]
+        got = [(c, v) for t, c, v in ev if t == 1 and v != 2]
+        want = [(c, v) for c in (30, 58, 48) for v in (1, 0)] * ROUNDS
+        check("no key is lost or out of order", got == want, f"{len(got)} of {len(want)} events: {got[:12]}")
+        time.sleep(5)
+        check("nothing is sent while nothing changes", len(leds()) == n, str(leds()[n:]))
+    finally:
+        d("stop", timeout=60)
+        if os.path.exists(trace):
+            os.remove(trace)
+    print("ps2led: " + (f"FAIL ({len(fails)})" if fails else "PASS"))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
