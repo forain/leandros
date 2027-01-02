@@ -528,7 +528,7 @@ fn handle_scancode(scancode: u8) {
             0x42 => 66,  // KEY_F8
             0x43 => 67,  // KEY_F9
             0x44 => 68,  // KEY_F10
-            0x45..=0x53 => code as u16 + 24, // KEY_NUMLOCK, KEY_SCROLLLOCK, keypad KEY_KP7..KEY_KPDOT
+            0x45..=0x53 => code as u16, // KEY_NUMLOCK, KEY_SCROLLLOCK, keypad KEY_KP7..KEY_KPDOT
             0x56 => 86,  // KEY_102ND
             0x57 => 87,  // KEY_F11
             0x58 => 88,  // KEY_F12
